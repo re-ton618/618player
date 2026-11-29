@@ -10,6 +10,7 @@ mod artwork;
 mod cache;
 mod catalog;
 mod filter;
+mod listens;
 mod lyrics;
 mod metadata;
 mod migrations;
@@ -17,6 +18,7 @@ mod migrations;
 mod scale;
 mod scanner;
 mod service;
+mod stats;
 mod track;
 mod watcher;
 
@@ -30,7 +32,9 @@ pub(crate) use lyrics::{Lyrics, load as load_lyrics};
 #[cfg(test)]
 pub(crate) use lyrics::parse as parse_lyrics;
 pub(crate) use filter::{SortColumn, SortDirection, matching_in_order, matching_track_indices};
+pub(crate) use listens::{Listen, ListenEnd, Moment};
 pub(crate) use service::Library;
+pub(crate) use stats::{Bar, Entry, Period, Report};
 pub(crate) use track::{MetadataState, Track, TrackUpdate};
 
 /// A folder the library is made of.
@@ -80,8 +84,16 @@ pub(crate) enum LibraryCommand {
         playlist: i64,
         track: i64,
     },
-    /// The track of this id was listened to once more.
-    RecordPlay(i64),
+    /// What is known of a listen: while it is under way, and when it ends.
+    /// The first word of it that says it counted counts a play of its
+    /// track.
+    RecordListen(Listen),
+    /// Works out the listening stats of the period, told back as
+    /// [`LibraryEvent::Stats`].
+    Stats(Period),
+    /// Writes the whole listening history as CSV to the file at this path,
+    /// told back as [`LibraryEvent::Exported`].
+    ExportListens(PathBuf),
     /// Scans every folder again: the app may read what it could not.
     Rescan,
 }
@@ -101,6 +113,10 @@ pub(crate) enum LibraryEvent {
     /// The library is as the disk is, and every tag is read; until the
     /// next change.
     Complete,
+    /// The listening stats asked for.
+    Stats(Box<Report>),
+    /// The listening history was written to this file, or why not.
+    Exported(Result<PathBuf, String>),
     Failed(String),
 }
 
@@ -133,4 +149,18 @@ pub(crate) fn test_track(id: i64, path: PathBuf, album: Option<&str>) -> Track {
         track::MetadataState::Ready,
         None,
     )
+}
+
+/// The tags of track `id` read again, with `title` for its title.
+#[cfg(test)]
+pub(crate) fn test_update(id: i64, title: &str) -> TrackUpdate {
+    TrackUpdate {
+        id,
+        metadata: track::Metadata {
+            title: title.to_owned(),
+            ..track::Metadata::default()
+        },
+        metadata_state: track::MetadataState::Ready,
+        metadata_error: None,
+    }
 }

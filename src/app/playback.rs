@@ -4,7 +4,7 @@ use std::time::Duration;
 use nsh_core::prelude::SharedString;
 
 use crate::audio::{Command, Event};
-use crate::library::Track;
+use crate::library::{ListenEnd, Track};
 
 /// Whether the current track sounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -116,24 +116,37 @@ pub(super) const DEFAULT_LISTEN_PERCENT: u8 = 10;
 /// The most a report of the position may move on from the one before and
 /// still be heard as playback: anything further is a jump.
 const MAX_HEARD_STEP_MS: u64 = 5_000;
+/// How much more of a listen is heard before it is told again while it is
+/// under way: what a crash can lose of it.
+const LISTEN_REPORT_STEP_MS: u64 = 15_000;
 
 /// What is heard of the loaded track since it started, to tell when it is
 /// listened to.
 #[derive(Debug, Clone, Default)]
 struct Listen {
+    /// Names it among the listens of this run.
+    serial: u64,
     track_id: Option<i64>,
     heard_ms: u64,
     /// It was counted as listened to already.
     counted: bool,
+    /// What of it was heard when it was last told.
+    told_ms: u64,
 }
 
-impl Listen {
-    fn of(track_id: i64) -> Self {
-        Self {
-            track_id: Some(track_id),
-            ..Self::default()
-        }
-    }
+/// A word of a listen for the caller to keep: again and again while it is
+/// under way, each with more heard, and last with how it ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Heard {
+    /// Names the listen among those of this run.
+    pub(super) serial: u64,
+    pub(super) track_id: i64,
+    pub(super) heard_ms: u64,
+    pub(super) counted: bool,
+    /// This is the first word of it that says it counted.
+    pub(super) counts_now: bool,
+    /// None while it is under way.
+    pub(super) end: Option<ListenEnd>,
 }
 
 #[derive(Debug, Clone)]
@@ -158,8 +171,10 @@ pub(super) struct State {
     /// The share of a track, in percent, to hear before it counts as
     /// listened to.
     listen_percent: u8,
-    /// The tracks listened to since the caller last took them.
-    plays: Vec<i64>,
+    /// The last listen's serial.
+    last_listen: u64,
+    /// What was heard since the caller last took it.
+    heard: Vec<Heard>,
 }
 
 #[derive(Debug, Clone)]
@@ -188,7 +203,8 @@ impl Default for State {
             duration_ms: None,
             listen: Listen::default(),
             listen_percent: DEFAULT_LISTEN_PERCENT,
-            plays: Vec::new(),
+            last_listen: 0,
+            heard: Vec::new(),
         }
     }
 }
@@ -289,7 +305,7 @@ impl State {
         // The player drops what was queued behind the track before.
         self.queued = None;
         self.replaced.clear();
-        self.listen = Listen::of(track.id);
+        self.begin_listen(Some(track.id), ListenEnd::Skipped);
         self.ticket = self.next_ticket();
         Command::Load {
             ticket: self.ticket,
@@ -307,7 +323,7 @@ impl State {
             .map_or(position_ms, |end| position_ms.min(end));
         self.queued = None;
         self.replaced.clear();
-        self.listen = Listen::of(track.id);
+        self.begin_listen(Some(track.id), ListenEnd::Skipped);
         self.ticket = self.next_ticket();
         Command::Cue {
             ticket: self.ticket,
@@ -399,7 +415,7 @@ impl State {
         self.position_ms = 0;
         self.queued = None;
         self.replaced.clear();
-        self.listen = Listen::default();
+        self.begin_listen(None, ListenEnd::Stopped);
         // What the player still reports of the dropped track is stale.
         self.ticket = self.next_ticket();
         Command::Stop
@@ -412,7 +428,7 @@ impl State {
         {
             // The track before played to its end.
             self.hear_rest();
-            self.listen = Listen::of(queued.track_id);
+            self.begin_listen(Some(queued.track_id), ListenEnd::Finished);
             self.ticket = queued.ticket;
             self.replaced.clear();
             self.position_ms = 0;
@@ -425,6 +441,7 @@ impl State {
             // Whatever is queued now is behind the file the player went
             // on to, not behind the current track.
             self.hear_rest();
+            self.begin_listen(None, ListenEnd::Finished);
             self.replaced.clear();
             return Report::Strayed;
         }
@@ -447,6 +464,8 @@ impl State {
             }
             Event::Finished { ticket } if ticket == self.ticket => {
                 self.hear_rest();
+                // Heard again from a seek back, it is another listen.
+                self.begin_listen(self.listen.track_id, ListenEnd::Finished);
                 Report::Finished
             }
             Event::Failed { ticket, error } if ticket == self.ticket => Report::Failed(error),
@@ -461,14 +480,69 @@ impl State {
     /// share of it the user set, it is listened to.
     fn hear(&mut self, heard_ms: u64) {
         let listen = &mut self.listen;
-        listen.heard_ms = listen.heard_ms.saturating_add(heard_ms);
-        let (Some(track_id), Some(duration_ms)) = (listen.track_id, self.duration_ms) else {
+        let Some(track_id) = listen.track_id else {
             return;
         };
-        let due = duration_ms.saturating_mul(u64::from(self.listen_percent)) / 100;
-        if !listen.counted && duration_ms > 0 && listen.heard_ms >= due {
-            listen.counted = true;
-            self.plays.push(track_id);
+        listen.heard_ms = listen.heard_ms.saturating_add(heard_ms);
+        let counts_now = !listen.counted
+            && self.duration_ms.is_some_and(|duration_ms| {
+                let due = duration_ms.saturating_mul(u64::from(self.listen_percent)) / 100;
+                duration_ms > 0 && listen.heard_ms >= due
+            });
+        listen.counted |= counts_now;
+        if counts_now || listen.heard_ms - listen.told_ms >= LISTEN_REPORT_STEP_MS {
+            listen.told_ms = listen.heard_ms;
+            self.heard.push(Heard {
+                serial: listen.serial,
+                track_id,
+                heard_ms: listen.heard_ms,
+                counted: listen.counted,
+                counts_now,
+                end: None,
+            });
+        }
+    }
+
+    /// Ends the listen under way as `end` says, and starts one of
+    /// `track_id`, if any: nothing is heard of it yet.
+    fn begin_listen(&mut self, track_id: Option<i64>, end: ListenEnd) {
+        let listen = std::mem::take(&mut self.listen);
+        if let Some(ended) = listen.track_id
+            && listen.heard_ms > 0
+        {
+            self.heard.push(Heard {
+                serial: listen.serial,
+                track_id: ended,
+                heard_ms: listen.heard_ms,
+                counted: listen.counted,
+                counts_now: false,
+                end: Some(end),
+            });
+        }
+        self.last_listen += 1;
+        self.listen = Listen {
+            serial: self.last_listen,
+            track_id,
+            ..Listen::default()
+        };
+    }
+
+    /// Tells what was heard of the listen under way since it was last
+    /// told, leaving it under way: the app may be going.
+    pub(super) fn flush_listen(&mut self) {
+        let listen = &mut self.listen;
+        if let Some(track_id) = listen.track_id
+            && listen.heard_ms > listen.told_ms
+        {
+            listen.told_ms = listen.heard_ms;
+            self.heard.push(Heard {
+                serial: listen.serial,
+                track_id,
+                heard_ms: listen.heard_ms,
+                counted: listen.counted,
+                counts_now: false,
+                end: None,
+            });
         }
     }
 
@@ -483,10 +557,9 @@ impl State {
         }
     }
 
-    /// The tracks listened to since this was asked last, in the order
-    /// they were.
-    pub(super) fn take_plays(&mut self) -> Vec<i64> {
-        std::mem::take(&mut self.plays)
+    /// What was heard since this was asked last, in the order it was.
+    pub(super) fn take_heard(&mut self) -> Vec<Heard> {
+        std::mem::take(&mut self.heard)
     }
 
     /// The share of a track, in percent, to hear before it counts as
@@ -787,6 +860,16 @@ mod tests {
         );
     }
 
+    /// The tracks that counted as listened to since this was asked last.
+    fn take_plays(playback: &mut State) -> Vec<i64> {
+        playback
+            .take_heard()
+            .into_iter()
+            .filter(|heard| heard.counts_now)
+            .map(|heard| heard.track_id)
+            .collect()
+    }
+
     /// Reports the position of `ticket` at every second from `from` to `to`.
     fn heard(playback: &mut State, ticket: u64, from: u64, to: u64) {
         for second in from..=to {
@@ -813,11 +896,11 @@ mod tests {
         assert_eq!(playback.report(started), Report::Handled);
 
         heard(&mut playback, ticket, 1, 9);
-        assert_eq!(playback.take_plays(), Vec::<i64>::new());
+        assert_eq!(take_plays(&mut playback), Vec::<i64>::new());
         heard(&mut playback, ticket, 10, 10);
-        assert_eq!(playback.take_plays(), [1]);
+        assert_eq!(take_plays(&mut playback), [1]);
         heard(&mut playback, ticket, 11, 40);
-        assert_eq!(playback.take_plays(), Vec::<i64>::new());
+        assert_eq!(take_plays(&mut playback), Vec::<i64>::new());
 
         // Played again, it counts again.
         let Command::Load { ticket, .. } = playback.play(&track) else {
@@ -829,7 +912,7 @@ mod tests {
         };
         assert_eq!(playback.report(started), Report::Handled);
         heard(&mut playback, ticket, 1, 10);
-        assert_eq!(playback.take_plays(), [1]);
+        assert_eq!(take_plays(&mut playback), [1]);
     }
 
     #[test]
@@ -859,7 +942,7 @@ mod tests {
             playback.report(Event::Finished { ticket }),
             Report::Finished
         );
-        assert_eq!(playback.take_plays(), Vec::<i64>::new());
+        assert_eq!(take_plays(&mut playback), Vec::<i64>::new());
 
         // Nothing is counted of a track that is stopped, nor of one whose
         // length is not known.
@@ -870,7 +953,7 @@ mod tests {
         heard(&mut playback, ticket, 1, 60);
         let _ = playback.stop();
         heard(&mut playback, ticket, 61, 70);
-        assert_eq!(playback.take_plays(), Vec::<i64>::new());
+        assert_eq!(take_plays(&mut playback), Vec::<i64>::new());
     }
 
     #[test]
@@ -894,20 +977,120 @@ mod tests {
             panic!("a playing track takes one behind it");
         };
         heard(&mut playback, first, 1, 5);
-        assert_eq!(playback.take_plays(), Vec::<i64>::new());
+        assert_eq!(take_plays(&mut playback), Vec::<i64>::new());
 
         let started = Event::Started {
             ticket: second,
             duration: Some(Duration::from_secs(4)),
         };
         assert_eq!(playback.report(started), Report::Advanced(9));
-        assert_eq!(playback.take_plays(), [1]);
+        assert_eq!(take_plays(&mut playback), [1]);
         heard(&mut playback, second, 1, 3);
         assert_eq!(
             playback.report(Event::Finished { ticket: second }),
             Report::Finished
         );
-        assert_eq!(playback.take_plays(), [2]);
+        assert_eq!(take_plays(&mut playback), [2]);
+    }
+
+    #[test]
+    fn a_listen_is_told_while_under_way_and_once_more_with_how_it_ended() {
+        let one = album_track(1, "one", "album");
+        let two = album_track(2, "two", "album");
+        let mut playback = State::default();
+        let _ = playback.select(&one);
+        let Command::Load { ticket, .. } = playback.play(&one) else {
+            panic!("playing loads the track");
+        };
+        let started = Event::Started {
+            ticket,
+            duration: Some(Duration::from_secs(200)),
+        };
+        assert_eq!(playback.report(started), Report::Handled);
+        // Counted at 20 s (10%), then told every 15 s more.
+        heard(&mut playback, ticket, 1, 50);
+        let told: Vec<_> = playback
+            .take_heard()
+            .iter()
+            .map(|heard| {
+                (
+                    heard.heard_ms / 1_000,
+                    heard.counted,
+                    heard.counts_now,
+                    heard.end,
+                )
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (15, false, false, None),
+                (20, true, true, None),
+                (35, true, false, None),
+                (50, true, false, None)
+            ]
+        );
+        // Closing tells what was heard since, and leaves it under way.
+        heard(&mut playback, ticket, 51, 53);
+        playback.flush_listen();
+        playback.flush_listen();
+        assert_eq!(
+            playback
+                .take_heard()
+                .iter()
+                .map(|heard| heard.heard_ms)
+                .collect::<Vec<_>>(),
+            [53_000]
+        );
+
+        // Another track before it ended: skipped, once.
+        let _ = playback.select(&two);
+        let Command::Load { ticket, .. } = playback.play(&two) else {
+            panic!("playing loads the track");
+        };
+        let ended = playback.take_heard();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(
+            (ended[0].track_id, ended[0].end),
+            (1, Some(ListenEnd::Skipped))
+        );
+        let first = ended[0].serial;
+
+        // Played to its end, and stopped with nothing heard after.
+        let started = Event::Started {
+            ticket,
+            duration: Some(Duration::from_secs(4)),
+        };
+        assert_eq!(playback.report(started), Report::Handled);
+        heard(&mut playback, ticket, 1, 3);
+        assert_eq!(
+            playback.report(Event::Finished { ticket }),
+            Report::Finished
+        );
+        let _ = playback.stop();
+        let ended: Vec<_> = playback
+            .take_heard()
+            .into_iter()
+            .filter(|heard| heard.end.is_some())
+            .collect();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(
+            (ended[0].track_id, ended[0].heard_ms, ended[0].end),
+            (2, 4_000, Some(ListenEnd::Finished))
+        );
+        assert_ne!(ended[0].serial, first);
+
+        // Stopped under way.
+        let Command::Load { ticket, .. } = playback.play(&two) else {
+            panic!("playing loads the track");
+        };
+        heard(&mut playback, ticket, 1, 2);
+        let _ = playback.stop();
+        let ended = playback.take_heard();
+        assert_eq!(
+            ended.last().map(|heard| heard.end),
+            Some(Some(ListenEnd::Stopped))
+        );
     }
 
     #[test]

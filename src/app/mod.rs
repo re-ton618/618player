@@ -10,6 +10,7 @@ mod playlists;
 mod queue;
 mod session;
 mod settings_tab;
+mod stats_tab;
 mod store;
 mod tab_store;
 mod tabs;
@@ -22,7 +23,8 @@ use nsh_core::prelude::SharedString;
 
 use crate::audio;
 use crate::library::{
-    Catalog, Folder, LibraryCommand, LibraryEvent, SortColumn, SortDirection, Track,
+    Catalog, Folder, LibraryCommand, LibraryEvent, Listen, Moment, Period, SortColumn,
+    SortDirection, Track,
 };
 
 pub(crate) use layout::Layout;
@@ -57,12 +59,23 @@ pub(crate) struct Model {
     tracks: Vec<Track>,
     track_positions: HashMap<i64, usize>,
     /// Where in `tracks` each listing's rows are: the present tracks,
-    /// searched, in its order.
+    /// searched, in its order. A listing that is behind and does not
+    /// show has none.
     listed: [Vec<usize>; Listing::COUNT],
+    /// The listings whose rows are behind the tracks, the search or their
+    /// order. They are sorted when their tab shows or a press reads them
+    /// ([`Self::sync_listings`]), not when they fall behind.
+    stale: [bool; Listing::COUNT],
+    /// Tags came in since the tracks last changed: what the end of a scan
+    /// sorts the listings again for.
+    retagged: bool,
     /// The folders the library is made of.
     folders: Vec<Folder>,
-    /// The albums and album artists of the present tracks.
+    /// The albums and album artists of the present tracks, while Settings
+    /// tells what the library holds; empty while behind.
     catalog: Catalog,
+    /// The catalog is behind the tracks ([`Self::sync_catalog`]).
+    stale_catalog: bool,
     search_query: String,
     sort_column: SortColumn,
     sort_direction: SortDirection,
@@ -88,6 +101,13 @@ pub(crate) struct Model {
     playlists: playlists::State,
     /// The current track's lyrics, which the Now Playing tab shows.
     lyrics: lyrics::State,
+    /// What the Stats tab shows.
+    stats: stats_tab::State,
+    /// When each listen under way started, by its serial: what names it
+    /// in the library.
+    listens: HashMap<u64, Moment>,
+    /// The time and the time zone now.
+    clock: fn() -> Moment,
 }
 
 /// What tells that the session differs from the one that was saved.
@@ -105,8 +125,11 @@ impl Default for Model {
             tracks: Vec::new(),
             track_positions: HashMap::new(),
             listed: Default::default(),
+            stale: [false; Listing::COUNT],
+            retagged: false,
             folders: Vec::new(),
             catalog: Catalog::default(),
+            stale_catalog: false,
             search_query: String::new(),
             sort_column: SortColumn::Title,
             sort_direction: SortDirection::Ascending,
@@ -121,6 +144,9 @@ impl Default for Model {
             saved: Saved::default(),
             playlists: playlists::State::default(),
             lyrics: lyrics::State::default(),
+            stats: stats_tab::State::default(),
+            listens: HashMap::new(),
+            clock: Moment::now,
         };
         model.saved = model.unsaved();
         model
@@ -214,6 +240,13 @@ enum Message {
         request_id: u64,
         result: Result<Option<crate::library::Lyrics>, String>,
     },
+    /// The Stats tab is to show this period.
+    StatsPeriodChosen(Period),
+    /// The listening history is to be written out as CSV (the Stats tab).
+    ExportListensPressed,
+    /// A track of the Stats tab's top tracks was pressed: it plays, with
+    /// them as the queue.
+    StatsTrackPressed(i64),
     /// The window is about to close.
     Closing,
 }
@@ -244,6 +277,9 @@ enum Effect {
     ChooseDiscordPresence(bool),
     /// Asks for a newer version of the app and shows what came of it.
     CheckForUpdates,
+    /// Waits a moment for the library to write what it was sent: the app
+    /// is closing.
+    SyncLibrary,
 }
 
 /// Takes `message`, and with it keeps two promises whatever it was: the
@@ -253,7 +289,16 @@ enum Effect {
 fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     let closing = matches!(message, Message::Closing);
     let mut effects = model.handle(message);
-    effects.extend(model.record_plays());
+    if closing {
+        model.playback.flush_listen();
+    }
+    effects.extend(model.record_listens());
+    if closing {
+        effects.push(Effect::SyncLibrary);
+    }
+    model.sync_listings();
+    model.sync_catalog();
+    effects.extend(model.sync_stats());
     effects.extend(model.sync_queued());
     effects.extend(model.sync_playlist_artwork());
     effects.extend(model.sync_lyrics());
@@ -276,6 +321,7 @@ impl Model {
                         let update_id = update.id;
                         if let Some(&position) = self.track_positions.get(&update_id) {
                             self.tracks[position].apply(update);
+                            self.retagged = true;
                             current_track_updated |= Some(update_id) == current;
                         }
                     }
@@ -285,13 +331,24 @@ impl Model {
                     }
                 }
                 LibraryEvent::Complete => {
-                    self.rebuild_projection();
-                    self.catalog = Catalog::of(&self.tracks);
+                    // Tags that came in batches sorted nothing again: the
+                    // end of the scan does, once, and only for them.
+                    if self.retagged {
+                        self.tracks_changed();
+                    }
+                    self.stats.stale();
+                }
+                LibraryEvent::Stats(report) => self.stats.answered(report),
+                LibraryEvent::Exported(done) => {
+                    if let Err(error) = &done {
+                        eprintln!("Listening history export failed: {error}");
+                    }
+                    self.stats.exported = Some(done);
                 }
                 LibraryEvent::Playlists(list) => {
                     let shown = self.playlists.chosen().map(|playlist| playlist.id);
                     self.playlists.set(list);
-                    self.rebuild_playlist_rows();
+                    self.mark_stale(Listing::Playlist);
                     if self.playlists.chosen().map(|playlist| playlist.id) != shown {
                         return vec![Effect::ScrollToTop(Listing::Playlist)];
                     }
@@ -303,7 +360,7 @@ impl Model {
                     return Vec::new();
                 }
                 self.search_query = query;
-                self.rebuild_projection();
+                self.mark_all_stale();
                 return Listing::ALL.map(Effect::ScrollToTop).into();
             }
             Message::SortChanged(column) => {
@@ -313,7 +370,8 @@ impl Model {
                     self.sort_column = column;
                     self.sort_direction = SortDirection::Ascending;
                 }
-                self.rebuild_projection();
+                // Only the library is in the order the user chose.
+                self.mark_stale(Listing::Library);
                 return vec![Effect::ScrollToTop(Listing::Library)];
             }
             Message::TrackPressed(listing, track_id) => {
@@ -388,7 +446,8 @@ impl Model {
                 // where it is, else the list from its top.
                 self.playback_failures = 0;
                 if self.queue.is_empty() {
-                    self.queue.replace(self.listed_tracks(Listing::Library), 0);
+                    let listed = self.listed_tracks(Listing::Library);
+                    self.queue.replace(listed, 0);
                 }
                 return self.play_from_current();
             }
@@ -504,7 +563,7 @@ impl Model {
             Message::CheckForUpdatesPressed => return vec![Effect::CheckForUpdates],
             Message::PlaylistChosen(id) => {
                 if self.playlists.choose(id) {
-                    self.rebuild_playlist_rows();
+                    self.mark_stale(Listing::Playlist);
                     return vec![Effect::ScrollToTop(Listing::Playlist)];
                 }
             }
@@ -553,6 +612,26 @@ impl Model {
             }
             Message::LyricsLoaded { request_id, result } => {
                 self.lyrics.loaded(request_id, result);
+            }
+            Message::StatsPeriodChosen(period) => self.stats.choose(period),
+            Message::StatsTrackPressed(track_id) => {
+                let listed = self.stats.report().map_or_else(Vec::new, |report| {
+                    report
+                        .top_tracks
+                        .iter()
+                        .filter_map(|entry| entry.track_id)
+                        .collect()
+                });
+                return self.play_listed(listed, track_id);
+            }
+            Message::ExportListensPressed => {
+                let Some(directory) = crate::platform::export_dir() else {
+                    self.stats.exported = Some(Err("there is no folder to export to".to_owned()));
+                    return Vec::new();
+                };
+                let day = (self.clock)().local().format("%Y-%m-%d");
+                let path = directory.join(format!("618player-listening-history-{day}.csv"));
+                return vec![Effect::Library(LibraryCommand::ExportListens(path))];
             }
             // The session is given out by `update`.
             Message::Closing => {}
@@ -659,25 +738,62 @@ impl Model {
         })
     }
 
-    /// Counts the tracks the player has had listened to, here and in the
-    /// library.
-    fn record_plays(&mut self) -> Vec<Effect> {
-        let effects: Vec<Effect> = self
-            .playback
-            .take_plays()
-            .into_iter()
-            .map(|track_id| {
-                if let Some(&position) = self.track_positions.get(&track_id) {
+    /// Hands the library what the player has had heard, stamped with when
+    /// each listen started, and counts the plays among it here too.
+    fn record_listens(&mut self) -> Vec<Effect> {
+        let heard = self.playback.take_heard();
+        if heard.is_empty() {
+            return Vec::new();
+        }
+        let now = (self.clock)();
+        let mut counted = false;
+        // The stats are worked out again for a play or an end, not for
+        // every word of a listen under way.
+        let mut told = false;
+        let mut effects = Vec::with_capacity(heard.len());
+        for heard in heard {
+            let started = *self
+                .listens
+                .entry(heard.serial)
+                .or_insert_with(|| now.earlier(heard.heard_ms));
+            if heard.end.is_some() {
+                self.listens.remove(&heard.serial);
+            }
+            told |= heard.counts_now || heard.end.is_some();
+            if heard.counts_now {
+                counted = true;
+                if let Some(&position) = self.track_positions.get(&heard.track_id) {
                     let track = &mut self.tracks[position];
                     track.play_count = track.play_count.saturating_add(1);
                 }
-                Effect::Library(LibraryCommand::RecordPlay(track_id))
-            })
-            .collect();
-        if !effects.is_empty() {
-            self.rebuild_listing(Listing::MostPlayed);
+            }
+            effects.push(Effect::Library(LibraryCommand::RecordListen(Listen {
+                track_id: heard.track_id,
+                started,
+                heard_ms: heard.heard_ms,
+                counted: heard.counted,
+                end: heard.end,
+            })));
+        }
+        if counted {
+            self.mark_stale(Listing::MostPlayed);
+        }
+        if told {
+            self.stats.stale();
         }
         effects
+    }
+
+    /// Asks the library for the Stats tab's stats while it shows and they
+    /// are not up to date.
+    fn sync_stats(&mut self) -> Option<Effect> {
+        if !self.tabs.shows(tabs::Kind::Stats) {
+            return None;
+        }
+        let today = (self.clock)().local().date();
+        self.stats
+            .ask(today)
+            .map(|period| Effect::Library(LibraryCommand::Stats(period)))
     }
 
     /// The naming prompt's name, when it has one, makes the playlist or
@@ -759,8 +875,7 @@ impl Model {
             .enumerate()
             .map(|(position, track)| (track.id, position))
             .collect();
-        self.rebuild_projection();
-        self.catalog = Catalog::of(&self.tracks);
+        self.tracks_changed();
 
         // The track the last run ended on, loaded where it was and paused.
         if let Some(position_ms) = self.resume_at.take() {
@@ -796,8 +911,7 @@ impl Model {
                 }
             }
         }
-        self.rebuild_projection();
-        self.catalog = Catalog::of(&self.tracks);
+        self.tracks_changed();
         self.reconcile_current_track()
     }
 
@@ -897,8 +1011,13 @@ impl Model {
         std::iter::once(stop).chain(self.show_current()).collect()
     }
 
-    /// The ids of the tracks of `listing`, as it is shown now.
-    fn listed_tracks(&self, listing: Listing) -> Vec<i64> {
+    /// The ids of the tracks of `listing`, as it is shown now. One that
+    /// is behind is sorted first: a press reads it whether its tab shows
+    /// or not.
+    fn listed_tracks(&mut self, listing: Listing) -> Vec<i64> {
+        if self.stale[listing.index()] {
+            self.rebuild_listing(listing);
+        }
         self.rows(listing)
             .iter()
             .map(|&position| self.tracks[position].id)
@@ -936,7 +1055,8 @@ impl Model {
             .map(|position| &self.tracks[position])
     }
 
-    /// Where in `tracks` the rows of `listing` are.
+    /// Where in `tracks` the rows of `listing` are: none while it is
+    /// behind and does not show.
     fn rows(&self, listing: Listing) -> &[usize] {
         &self.listed[listing.index()]
     }
@@ -970,12 +1090,65 @@ impl Model {
         Some((entry, track, self.queue.current_index() == Some(index)))
     }
 
-    fn rebuild_projection(&mut self) {
-        self.listed = Listing::ALL.map(|listing| self.listing_rows(listing));
+    /// The tracks differ from what every listing and the catalog were
+    /// made of.
+    fn tracks_changed(&mut self) {
+        self.mark_all_stale();
+        self.catalog = Catalog::default();
+        self.stale_catalog = true;
+        self.retagged = false;
+    }
+
+    fn mark_all_stale(&mut self) {
+        for listing in Listing::ALL {
+            self.mark_stale(listing);
+        }
+    }
+
+    /// The rows of `listing` are behind. They go, so that none of them
+    /// can name a place `tracks` no longer has.
+    fn mark_stale(&mut self, listing: Listing) {
+        self.stale[listing.index()] = true;
+        self.listed[listing.index()] = Vec::new();
+    }
+
+    /// Whether the list of `listing` is there to be read: the library's
+    /// stays while its tab is hidden, on the desktop and on a phone; the
+    /// others are made when their tab shows.
+    fn lists(&self, listing: Listing) -> bool {
+        match listing {
+            Listing::Library => true,
+            Listing::RecentlyAdded => self.tabs.shows(tabs::Kind::RecentlyAdded),
+            Listing::MostPlayed => self.tabs.shows(tabs::Kind::MostPlayed),
+            Listing::Playlist => self.tabs.shows(tabs::Kind::Playlists),
+        }
+    }
+
+    /// Sorts the listings that are behind and whose list is there. The
+    /// rest wait for their tab, or for a press ([`Self::listed_tracks`]).
+    fn sync_listings(&mut self) {
+        for listing in Listing::ALL {
+            if self.stale[listing.index()] && self.lists(listing) {
+                self.rebuild_listing(listing);
+            }
+        }
+    }
+
+    /// Works the catalog out when it is behind and read: Settings shows
+    /// what the library holds, which is all that reads it.
+    fn sync_catalog(&mut self) {
+        if self.stale_catalog
+            && self.settings_category == settings_tab::Category::Library
+            && self.tabs.shows(tabs::Kind::Settings)
+        {
+            self.catalog = Catalog::of(&self.tracks);
+            self.stale_catalog = false;
+        }
     }
 
     fn rebuild_listing(&mut self, listing: Listing) {
         self.listed[listing.index()] = self.listing_rows(listing);
+        self.stale[listing.index()] = false;
     }
 
     /// Where in `tracks` the rows of `listing` are, as it is to be shown.
@@ -994,10 +1167,6 @@ impl Model {
             rows.retain(|&position| self.tracks[position].play_count > 0);
         }
         rows
-    }
-
-    fn rebuild_playlist_rows(&mut self) {
-        self.listed[Listing::Playlist.index()] = self.playlist_rows();
     }
 
     /// Where in `tracks` the shown playlist's tracks that are there and
@@ -1036,6 +1205,7 @@ mod tests {
     fn app_with_tracks(count: i64) -> Model {
         let mut app = Model::default();
         let _ = app.set_tracks((1..=count).map(album_track).collect());
+        app.sync_listings();
         app
     }
 
@@ -1110,6 +1280,13 @@ mod tests {
         update(app, Message::QueueRemovePressed(key))
     }
 
+    /// Shows the tab of `kind` as opening it does, but for saving the
+    /// workspace: `Message::Tabs` writes the user's own.
+    fn show(app: &mut Model, kind: tabs::Kind) {
+        let _ = app.tabs.update(tabs::Message::Open(kind));
+        let _ = update(app, Message::PromptCancelled);
+    }
+
     fn absent(app: &Model, track_id: i64) -> Message {
         let mut track = app.tracks[app.track_positions[&track_id]].clone();
         track.present = false;
@@ -1172,8 +1349,12 @@ mod tests {
         assert_eq!(listed, [2, 3, 4]);
         // The absent track is kept for what names it, and cannot be played.
         assert_eq!(app.tracks.len(), 4);
-        assert_eq!(app.catalog.track_count(), 3);
         assert!(update(&mut app, Message::TrackPressed(Listing::Library, 1)).is_empty());
+        // Nor is it among what the library holds, which is counted once
+        // Settings tells it.
+        assert_eq!(app.catalog.track_count(), 0);
+        show(&mut app, tabs::Kind::Settings);
+        assert_eq!(app.catalog.track_count(), 3);
     }
 
     #[test]
@@ -1182,7 +1363,8 @@ mod tests {
         for (track, modified_ns) in app.tracks.iter_mut().zip([20, 10, 30]) {
             track.modified_ns = modified_ns;
         }
-        app.rebuild_projection();
+        app.tracks_changed();
+        show(&mut app, tabs::Kind::RecentlyAdded);
 
         let recent = Listing::RecentlyAdded;
         let listed: Vec<i64> = (0..app.rows(recent).len())
@@ -1201,7 +1383,8 @@ mod tests {
         for (track, plays) in app.tracks.iter_mut().zip([2, 0, 5]) {
             track.play_count = plays;
         }
-        app.rebuild_projection();
+        app.tracks_changed();
+        show(&mut app, tabs::Kind::MostPlayed);
 
         let most = Listing::MostPlayed;
         let listed = |app: &Model| -> Vec<i64> {
@@ -1239,6 +1422,61 @@ mod tests {
         let _ = update(&mut app, Message::TrackPressed(most, 1));
         assert_eq!(queued_ids(&app), [3, 1, 2]);
         assert_eq!(current_id(&app), Some(1));
+    }
+
+    #[test]
+    fn a_listing_is_sorted_when_its_tab_shows_or_a_row_of_it_is_pressed() {
+        let tracks: Vec<Track> = (1..=3).map(album_track).collect();
+        let loaded =
+            |tracks: &[Track]| Message::LibraryEvent(LibraryEvent::Loaded(tracks.to_vec()));
+        let recent = Listing::RecentlyAdded;
+        let mut app = Model::default();
+
+        // The library's list is always there; the others wait for their tab.
+        let _ = update(&mut app, loaded(&tracks));
+        assert_eq!(app.rows(Listing::Library).len(), 3);
+        assert!(app.rows(recent).is_empty());
+        show(&mut app, tabs::Kind::RecentlyAdded);
+        assert_eq!(app.rows(recent).len(), 3);
+
+        // Hidden, it keeps its rows until they are behind: then it has
+        // none, so none is of a track the library no longer has.
+        show(&mut app, tabs::Kind::Library);
+        assert_eq!(app.rows(recent).len(), 3);
+        let _ = update(&mut app, loaded(&tracks[..1]));
+        assert_eq!(app.rows(Listing::Library).len(), 1);
+        assert!(app.rows(recent).is_empty());
+
+        // A press reads it all the same.
+        let _ = update(&mut app, Message::TrackPressed(recent, 1));
+        assert_eq!(queued_ids(&app), [1]);
+        assert_eq!(app.rows(recent).len(), 1);
+    }
+
+    #[test]
+    fn the_end_of_a_scan_sorts_again_only_for_tags_that_came_in() {
+        let mut app = app_with_three_tracks();
+        let listed = |app: &Model| -> Vec<i64> {
+            app.rows(Listing::Library)
+                .iter()
+                .map(|&position| app.tracks[position].id)
+                .collect()
+        };
+        let complete = || Message::LibraryEvent(LibraryEvent::Complete);
+
+        // Tags come in without moving a row, until the scan ends.
+        let read = crate::library::test_update(1, "Zebra");
+        let batch = Message::LibraryEvent(LibraryEvent::MetadataBatch(vec![read]));
+        let _ = update(&mut app, batch);
+        assert_eq!(listed(&app), [1, 2, 3]);
+        let _ = update(&mut app, complete());
+        assert_eq!(listed(&app), [2, 3, 1]);
+
+        // With none read since, the end of a scan leaves the rows as they
+        // are: turned around here, to tell.
+        app.listed[Listing::Library.index()].reverse();
+        let _ = update(&mut app, complete());
+        assert_eq!(listed(&app), [1, 3, 2]);
     }
 
     #[test]
@@ -1286,11 +1524,16 @@ mod tests {
 
         let loaded = Message::LibraryEvent(LibraryEvent::Loaded(tracks.clone()));
         timed(
-            "the cached library arrives (list and catalog)",
+            "the cached library arrives (the library's list)",
             &mut app,
             loaded,
         );
         assert_eq!(app.rows(Listing::Library).len(), 50_000);
+        timed(
+            "the rescan ends with nothing changed",
+            &mut app,
+            Message::LibraryEvent(LibraryEvent::Complete),
+        );
         for (what, query) in [
             ("a letter", "a"),
             ("a word", "album 31"),
@@ -1546,6 +1789,10 @@ mod tests {
         assert_eq!(effects, [Effect::SaveListenPercent(50)]);
         assert!(update(&mut app, Message::ListenPercentChosen(50)).is_empty());
 
+        app.clock = || Moment {
+            utc_ms: 1_000_000,
+            offset_min: 60,
+        };
         let (ticket, _) = loaded(&update(
             &mut app,
             Message::TrackPressed(Listing::Library, 1),
@@ -1567,9 +1814,82 @@ mod tests {
                     .filter(|effect| matches!(effect, Effect::Library(_))),
             );
         }
-        assert_eq!(recorded, [Effect::Library(LibraryCommand::RecordPlay(1))]);
+        // Told once it counts, with when it started.
+        let listen = |heard_ms, end| Listen {
+            track_id: 1,
+            started: Moment {
+                utc_ms: 995_000,
+                offset_min: 60,
+            },
+            heard_ms,
+            counted: true,
+            end,
+        };
+        assert_eq!(
+            recorded,
+            [Effect::Library(LibraryCommand::RecordListen(listen(
+                5_000, None
+            )))]
+        );
         assert_eq!(app.tracks[app.track_positions[&1]].play_count, 1);
         assert_eq!(app.tracks[app.track_positions[&2]].play_count, 0);
+
+        // Closing tells what was heard since, and waits for the library;
+        // going on to the next track tells it was skipped, once.
+        let effects = update(&mut app, Message::Closing);
+        assert!(
+            effects.contains(&Effect::Library(LibraryCommand::RecordListen(listen(
+                8_000, None
+            ))))
+        );
+        assert!(effects.contains(&Effect::SyncLibrary));
+        let effects = update(&mut app, Message::NextPressed);
+        let told: Vec<_> = effects
+            .into_iter()
+            .filter(|effect| matches!(effect, Effect::Library(_)))
+            .collect();
+        assert_eq!(
+            told,
+            [Effect::Library(LibraryCommand::RecordListen(listen(
+                8_000,
+                Some(crate::library::ListenEnd::Skipped)
+            )))]
+        );
+        assert_eq!(app.tracks[app.track_positions[&1]].play_count, 1);
+    }
+
+    #[test]
+    fn the_stats_tab_asks_the_library_while_it_shows() {
+        let mut app = app_with_three_tracks();
+        let stats = |effects: Vec<Effect>| -> Vec<Period> {
+            effects
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    Effect::Library(LibraryCommand::Stats(period)) => Some(period),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(stats(update(&mut app, Message::StatsPeriodChosen(Period::Month))).is_empty());
+        let shown = update(
+            &mut app,
+            Message::Tabs(tabs::Message::Open(tabs::Kind::Stats)),
+        );
+        assert_eq!(stats(shown), [Period::Month]);
+        let report = crate::library::Report {
+            period: Period::Month,
+            ..Default::default()
+        };
+        let answered = update(
+            &mut app,
+            Message::LibraryEvent(LibraryEvent::Stats(Box::new(report))),
+        );
+        assert!(stats(answered).is_empty());
+        assert!(app.stats.report().is_some());
+        assert_eq!(
+            stats(update(&mut app, Message::StatsPeriodChosen(Period::Year))),
+            [Period::Year]
+        );
     }
 
     #[test]
@@ -1886,8 +2206,12 @@ mod tests {
         let _ = update(&mut app, Message::PlayPausePressed);
         let _ = tick(&mut app, 23);
         let effects = update(&mut app, Message::Closing);
+        let flushed: Vec<_> = effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::FlushSession(_) | Effect::SaveSession(_)))
+            .collect();
         assert!(matches!(
-            effects[..],
+            flushed[..],
             [Effect::FlushSession(session::Session {
                 position_ms: 23_000,
                 ..
@@ -1909,8 +2233,8 @@ mod tests {
         let _ = update(&mut app, Message::VolumeChanged(25));
         let order = queued_ids(&app);
         let effects = update(&mut app, Message::Closing);
-        let [Effect::FlushSession(session)] = &effects[..] else {
-            panic!("closing saves the session");
+        let Some(Effect::FlushSession(session)) = effects.last() else {
+            panic!("closing saves the session: {effects:?}");
         };
 
         // The next launch: the session first, then the library.
@@ -2394,8 +2718,9 @@ mod tests {
                 playlist(8, "B", &[]),
             ])),
         );
-        let listed = |app: &Model| app.listed_tracks(Listing::Playlist);
-        assert_eq!(listed(&app), [3, 1]);
+        // Its tab does not show: it is sorted for what reads it.
+        let listed = |app: &mut Model| app.listed_tracks(Listing::Playlist);
+        assert_eq!(listed(&mut app), [3, 1]);
         let request = effects
             .iter()
             .find_map(|effect| match effect {
@@ -2417,7 +2742,7 @@ mod tests {
         );
 
         let _ = update(&mut app, Message::SearchChanged("Track 001".into()));
-        assert_eq!(listed(&app), [1]);
+        assert_eq!(listed(&mut app), [1]);
         let _ = update(&mut app, Message::SearchChanged(String::new()));
 
         // Pressed, its track plays with the playlist as the queue.
@@ -2427,7 +2752,7 @@ mod tests {
 
         let effects = update(&mut app, Message::PlaylistChosen(8));
         assert!(effects.contains(&Effect::ScrollToTop(Listing::Playlist)));
-        assert!(listed(&app).is_empty());
+        assert!(listed(&mut app).is_empty());
         assert!(app.playlists.art().is_none());
         let summary = app.playlist_summary().unwrap();
         assert_eq!((summary.tracks, summary.missing), (0, 0));

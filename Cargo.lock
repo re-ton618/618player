@@ -3234,6 +3234,7 @@ dependencies = [
 name = "rust-music-poc"
 version = "0.1.1"
 dependencies = [
+ "chrono",
  "cpal",
  "dirs",
  "env_logger",

@@ -10,7 +10,7 @@ use rusqlite::{Connection, Transaction};
 
 type Migration = fn(&Transaction<'_>) -> rusqlite::Result<()>;
 
-const MIGRATIONS: &[Migration] = &[baseline, library_model, play_counts];
+const MIGRATIONS: &[Migration] = &[baseline, library_model, play_counts, listening_history];
 
 /// Brings `connection`'s schema up to this build's. A database a newer
 /// build has stepped further is refused rather than guessed at.
@@ -135,6 +135,27 @@ fn library_model(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
 fn play_counts(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     transaction
         .execute_batch("ALTER TABLE tracks ADD COLUMN play_count INTEGER NOT NULL DEFAULT 0;")
+}
+
+/// Step 4: every listen, when it was and how much of it was heard
+/// (`super::listens`). The track and the moment it started name one; its
+/// end is NULL while it is under way, or when the app went without
+/// saying.
+fn listening_history(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "CREATE TABLE listens (
+             id INTEGER PRIMARY KEY,
+             track_id INTEGER NOT NULL,
+             started_at INTEGER NOT NULL,
+             utc_offset_min INTEGER NOT NULL,
+             heard_ms INTEGER NOT NULL,
+             counted INTEGER NOT NULL DEFAULT 0,
+             ended INTEGER,
+             UNIQUE (track_id, started_at)
+         );
+
+         CREATE INDEX listens_started_at ON listens(started_at);",
+    )
 }
 
 #[cfg(test)]
@@ -346,6 +367,18 @@ pub(super) mod tests {
         migrate(&mut connection).unwrap();
         assert_eq!(version(&connection), MIGRATIONS.len());
         assert!(columns(&connection, "tracks").contains(&"album_artist".to_owned()));
+        assert_eq!(
+            columns(&connection, "listens"),
+            [
+                "id",
+                "track_id",
+                "started_at",
+                "utc_offset_min",
+                "heard_ms",
+                "counted",
+                "ended"
+            ]
+        );
 
         connection
             .pragma_update(None, "user_version", MIGRATIONS.len() as u32 + 1)

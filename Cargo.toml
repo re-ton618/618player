@@ -11,6 +11,9 @@ name = "618Player"
 path = "src/main.rs"
 
 [dependencies]
+# Local dates and the UTC offset of what was listened to
+# (`src/library/listens.rs`); nsh's own, so it adds no crate.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 cpal = "0.18.2"
 env_logger = "0.11"
 lofty = "0.22"

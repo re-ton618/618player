@@ -27,6 +27,13 @@ pub(crate) fn audio_dir() -> Option<PathBuf> {
     dirs::audio_dir()
 }
 
+/// Where what the user exports is written: their Downloads folder.
+pub(crate) fn export_dir() -> Option<PathBuf> {
+    dirs::download_dir()
+        .or_else(dirs::document_dir)
+        .or_else(dirs::home_dir)
+}
+
 /// Nothing to ask: the desktop lets the app read the user's files.
 pub(crate) async fn request_audio_access() -> AudioAccess {
     AudioAccess::Held

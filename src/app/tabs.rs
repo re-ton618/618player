@@ -20,16 +20,19 @@ pub(super) enum Kind {
     Queue,
     SongInformation,
     Playlists,
+    /// Listening stats, and the recap of a period.
+    Stats,
     Settings,
 }
 
 impl Kind {
     /// Every tab, in the order the + menu offers them.
-    pub(super) const ALL: [Self; 8] = [
+    pub(super) const ALL: [Self; 9] = [
         Self::Library,
         Self::RecentlyAdded,
         Self::MostPlayed,
         Self::Playlists,
+        Self::Stats,
         Self::NowPlaying,
         Self::Queue,
         Self::SongInformation,
@@ -45,6 +48,7 @@ impl Kind {
             Self::Queue => "Queue",
             Self::SongInformation => "Song Information",
             Self::Playlists => "Playlists",
+            Self::Stats => "Stats",
             Self::Settings => "Settings",
         }
     }
@@ -58,6 +62,7 @@ impl Kind {
             Self::Queue => "queue",
             Self::SongInformation => "song-information",
             Self::Playlists => "playlists",
+            Self::Stats => "stats",
             Self::Settings => "settings",
         }
     }
@@ -554,7 +559,15 @@ mod tests {
         for kind in Kind::ALL {
             // A kind left out of `ALL` stops this from compiling.
             match kind {
-                L | Kind::RecentlyAdded | Kind::MostPlayed | Kind::Playlists | N | Q | S | G => {}
+                L
+                | Kind::RecentlyAdded
+                | Kind::MostPlayed
+                | Kind::Playlists
+                | Kind::Stats
+                | N
+                | Q
+                | S
+                | G => {}
             }
             assert_eq!(Kind::from_slug(kind.slug()), Some(kind));
             assert_eq!(Kind::of(&kind.panel()), Some(kind));

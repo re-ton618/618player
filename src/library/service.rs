@@ -3,15 +3,17 @@
 //! gone quiet, and only where it happened.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::cache::{Cache, CacheResult};
+use super::listens::{self, Moment};
 use super::metadata::{self, MetadataJob};
 use super::scanner::{self, is_within};
+use super::stats::{self, Period, Report};
 use super::watcher::{Change, Dirty, Pending, Watcher};
 use super::{Folder, LibraryCommand, LibraryEvent, TrackUpdate};
 
@@ -24,6 +26,8 @@ const FOLDER_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 enum Input {
     Command(LibraryCommand),
     Disk(Change),
+    /// Answered once everything sent before it is done.
+    Sync(Sender<()>),
     Stop,
 }
 
@@ -64,6 +68,15 @@ impl Library {
     pub(crate) fn send(&self, command: LibraryCommand) {
         // The library only goes away with the app.
         let _ = self.inputs.send(Input::Command(command));
+    }
+
+    /// Waits, at most `patience`, until what was sent before is done: the
+    /// app closing waits for its last listen to be written.
+    pub(crate) fn sync(&self, patience: Duration) {
+        let (done, answer) = mpsc::channel();
+        if self.inputs.send(Input::Sync(done)).is_ok() {
+            let _ = answer.recv_timeout(patience);
+        }
     }
 }
 
@@ -131,6 +144,9 @@ fn run(
             match taken {
                 Input::Command(command) => service.handle(command),
                 Input::Disk(change) => service.pending.note(change, Instant::now()),
+                Input::Sync(done) => {
+                    let _ = done.send(());
+                }
                 Input::Stop => return,
             }
             input = inputs.try_recv().ok();
@@ -214,13 +230,43 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
                 let done = self.cache.remove_from_playlist(playlist, track);
                 self.playlists_changed(done);
             }
-            LibraryCommand::RecordPlay(track) => {
-                if let Err(error) = self.cache.record_play(track) {
+            LibraryCommand::RecordListen(listen) => {
+                if let Err(error) = self.cache.record_listen(&listen) {
                     self.fail(error);
                 }
             }
+            LibraryCommand::Stats(period) => match self.stats(period) {
+                Ok(report) => self.emit(LibraryEvent::Stats(Box::new(report))),
+                Err(error) => self.fail(error),
+            },
+            LibraryCommand::ExportListens(path) => {
+                let done = self.export_listens(&path).map(|()| path);
+                self.emit(LibraryEvent::Exported(
+                    done.map_err(|error| error.to_string()),
+                ));
+            }
             LibraryCommand::Rescan => self.rescan(Dirty::Everything),
         }
+    }
+
+    /// The listening stats of `period`, up to now.
+    fn stats(&mut self, period: Period) -> CacheResult<Report> {
+        let now = Moment::now();
+        let listens = self.cache.listens_since(stats::since(period, now))?;
+        let (tracks, history) = self.cache.tracks_and_listened()?;
+        Ok(stats::report(period, now, &listens, tracks, history))
+    }
+
+    /// Writes every listen, oldest first, as CSV to `path`.
+    fn export_listens(&self, path: &Path) -> CacheResult<()> {
+        let listens = self.cache.listens_since(i64::MIN)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+        listens::csv(&mut file, &listens, |id| self.cache.track(id))?;
+        std::io::Write::flush(&mut file)?;
+        Ok(())
     }
 
     /// Tells the app the playlists as they are after a change to them,
@@ -348,9 +394,15 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
         }
         let whole = [root.to_path_buf()];
         let (directories, discovered) = if available {
+            // A file the library has as it is keeps the identity it has.
+            let cache = &self.cache;
             let discovered = directories
                 .iter()
-                .flat_map(|directory| scanner::scan(root, directory))
+                .flat_map(|directory| {
+                    scanner::scan(root, directory, |path, size, modified_ns| {
+                        cache.knows(path, size, modified_ns)
+                    })
+                })
                 .collect();
             (directories, discovered)
         } else {
@@ -526,7 +578,9 @@ mod tests {
                     }
                     LibraryEvent::Folders(folders) => self.folders = folders,
                     LibraryEvent::Playlists(playlists) => self.playlists = playlists,
-                    LibraryEvent::Complete => {}
+                    LibraryEvent::Complete
+                    | LibraryEvent::Stats(_)
+                    | LibraryEvent::Exported(_) => {}
                     LibraryEvent::Failed(error) => panic!("{what}: {error}"),
                 }
             }
@@ -591,6 +645,57 @@ mod tests {
             }
         }
         (home, music)
+    }
+
+    #[test]
+    fn listens_are_kept_worked_into_stats_and_exported() {
+        use crate::library::{Listen, ListenEnd, Moment, Period};
+
+        let (home, music) = music();
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| library.present().len() == 4);
+        let id = library.present()[0].id;
+        let started = Moment::now().earlier(60_000);
+        for (heard_ms, counted, end) in [
+            (15_000, false, None),
+            (40_000, true, None),
+            (60_000, true, Some(ListenEnd::Finished)),
+        ] {
+            library.send(LibraryCommand::RecordListen(Listen {
+                track_id: id,
+                started,
+                heard_ms,
+                counted,
+                end,
+            }));
+        }
+        library.send(LibraryCommand::Stats(Period::Week));
+        let exported = home.path().join("out/history.csv");
+        library.send(LibraryCommand::ExportListens(exported.clone()));
+
+        let deadline = Instant::now() + PATIENCE;
+        let (mut report, mut done) = (None, None);
+        while report.is_none() || done.is_none() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match library.events.recv_timeout(left) {
+                Ok(LibraryEvent::Stats(told)) => report = Some(told),
+                Ok(LibraryEvent::Exported(told)) => done = Some(told),
+                Ok(LibraryEvent::Failed(error)) => panic!("stats: {error}"),
+                Ok(_) => {}
+                Err(_) => panic!("stats: not in time"),
+            }
+        }
+        let report = report.unwrap();
+        assert_eq!(
+            (report.listened_ms, report.plays, report.listens),
+            (60_000, 1, 1)
+        );
+        assert_eq!(report.top_tracks[0].track_id, Some(id));
+        assert_eq!(done.unwrap(), Ok(exported.clone()));
+        let csv = fs::read_to_string(&exported).unwrap();
+        assert_eq!(csv.lines().count(), 2);
+        assert!(csv.lines().nth(1).unwrap().contains(",60000,1,finished,"));
+        library.stop();
     }
 
     #[test]

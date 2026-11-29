@@ -7,6 +7,7 @@ mod playlists;
 mod queue_list;
 mod settings;
 mod song_information;
+mod stats;
 mod tab_strip;
 mod top_bar;
 mod track_list;

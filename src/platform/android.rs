@@ -35,6 +35,11 @@ pub(crate) fn audio_dir() -> Option<PathBuf> {
     Some(PathBuf::from("/storage/emulated/0/Music"))
 }
 
+/// Where what the user exports is written: the shared Download folder.
+pub(crate) fn export_dir() -> Option<PathBuf> {
+    Some(PathBuf::from("/storage/emulated/0/Download"))
+}
+
 /// Asks for the device's music: `READ_MEDIA_AUDIO` from Android 13,
 /// `READ_EXTERNAL_STORAGE` before it (both declared in `nsh.json`).
 /// Android shows the prompt only while the app is in front. Then, the

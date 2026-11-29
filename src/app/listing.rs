@@ -1,6 +1,8 @@
 //! The lists of tracks the workspace shows. Each is the present tracks,
-//! searched, in an order of its own. A new one is a variant here, its
-//! order in [`Model::sort_of`](super::Model), and its columns in the view.
+//! searched, in an order of its own, and sorted only while something reads
+//! it. A new one is a variant here, its order in
+//! [`Model::sort_of`](super::Model), the tab that shows it in
+//! [`Model::lists`](super::Model), and its columns in the view.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Listing {

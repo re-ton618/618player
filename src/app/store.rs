@@ -142,6 +142,9 @@ impl Store {
                 Effect::SaveListenPercent(percent) => super::listening::save(percent),
                 Effect::ChooseDiscordPresence(shown) => crate::platform::presence::choose(shown),
                 Effect::CheckForUpdates => crate::platform::updates::check(false),
+                Effect::SyncLibrary => self
+                    .library
+                    .with(|library| library.sync(std::time::Duration::from_secs(1))),
             }
         }
     }

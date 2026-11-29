@@ -8,8 +8,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, Row, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
+use super::listens::{Listen, ListenEnd, Moment};
 use super::metadata::MetadataJob;
 use super::migrations;
 use super::scanner::{DiscoveredTrack, is_within, path_key, supports_embedded_metadata};
@@ -17,6 +18,10 @@ use super::Playlist;
 use super::track::{FileRecord, Metadata, MetadataState, ReplayGain, Track, TrackUpdate};
 
 pub(super) type CacheResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+/// Of each track that was ever listened to, by id: when it first was, on
+/// the wall clock where it was, and how many of its listens counted.
+pub(super) type Listened = HashMap<i64, (i64, u32)>;
 
 /// The setting that says the first run's folder was added: a user who
 /// removes every folder is not given the Music folder again.
@@ -38,6 +43,9 @@ pub(super) struct Cache {
     /// where it was is the track it was.
     by_path: HashMap<PathBuf, i64>,
     by_identity: HashMap<String, Vec<i64>>,
+    /// What [`Self::tracks_and_listened`] tells of the listens: read when
+    /// it is first asked, then kept as listens are recorded.
+    listened: Option<Listened>,
 }
 
 impl Cache {
@@ -66,6 +74,7 @@ impl Cache {
             tracks: HashMap::new(),
             by_path: HashMap::new(),
             by_identity: HashMap::new(),
+            listened: None,
         };
         cache.load()?;
         Ok(cache)
@@ -259,16 +268,104 @@ impl Cache {
         }
     }
 
-    /// Counts one more listen of track `id`.
-    pub(super) fn record_play(&mut self, id: i64) -> CacheResult<()> {
-        self.connection.execute(
-            "UPDATE tracks SET play_count = play_count + 1 WHERE id = ?1",
-            [id],
+    /// Keeps what is known of `listen`: the first word of it makes its
+    /// row, the later ones bring it up to date. The word that first says it
+    /// counted counts one more play of its track.
+    pub(super) fn record_listen(&mut self, listen: &Listen) -> CacheResult<()> {
+        let id = listen.track_id;
+        let transaction = self.connection.transaction()?;
+        let counted_before: bool = transaction
+            .query_row(
+                "SELECT counted FROM listens WHERE track_id = ?1 AND started_at = ?2",
+                params![id, listen.started.utc_ms],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        transaction.execute(
+            "INSERT INTO listens (track_id, started_at, utc_offset_min, heard_ms, counted, ended)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (track_id, started_at) DO UPDATE SET
+                 heard_ms = MAX(heard_ms, excluded.heard_ms),
+                 counted = MAX(counted, excluded.counted),
+                 ended = COALESCE(excluded.ended, ended)",
+            params![
+                id,
+                listen.started.utc_ms,
+                listen.started.offset_min,
+                to_i64(listen.heard_ms),
+                listen.counted,
+                listen.end.map(ListenEnd::code),
+            ],
         )?;
-        if let Some(track) = self.tracks.get_mut(&id) {
+        let newly_counted = listen.counted && !counted_before;
+        if newly_counted {
+            transaction.execute(
+                "UPDATE tracks SET play_count = play_count + 1 WHERE id = ?1",
+                [id],
+            )?;
+        }
+        transaction.commit()?;
+        if newly_counted && let Some(track) = self.tracks.get_mut(&id) {
             track.play_count = track.play_count.saturating_add(1);
         }
+        if let Some(listened) = &mut self.listened {
+            let (first, counted) = listened.entry(id).or_insert((i64::MAX, 0));
+            *first = (*first).min(listen.started.local_ms());
+            *counted += u32::from(newly_counted);
+        }
         Ok(())
+    }
+
+    /// The listens that started at or after `from_utc_ms`, oldest first.
+    pub(super) fn listens_since(&self, from_utc_ms: i64) -> CacheResult<Vec<Listen>> {
+        let mut statement = self.connection.prepare(
+            "SELECT track_id, started_at, utc_offset_min, heard_ms, counted, ended
+             FROM listens WHERE started_at >= ?1 ORDER BY started_at, id",
+        )?;
+        let listens = statement
+            .query_map([from_utc_ms], |row| {
+                Ok(Listen {
+                    track_id: row.get(0)?,
+                    started: Moment {
+                        utc_ms: row.get(1)?,
+                        offset_min: row.get(2)?,
+                    },
+                    heard_ms: from_i64(row.get(3)?),
+                    counted: row.get(4)?,
+                    end: row.get::<_, Option<i64>>(5)?.and_then(ListenEnd::from_code),
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(listens)
+    }
+
+    /// Every track of the database by id, absent ones too, and what was
+    /// listened to of them. The listens are gone through for that once;
+    /// after it every listen recorded keeps it true.
+    pub(super) fn tracks_and_listened(
+        &mut self,
+    ) -> CacheResult<(&HashMap<i64, Track>, &Listened)> {
+        let listened = match self.listened.take() {
+            Some(listened) => listened,
+            None => {
+                let mut statement = self.connection.prepare(
+                    "SELECT track_id, MIN(started_at + utc_offset_min * 60000), SUM(counted)
+                     FROM listens GROUP BY track_id",
+                )?;
+                statement
+                    .query_map([], |row| {
+                        Ok((row.get(0)?, (row.get(1)?, row.get::<_, u32>(2)?)))
+                    })?
+                    .collect::<Result<_, _>>()?
+            }
+        };
+        Ok((&self.tracks, self.listened.insert(listened)))
+    }
+
+    /// A track of the database by id, absent or not.
+    pub(super) fn track(&self, id: i64) -> Option<&Track> {
+        self.tracks.get(&id)
     }
 
     /// Every track the database has, absent ones too.
@@ -286,6 +383,21 @@ impl Cache {
             .map(|track| MetadataJob {
                 id,
                 path: track.path.clone(),
+            })
+    }
+
+    /// Whether a file of `size` and `modified_ns` found at `path` is the
+    /// one a present track was last seen as, with an identity on record. A
+    /// scan need not ask such a file for its identity again:
+    /// [`Self::refresh`] keeps the one the track has.
+    pub(super) fn knows(&self, path: &Path, size: u64, modified_ns: i64) -> bool {
+        self.by_path
+            .get(&path_key(path))
+            .and_then(|id| self.tracks.get(id))
+            .is_some_and(|track| {
+                track.present
+                    && track.file_identity.is_some()
+                    && track.matches_fingerprint(size, modified_ns)
             })
     }
 
@@ -479,7 +591,8 @@ impl Cache {
             && track.file_identity.is_some()
             && track.file_identity != file.file_identity;
         let reread = !track.matches_fingerprint(file.size, file.modified_ns) || replaced;
-        // A scan that could not tell the identity does not forget it.
+        // A scan that could not tell the identity, or was spared asking
+        // (see [`Self::knows`]), does not forget it.
         let identity = file.file_identity.or_else(|| track.file_identity.clone());
         let same = !reread
             && !moved
@@ -984,8 +1097,23 @@ mod tests {
         let id = scan(&mut cache, folder, root, files()).changed[0].id;
         assert_eq!(cache.tracks()[0].play_count, 0);
 
-        cache.record_play(id)?;
-        cache.record_play(id)?;
+        let listen = |at: i64, heard_ms: u64, counted: bool, end: Option<ListenEnd>| Listen {
+            track_id: id,
+            started: Moment {
+                utc_ms: at,
+                offset_min: 60,
+            },
+            heard_ms,
+            counted,
+            end,
+        };
+        // A listen told again and again counts once, when it first says it
+        // counted; one that never counts adds nothing.
+        cache.record_listen(&listen(1_000, 15_000, false, None))?;
+        cache.record_listen(&listen(1_000, 30_000, true, None))?;
+        cache.record_listen(&listen(1_000, 90_000, true, Some(ListenEnd::Finished)))?;
+        cache.record_listen(&listen(500_000, 40_000, true, Some(ListenEnd::Stopped)))?;
+        cache.record_listen(&listen(900_000, 2_000, false, Some(ListenEnd::Skipped)))?;
         assert_eq!(cache.tracks()[0].play_count, 2);
 
         drop(cache);
@@ -993,6 +1121,29 @@ mod tests {
         assert_eq!(cache.tracks()[0].play_count, 2);
         scan(&mut cache, folder, root, files());
         assert_eq!(cache.tracks()[0].play_count, 2);
+        assert_eq!(
+            cache.listens_since(0)?,
+            [
+                listen(1_000, 90_000, true, Some(ListenEnd::Finished)),
+                listen(500_000, 40_000, true, Some(ListenEnd::Stopped)),
+                listen(900_000, 2_000, false, Some(ListenEnd::Skipped)),
+            ]
+        );
+        assert_eq!(cache.listens_since(500_001)?.len(), 1);
+        // First heard at 01:00:01 on the wall clock an hour east.
+        let listened = |cache: &mut Cache| -> CacheResult<Listened> {
+            Ok(cache.tracks_and_listened()?.1.clone())
+        };
+        assert_eq!(listened(&mut cache)?, HashMap::from([(id, (3_601_000, 2))]));
+        // What is recorded after that is known without reading it again,
+        // and is what a reading of it tells.
+        cache.record_listen(&listen(200, 5_000, false, None))?;
+        cache.record_listen(&listen(200, 9_000, true, None))?;
+        cache.record_listen(&listen(200, 9_500, true, Some(ListenEnd::Skipped)))?;
+        assert_eq!(listened(&mut cache)?, HashMap::from([(id, (3_600_200, 3))]));
+        drop(cache);
+        let mut cache = Cache::open_at(&root.join("library.sqlite3"))?;
+        assert_eq!(listened(&mut cache)?, HashMap::from([(id, (3_600_200, 3))]));
         Ok(())
     }
 
@@ -1186,6 +1337,64 @@ mod tests {
         assert_eq!(linked.changed.len(), 1);
         assert_ne!(linked.changed[0].id, first.changed[0].id);
         assert_eq!(cache.tracks().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_the_library_has_as_it_is_keeps_its_identity_unasked() -> CacheResult<()> {
+        let (directory, mut cache, folder) = library()?;
+        let root = directory.path();
+        let first = scan(
+            &mut cache,
+            folder,
+            root,
+            vec![
+                file(root, "bare.flac", 12, None),
+                file(root, "song.flac", 10, Some("volume:1")),
+            ],
+        );
+        let song = root.join("song.flac");
+        let id = first
+            .changed
+            .iter()
+            .find(|track| track.path == song)
+            .expect("the song is new")
+            .id;
+
+        assert!(cache.knows(&song, 10, 20));
+        // Changed, never told its identity, or not in the library.
+        assert!(!cache.knows(&song, 11, 20));
+        assert!(!cache.knows(&song, 10, 21));
+        assert!(!cache.knows(&root.join("bare.flac"), 12, 24));
+        assert!(!cache.knows(&root.join("new.flac"), 10, 20));
+
+        // Scanned without its identity it is the track it was...
+        let again = scan(
+            &mut cache,
+            folder,
+            root,
+            vec![
+                file(root, "bare.flac", 12, None),
+                file(root, "song.flac", 10, None),
+            ],
+        );
+        assert!(again.changed.is_empty());
+        // ...and is still followed by it when it moves.
+        let moved = scan(
+            &mut cache,
+            folder,
+            root,
+            vec![
+                file(root, "bare.flac", 12, None),
+                file(root, "moved.flac", 10, Some("volume:1")),
+            ],
+        );
+        assert_eq!(moved.changed.len(), 1);
+        assert_eq!(moved.changed[0].id, id);
+
+        // Gone, it is asked again when a file shows up where it was.
+        scan(&mut cache, folder, root, Vec::new());
+        assert!(!cache.knows(&root.join("moved.flac"), 10, 20));
         Ok(())
     }
 

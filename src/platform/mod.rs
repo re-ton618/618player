@@ -18,7 +18,9 @@ pub(crate) use system::media;
 /// Discord's Rich Presence.
 #[cfg(not(target_os = "android"))]
 pub(crate) use system::presence;
-pub(crate) use system::{audio_dir, config_dir, data_local_dir, init, request_audio_access};
+pub(crate) use system::{
+    audio_dir, config_dir, data_local_dir, export_dir, init, request_audio_access,
+};
 
 /// The app's own updates.
 #[cfg(not(target_os = "android"))]

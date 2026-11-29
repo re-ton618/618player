@@ -18,10 +18,30 @@ pub(super) struct DiscoveredTrack {
     pub(super) file_identity: Option<String>,
 }
 
+/// Whether a file's identity comes with what the walk has of it anyway.
+/// Where it does not it takes an open of the file, which [`scan`] spares
+/// the files it is told are known.
+const IDENTITY_COMES_WITH_THE_WALK: bool = cfg!(not(windows));
+
 /// Every supported file under `directory`, which is the library folder
 /// `root` or a folder inside it. What cannot be read is left out, and a
 /// `directory` that is gone holds nothing.
-pub(super) fn scan(root: &Path, directory: &Path) -> Vec<DiscoveredTrack> {
+///
+/// Size and time are what the folder's listing says of the file, which on
+/// Windows takes no open of it. The listing can lag behind a file that is
+/// still being written; the watcher has the folder scanned again once the
+/// writes go quiet.
+///
+/// The identity does take an open there, so a file that `known` answers
+/// for, asked with its path, size and time, is left without one: whoever
+/// knows it has its identity from an earlier scan. That gives up seeing
+/// another file put at a known path that is as large and as old to the
+/// 100 ns. It is taken for the file that was there until it changes.
+pub(super) fn scan(
+    root: &Path,
+    directory: &Path,
+    known: impl Fn(&Path, u64, i64) -> bool,
+) -> Vec<DiscoveredTrack> {
     let mut tracks = Vec::new();
     for result in WalkDir::new(directory).follow_links(false).min_depth(1) {
         let entry = match result {
@@ -37,25 +57,27 @@ pub(super) fn scan(root: &Path, directory: &Path) -> Vec<DiscoveredTrack> {
         if !entry.file_type().is_file() || !is_supported_audio(entry.path()) {
             continue;
         }
+        // Links are not followed, so this is the entry's own: on Windows
+        // what the listing returned, elsewhere one `lstat`.
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
         let path = entry.into_path();
-        let (Ok(relative_path), Ok(metadata)) = (path.strip_prefix(root), path.metadata()) else {
+        let Ok(relative_path) = path.strip_prefix(root) else {
             continue;
         };
         let relative_path = relative_path.to_path_buf();
-        let modified_ns = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |duration| {
-                duration.as_nanos().min(i64::MAX as u128) as i64
-            });
+        let (size, modified_ns) = (metadata.len(), modified_ns(&metadata));
+        let file_identity = (IDENTITY_COMES_WITH_THE_WALK || !known(&path, size, modified_ns))
+            .then(|| file_identity(&path, &metadata))
+            .flatten();
 
         tracks.push(DiscoveredTrack {
-            file_identity: file_identity(&path, &metadata),
             path,
             relative_path,
-            size: metadata.len(),
+            size,
             modified_ns,
+            file_identity,
         });
     }
 
@@ -64,6 +86,18 @@ pub(super) fn scan(root: &Path, directory: &Path) -> Vec<DiscoveredTrack> {
             .then_with(|| left.relative_path.cmp(&right.relative_path))
     });
     tracks
+}
+
+/// When the file was last written, in nanoseconds since 1970, and 0 when
+/// that is not told.
+fn modified_ns(metadata: &Metadata) -> i64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |duration| {
+            duration.as_nanos().min(i64::MAX as u128) as i64
+        })
 }
 
 /// What names the file itself rather than where it is, so that a renamed
@@ -146,6 +180,11 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    /// A scan for a library that knows none of the files.
+    fn scan(root: &Path, directory: &Path) -> Vec<DiscoveredTrack> {
+        super::scan(root, directory, |_, _, _| false)
+    }
 
     #[test]
     fn accepts_supported_extensions_case_insensitively() {
@@ -237,6 +276,69 @@ mod tests {
         assert_ne!(
             identity(&after, "new.flac"),
             identity(&after, "bystander.flac")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_listing_says_of_a_file_what_the_file_says_of_itself() -> std::io::Result<()> {
+        let root = tempdir()?;
+        let nested = root.path().join("Artist");
+        fs::create_dir(&nested)?;
+        let paths = [root.path().join("1.flac"), nested.join("2.flac")];
+        fs::write(&paths[0], [1, 2, 3])?;
+        fs::write(&paths[1], [])?;
+
+        let tracks = scan(root.path(), root.path());
+
+        assert_eq!(tracks.len(), paths.len());
+        for (track, path) in tracks.iter().zip(&paths) {
+            let metadata = path.metadata()?;
+            assert_eq!(&track.path, path);
+            assert_eq!(track.size, metadata.len());
+            assert_eq!(track.modified_ns, modified_ns(&metadata));
+            assert_ne!(track.modified_ns, 0);
+        }
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_known_file_is_left_without_an_identity_where_that_takes_an_open() -> std::io::Result<()> {
+        let root = tempdir()?;
+        fs::write(root.path().join("known.flac"), [1, 2])?;
+        fs::write(root.path().join("new.flac"), [1, 2, 3])?;
+        let asked = std::cell::RefCell::new(Vec::new());
+
+        let tracks = super::scan(root.path(), root.path(), |path, size, modified_ns| {
+            asked
+                .borrow_mut()
+                .push((path.to_path_buf(), size, modified_ns));
+            path.ends_with("known.flac")
+        });
+
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].relative_path, PathBuf::from("known.flac"));
+        assert_eq!(
+            tracks[0].file_identity.is_some(),
+            IDENTITY_COMES_WITH_THE_WALK
+        );
+        assert!(tracks[1].file_identity.is_some());
+        // Asked with what the scan tells of the file, and only where the
+        // answer spares an open.
+        let mut asked = asked.into_inner();
+        asked.sort();
+        let told: Vec<_> = tracks
+            .iter()
+            .map(|track| (track.path.clone(), track.size, track.modified_ns))
+            .collect();
+        assert_eq!(
+            asked,
+            if IDENTITY_COMES_WITH_THE_WALK {
+                Vec::new()
+            } else {
+                told
+            }
         );
         Ok(())
     }
