@@ -1,18 +1,25 @@
-# Builds 618 Player for Windows and publishes it as a GitHub Release when a
-# version tag is pushed:
+# Builds 618 Player for Windows and Android and publishes them as a GitHub
+# Release when a version tag is pushed:
 #
-#   1. set "version" in nsh.json (and raise "build"), write RELEASE_NOTES.txt
+#   1. set "version" in nsh.json (and raise "build": it is also Android's
+#      versionCode, which must always go up), write RELEASE_NOTES.txt
 #   2. commit, then: git tag v0.2.0 && git push origin main v0.2.0
 #
-# The release holds the installer, the portable zip (also what installed apps
-# update from), and latest.json signed with the update key, which the apps
-# check at launch (nsh.json "updater").
+# The release holds the Windows installer, the portable zip (also what
+# installed Windows apps update from), the Android APK, and latest.json
+# signed with the update key, which the apps check at launch (nsh.json
+# "updater"). On Android its `android` link is the APK, which the app's
+# prompt opens.
 #
 # Run it by hand (Actions > Release > Run workflow) to try the whole build
 # without releasing: what it would publish is attached to the run instead.
 #
-# Needs the repository secret NSH_UPDATE_KEY: the contents of the
-# `update.secret` that `nsh keygen` made for nsh.json's "publicKey".
+# Needs the repository secrets:
+#   NSH_UPDATE_KEY         the contents of the `update.secret` that `nsh keygen`
+#                          made for nsh.json's "publicKey"
+#   ANDROID_KEYSTORE       the release keystore (`.jks`), base64
+#   ANDROID_KEY_ALIAS      its key's alias
+#   NSH_KEYSTORE_PASSWORD  its password
 
 name: Release
 
@@ -38,17 +45,22 @@ env:
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
   CARGO_PROFILE_RELEASE_STRIP: symbols
 
+defaults:
+  run:
+    shell: pwsh
+
 jobs:
-  windows:
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: pwsh
+  # The version every other job names its files by, checked against the tag.
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      tag: ${{ steps.read.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Read the version
-        id: version
+        id: read
         run: |
           $version = (Get-Content nsh.json -Raw | ConvertFrom-Json).version
           if ("${{ github.event_name }}" -eq "push" -and "v$version" -ne "${{ github.ref_name }}") {
@@ -57,6 +69,12 @@ jobs:
           if (-not (Test-Path RELEASE_NOTES.txt)) { throw "RELEASE_NOTES.txt is missing" }
           "version=$version" >> $env:GITHUB_OUTPUT
           "tag=v$version" >> $env:GITHUB_OUTPUT
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
@@ -77,23 +95,124 @@ jobs:
       - name: Package
         run: nsh package --target windows
 
-      - name: Gather the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NSH_UPDATE_KEY: ${{ secrets.NSH_UPDATE_KEY }}
+      - name: Gather
         run: |
-          $version = "${{ steps.version.outputs.version }}"
-          $tag = "${{ steps.version.outputs.tag }}"
+          $version = "${{ needs.version.outputs.version }}"
           $out = ".nsh\out"
           $archive = "$out\618player-$version-windows-x86_64.zip"
           if (-not (Test-Path $archive)) { throw "nsh package wrote no $archive" }
           # Inno Setup's output, wherever nsh had it written.
           $setup = Get-ChildItem $out -Recurse -Filter "618player-setup.exe" | Select-Object -First 1
           if (-not $setup) { throw "nsh package wrote no installer: is Inno Setup installed?" }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $archive, $setup.FullName dist
+          Get-ChildItem dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist
+
+  android:
+    needs: version
+    runs-on: windows-latest
+    env:
+      # The NDK docs/android.md builds with.
+      NDK_VERSION: 28.2.13676358
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install the Android SDK parts
+        run: |
+          $sdkmanager = "$env:ANDROID_HOME\cmdline-tools\latest\bin\sdkmanager.bat"
+          ("y`n" * 20) | & $sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;$env:NDK_VERSION" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "sdkmanager failed" }
+          $ndk = "$env:ANDROID_HOME\ndk\$env:NDK_VERSION"
+          if (-not (Test-Path $ndk)) { throw "No NDK at $ndk" }
+          "ANDROID_NDK_HOME=$ndk" >> $env:GITHUB_ENV
+          "ANDROID_NDK_ROOT=$ndk" >> $env:GITHUB_ENV
+
+      - name: Install Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install nsh
+        run: |
+          irm https://nsh.dev/install.ps1 | iex
+          "$env:LOCALAPPDATA\nsh\bin" >> $env:GITHUB_PATH
+
+      # Signed with the release key: Android installs an update only over an
+      # app signed with the same key, so this key must never change. 64-bit
+      # ARM only: every phone of the last years, and the only build tried.
+      - name: Package
+        env:
+          ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          NSH_KEYSTORE_PASSWORD: ${{ secrets.NSH_KEYSTORE_PASSWORD }}
+        run: |
+          if (-not $env:ANDROID_KEYSTORE) { throw "The ANDROID_KEYSTORE secret is not set" }
+          if (-not $env:ANDROID_KEY_ALIAS) { throw "The ANDROID_KEY_ALIAS secret is not set" }
+          if (-not $env:NSH_KEYSTORE_PASSWORD) { throw "The NSH_KEYSTORE_PASSWORD secret is not set" }
+          $keystore = Join-Path $env:RUNNER_TEMP release.jks
+          [IO.File]::WriteAllBytes($keystore, [Convert]::FromBase64String($env:ANDROID_KEYSTORE.Trim()))
+          try {
+            nsh package --target android --abi arm64-v8a --keystore $keystore --key-alias $env:ANDROID_KEY_ALIAS
+            if ($LASTEXITCODE -ne 0) { throw "nsh package failed" }
+          } finally {
+            Remove-Item $keystore -Force
+          }
+          $apk = Get-ChildItem .nsh\out -Filter *.apk | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $apk) { throw "nsh package wrote no APK" }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $apk.FullName "dist\618player-${{ needs.version.outputs.version }}-android.apk"
+          Get-ChildItem dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: dist
+
+  publish:
+    needs: [version, windows, android]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install nsh
+        run: |
+          irm https://nsh.dev/install.ps1 | iex
+          "$env:LOCALAPPDATA\nsh\bin" >> $env:GITHUB_PATH
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: built
+          merge-multiple: true
+
+      - name: Write the update manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NSH_UPDATE_KEY: ${{ secrets.NSH_UPDATE_KEY }}
+        run: |
+          $version = "${{ needs.version.outputs.version }}"
+          $tag = "${{ needs.version.outputs.tag }}"
+          $base = "https://github.com/${{ github.repository }}/releases/download/$tag/"
+          $archive = "built\618player-$version-windows-x86_64.zip"
+          $apk = "618player-$version-android.apk"
+          if (-not (Test-Path $archive)) { throw "No $archive" }
+          if (-not (Test-Path "built\$apk")) { throw "No built\$apk" }
           New-Item -ItemType Directory -Force dist, previous | Out-Null
 
-          # The last release's archive: apps running it download a small
-          # patch instead of the whole app.
+          # The last release's archive: Windows apps running it download a
+          # small patch instead of the whole app.
           $previous = @()
           gh release download --repo "${{ github.repository }}" --pattern "*-windows-x86_64.zip" --dir previous
           if ($LASTEXITCODE -eq 0) {
@@ -108,20 +227,20 @@ jobs:
           Set-Content -Path $key -Value $env:NSH_UPDATE_KEY.Trim() -NoNewline -Encoding ascii
           try {
             nsh update-manifest $archive --key $key --notes RELEASE_NOTES.txt `
-              --base-url "https://github.com/${{ github.repository }}/releases/download/$tag/" `
+              --base-url $base --link "android=$base$apk" `
               @previous -o dist
             if ($LASTEXITCODE -ne 0) { throw "nsh update-manifest failed" }
           } finally {
             Remove-Item $key -Force
           }
-          Copy-Item $archive, $setup.FullName dist
+          Copy-Item built\* dist
           Get-ChildItem dist
 
       - name: Keep what a release would hold (a run by hand)
         if: github.event_name != 'push'
         uses: actions/upload-artifact@v4
         with:
-          name: 618player-${{ steps.version.outputs.version }}-windows
+          name: 618player-${{ needs.version.outputs.version }}
           path: dist
 
       - name: Publish the release
@@ -132,17 +251,24 @@ jobs:
           $notes = @"
           $(Get-Content RELEASE_NOTES.txt -Raw)
 
-          ## Download (Windows 10 1809+, 64-bit)
+          ## Download
+
+          ### Windows (10 1809+, 64-bit)
 
           - **618player-setup.exe**: installs for your user (no admin needed) and adds a Start menu entry.
-          - **618player-${{ steps.version.outputs.version }}-windows-x86_64.zip**: portable; unzip anywhere you can write to and run ``618player.exe``.
-
-          Both update themselves: the app checks for a newer version when it starts, and in Settings > About.
+          - **618player-${{ needs.version.outputs.version }}-windows-x86_64.zip**: portable; unzip anywhere you can write to and run ``618player.exe``.
 
           The app is not code-signed yet, so Windows SmartScreen may say "Windows protected your PC": choose **More info**, then **Run anyway**.
+
+          ### Android (8.0+, 64-bit)
+
+          - **618player-${{ needs.version.outputs.version }}-android.apk**: open it on your phone and allow your browser to install apps when asked. If Play Protect warns about an unknown app, choose **Install anyway**.
+          - Installed a build by hand before 0.1.3? Uninstall it first: it was signed with a different key.
+
+          Every version checks for a newer one when it starts, and in Settings > About.
           "@
           $notes | Set-Content release-body.md -Encoding utf8
           gh release create "${{ github.ref_name }}" (Get-ChildItem dist).FullName `
             --repo "${{ github.repository }}" `
-            --title "618 Player ${{ steps.version.outputs.version }}" `
+            --title "618 Player ${{ needs.version.outputs.version }}" `
             --notes-file release-body.md

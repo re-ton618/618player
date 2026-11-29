@@ -1,29 +1,23 @@
-//! About: the version that runs, and on the desktop the cell that asks for
-//! a newer one (a phone's app is updated by its store).
+//! About: the version that runs, and the cell that asks for a newer one.
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
-use crate::app::store::Store;
-#[cfg(not(target_os = "android"))]
 use crate::app::Message;
+use crate::app::store::Store;
 use crate::ui::{self, section_title};
 
 /// About: the app's version under its title, and the cell that checks for
 /// a newer one.
 pub(super) fn page(store: Store) -> View {
     let border = move || theme().border;
-    let title = section_title("Version");
-    #[cfg(not(target_os = "android"))]
-    let title = title.child(
+    let title = section_title("Version").child(
         ui::chrome_text_button("Check for updates", move || {
             store.dispatch(Message::CheckForUpdatesPressed)
         })
         .border_l_1()
         .border_color(border),
     );
-    #[cfg(target_os = "android")]
-    let _ = store;
 
     view()
         .w_full()

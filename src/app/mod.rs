@@ -209,10 +209,6 @@ enum Message {
     /// What plays is to show on Discord, or not (the Settings tab).
     DiscordPresenceChosen(bool),
     /// The user asked for a newer version of the app (the Settings tab).
-    #[cfg_attr(
-        target_os = "android",
-        allow(dead_code, reason = "a phone's app is updated by its store")
-    )]
     CheckForUpdatesPressed,
     /// The Playlists tab is to show the playlist of this id.
     PlaylistChosen(i64),

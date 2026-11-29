@@ -1,8 +1,5 @@
-Listening stats, and a faster library.
+618 Player on Android.
 
-- New Stats tab: your listening time, plays and top artists, albums and tracks over 7 days, 30 days, 3 months, 6 months, this year or all time
-- Only the time a track actually played counts as listening; pauses, seeks and skips add nothing
-- Your listening history can be exported from the Stats tab
-- Lists and sorted views open faster: they are built only when shown
-- Rescanning your music folders is quicker: files the library already knows are not read again
-- A faster, smaller app: the release is built with whole-program optimization
+- The Android app is now part of every release: download the APK below and install it on your phone
+- The Android app checks for a newer version when it starts, and in Settings > About; updating downloads the new APK, which installs over the old one
+- If you installed an Android build by hand before this release, uninstall it first: this one is signed with the release key, and Android only updates an app signed with the same key
