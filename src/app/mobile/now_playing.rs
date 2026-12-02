@@ -14,7 +14,7 @@ use nsh_core::prelude::*;
 
 use crate::app::lyrics::Shown;
 use crate::app::store::{store, Store};
-use crate::app::view::Details;
+use crate::app::view::{current_details, Details};
 use crate::app::Message;
 use crate::library::Lyrics;
 use crate::theme as tokens;
@@ -111,7 +111,7 @@ fn artwork(store: Store) -> Memo<SharedString> {
 /// makes it the handle that drags the sheet open.
 pub(super) fn bar(drag: impl Fn(View) -> View, open: impl Fn() + 'static) -> impl IntoElement {
     let store = store();
-    let details = store.select(|model| model.current_track().map(Details::of));
+    let details = store.select(current_details);
     let track = store.select(|model| model.current_track().map(|track| track.id));
     let artwork = artwork(store);
     let has_artwork = computed(move || artwork.with(|uri| !uri.is_empty()));
@@ -244,7 +244,7 @@ fn add_to_playlist(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
 /// shut. With nothing playing, the empty artwork and a strip that says so.
 pub(super) fn now_playing(drag: impl Fn(View) -> View + Copy + 'static) -> impl IntoElement {
     let store = store();
-    let details = store.select(|model| model.current_track().map(Details::of));
+    let details = store.select(current_details);
     let artwork = artwork(store);
     let room = signal((0.0_f32, 0.0_f32));
     let fit = computed(move || {

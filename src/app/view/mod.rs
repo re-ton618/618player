@@ -1,4 +1,5 @@
 mod add_tab_menu;
+mod columns;
 mod format;
 mod now_playing;
 mod playback;
@@ -20,7 +21,7 @@ mod workspace;
 
 pub(super) use playback::progress;
 pub(super) use playlist_prompt::playlist_prompt;
-pub(super) use song_information::Details;
+pub(super) use song_information::{current_details, Details};
 pub(super) use workspace::content;
 
 use nsh_base::theme;

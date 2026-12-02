@@ -154,7 +154,8 @@ impl Store {
                 }
                 Effect::SaveListenPercent(percent) => super::listening::save(percent),
                 Effect::ChooseDiscordPresence(shown) => crate::platform::presence::choose(shown),
-                Effect::SaveListPreferences(preferences) => super::lists::save(preferences),
+                Effect::SaveListPreferences(preferences) => super::lists::save(&preferences),
+                Effect::SaveDates(format) => super::dates::save(format),
                 Effect::CheckForUpdates => crate::platform::updates::check(false),
                 Effect::SyncLibrary => self
                     .library

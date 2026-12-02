@@ -1,15 +1,13 @@
-//! Appearance: how the lists of tracks are drawn, and the theme the app
-//! is drawn in.
+//! Appearance: the theme the app is drawn in.
 
 use nsh_base::{button, theme, ButtonElement};
 use nsh_core::prelude::*;
 
 use super::{CELL_PADDING, CHOSEN_TINT, TAG_LETTER_SPACING, TAG_TEXT_SIZE};
-use crate::app::lists::Density;
 use crate::app::store::Store;
 use crate::app::Message;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
-use crate::ui::{self, caption, label_column_row, section_title};
+use crate::ui::{self, caption, section_title};
 
 /// A theme line, a form row and its bottom line.
 const THEME_ROW_HEIGHT: f32 = ui::ROW_HEIGHT + CHROME_BORDER_WIDTH;
@@ -19,37 +17,14 @@ const SWATCH_SIZE: f32 = 14.0;
 const SWATCH_GAP: f32 = 4.0;
 const THEME_TEXT_SIZE: f32 = 11.0;
 
-/// Appearance: how much a row of the lists shows (a compact line, or a
-/// taller one with the track's cover); then every theme, each with a
-/// preview of its colors, the chosen one in the accent on a tint of it.
-/// Pressing one redraws the app in it.
+/// Appearance: every theme, each with a preview of its colors; the chosen
+/// one in the accent on a tint of it. Pressing one redraws the app in it.
 pub(super) fn page(store: Store) -> View {
-    let border = move || theme().border;
-    let density = store.select(|model| model.list_preferences.density);
-    let rows = move |choice: Density| {
-        ui::choice(
-            choice.label(),
-            move || density.get() == choice,
-            move || store.dispatch(Message::ListDensityChosen(choice)),
-        )
-        .border_l_1()
-        .border_color(border)
-    };
-
-    view()
-        .w_full()
-        .child(section_title("Lists"))
-        .child(
-            label_column_row("Rows")
-                .child(rows(Density::Detailed))
-                .child(rows(Density::Compact)),
-        )
-        .child(section_title("Theme"))
-        .children(
-            tokens::Id::ALL
-                .into_iter()
-                .map(|choice| theme_row(store, choice)),
-        )
+    view().w_full().child(section_title("Theme")).children(
+        tokens::Id::ALL
+            .into_iter()
+            .map(|choice| theme_row(store, choice)),
+    )
 }
 
 /// A theme: its preview, its name, and whether it is light or dark.

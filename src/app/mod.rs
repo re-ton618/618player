@@ -1,3 +1,4 @@
+mod dates;
 mod input;
 mod layout;
 mod listening;
@@ -91,6 +92,10 @@ pub(crate) struct Model {
     discord_presence: bool,
     /// How the lists of tracks are drawn (the Settings tab).
     list_preferences: lists::Preferences,
+    /// The list whose columns the Settings tab shows.
+    settings_list: lists::List,
+    /// How dates are written (the Settings tab).
+    dates: dates::Format,
     playback: playback::State,
     /// The tracks that play one after another, and which of them is
     /// current.
@@ -143,6 +148,8 @@ impl Default for Model {
             theme: crate::theme::Id::default(),
             discord_presence: false,
             list_preferences: lists::Preferences::default(),
+            settings_list: lists::List::default(),
+            dates: dates::Format::default(),
             playback: playback::State::default(),
             queue: queue::State::default(),
             playback_failures: 0,
@@ -216,6 +223,22 @@ enum Message {
     DiscordPresenceChosen(bool),
     /// How much the rows of the lists show (the Settings tab).
     ListDensityChosen(lists::Density),
+    /// The Settings tab is to show the columns of this list.
+    SettingsListPressed(lists::List),
+    /// The list is to show the column, after the ones it shows, or to
+    /// hide it (the Settings tab).
+    ListColumnToggled(lists::List, lists::Column),
+    /// The column is to go a place earlier or later in the list (the
+    /// Settings tab).
+    ListColumnMoved {
+        list: lists::List,
+        column: lists::Column,
+        earlier: bool,
+    },
+    /// The list is to show the columns it had at first (the Settings tab).
+    ListColumnsReset(lists::List),
+    /// How dates are to be written (the Settings tab).
+    DateFormatChosen(dates::Format),
     /// The user asked for a newer version of the app (the Settings tab).
     CheckForUpdatesPressed,
     /// The Playlists tab is to show the playlist of this id.
@@ -281,6 +304,8 @@ enum Effect {
     ChooseDiscordPresence(bool),
     /// Keeps how the lists are drawn for the next launch.
     SaveListPreferences(lists::Preferences),
+    /// Keeps how dates are written for the next launch.
+    SaveDates(dates::Format),
     /// Asks for a newer version of the app and shows what came of it.
     CheckForUpdates,
     /// Waits a moment for the library to write what it was sent: the app
@@ -569,7 +594,33 @@ impl Model {
             Message::ListDensityChosen(density) => {
                 if self.list_preferences.density != density {
                     self.list_preferences.density = density;
-                    return vec![Effect::SaveListPreferences(self.list_preferences)];
+                    return self.save_list_preferences();
+                }
+            }
+            Message::SettingsListPressed(list) => self.settings_list = list,
+            Message::ListColumnToggled(list, column) => {
+                if self.list_preferences.toggle(list, column) {
+                    return self.save_list_preferences();
+                }
+            }
+            Message::ListColumnMoved {
+                list,
+                column,
+                earlier,
+            } => {
+                if self.list_preferences.shift(list, column, earlier) {
+                    return self.save_list_preferences();
+                }
+            }
+            Message::ListColumnsReset(list) => {
+                if self.list_preferences.reset(list) {
+                    return self.save_list_preferences();
+                }
+            }
+            Message::DateFormatChosen(format) => {
+                if self.dates != format {
+                    self.dates = format;
+                    return vec![Effect::SaveDates(format)];
                 }
             }
             Message::CheckForUpdatesPressed => return vec![Effect::CheckForUpdates],
@@ -652,6 +703,11 @@ impl Model {
         Vec::new()
     }
 
+    /// How the lists are drawn changed: it is kept for the next launch.
+    fn save_list_preferences(&self) -> Vec<Effect> {
+        vec![Effect::SaveListPreferences(self.list_preferences.clone())]
+    }
+
     /// The model at start: the workspace's tabs and the session as they
     /// were saved.
     fn restored() -> Self {
@@ -659,6 +715,7 @@ impl Model {
             theme: crate::theme::saved(),
             discord_presence: crate::platform::presence::saved(),
             list_preferences: lists::saved(),
+            dates: dates::saved(),
             ..Self::default()
         };
         model.playback.set_listen_percent(listening::saved());
@@ -2621,11 +2678,10 @@ mod tests {
     fn choosing_how_the_lists_are_drawn_keeps_it_once() {
         let mut app = Model::default();
         assert_eq!(app.list_preferences.density, lists::Density::Detailed);
-        let compact = lists::Preferences {
-            density: lists::Density::Compact,
-        };
+        let mut compact = lists::Preferences::default();
+        compact.density = lists::Density::Compact;
         let effects = update(&mut app, Message::ListDensityChosen(lists::Density::Compact));
-        assert!(effects.contains(&Effect::SaveListPreferences(compact)));
+        assert!(effects.contains(&Effect::SaveListPreferences(compact.clone())));
         assert_eq!(app.list_preferences, compact);
         let effects = update(&mut app, Message::ListDensityChosen(lists::Density::Compact));
         assert!(
@@ -2633,6 +2689,74 @@ mod tests {
                 .iter()
                 .any(|effect| matches!(effect, Effect::SaveListPreferences(_)))
         );
+    }
+
+    #[test]
+    fn a_lists_columns_are_chosen_and_kept_when_they_change() {
+        use lists::{Column, List};
+        let kept = |effects: &[Effect]| {
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::SaveListPreferences(_)))
+        };
+        let mut app = Model::default();
+        let library = List::Library;
+
+        assert!(kept(&update(
+            &mut app,
+            Message::ListColumnToggled(library, Column::Added)
+        )));
+        assert!(kept(&update(
+            &mut app,
+            Message::ListColumnToggled(library, Column::Year)
+        )));
+        let moved = Message::ListColumnMoved {
+            list: library,
+            column: Column::Added,
+            earlier: true,
+        };
+        assert!(kept(&update(&mut app, moved)));
+        assert_eq!(
+            app.list_preferences.columns(library),
+            [
+                Column::Title,
+                Column::Artist,
+                Column::Album,
+                Column::Added,
+                Column::Time
+            ]
+        );
+        // What changes nothing is not kept again.
+        let first = Message::ListColumnMoved {
+            list: library,
+            column: Column::Title,
+            earlier: true,
+        };
+        assert!(!kept(&update(&mut app, first)));
+
+        assert!(kept(&update(&mut app, Message::ListColumnsReset(library))));
+        assert!(!kept(&update(&mut app, Message::ListColumnsReset(library))));
+        assert_eq!(app.list_preferences, lists::Preferences::default());
+
+        assert!(!kept(&update(
+            &mut app,
+            Message::SettingsListPressed(List::Queue)
+        )));
+        assert_eq!(app.settings_list, List::Queue);
+    }
+
+    #[test]
+    fn choosing_how_dates_are_written_keeps_it_once() {
+        let mut app = Model::default();
+        let chosen = dates::Format {
+            style: dates::Style::Iso,
+            time: true,
+            hours: dates::Hours::TwentyFour,
+        };
+        let effects = update(&mut app, Message::DateFormatChosen(chosen));
+        assert!(effects.contains(&Effect::SaveDates(chosen)));
+        assert_eq!(app.dates, chosen);
+        assert!(update(&mut app, Message::DateFormatChosen(chosen)).is_empty());
     }
 
     fn playlist(id: i64, name: &str, tracks: &[i64]) -> crate::library::Playlist {

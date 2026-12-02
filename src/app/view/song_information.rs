@@ -6,6 +6,7 @@ use nsh_core::prelude::*;
 
 use super::format::{file_size, timestamp};
 use crate::app::store::store;
+use crate::app::{dates, Model};
 use crate::library::{MetadataState, Track};
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{caption, hint, strip, warning_strip};
@@ -66,8 +67,16 @@ struct Field {
     long: bool,
 }
 
+/// What the tab shows of the current track, with its dates as the user
+/// has them written.
+pub(in crate::app) fn current_details(model: &Model) -> Option<Details> {
+    model
+        .current_track()
+        .map(|track| Details::of(track, model.dates))
+}
+
 impl Details {
-    pub(in crate::app) fn of(track: &Track) -> Self {
+    pub(in crate::app) fn of(track: &Track, dates: dates::Format) -> Self {
         let named = |value: &Option<String>| {
             value
                 .as_deref()
@@ -165,7 +174,7 @@ impl Details {
                         true,
                     ),
                     ("Size", Some(file_size(track.size)), false),
-                    ("Modified", timestamp(track.modified_ns), false),
+                    ("Modified", timestamp(track.modified_ns, dates), false),
                     ("Tags", Some(tags(track.metadata_state).to_owned()), false),
                 ],
             ),
@@ -260,7 +269,7 @@ fn notice(track: &Track) -> Option<String> {
 /// say of it, a section each.
 pub(super) fn song_information() -> impl IntoElement {
     let store = store();
-    let details = store.select(|model| model.current_track().map(Details::of));
+    let details = store.select(current_details);
     let artwork = store.select(|model| {
         model
             .current_track()
@@ -315,7 +324,7 @@ fn body(details: Details, artwork: Memo<SharedString>) -> View {
 /// artwork over a strip that says so.
 pub(super) fn now_playing_panel() -> impl IntoElement {
     let store = store();
-    let details = store.select(|model| model.current_track().map(Details::of));
+    let details = store.select(current_details);
     let artwork = store.select(|model| {
         model
             .current_track()
@@ -573,7 +582,7 @@ mod tests {
         track.channels = Some(2);
         track.replay_gain.track_gain_db = Some(-6.4268);
 
-        let details = Details::of(&track);
+        let details = Details::of(&track, dates::Format::default());
         assert_eq!(details.artist.as_deref(), Some("Artist"));
         assert_eq!(details.album.as_deref(), Some("Album \u{b7} 1999"));
         assert_eq!(
@@ -595,7 +604,7 @@ mod tests {
     #[test]
     fn a_section_with_nothing_in_it_is_left_out() {
         let track = test_track(1, PathBuf::from("/music/01.flac"), None);
-        let details = Details::of(&track);
+        let details = Details::of(&track, dates::Format::default());
         assert!(details
             .sections
             .iter()

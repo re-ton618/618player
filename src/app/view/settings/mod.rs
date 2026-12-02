@@ -5,6 +5,7 @@
 mod about;
 mod appearance;
 mod library;
+mod lists;
 mod playback;
 
 use nsh_base::{button, theme, ButtonElement};
@@ -45,6 +46,7 @@ pub(super) fn settings() -> impl IntoElement {
             let sections = match category.get() {
                 Category::Library => library::page(store),
                 Category::Playback => playback::page(store),
+                Category::Lists => lists::page(store),
                 Category::Appearance => appearance::page(store),
                 Category::About => about::page(store),
             };

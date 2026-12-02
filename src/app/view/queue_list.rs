@@ -1,8 +1,10 @@
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
-use super::track_rows::{cover, cover_room, row_height};
-use crate::app::lists::Density;
+use super::columns::{self, Width};
+use super::track_rows::{cover, cover_room, row_height, Layout};
+use crate::app::dates;
+use crate::app::lists::{Column, List};
 use crate::app::queue::Entry;
 use crate::app::store::{store, Store};
 use crate::app::thumbnails::Source;
@@ -18,26 +20,19 @@ const HEADER_LETTER_SPACING: f32 = 0.8;
 const CELL_TEXT_SIZE: f32 = 12.0;
 /// The place in the queue: room for four digits.
 const NUMBER_WIDTH: f32 = 32.0;
-const TITLE_PORTION: f32 = 5.0;
-const ARTIST_PORTION: f32 = 3.0;
-const ALBUM_PORTION: f32 = 3.0;
-const TIME_WIDTH: f32 = 58.0;
 const CELL_GAP: f32 = 12.0;
 const HORIZONTAL_PADDING: f32 = 10.0;
 /// The cells that move and remove a row: square to it (a library row,
 /// [`row_height`]), with small glyphs.
 const ACTION_ICON_SIZE: f32 = 10.0;
 
-/// What a queue row shows of its entry.
+/// What a queue row shows of its entry: its place, then a cell a column.
 #[derive(Debug, Clone, PartialEq, Default)]
 struct Row {
     key: u64,
     index: usize,
     number: SharedString,
-    title: SharedString,
-    artist: SharedString,
-    album: SharedString,
-    time: SharedString,
+    cells: Vec<SharedString>,
     /// The entry that plays, or would.
     current: bool,
     /// Its file is there: it will be played rather than stepped over.
@@ -45,19 +40,25 @@ struct Row {
 }
 
 impl Row {
-    fn of(index: usize, entry: Entry, track: Option<&Track>, current: bool) -> Self {
-        let text =
-            |read: fn(&Track) -> Option<String>| track.and_then(read).unwrap_or_default().into();
+    fn of(
+        index: usize,
+        entry: Entry,
+        track: Option<&Track>,
+        current: bool,
+        columns: &[Column],
+        dates: dates::Format,
+    ) -> Self {
+        // A track the library does not know has no more than a name.
+        let cell = |column: Column| match track {
+            Some(track) => columns::cell(column, track, dates),
+            None if column == Column::Title => "Unknown track".to_owned(),
+            None => String::new(),
+        };
         Self {
             key: entry.key,
             index,
             number: (index + 1).to_string().into(),
-            title: track
-                .map_or_else(|| "Unknown track".to_owned(), |track| track.title.clone())
-                .into(),
-            artist: text(|track| track.artist.clone()),
-            album: text(|track| track.album.clone()),
-            time: text(|track| Some(track.formatted_duration())),
+            cells: columns.iter().map(|&column| cell(column).into()).collect(),
             current,
             present: track.is_some_and(|track| track.present),
         }
@@ -67,85 +68,65 @@ impl Row {
 /// The Queue tab: what plays, in the order it plays, as a list across the
 /// tab; the current entry marked as in the library. A press on a row
 /// plays it; its cells move it up or down and remove it. Rows of another
-/// density are other rows: the list is made again when the user chooses
-/// one.
+/// density, or with other columns, are other rows: the list is made again
+/// when the user chooses how it is laid out.
 pub(super) fn queue_list() -> impl IntoElement {
     let store = store();
-    let density = store.select(|model| model.list_preferences.density);
+    let layout = store.select(|model| Layout::of(model, List::Queue));
     view().flex_1().min_h(px(0.0)).child(dynamic(move || {
-        let density = density.get();
-        untracked(move || queue(store, density).into_element())
+        let layout = layout.get();
+        untracked(move || queue(store, layout).into_element())
     }))
 }
 
-/// The queue in rows of `density`: its column titles over its list.
-fn queue(store: Store, density: Density) -> View {
+/// The queue laid out as `layout` says: its column titles over its list.
+fn queue(store: Store, layout: Layout) -> View {
     let count = store.select(|model| model.queue.entries().len());
     let empty = computed(move || count.get() == 0);
     let border = move || theme().border;
-    let row_height = row_height(density);
+    let row_height = row_height(layout.density);
 
     let title = |said: &'static str| {
         caption(said, HEADER_TEXT_SIZE)
             .letter_spacing(AbsoluteLength::from(px(HEADER_LETTER_SPACING)))
             .text_color(move || theme().muted_foreground)
     };
-    let column = |said: &'static str, portion: f32| {
-        view()
-            .h_full()
-            .justify_center()
-            .flex_1()
-            .flex_grow(portion)
-            .min_w(px(0.0))
-            .child(title(said))
-    };
-    // The titles sit over the cells they name: the row's own padding and
-    // gaps, then the order and removal cells, each with its left line.
-    let columns = view()
-        .flex_1()
-        .min_w(px(0.0))
-        .h_full()
-        .flex_row()
-        .gap(px(CELL_GAP))
-        .px(px(HORIZONTAL_PADDING))
-        .child(
-            view()
-                .h_full()
-                .justify_center()
-                .items_end()
-                .w(px(NUMBER_WIDTH))
-                .flex_shrink_0()
-                .child(title("#")),
-        )
-        .child(
-            view()
-                .h_full()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .flex_1()
-                .flex_grow(TITLE_PORTION)
-                .min_w(px(0.0))
-                .child(title("TITLE"))
-                .child(
+    // A column's title; the first has how many are queued beside it.
+    let column = |(index, &column): (usize, &Column)| {
+        let named = view()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(title(columns::title(column)))
+            .when(index == 0, |named| {
+                named.child(
                     caption(
                         move || SharedString::from(count.get().to_string()),
                         HEADER_TEXT_SIZE,
                     )
                     .tabular_nums()
                     .text_color(tokens::text_faint),
-                ),
-        )
-        .child(column("ARTIST", ARTIST_PORTION))
-        .child(column("ALBUM", ALBUM_PORTION))
-        .child(
-            view()
-                .h_full()
-                .justify_center()
-                .items_end()
-                .w(px(TIME_WIDTH))
-                .flex_shrink_0()
-                .child(title("TIME")),
+                )
+            });
+        columns::width(column, layout.dates).apply(view().h_full().justify_center().child(named))
+    };
+    // The titles sit over the cells they name: the row's own padding and
+    // gaps, then the order and removal cells, each with its left line.
+    let titles = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .flex_row()
+        .gap(px(CELL_GAP))
+        .px(px(HORIZONTAL_PADDING))
+        .child(Width::Fixed(NUMBER_WIDTH).apply(view().h_full().justify_center().child(title("#"))))
+        .children(
+            layout
+                .columns
+                .iter()
+                .enumerate()
+                .map(column)
+                .collect::<Vec<_>>(),
         );
     let order = view()
         .w(px(row_height * 2.0))
@@ -174,14 +155,19 @@ fn queue(store: Store, density: Density) -> View {
         .bg(move || theme().card)
         .border_b_1()
         .border_color(border)
-        .when_some(cover_room(density), |header, room| header.child(room))
-        .child(columns)
+        .when_some(cover_room(layout.density), |header, room| {
+            header.child(room)
+        })
+        .child(titles)
         .child(order)
         .child(clear);
 
-    let list = virtual_list(move || count.get(), move |at| queue_row(store, density, at))
-        .estimated_item_size(px(row_height))
-        .flex_1();
+    let list = virtual_list(
+        move || count.get(),
+        move |at| queue_row(store, layout.clone(), at),
+    )
+    .estimated_item_size(px(row_height))
+    .flex_1();
 
     view()
         .flex_1()
@@ -198,21 +184,36 @@ fn queue(store: Store, density: Density) -> View {
 /// A cell of the list: it shows whichever entry it is given, a detailed
 /// one behind its track's cover. The current one is `card` with accent
 /// text; one whose file is gone is faint.
-fn queue_row(store: Store, density: Density, at: Position) -> impl IntoElement {
+fn queue_row(store: Store, layout: Layout, at: Position) -> impl IntoElement {
+    let Layout {
+        density,
+        columns: shown,
+        dates,
+    } = layout;
     let row_height = row_height(density);
-    let row = store.select(move |model| {
-        let index = at.index();
-        model
-            .queued_track(index)
-            .map(|(entry, track, current)| Row::of(index, entry, track, current))
-    });
+    let row = {
+        let shown = shown.clone();
+        store.select(move |model| {
+            let index = at.index();
+            model
+                .queued_track(index)
+                .map(|(entry, track, current)| Row::of(index, entry, track, current, &shown, dates))
+        })
+    };
     let current = move || row.with(|row| row.as_ref().is_some_and(|row| row.current));
     let present = move || row.with(|row| row.as_ref().is_none_or(|row| row.present));
     let place = move || row.with_untracked(|row| row.as_ref().map(|row| (row.key, row.index)));
     let border = move || theme().border;
 
-    let cell = move |read: fn(&Row) -> SharedString, leading: bool| {
-        text(move || row.with(|row| row.as_ref().map(read).unwrap_or_default()))
+    // The cell of column `index`; of none, the entry's place. The first
+    // column leads.
+    let cell = move |index: Option<usize>, width: Width| {
+        let read = move |row: &Row| match index {
+            Some(index) => row.cells.get(index).cloned().unwrap_or_default(),
+            None => row.number.clone(),
+        };
+        let leading = index == Some(0);
+        let said = text(move || row.with(|row| row.as_ref().map(read).unwrap_or_default()))
             .text_size(px(CELL_TEXT_SIZE))
             .number_of_lines(1)
             .tabular_nums()
@@ -226,25 +227,8 @@ fn queue_row(store: Store, density: Density, at: Position) -> impl IntoElement {
                 } else {
                     theme().muted_foreground
                 }
-            })
-    };
-    let flexible = move |read: fn(&Row) -> SharedString, portion: f32, leading: bool| {
-        view()
-            .h_full()
-            .justify_center()
-            .flex_1()
-            .flex_grow(portion)
-            .min_w(px(0.0))
-            .child(cell(read, leading))
-    };
-    let fixed = move |read: fn(&Row) -> SharedString, width: f32| {
-        view()
-            .h_full()
-            .justify_center()
-            .items_end()
-            .w(px(width))
-            .flex_shrink_0()
-            .child(cell(read, false))
+            });
+        width.apply(view().h_full().justify_center().child(said))
     };
     let cover = cover(store, density, move |model| {
         let (_, track, _) = model.queued_track(at.index())?;
@@ -272,11 +256,14 @@ fn queue_row(store: Store, density: Density, at: Position) -> impl IntoElement {
                 .flex_row()
                 .gap(px(CELL_GAP))
                 .px(px(HORIZONTAL_PADDING))
-                .child(fixed(|row| row.number.clone(), NUMBER_WIDTH))
-                .child(flexible(|row| row.title.clone(), TITLE_PORTION, true))
-                .child(flexible(|row| row.artist.clone(), ARTIST_PORTION, false))
-                .child(flexible(|row| row.album.clone(), ALBUM_PORTION, false))
-                .child(fixed(|row| row.time.clone(), TIME_WIDTH)),
+                .child(cell(None, Width::Fixed(NUMBER_WIDTH)))
+                .children(
+                    shown
+                        .iter()
+                        .enumerate()
+                        .map(|(index, &column)| cell(Some(index), columns::width(column, dates)))
+                        .collect::<Vec<_>>(),
+                ),
         );
 
     let action = move |icon, label, tone, message: fn(u64, usize) -> Message| {

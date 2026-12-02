@@ -10,7 +10,9 @@ pub(super) enum Category {
     Library,
     /// What the queue does at its end, and the volume.
     Playback,
-    /// How the lists are drawn, and the theme the app is drawn in.
+    /// How the lists of tracks are laid out, and how dates are written.
+    Lists,
+    /// The theme the app is drawn in.
     Appearance,
     /// The app's version, and its updates.
     About,
@@ -18,13 +20,19 @@ pub(super) enum Category {
 
 impl Category {
     /// Every category, in the order the list shows them.
-    pub(super) const ALL: [Self; 4] =
-        [Self::Library, Self::Playback, Self::Appearance, Self::About];
+    pub(super) const ALL: [Self; 5] = [
+        Self::Library,
+        Self::Playback,
+        Self::Lists,
+        Self::Appearance,
+        Self::About,
+    ];
 
     pub(super) const fn label(self) -> &'static str {
         match self {
             Self::Library => "Library",
             Self::Playback => "Playback",
+            Self::Lists => "Lists",
             Self::Appearance => "Appearance",
             Self::About => "About",
         }

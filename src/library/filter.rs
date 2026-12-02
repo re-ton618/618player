@@ -8,7 +8,11 @@ pub(crate) enum SortColumn {
     Title,
     Artist,
     Album,
+    AlbumArtist,
+    Genre,
     Year,
+    /// The track's number in its album.
+    TrackNumber,
     Duration,
     /// When the file was last changed: when it came into the library, for
     /// as long as it was not written to since.
@@ -103,7 +107,20 @@ fn compare_tracks(
         )
         .then_with(|| direction.apply(left.album_identity().cmp(right.album_identity())))
         .then_with(|| compare_in_album(left, right)),
+        SortColumn::AlbumArtist => compare_optional_text(
+            left.album_artist.as_deref().map(Folded),
+            right.album_artist.as_deref().map(Folded),
+            direction,
+        ),
+        SortColumn::Genre => compare_optional_text(
+            left.genre.as_deref().map(Folded),
+            right.genre.as_deref().map(Folded),
+            direction,
+        ),
         SortColumn::Year => compare_optional(left.year, right.year, direction),
+        SortColumn::TrackNumber => {
+            compare_optional(left.track_number, right.track_number, direction)
+        }
         SortColumn::Duration => compare_optional(left.duration_ms, right.duration_ms, direction),
         SortColumn::Added => direction.apply(left.modified_ns.cmp(&right.modified_ns)),
         // As often heard, by title.
@@ -126,13 +143,40 @@ fn compare_optional<T: Ord>(
     }
 }
 
-fn compare_optional_text(
-    left: Option<&str>,
-    right: Option<&str>,
+fn compare_optional_text<T: Ord>(
+    left: Option<T>,
+    right: Option<T>,
     direction: SortDirection,
 ) -> Ordering {
     compare_optional(left, right, direction)
 }
+
+/// Text in the order of its letters whatever their case, for the tags a
+/// track keeps no lowercased copy of.
+struct Folded<'a>(&'a str);
+
+impl Ord for Folded<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        fn folded(text: &str) -> impl Iterator<Item = char> + '_ {
+            text.chars().flat_map(char::to_lowercase)
+        }
+        folded(self.0).cmp(folded(other.0))
+    }
+}
+
+impl PartialOrd for Folded<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Folded<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Folded<'_> {}
 
 #[cfg(test)]
 mod tests {
@@ -170,6 +214,44 @@ mod tests {
 
     fn ids(tracks: &[Track], indices: Vec<usize>) -> Vec<i64> {
         indices.into_iter().map(|index| tracks[index].id).collect()
+    }
+
+    #[test]
+    fn genres_and_album_artists_sort_whatever_their_case_and_track_numbers_as_numbers() {
+        let tagged = |id, genre: Option<&str>, number| {
+            track_at(
+                id,
+                &format!("{id}.mp3"),
+                Metadata {
+                    title: format!("Track {id}"),
+                    genre: genre.map(str::to_owned),
+                    album_artist: genre.map(str::to_owned),
+                    track_number: number,
+                    ..Metadata::default()
+                },
+            )
+        };
+        let tracks = [
+            tagged(1, Some("rock"), Some(10)),
+            tagged(2, Some("Jazz"), Some(2)),
+            tagged(3, None, None),
+            tagged(4, Some("ambient"), Some(1)),
+        ];
+        let sorted = |column, direction| {
+            ids(
+                &tracks,
+                matching_track_indices(&tracks, "", column, direction),
+            )
+        };
+
+        for column in [SortColumn::Genre, SortColumn::AlbumArtist] {
+            assert_eq!(sorted(column, SortDirection::Ascending), vec![4, 2, 1, 3]);
+            assert_eq!(sorted(column, SortDirection::Descending), vec![1, 2, 4, 3]);
+        }
+        assert_eq!(
+            sorted(SortColumn::TrackNumber, SortDirection::Ascending),
+            vec![4, 2, 1, 3]
+        );
     }
 
     #[test]

@@ -1,0 +1,139 @@
+//! What each [`Column`] of a list of tracks is on screen: its title, the
+//! order a press on it sorts by, its width, and what it tells of a track.
+//! Which of them a list shows is the user's choice
+//! ([`crate::app::lists::Preferences`]). Shared by the listings and the
+//! queue.
+
+use nsh_core::prelude::*;
+
+use super::format::timestamp;
+use crate::app::dates;
+use crate::app::lists::Column;
+use crate::library::{SortColumn, Track};
+
+/// A column of a few figures (a year, a length, a count), and the least a
+/// column of dates is: room for its title and the mark of its order.
+const FIGURE_WIDTH: f32 = 58.0;
+/// What a character of a date takes at the cells' 12pt, about.
+const DATE_CHARACTER_WIDTH: f32 = 7.0;
+
+/// A column's width: a share of the free space, or fixed and right-aligned.
+#[derive(Clone, Copy)]
+pub(super) enum Width {
+    Portion(f32),
+    Fixed(f32),
+}
+
+impl Width {
+    pub(super) fn apply(self, element: View) -> View {
+        match self {
+            Self::Portion(portion) => element.flex_1().flex_grow(portion).min_w(px(0.0)),
+            Self::Fixed(width) => element.w(px(width)).flex_shrink_0().items_end(),
+        }
+    }
+}
+
+/// The title over the column.
+pub(super) const fn title(column: Column) -> &'static str {
+    match column {
+        Column::Title => "TITLE",
+        Column::Artist => "ARTIST",
+        Column::Album => "ALBUM",
+        Column::AlbumArtist => "ALBUM ARTIST",
+        Column::Genre => "GENRE",
+        Column::Year => "YEAR",
+        Column::Track => "TRACK",
+        Column::Time => "TIME",
+        Column::Added => "ADDED",
+        Column::Plays => "PLAYS",
+    }
+}
+
+/// The order the column is marked by, and a press on its title sorts by,
+/// where the list sorts.
+pub(super) const fn sort(column: Column) -> SortColumn {
+    match column {
+        Column::Title => SortColumn::Title,
+        Column::Artist => SortColumn::Artist,
+        Column::Album => SortColumn::Album,
+        Column::AlbumArtist => SortColumn::AlbumArtist,
+        Column::Genre => SortColumn::Genre,
+        Column::Year => SortColumn::Year,
+        Column::Track => SortColumn::TrackNumber,
+        Column::Time => SortColumn::Duration,
+        Column::Added => SortColumn::Added,
+        Column::Plays => SortColumn::Plays,
+    }
+}
+
+/// How wide the column is; one of dates, as wide as `dates` writes them.
+pub(super) fn width(column: Column, dates: dates::Format) -> Width {
+    match column {
+        Column::Title => Width::Portion(5.0),
+        Column::Album => Width::Portion(4.0),
+        Column::Artist | Column::AlbumArtist => Width::Portion(3.0),
+        Column::Genre => Width::Portion(2.0),
+        Column::Year | Column::Track | Column::Time | Column::Plays => Width::Fixed(FIGURE_WIDTH),
+        Column::Added => {
+            Width::Fixed((dates.longest() as f32 * DATE_CHARACTER_WIDTH).max(FIGURE_WIDTH))
+        }
+    }
+}
+
+/// What the column tells of `track`: nothing of what its tags leave out.
+pub(super) fn cell(column: Column, track: &Track, dates: dates::Format) -> String {
+    let named = |value: &Option<String>| value.clone().unwrap_or_default();
+    let counted = |value: Option<u32>| value.map(|value| value.to_string()).unwrap_or_default();
+    match column {
+        Column::Title => track.title.clone(),
+        Column::Artist => named(&track.artist),
+        Column::Album => named(&track.album),
+        Column::AlbumArtist => named(&track.album_artist),
+        Column::Genre => named(&track.genre),
+        Column::Year => counted(track.year),
+        Column::Track => counted(track.track_number),
+        Column::Time => track.formatted_duration(),
+        Column::Added => timestamp(track.modified_ns, dates).unwrap_or_default(),
+        Column::Plays => track.play_count.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::library::test_track;
+
+    #[test]
+    fn a_column_tells_its_part_of_a_track_and_nothing_of_what_is_not_tagged() {
+        let mut track = test_track(1, PathBuf::from("/music/album/01.flac"), Some("Album"));
+        track.genre = Some("Jazz".to_owned());
+        track.track_number = Some(3);
+        track.play_count = 7;
+        let dates = dates::Format::default();
+        let told = |column| cell(column, &track, dates);
+
+        assert_eq!(told(Column::Album), "Album");
+        assert_eq!(told(Column::Genre), "Jazz");
+        assert_eq!(told(Column::Track), "3");
+        assert_eq!(told(Column::Plays), "7");
+        assert_eq!(told(Column::AlbumArtist), "");
+        assert_eq!(told(Column::Year), "");
+    }
+
+    #[test]
+    fn a_column_of_dates_is_as_wide_as_they_are_written() {
+        let fixed = |dates| match width(Column::Added, dates) {
+            Width::Fixed(width) => width,
+            Width::Portion(_) => 0.0,
+        };
+        let short = dates::Format::default();
+        let timed = dates::Format {
+            time: true,
+            ..short
+        };
+        assert!(fixed(timed) > fixed(short));
+        assert!(fixed(short) >= FIGURE_WIDTH);
+    }
+}
