@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// What an album without an album artist of its own is filed under, once
@@ -28,6 +30,26 @@ impl MetadataState {
             2 => Self::Fallback,
             3 => Self::Failed,
             _ => Self::Pending,
+        }
+    }
+}
+
+/// How finely a file holds its sound, as far as one number tells: what a
+/// list shows of it, and the order it sorts in, a lossy stream under every
+/// lossless one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Quality {
+    /// A lossy stream, by its bitrate in kbps: it has no bit depth.
+    Bitrate(u32),
+    /// The bits of a sample of a lossless stream.
+    Depth(u8),
+}
+
+impl fmt::Display for Quality {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bitrate(kbps) => write!(formatter, "{kbps} kbps"),
+            Self::Depth(bits) => write!(formatter, "{bits}-bit"),
         }
     }
 }
@@ -253,6 +275,28 @@ impl Track {
         &self.album_identity
     }
 
+    /// What the file is, as a listener names it ("FLAC", "MP3"): what its
+    /// stream is coded as, or its extension while that is not known.
+    pub(crate) fn format(&self) -> Option<Cow<'_, str>> {
+        match &self.codec {
+            Some(codec) => Some(Cow::Borrowed(codec)),
+            None => self
+                .path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .filter(|extension| !extension.is_empty())
+                .map(|extension| Cow::Owned(extension.to_uppercase())),
+        }
+    }
+
+    /// How finely the file holds its sound: its bit depth, or the bitrate
+    /// of a stream that has none (MP3, AAC, Opus).
+    pub(crate) fn quality(&self) -> Option<Quality> {
+        self.bit_depth
+            .map(Quality::Depth)
+            .or(self.bitrate_kbps.map(Quality::Bitrate))
+    }
+
     pub(crate) fn formatted_duration(&self) -> String {
         let Some(milliseconds) = self.duration_ms else {
             return String::new();
@@ -385,6 +429,37 @@ pub(crate) mod tests {
         };
         change(&mut metadata);
         track_at(1, relative, metadata)
+    }
+
+    #[test]
+    fn a_track_tells_its_format_and_how_finely_it_is_kept() {
+        let of = |relative: &str, change: fn(&mut Metadata)| {
+            let mut metadata = Metadata::default();
+            change(&mut metadata);
+            track_at(1, relative, metadata)
+        };
+        let told = |track: &Track| track.quality().map(|quality| quality.to_string());
+        let flac = of("a.flac", |metadata| {
+            metadata.codec = Some("FLAC".into());
+            metadata.bit_depth = Some(24);
+            metadata.bitrate_kbps = Some(2_900);
+        });
+        assert_eq!(flac.format().as_deref(), Some("FLAC"));
+        assert_eq!(told(&flac).as_deref(), Some("24-bit"));
+
+        let mp3 = of("b.mp3", |metadata| {
+            metadata.codec = Some("MP3".into());
+            metadata.bitrate_kbps = Some(320);
+        });
+        assert_eq!(told(&mp3).as_deref(), Some("320 kbps"));
+        // A lossy stream is under every lossless one.
+        let cd = of("c.flac", |metadata| metadata.bit_depth = Some(16));
+        assert!(mp3.quality() < cd.quality());
+
+        // A file whose stream is not read yet is named by its extension.
+        let unread = of("d.ogg", |_| {});
+        assert_eq!(unread.format().as_deref(), Some("OGG"));
+        assert_eq!(unread.quality(), None);
     }
 
     #[test]

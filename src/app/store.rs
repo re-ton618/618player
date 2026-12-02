@@ -5,8 +5,10 @@ use nsh_core::file_dialog::OpenDialog;
 use nsh_core::prelude::*;
 use tokio::sync::mpsc::unbounded_channel;
 
-use super::thumbnails::{self, Thumbnails};
-use super::{Effect, Listing, Message, Model, lyrics, playback, playlists, session, update};
+use super::thumbnails::{self, Limits, Thumbnails};
+use super::{
+    Effect, Listing, Message, Model, albums, lyrics, playback, playlists, session, update,
+};
 use crate::audio;
 use crate::library::{self, Library};
 
@@ -15,11 +17,15 @@ pub(crate) struct Store {
     model: Signal<Model>,
     /// Each listing's list, which an update may scroll.
     lists: [ElementRef; Listing::COUNT],
+    /// The Albums tab's grid, which an update may scroll.
+    album_grid: ElementRef,
     player: Stored<audio::Player>,
     library: Stored<Library>,
     session: Stored<session::Writer>,
     /// The covers the lists show beside their tracks.
     thumbnails: Thumbnails,
+    /// The covers of the Albums tab's tiles.
+    album_covers: Thumbnails,
 }
 
 impl Store {
@@ -38,12 +44,14 @@ impl Store {
         let store = Self {
             model: signal_with(model, SignalEquals::Never),
             lists: Listing::ALL.map(|_| element_ref()),
+            album_grid: element_ref(),
             player: stored(player),
             library: stored(Library::spawn(move |event| {
                 library_events.send(event).is_ok()
             })),
             session: stored(session::Writer::spawn()),
-            thumbnails: Thumbnails::new(),
+            thumbnails: Thumbnails::new(Limits::ROWS),
+            album_covers: Thumbnails::new(Limits::TILES),
         };
         spawn(async move {
             while let Some(event) = reports.recv().await {
@@ -94,6 +102,11 @@ impl Store {
         self.lists[listing.index()]
     }
 
+    /// The handle of the Albums tab's grid, which an update may scroll.
+    pub(super) fn album_grid(&self) -> ElementRef {
+        self.album_grid
+    }
+
     /// A derived value of the model; its readers run again only when it
     /// changes.
     pub(super) fn select<T: PartialEq + 'static>(
@@ -111,6 +124,15 @@ impl Store {
         source: Memo<Option<thumbnails::Source>>,
     ) -> Memo<Option<nsh_core::element::ImageSrc>> {
         self.thumbnails.cover(source)
+    }
+
+    /// The cover `source` names, as large as a tile of the Albums tab,
+    /// once it is read.
+    pub(super) fn album_cover(
+        &self,
+        source: Memo<Option<thumbnails::Source>>,
+    ) -> Memo<Option<nsh_core::element::ImageSrc>> {
+        self.album_covers.cover(source)
     }
 
     /// The window is about to close: the session is saved before it does.
@@ -156,6 +178,10 @@ impl Store {
                 Effect::ChooseDiscordPresence(shown) => crate::platform::presence::choose(shown),
                 Effect::SaveListPreferences(preferences) => super::lists::save(&preferences),
                 Effect::SaveDates(format) => super::dates::save(format),
+                Effect::SaveAlbumPreferences(preferences) => albums::save(preferences),
+                Effect::ScrollAlbumsToTop => {
+                    self.album_grid.scroll_to_offset(px(0.0), false);
+                }
                 Effect::CheckForUpdates => crate::platform::updates::check(false),
                 Effect::SyncLibrary => self
                     .library

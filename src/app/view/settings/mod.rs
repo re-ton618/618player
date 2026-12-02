@@ -3,6 +3,7 @@
 //! subcategories becomes a folder (`library/mod.rs` and a file per one).
 
 mod about;
+mod albums;
 mod appearance;
 mod library;
 mod lists;
@@ -47,6 +48,7 @@ pub(super) fn settings() -> impl IntoElement {
                 Category::Library => library::page(store),
                 Category::Playback => playback::page(store),
                 Category::Lists => lists::page(store),
+                Category::Albums => albums::page(store),
                 Category::Appearance => appearance::page(store),
                 Category::About => about::page(store),
             };

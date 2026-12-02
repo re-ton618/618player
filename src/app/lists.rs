@@ -56,6 +56,11 @@ pub(super) enum Column {
     Track,
     /// How long the track is.
     Time,
+    /// What the file is coded as: "FLAC", "MP3".
+    Format,
+    /// How finely the file holds its sound: its bit depth, or the bitrate
+    /// of a stream that has none.
+    Quality,
     /// When the file was last changed ([`crate::library::SortColumn::Added`]).
     Added,
     /// How many times the track was listened to.
@@ -65,7 +70,7 @@ pub(super) enum Column {
 impl Column {
     /// Every column, in the order Settings offers the ones a list does
     /// not show.
-    pub(super) const ALL: [Self; 10] = [
+    pub(super) const ALL: [Self; 12] = [
         Self::Title,
         Self::Artist,
         Self::Album,
@@ -74,6 +79,8 @@ impl Column {
         Self::Year,
         Self::Track,
         Self::Time,
+        Self::Format,
+        Self::Quality,
         Self::Added,
         Self::Plays,
     ];
@@ -88,6 +95,8 @@ impl Column {
             Self::Year => "Year",
             Self::Track => "Track number",
             Self::Time => "Time",
+            Self::Format => "Format",
+            Self::Quality => "Quality",
             Self::Added => "Date added",
             Self::Plays => "Plays",
         }
@@ -103,6 +112,8 @@ impl Column {
             Self::Year => "year",
             Self::Track => "track",
             Self::Time => "time",
+            Self::Format => "format",
+            Self::Quality => "quality",
             Self::Added => "added",
             Self::Plays => "plays",
         }
@@ -123,16 +134,19 @@ pub(super) enum List {
     /// The tracks of the playlist the Playlists tab shows.
     Playlists,
     Queue,
+    /// The tracks of the album open over the window.
+    Albums,
 }
 
 impl List {
     /// Every list, in the order Settings offers them.
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 6] = [
         Self::Library,
         Self::RecentlyAdded,
         Self::MostPlayed,
         Self::Playlists,
         Self::Queue,
+        Self::Albums,
     ];
     const COUNT: usize = Self::ALL.len();
 
@@ -148,6 +162,7 @@ impl List {
             Listing::RecentlyAdded => Self::RecentlyAdded,
             Listing::MostPlayed => Self::MostPlayed,
             Listing::Playlist => Self::Playlists,
+            Listing::Album => Self::Albums,
         }
     }
 
@@ -158,6 +173,7 @@ impl List {
             Self::MostPlayed => "Most Played",
             Self::Playlists => "Playlists",
             Self::Queue => "Queue",
+            Self::Albums => "Albums",
         }
     }
 
@@ -168,6 +184,7 @@ impl List {
             Self::MostPlayed => "most-played",
             Self::Playlists => "playlists",
             Self::Queue => "queue",
+            Self::Albums => "albums",
         }
     }
 
@@ -177,12 +194,14 @@ impl List {
 
     /// The columns it shows until the user chooses others.
     pub(super) const fn defaults(self) -> &'static [Column] {
-        use Column::{Added, Album, Artist, Plays, Time, Title, Year};
+        use Column::{Added, Album, Artist, Format, Plays, Quality, Time, Title, Track, Year};
         match self {
-            Self::Library | Self::Playlists => &[Title, Artist, Album, Year, Time],
+            Self::Library => &[Title, Artist, Album, Year, Format, Quality, Time],
+            Self::Playlists => &[Title, Artist, Album, Year, Time],
             Self::RecentlyAdded => &[Title, Artist, Album, Added, Time],
             Self::MostPlayed => &[Title, Artist, Album, Plays, Time],
             Self::Queue => &[Title, Artist, Album, Time],
+            Self::Albums => &[Track, Title, Artist, Time],
         }
     }
 }
@@ -414,7 +433,8 @@ mod tests {
     fn columns_are_shown_hidden_moved_and_put_back() {
         use Column::{Album, Artist, Genre, Time, Title, Year};
         let mut preferences = Preferences::default();
-        let library = List::Library;
+        // A list that shows these five at first.
+        let library = List::Playlists;
 
         // A column that is shown goes last; one that is hidden leaves.
         assert!(preferences.toggle(library, Genre));
@@ -424,7 +444,7 @@ mod tests {
             [Title, Artist, Album, Time, Genre]
         );
         // The other lists keep theirs.
-        assert_eq!(preferences.columns(List::Playlists), List::Playlists.defaults());
+        assert_eq!(preferences.columns(List::Library), List::Library.defaults());
 
         assert!(preferences.shift(library, Genre, true));
         assert!(preferences.shift(library, Title, false));

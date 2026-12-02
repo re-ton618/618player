@@ -11,6 +11,8 @@ use super::track::{Track, VARIOUS_ARTISTS};
 /// ([`Track::album_identity`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Album {
+    /// What names it among the albums: its tracks' album identity.
+    pub(crate) identity: String,
     pub(crate) title: String,
     /// Who it is filed under: its album artist, else the artist all its
     /// tracks agree on, else [`VARIOUS_ARTISTS`].
@@ -121,6 +123,7 @@ fn album(mut tracks: Vec<&Track>) -> Album {
         .unwrap_or_else(|| VARIOUS_ARTISTS.to_owned());
 
     Album {
+        identity: first.album_identity().to_owned(),
         title: first.album.clone().unwrap_or_default(),
         artist,
         year: commonest(tracks.iter().filter_map(|track| track.year)),

@@ -17,7 +17,7 @@ use crate::library::{SortDirection, Track};
 use crate::ui::{caption, menu_divider, menu_row, menu_submenu, subject_menu, Icon};
 
 /// The column titles: 28 and their bottom line.
-const HEADER_HEIGHT: f32 = 29.0;
+pub(super) const HEADER_HEIGHT: f32 = 29.0;
 const HEADER_TEXT_SIZE: f32 = 10.0;
 const HEADER_LETTER_SPACING: f32 = 0.8;
 const SORT_ICON_SIZE: f32 = 8.0;

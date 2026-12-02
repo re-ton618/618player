@@ -14,6 +14,8 @@ use nsh_core::geometry::Axis;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Kind {
     Library,
+    /// The library's albums, as a grid of covers.
+    Albums,
     RecentlyAdded,
     MostPlayed,
     NowPlaying,
@@ -29,8 +31,9 @@ pub(super) enum Kind {
 
 impl Kind {
     /// Every tab, in the order the + menu offers them.
-    pub(super) const ALL: [Self; 10] = [
+    pub(super) const ALL: [Self; 11] = [
         Self::Library,
+        Self::Albums,
         Self::RecentlyAdded,
         Self::MostPlayed,
         Self::Playlists,
@@ -45,6 +48,7 @@ impl Kind {
     pub(super) const fn label(self) -> &'static str {
         match self {
             Self::Library => "Library",
+            Self::Albums => "Albums",
             Self::RecentlyAdded => "Recently Added",
             Self::MostPlayed => "Most Played",
             Self::NowPlaying => "Now Playing",
@@ -60,6 +64,7 @@ impl Kind {
     pub(super) const fn slug(self) -> &'static str {
         match self {
             Self::Library => "library",
+            Self::Albums => "albums",
             Self::RecentlyAdded => "recently-added",
             Self::MostPlayed => "most-played",
             Self::NowPlaying => "now-playing",
@@ -565,6 +570,7 @@ mod tests {
             // A kind left out of `ALL` stops this from compiling.
             match kind {
                 L
+                | Kind::Albums
                 | Kind::RecentlyAdded
                 | Kind::MostPlayed
                 | Kind::Playlists

@@ -27,15 +27,17 @@ use std::path::PathBuf;
 pub(crate) use artwork::{Thumbnail, load_embedded_data_uri, load_embedded_thumbnail};
 #[cfg(target_os = "windows")]
 pub(crate) use artwork::load_embedded_picture;
-pub(crate) use catalog::Catalog;
+pub(crate) use catalog::{Album, Catalog};
 pub(crate) use lyrics::{Lyrics, load as load_lyrics};
 #[cfg(test)]
 pub(crate) use lyrics::parse as parse_lyrics;
-pub(crate) use filter::{SortColumn, SortDirection, matching_in_order, matching_track_indices};
+pub(crate) use filter::{
+    SortColumn, SortDirection, album_track_indices, matching_in_order, matching_track_indices,
+};
 pub(crate) use listens::{Listen, ListenEnd, Moment};
 pub(crate) use service::Library;
 pub(crate) use stats::{Bar, Entry, Period, Report};
-pub(crate) use track::{MetadataState, Track, TrackUpdate};
+pub(crate) use track::{MetadataState, Track, TrackUpdate, VARIOUS_ARTISTS};
 
 /// A folder the library is made of.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -19,6 +19,10 @@ pub(crate) enum SortColumn {
     Added,
     /// How many times the track was listened to.
     Plays,
+    /// What the file is coded as ([`Track::format`]).
+    Format,
+    /// How finely the file holds its sound ([`Track::quality`]).
+    Quality,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +84,23 @@ pub(crate) fn matching_in_order(
         .collect()
 }
 
+/// Where in `tracks` the present tracks of the album `identity` names
+/// ([`Track::album_identity`]) are, in disc and track order.
+pub(crate) fn album_track_indices(tracks: &[Track], identity: &str) -> Vec<usize> {
+    if identity.is_empty() {
+        return Vec::new();
+    }
+    let mut indices: Vec<_> = tracks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, track)| {
+            (track.present && track.album_identity() == identity).then_some(index)
+        })
+        .collect();
+    indices.sort_by(|&left, &right| compare_in_album(&tracks[left], &tracks[right]));
+    indices
+}
+
 /// The track is there and matches `query`, lowercased and trimmed.
 fn matches(track: &Track, query: &str) -> bool {
     track.present && (query.is_empty() || track.search_key().contains(query))
@@ -127,6 +148,17 @@ fn compare_tracks(
         SortColumn::Plays => direction
             .apply(left.play_count.cmp(&right.play_count))
             .then_with(|| left.title_key().cmp(right.title_key())),
+        SortColumn::Format => {
+            let (left, right) = (left.format(), right.format());
+            compare_optional_text(
+                left.as_deref().map(Folded),
+                right.as_deref().map(Folded),
+                direction,
+            )
+        }
+        // Lossy under lossless, each by its own figure; then by bitrate.
+        SortColumn::Quality => compare_optional(left.quality(), right.quality(), direction)
+            .then_with(|| direction.apply(left.bitrate_kbps.cmp(&right.bitrate_kbps))),
     }
 }
 

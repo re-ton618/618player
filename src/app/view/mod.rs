@@ -1,4 +1,5 @@
 mod add_tab_menu;
+mod albums;
 mod columns;
 mod format;
 mod now_playing;
@@ -19,6 +20,7 @@ mod volume_control;
 mod window_frame;
 mod workspace;
 
+pub(super) use albums::album_view;
 pub(super) use playback::progress;
 pub(super) use playlist_prompt::playlist_prompt;
 pub(super) use song_information::{current_details, Details};
@@ -42,7 +44,8 @@ const REGION_GAP: f32 = 8.0;
 
 /// The main window's content: the top bar, the workspace and the playback
 /// bar, over the edges that resize the frameless window (macOS resizes its
-/// framed one itself). Every scroll view in it draws the app's bar.
+/// framed one itself), and under the album and the prompt that open over
+/// it. Every scroll view in it draws the app's bar.
 pub(crate) fn root() -> impl IntoElement {
     crate::ui::use_app_scrollbars();
     let root = view()
@@ -61,5 +64,8 @@ pub(crate) fn root() -> impl IntoElement {
         );
     #[cfg(not(target_os = "macos"))]
     let root = root.child(window_frame::resize_edges());
-    root.child(playlist_prompt::playlist_prompt())
+    // The prompt after the album: it may be asked for from the album's
+    // tracks, and goes over it.
+    root.child(albums::album_view())
+        .child(playlist_prompt::playlist_prompt())
 }

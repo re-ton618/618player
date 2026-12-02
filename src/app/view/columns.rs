@@ -16,6 +16,10 @@ use crate::library::{SortColumn, Track};
 const FIGURE_WIDTH: f32 = 58.0;
 /// What a character of a date takes at the cells' 12pt, about.
 const DATE_CHARACTER_WIDTH: f32 = 7.0;
+/// A column of a word or a short figure with its unit (a format, a
+/// quality): room for "320 kbps", and for its title and the mark of its
+/// order.
+const WORD_WIDTH: f32 = 72.0;
 
 /// A column's width: a share of the free space, or fixed and right-aligned.
 #[derive(Clone, Copy)]
@@ -44,6 +48,8 @@ pub(super) const fn title(column: Column) -> &'static str {
         Column::Year => "YEAR",
         Column::Track => "TRACK",
         Column::Time => "TIME",
+        Column::Format => "FORMAT",
+        Column::Quality => "QUALITY",
         Column::Added => "ADDED",
         Column::Plays => "PLAYS",
     }
@@ -61,6 +67,8 @@ pub(super) const fn sort(column: Column) -> SortColumn {
         Column::Year => SortColumn::Year,
         Column::Track => SortColumn::TrackNumber,
         Column::Time => SortColumn::Duration,
+        Column::Format => SortColumn::Format,
+        Column::Quality => SortColumn::Quality,
         Column::Added => SortColumn::Added,
         Column::Plays => SortColumn::Plays,
     }
@@ -74,6 +82,7 @@ pub(super) fn width(column: Column, dates: dates::Format) -> Width {
         Column::Artist | Column::AlbumArtist => Width::Portion(3.0),
         Column::Genre => Width::Portion(2.0),
         Column::Year | Column::Track | Column::Time | Column::Plays => Width::Fixed(FIGURE_WIDTH),
+        Column::Format | Column::Quality => Width::Fixed(WORD_WIDTH),
         Column::Added => {
             Width::Fixed((dates.longest() as f32 * DATE_CHARACTER_WIDTH).max(FIGURE_WIDTH))
         }
@@ -93,6 +102,11 @@ pub(super) fn cell(column: Column, track: &Track, dates: dates::Format) -> Strin
         Column::Year => counted(track.year),
         Column::Track => counted(track.track_number),
         Column::Time => track.formatted_duration(),
+        Column::Format => track.format().map(Into::into).unwrap_or_default(),
+        Column::Quality => track
+            .quality()
+            .map(|quality| quality.to_string())
+            .unwrap_or_default(),
         Column::Added => timestamp(track.modified_ns, dates).unwrap_or_default(),
         Column::Plays => track.play_count.to_string(),
     }
@@ -120,6 +134,18 @@ mod tests {
         assert_eq!(told(Column::Plays), "7");
         assert_eq!(told(Column::AlbumArtist), "");
         assert_eq!(told(Column::Year), "");
+
+        // Its format is its extension until its stream is read, and it
+        // has no quality to tell until then.
+        assert_eq!(told(Column::Format), "FLAC");
+        assert_eq!(told(Column::Quality), "");
+        track.bit_depth = Some(24);
+        assert_eq!(cell(Column::Quality, &track, dates), "24-bit");
+        track.bit_depth = None;
+        track.bitrate_kbps = Some(320);
+        track.codec = Some("MP3".to_owned());
+        assert_eq!(cell(Column::Format, &track, dates), "MP3");
+        assert_eq!(cell(Column::Quality, &track, dates), "320 kbps");
     }
 
     #[test]

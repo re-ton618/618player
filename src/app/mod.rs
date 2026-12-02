@@ -1,3 +1,4 @@
+mod albums;
 mod dates;
 mod input;
 mod layout;
@@ -109,6 +110,8 @@ pub(crate) struct Model {
     saved: Saved,
     /// The user's playlists, and what the Playlists tab shows of them.
     playlists: playlists::State,
+    /// What the Albums tab shows, and the album open over the window.
+    albums: albums::State,
     /// The current track's lyrics, which the Now Playing tab shows.
     lyrics: lyrics::State,
     /// What the Stats tab shows.
@@ -156,6 +159,7 @@ impl Default for Model {
             resume_at: None,
             saved: Saved::default(),
             playlists: playlists::State::default(),
+            albums: albums::State::default(),
             lyrics: lyrics::State::default(),
             stats: stats_tab::State::default(),
             listens: HashMap::new(),
@@ -263,6 +267,25 @@ enum Message {
         request_id: u64,
         result: Result<Option<SharedString>, String>,
     },
+    /// A tile of the Albums tab was pressed: the album of this identity
+    /// opens over the window.
+    AlbumPressed(SharedString),
+    /// The open album is to close.
+    AlbumClosed,
+    /// The album is to play from its first track, as the queue.
+    AlbumPlayPressed(SharedString),
+    /// The album's tracks are to play right after the current one
+    /// (`next`), or after everything queued.
+    AlbumQueuePressed {
+        album: SharedString,
+        next: bool,
+    },
+    /// How large the Albums tab's covers are (the Settings tab).
+    AlbumSizeChosen(albums::Size),
+    /// The order the Albums tab's albums are in (the Settings tab).
+    AlbumOrderChosen(albums::Order),
+    /// The open album is to show its cover, or not (the Settings tab).
+    AlbumCoverChosen(bool),
     LyricsLoaded {
         request_id: u64,
         result: Result<Option<crate::library::Lyrics>, String>,
@@ -306,6 +329,10 @@ enum Effect {
     SaveListPreferences(lists::Preferences),
     /// Keeps how dates are written for the next launch.
     SaveDates(dates::Format),
+    /// Keeps how the Albums tab is shown for the next launch.
+    SaveAlbumPreferences(albums::Preferences),
+    /// Scrolls the Albums tab's grid to its top.
+    ScrollAlbumsToTop,
     /// Asks for a newer version of the app and shows what came of it.
     CheckForUpdates,
     /// Waits a moment for the library to write what it was sent: the app
@@ -327,8 +354,9 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     if closing {
         effects.push(Effect::SyncLibrary);
     }
-    model.sync_listings();
     model.sync_catalog();
+    model.sync_albums();
+    model.sync_listings();
     effects.extend(model.sync_stats());
     effects.extend(model.sync_queued());
     effects.extend(model.sync_playlist_artwork());
@@ -392,7 +420,12 @@ impl Model {
                 }
                 self.search_query = query;
                 self.mark_all_stale();
-                return Listing::ALL.map(Effect::ScrollToTop).into();
+                self.albums.mark_stale();
+                return Listing::ALL
+                    .map(Effect::ScrollToTop)
+                    .into_iter()
+                    .chain([Effect::ScrollAlbumsToTop])
+                    .collect();
             }
             Message::SortChanged(column) => {
                 if self.sort_column == column {
@@ -673,6 +706,57 @@ impl Model {
             Message::PlaylistArtworkLoaded { request_id, result } => {
                 self.playlists.art_loaded(request_id, result);
             }
+            Message::AlbumPressed(album) => {
+                if self.albums.open(album) {
+                    self.mark_stale(Listing::Album);
+                }
+            }
+            Message::AlbumClosed => {
+                if self.albums.close() {
+                    self.mark_stale(Listing::Album);
+                }
+            }
+            Message::AlbumPlayPressed(album) => {
+                let listed = self.album_tracks(&album);
+                if let Some(&first) = listed.first() {
+                    return self.play_listed(listed, first);
+                }
+            }
+            Message::AlbumQueuePressed { album, next } => {
+                let listed = self.album_tracks(&album);
+                if next {
+                    // The last first: each goes right behind the current
+                    // one, so they come in their order.
+                    for &track_id in listed.iter().rev() {
+                        self.queue.play_next(track_id);
+                    }
+                } else {
+                    for track_id in listed {
+                        self.queue.add(track_id);
+                    }
+                }
+            }
+            Message::AlbumSizeChosen(size) => {
+                if self.albums.preferences.size != size {
+                    self.albums.preferences.size = size;
+                    return self.save_album_preferences();
+                }
+            }
+            Message::AlbumOrderChosen(order) => {
+                if self.albums.preferences.order != order {
+                    self.albums.preferences.order = order;
+                    self.albums.mark_stale();
+                    let mut effects = self.save_album_preferences();
+                    effects.push(Effect::ScrollAlbumsToTop);
+                    return effects;
+                }
+            }
+            Message::AlbumCoverChosen(shown) => {
+                if self.albums.preferences.cover != shown {
+                    self.albums.preferences.cover = shown;
+                    return self.save_album_preferences();
+                }
+            }
             Message::LyricsLoaded { request_id, result } => {
                 self.lyrics.loaded(request_id, result);
             }
@@ -708,6 +792,11 @@ impl Model {
         vec![Effect::SaveListPreferences(self.list_preferences.clone())]
     }
 
+    /// How the Albums tab is shown changed: it is kept for the next launch.
+    fn save_album_preferences(&self) -> Vec<Effect> {
+        vec![Effect::SaveAlbumPreferences(self.albums.preferences)]
+    }
+
     /// The model at start: the workspace's tabs and the session as they
     /// were saved.
     fn restored() -> Self {
@@ -719,6 +808,7 @@ impl Model {
             ..Self::default()
         };
         model.playback.set_listen_percent(listening::saved());
+        model.albums.preferences = albums::saved();
         match tab_store::load() {
             Ok(Some(tabs)) => model.tabs = tabs,
             Ok(None) => {}
@@ -1145,7 +1235,7 @@ impl Model {
             Listing::Library => Some((self.sort_column, self.sort_direction)),
             Listing::RecentlyAdded => Some((SortColumn::Added, SortDirection::Descending)),
             Listing::MostPlayed => Some((SortColumn::Plays, SortDirection::Descending)),
-            Listing::Playlist => None,
+            Listing::Playlist | Listing::Album => None,
         }
     }
 
@@ -1166,6 +1256,7 @@ impl Model {
         self.mark_all_stale();
         self.catalog = Catalog::default();
         self.stale_catalog = true;
+        self.albums.tracks_changed();
         self.retagged = false;
     }
 
@@ -1191,6 +1282,7 @@ impl Model {
             Listing::RecentlyAdded => self.tabs.shows(tabs::Kind::RecentlyAdded),
             Listing::MostPlayed => self.tabs.shows(tabs::Kind::MostPlayed),
             Listing::Playlist => self.tabs.shows(tabs::Kind::Playlists),
+            Listing::Album => self.albums.opened().is_some(),
         }
     }
 
@@ -1204,16 +1296,46 @@ impl Model {
         }
     }
 
-    /// Works the catalog out when it is behind and read: Settings shows
-    /// what the library holds, which is all that reads it.
+    /// Works the catalog out when it is behind and read: by Settings,
+    /// while it shows what the library holds, and by the albums.
     fn sync_catalog(&mut self) {
-        if self.stale_catalog
-            && self.settings_category == settings_tab::Category::Library
-            && self.tabs.shows(tabs::Kind::Settings)
-        {
+        let counted = self.settings_category == settings_tab::Category::Library
+            && self.tabs.shows(tabs::Kind::Settings);
+        if self.stale_catalog && (counted || self.reads_albums()) {
             self.catalog = Catalog::of(&self.tracks);
             self.stale_catalog = false;
         }
+    }
+
+    /// Whether the catalog's albums are read: the Albums tab shows them,
+    /// or one of them is open.
+    fn reads_albums(&self) -> bool {
+        self.tabs.shows(tabs::Kind::Albums) || self.albums.opened().is_some()
+    }
+
+    /// Makes the Albums tab's tiles when they are behind and it shows, and
+    /// works out again what the open album tells of itself when that is
+    /// behind; an album the library no longer has closes. After
+    /// [`Self::sync_catalog`], which they are made of.
+    fn sync_albums(&mut self) {
+        let (tracks, positions) = (&self.tracks, &self.track_positions);
+        let track = |id: i64| positions.get(&id).map(|&position| &tracks[position]);
+        let closed = self.albums.needs_summary() && self.albums.summarize(&self.catalog, track);
+        if self.albums.is_stale() && self.tabs.shows(tabs::Kind::Albums) {
+            self.albums.list(&self.catalog, track, &self.search_query);
+        }
+        if closed {
+            self.mark_stale(Listing::Album);
+        }
+    }
+
+    /// The ids of the tracks of the album `identity` names that are there,
+    /// in disc and track order.
+    fn album_tracks(&self, identity: &str) -> Vec<i64> {
+        crate::library::album_track_indices(&self.tracks, identity)
+            .into_iter()
+            .map(|position| self.tracks[position].id)
+            .collect()
     }
 
     fn rebuild_listing(&mut self, listing: Listing) {
@@ -1223,6 +1345,13 @@ impl Model {
 
     /// Where in `tracks` the rows of `listing` are, as it is to be shown.
     fn listing_rows(&self, listing: Listing) -> Vec<usize> {
+        if listing == Listing::Album {
+            // The whole of the open album, in its own order: the search
+            // is of the lists behind it.
+            return self.albums.opened().map_or_else(Vec::new, |identity| {
+                crate::library::album_track_indices(&self.tracks, identity)
+            });
+        }
         let Some((column, direction)) = self.sort_of(listing) else {
             return self.playlist_rows();
         };
@@ -2722,6 +2851,8 @@ mod tests {
                 Column::Title,
                 Column::Artist,
                 Column::Album,
+                Column::Format,
+                Column::Quality,
                 Column::Added,
                 Column::Time
             ]
@@ -2911,5 +3042,141 @@ mod tests {
         assert!(app.playlists.art().is_none());
         let summary = app.playlist_summary().unwrap();
         assert_eq!((summary.tracks, summary.missing), (0, 0));
+    }
+
+    /// Tracks 1 to 3 of "album" and track 4 of "other", and the two
+    /// albums' identities.
+    fn app_with_two_albums() -> (Model, SharedString, SharedString) {
+        let other = test_track(4, PathBuf::from("/music/other/4.flac"), Some("other"));
+        let tracks: Vec<Track> = (1..=3).map(album_track).chain([other]).collect();
+        let identity = |track: &Track| SharedString::from(track.album_identity().to_owned());
+        let identities = (identity(&tracks[0]), identity(&tracks[3]));
+        let mut app = Model::default();
+        let _ = update(&mut app, Message::LibraryEvent(LibraryEvent::Loaded(tracks)));
+        (app, identities.0, identities.1)
+    }
+
+    fn album_titles(app: &Model) -> Vec<String> {
+        app.albums
+            .tiles()
+            .iter()
+            .map(|tile| tile.title.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_albums_tab_lists_the_albums_the_search_finds_while_it_shows() {
+        let (mut app, album, _) = app_with_two_albums();
+        // Its tab does not show: nothing is made of the tracks.
+        assert!(app.albums.tiles().is_empty());
+        assert!(app.catalog.albums().is_empty());
+
+        show(&mut app, tabs::Kind::Albums);
+        assert_eq!(album_titles(&app), ["album", "other"]);
+        assert_eq!(app.albums.tiles()[0].identity, album);
+
+        let effects = update(&mut app, Message::SearchChanged("Track 004".into()));
+        assert!(effects.contains(&Effect::ScrollAlbumsToTop));
+        assert_eq!(album_titles(&app), ["other"]);
+        let _ = update(&mut app, Message::SearchChanged(String::new()));
+
+        // The library changes under it.
+        let gone = absent(&app, 4);
+        let _ = update(&mut app, gone);
+        assert_eq!(album_titles(&app), ["album"]);
+    }
+
+    #[test]
+    fn an_album_opens_with_its_tracks_plays_as_the_queue_and_closes() {
+        let (mut app, album, other) = app_with_two_albums();
+        let rows = |app: &Model| -> Vec<i64> {
+            app.rows(Listing::Album)
+                .iter()
+                .map(|&position| app.tracks[position].id)
+                .collect()
+        };
+
+        // The Albums tab need not show for one to open.
+        let _ = update(&mut app, Message::AlbumPressed(album.clone()));
+        assert_eq!(app.albums.opened(), Some(&album));
+        assert_eq!(rows(&app), [1, 2, 3]);
+        let summary = app.albums.summary().expect("the album tells of itself");
+        assert_eq!((summary.title.as_str(), summary.tracks), ("album", 3));
+
+        // The search is of the lists behind it.
+        let _ = update(&mut app, Message::SearchChanged("Track 001".into()));
+        assert_eq!(rows(&app), [1, 2, 3]);
+        let _ = update(&mut app, Message::SearchChanged(String::new()));
+
+        // Pressed, its track plays with the album as the queue.
+        let _ = update(&mut app, Message::TrackPressed(Listing::Album, 2));
+        assert_eq!(queued_ids(&app), [1, 2, 3]);
+        assert_eq!(current_id(&app), Some(2));
+
+        let _ = update(&mut app, Message::AlbumClosed);
+        assert_eq!(app.albums.opened(), None);
+        assert!(rows(&app).is_empty());
+
+        // An album whose files go closes.
+        let _ = update(&mut app, Message::AlbumPressed(other.clone()));
+        assert_eq!(rows(&app), [4]);
+        let gone = absent(&app, 4);
+        let _ = update(&mut app, gone);
+        assert_eq!(app.albums.opened(), None);
+        assert!(rows(&app).is_empty());
+    }
+
+    #[test]
+    fn an_album_is_queued_whole_and_in_its_order() {
+        let (mut app, album, other) = app_with_two_albums();
+        let _ = update(&mut app, Message::AlbumPlayPressed(other.clone()));
+        assert_eq!(queued_ids(&app), [4]);
+        assert_eq!(current_id(&app), Some(4));
+
+        let next = Message::AlbumQueuePressed {
+            album: album.clone(),
+            next: true,
+        };
+        let _ = update(&mut app, next);
+        let last = Message::AlbumQueuePressed {
+            album: other,
+            next: false,
+        };
+        let _ = update(&mut app, last);
+        assert_eq!(queued_ids(&app), [4, 1, 2, 3, 4]);
+        assert_eq!(current_id(&app), Some(4));
+
+        // An album the library does not have queues nothing.
+        let _ = update(&mut app, Message::AlbumPlayPressed("no such album".into()));
+        assert_eq!(queued_ids(&app), [4, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn choosing_how_the_albums_are_shown_keeps_it_once() {
+        let (mut app, ..) = app_with_two_albums();
+        show(&mut app, tabs::Kind::Albums);
+        let kept = |effects: &[Effect]| {
+            effects.iter().find_map(|effect| match effect {
+                Effect::SaveAlbumPreferences(preferences) => Some(*preferences),
+                _ => None,
+            })
+        };
+
+        let large = Message::AlbumSizeChosen(albums::Size::Large);
+        let saved = kept(&update(&mut app, large.clone())).expect("the size is kept");
+        assert_eq!(saved.size, albums::Size::Large);
+        assert_eq!(kept(&update(&mut app, large)), None);
+
+        // Another order is other tiles, from the top.
+        let by_year = Message::AlbumOrderChosen(albums::Order::Year);
+        let effects = update(&mut app, by_year.clone());
+        assert_eq!(kept(&effects).map(|kept| kept.order), Some(albums::Order::Year));
+        assert!(effects.contains(&Effect::ScrollAlbumsToTop));
+        assert_eq!(album_titles(&app), ["album", "other"]);
+        assert!(update(&mut app, by_year).is_empty());
+
+        let saved = kept(&update(&mut app, Message::AlbumCoverChosen(true)));
+        assert_eq!(saved.map(|kept| kept.cover), Some(true));
+        assert_eq!(app.albums.preferences, saved.unwrap());
     }
 }

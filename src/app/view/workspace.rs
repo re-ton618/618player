@@ -5,8 +5,8 @@ use nsh_core::prelude::*;
 
 use super::track_list::track_list;
 use super::{
-    add_tab_menu, now_playing, playlists, queue_list, settings, song_information, stats, tab_strip,
-    visualizer, REGION_GAP,
+    add_tab_menu, albums, now_playing, playlists, queue_list, settings, song_information, stats,
+    tab_strip, visualizer, REGION_GAP,
 };
 use crate::app::listing::Listing;
 use crate::app::store::{store, Store};
@@ -109,6 +109,7 @@ fn body(store: Store, kind: Kind) -> impl IntoElement {
 pub(in crate::app) fn content(kind: Kind) -> AnyElement {
     match kind {
         Kind::Library => track_list(Listing::Library).into_element(),
+        Kind::Albums => albums::albums().into_element(),
         Kind::RecentlyAdded => track_list(Listing::RecentlyAdded).into_element(),
         Kind::MostPlayed => track_list(Listing::MostPlayed).into_element(),
         Kind::NowPlaying => now_playing::now_playing().into_element(),

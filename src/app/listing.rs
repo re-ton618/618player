@@ -14,14 +14,17 @@ pub(super) enum Listing {
     MostPlayed,
     /// The playlist the Playlists tab shows, in its own order.
     Playlist,
+    /// The album open over the window, in disc and track order.
+    Album,
 }
 
 impl Listing {
-    pub(super) const ALL: [Self; 4] = [
+    pub(super) const ALL: [Self; 5] = [
         Self::Library,
         Self::RecentlyAdded,
         Self::MostPlayed,
         Self::Playlist,
+        Self::Album,
     ];
     pub(super) const COUNT: usize = Self::ALL.len();
 

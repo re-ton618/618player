@@ -1,7 +1,8 @@
-//! The small covers the lists show beside their tracks: read from a file's
-//! tags and scaled off the UI thread, then kept, a cover an album. They are
-//! the views' and not the model's: a row asks for the one it shows
-//! ([`Thumbnails::cover`]), and nothing else knows of them.
+//! The small covers the lists show beside their tracks, and the larger ones
+//! of the Albums tab: read from a file's tags and scaled off the UI thread,
+//! then kept, a cover an album. They are the views' and not the model's: a
+//! row asks for the one it shows ([`Thumbnails::cover`]), and nothing else
+//! knows of them. Each size has a cache of its own ([`Limits`]).
 //!
 //! A cover is read once: a file tagged again while the app runs keeps the
 //! cover it had until the next launch.
@@ -14,17 +15,40 @@ use nsh_core::prelude::*;
 
 use crate::library::{self, Thumbnail, Track};
 
-/// A side of a kept cover, in pixels: a detailed row's at two and a half
-/// pixels a point.
-const SIDE: u32 = 96;
-/// The covers kept, 37 KB each: the least lately shown goes first.
-const KEPT: usize = 512;
-/// The files read at once.
-const READS: usize = 2;
-/// The covers waited for at most, more than the lists show at once: the
-/// last asked for is read first, and the first is let go, so a list that
-/// is scrolled fast reads what it stops at.
-const MAX_WAITING: usize = 128;
+/// What a cache of covers holds, and how it reads them.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Limits {
+    /// A side of a kept cover, in pixels.
+    side: u32,
+    /// The covers kept: the least lately shown goes first.
+    kept: usize,
+    /// The files read at once.
+    reads: usize,
+    /// The covers waited for at most, more than are shown at once: the
+    /// last asked for is read first, and the first is let go, so a list
+    /// that is scrolled fast reads what it stops at.
+    waiting: usize,
+}
+
+impl Limits {
+    /// The covers of the lists' rows: a detailed row's at two and a half
+    /// pixels a point, 37 KB each.
+    pub(super) const ROWS: Self = Self {
+        side: 96,
+        kept: 512,
+        reads: 2,
+        waiting: 128,
+    };
+    /// The covers of the Albums tab's tiles: a large tile's at a pixel a
+    /// point, 262 KB each; as many kept and waited for as a large window
+    /// of small tiles shows at once.
+    pub(super) const TILES: Self = Self {
+        side: 256,
+        kept: 240,
+        reads: 4,
+        waiting: 240,
+    };
+}
 
 /// What names a cover: the album its track is of, or the track itself
 /// when it is of none.
@@ -69,8 +93,8 @@ struct Entry {
     used: u64,
 }
 
-#[derive(Default)]
 struct Cache {
+    limits: Limits,
     entries: HashMap<Key, Entry>,
     /// What is yet to be read, the last asked for last.
     waiting: Vec<Source>,
@@ -80,6 +104,16 @@ struct Cache {
 }
 
 impl Cache {
+    fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            entries: HashMap::new(),
+            waiting: Vec::new(),
+            reading: 0,
+            clock: 0,
+        }
+    }
+
     /// Takes note that `source` is wanted; true when that is news, and it
     /// now waits to be read.
     fn want(&mut self, source: &Source) -> bool {
@@ -95,7 +129,7 @@ impl Cache {
             },
         );
         self.waiting.push(source.clone());
-        if self.waiting.len() > MAX_WAITING {
+        if self.waiting.len() > self.limits.waiting {
             // Forgotten, so that it is read when it is asked for again.
             let dropped = self.waiting.remove(0);
             self.entries.remove(&dropped.key);
@@ -105,7 +139,7 @@ impl Cache {
 
     /// The next file to read, when another may be read now.
     fn next(&mut self) -> Option<Source> {
-        if self.reading >= READS {
+        if self.reading >= self.limits.reads {
             return None;
         }
         let source = self.waiting.pop()?;
@@ -119,7 +153,7 @@ impl Cache {
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.cover = cover.map_or(Cover::Missing, Cover::Ready);
         }
-        while self.entries.len() > KEPT {
+        while self.entries.len() > self.limits.kept {
             let oldest = self
                 .entries
                 .iter()
@@ -154,10 +188,11 @@ pub(super) struct Thumbnails {
 }
 
 impl Thumbnails {
-    /// Made once, by the store: its reads end with the owner that makes it.
-    pub(super) fn new() -> Self {
+    /// Made once a size, by the store: its reads end with the owner that
+    /// makes it.
+    pub(super) fn new(limits: Limits) -> Self {
         Self {
-            cache: stored(Cache::default()),
+            cache: stored(Cache::new(limits)),
             read: signal(0),
             owner: Owner::current(),
         }
@@ -185,10 +220,11 @@ impl Thumbnails {
 
     /// Starts as many of the waiting reads as may run now.
     fn pump(self) {
+        let side = self.cache.with(|cache| cache.limits.side);
         while let Some(Source { key, path }) = self.cache.with(Cache::next) {
             self.owner.run(|| {
                 spawn(async move {
-                    let result = blocking(move || library::load_embedded_thumbnail(&path, SIDE))
+                    let result = blocking(move || library::load_embedded_thumbnail(&path, side))
                         .await
                         .unwrap_or_else(|error| Err(error.to_string()));
                     let cover = match result {
@@ -213,6 +249,13 @@ impl Thumbnails {
 mod tests {
     use super::*;
 
+    const MAX_WAITING: usize = Limits::ROWS.waiting;
+    const KEPT: usize = Limits::ROWS.kept;
+
+    fn rows() -> Cache {
+        Cache::new(Limits::ROWS)
+    }
+
     fn source(id: i64) -> Source {
         Source {
             key: Key::Track(id),
@@ -226,7 +269,7 @@ mod tests {
 
     #[test]
     fn a_cover_is_asked_for_once_and_the_last_asked_for_is_read_first() {
-        let mut cache = Cache::default();
+        let mut cache = rows();
         assert!(cache.want(&source(1)));
         assert!(!cache.want(&source(1)));
         assert!(cache.want(&source(2)));
@@ -250,7 +293,7 @@ mod tests {
 
     #[test]
     fn what_waited_longest_is_let_go_and_can_be_asked_for_again() {
-        let mut cache = Cache::default();
+        let mut cache = rows();
         for id in 0..=MAX_WAITING as i64 {
             assert!(cache.want(&source(id)));
         }
@@ -260,7 +303,7 @@ mod tests {
 
     #[test]
     fn the_cover_least_lately_shown_goes_first() {
-        let mut cache = Cache::default();
+        let mut cache = rows();
         for id in 0..=KEPT as i64 {
             cache.want(&source(id));
             let read = cache.next().unwrap();
