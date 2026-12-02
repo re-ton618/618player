@@ -1,5 +1,10 @@
-618 Player on Android.
+Albums, a visualizer, list columns and 20 more themes.
 
-- The Android app is now part of every release: download the APK below and install it on your phone
-- The Android app checks for a newer version when it starts, and in Settings > About; updating downloads the new APK, which installs over the old one
-- If you installed an Android build by hand before this release, uninstall it first: this one is signed with the release key, and Android only updates an app signed with the same key
+- New Albums tab: your library as a grid of covers; open one to see its tracks in disc and track order. Album size (Small, Medium, Large) and order (Artist, Title, Newest, Recently added) are in Settings
+- New Visualizer tab with 8 styles: Nebula, Halo, Scope, Bars, Mesh, Studio, Dots and Kaleidoscope. It is drawn on the GPU where available, and on the CPU otherwise
+- 20 more themes
+- Detailed view: taller list rows with the track's cover in front. Switch back to Compact in Settings > Lists
+- Choose the columns of each list: show, hide and reorder them in Settings > Lists, or reset a list to its defaults
+- New columns: Album Artist, Genre, Track Number, Format (FLAC, MP3, ...) and Quality (bit depth for lossless, bitrate for lossy)
+- Date format setting: Dec 1, 2026, 2026-12-01 or 12/01/26, with the time of day optionally shown in a 12- or 24-hour clock
+- Scroll over the volume button to change the volume
