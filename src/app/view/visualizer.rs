@@ -193,8 +193,17 @@ fn segment(p: vec2f, a: vec2f, b: vec2f) -> f32 {
     return length(p - a - ab * t);
 }
 
+// A number from 0 to 1 for `p`, out of its bits: the same on every GPU and
+// each time it is asked. (`fract(sin(…))` is as the driver rounds it: on an
+// RTX 4090 two cells of the noise disagreed about the corner they share,
+// which drew a seam down the cloud.)
 fn hash(p: vec2f) -> f32 {
-    return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453);
+    let bits = bitcast<vec2u>(p);
+    var n = (bits.x * 0x9e3779b1u) ^ (bits.y * 0x85ebca6bu);
+    n = (n ^ (n >> 16u)) * 0x7feb352du;
+    n = (n ^ (n >> 15u)) * 0x846ca68bu;
+    n = n ^ (n >> 16u);
+    return f32(n >> 8u) / 16777216.0;
 }
 "#;
 

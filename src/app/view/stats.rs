@@ -746,14 +746,12 @@ fn actions(report: Arc<Report>) -> View {
     #[cfg(target_os = "android")]
     let row = row.child(
         ui::button("Share recap", move || {
-            let shown = share(
-                nsh_core::share::ShareRequest::new()
-                    .title("My listening on 618 Player")
-                    .text(recap_text(&shared)),
-            );
+            let request = nsh_extra::share::ShareRequest::new()
+                .title("My listening on 618 Player")
+                .text(recap_text(&shared));
             spawn(async move {
-                if let Err(error) = shown.await {
-                    eprintln!("Sharing the recap failed: {error:?}");
+                if let Err(error) = nsh_extra::share::show(request).await {
+                    log::warn!("Sharing the recap failed: {error:?}");
                 }
             });
         })
