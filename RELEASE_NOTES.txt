@@ -1,10 +1,5 @@
-Albums, a visualizer, list columns and 20 more themes.
+Visualizer fixes for Windows PCs with two graphics processors.
 
-- New Albums tab: your library as a grid of covers; open one to see its tracks in disc and track order. Album size (Small, Medium, Large) and order (Artist, Title, Newest, Recently added) are in Settings
-- New Visualizer tab with 8 styles: Nebula, Halo, Scope, Bars, Mesh, Studio, Dots and Kaleidoscope. It is drawn on the GPU where available, and on the CPU otherwise
-- 20 more themes
-- Detailed view: taller list rows with the track's cover in front. Switch back to Compact in Settings > Lists
-- Choose the columns of each list: show, hide and reorder them in Settings > Lists, or reset a list to its defaults
-- New columns: Album Artist, Genre, Track Number, Format (FLAC, MP3, ...) and Quality (bit depth for lossless, bitrate for lossy)
-- Date format setting: Dec 1, 2026, 2026-12-01 or 12/01/26, with the time of day optionally shown in a 12- or 24-hour clock
-- Scroll over the volume button to change the volume
+- Fixed the Visualizer staying blank on Windows PCs that have both a graphics card and the processor's built-in graphics turned on
+- The Visualizer is now drawn by the same graphics processor as the rest of the window, instead of being copied over from the other one every frame
+- Fixed a vertical seam in the Nebula style on NVIDIA graphics cards. Nebula and Kaleidoscope look slightly different as a result
