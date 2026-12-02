@@ -11,6 +11,7 @@ mod stats;
 mod tab_strip;
 mod top_bar;
 mod track_list;
+mod visualizer;
 mod volume_control;
 #[cfg(not(target_os = "macos"))]
 mod window_frame;

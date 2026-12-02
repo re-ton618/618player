@@ -10,6 +10,7 @@ mod convert;
 mod decoder;
 mod engine;
 mod output;
+pub(crate) mod tap;
 
 use std::path::PathBuf;
 use std::sync::mpsc;

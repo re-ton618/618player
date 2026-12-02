@@ -19,6 +19,8 @@ pub(super) enum Kind {
     NowPlaying,
     Queue,
     SongInformation,
+    /// What plays, drawn as it sounds.
+    Visualizer,
     Playlists,
     /// Listening stats, and the recap of a period.
     Stats,
@@ -27,7 +29,7 @@ pub(super) enum Kind {
 
 impl Kind {
     /// Every tab, in the order the + menu offers them.
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 10] = [
         Self::Library,
         Self::RecentlyAdded,
         Self::MostPlayed,
@@ -36,6 +38,7 @@ impl Kind {
         Self::NowPlaying,
         Self::Queue,
         Self::SongInformation,
+        Self::Visualizer,
         Self::Settings,
     ];
 
@@ -47,6 +50,7 @@ impl Kind {
             Self::NowPlaying => "Now Playing",
             Self::Queue => "Queue",
             Self::SongInformation => "Song Information",
+            Self::Visualizer => "Visualizer",
             Self::Playlists => "Playlists",
             Self::Stats => "Stats",
             Self::Settings => "Settings",
@@ -61,6 +65,7 @@ impl Kind {
             Self::NowPlaying => "now-playing",
             Self::Queue => "queue",
             Self::SongInformation => "song-information",
+            Self::Visualizer => "visualizer",
             Self::Playlists => "playlists",
             Self::Stats => "stats",
             Self::Settings => "settings",
@@ -564,6 +569,7 @@ mod tests {
                 | Kind::MostPlayed
                 | Kind::Playlists
                 | Kind::Stats
+                | Kind::Visualizer
                 | N
                 | Q
                 | S

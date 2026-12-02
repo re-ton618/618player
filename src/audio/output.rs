@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, Sample, SampleFormat, SizedSample};
 
-use super::Format;
+use super::{Format, tap};
 
 /// What the ring holds, in seconds: the room decoding has to fall behind.
 const RING_SECONDS: usize = 2;
@@ -138,6 +138,8 @@ impl Output {
         if format.rate == 0 || format.channels == 0 {
             return Err("audio output has no channels".to_owned());
         }
+
+        tap::set_rate(format.rate);
 
         let shared = Arc::new(Shared::new());
         let stream = match sample_format {
@@ -323,6 +325,9 @@ impl Renderer {
                 source
                     .played_frames
                     .fetch_add((taken / self.channels) as u64, Ordering::Relaxed);
+                if tap::listening() {
+                    tap::write(&block[..taken], self.channels);
+                }
             }
 
             for (frame, out) in block

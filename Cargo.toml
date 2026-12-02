@@ -22,6 +22,9 @@ lofty = "0.22"
 notify = "8.2"
 nsh-base = "0.7.1"
 nsh-core = "0.7.1"
+# The visualizer's spectrum (`src/app/visualizer.rs`). Already built for
+# rubato, so it adds no crate.
+realfft = "3.5"
 rtrb = "0.4.1"
 rubato = "5.1"
 rusqlite = { version = "0.39", default-features = false, features = ["bundled"] }
@@ -45,26 +48,34 @@ ndk-context = "0.1.1"
 # Asks for the device's music (`permissions`). Named here, as its library's
 # own name (`nsh`) is lost to the crate nsh generates from this file.
 # `updater` checks GitHub Releases for a newer version and opens its APK
-# (`src/platform/updates.rs`).
-nsh-android = { package = "nsh-platform-android", version = "0.7.1", default-features = false, features = ["svg", "updater"] }
+# (`src/platform/updates.rs`). `shader` draws the visualizer on the GPU
+# (wgpu), as on every platform.
+nsh-android = { package = "nsh-platform-android", version = "0.7.1", default-features = false, features = ["svg", "updater", "shader"] }
 
 # `updater` checks GitHub Releases for a newer version and replaces the app
 # (`src/platform/updates.rs`); `net` is the HTTP it checks with
 # (macOS always has its own, and no such feature).
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "0.7.1", default-features = false, features = ["svg", "updater", "net"] }
+nsh-platform-linux = { version = "0.7.1", default-features = false, features = ["svg", "updater", "net", "shader"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "0.7.1", default-features = false, features = ["svg", "updater"] }
+nsh-platform-macos = { version = "0.7.1", default-features = false, features = ["svg", "updater", "shader"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "0.7.1", default-features = false, features = ["svg", "updater", "net"] }
+nsh-platform-windows = { version = "0.7.1", default-features = false, features = ["svg", "updater", "net", "shader"] }
 # The system's media controls (`src/platform/desktop/media/smtc.rs`); nsh's
 # own, so it adds no crate.
 windows = { version = "0.62", features = ["Foundation", "Media", "Media_Playback", "Storage_Streams"] }
 # A file's volume serial and index, which name it through a rename; std keeps
 # them unstable. Already built for walkdir, so it adds no crate.
 winapi-util = "0.1"
+
+# nsh-platform-windows 0.7.1 with one line added (`patches/README.md`): its
+# app windows never send a shader view whose shared texture fails to open
+# (some AMD drivers) back to reading its frames, so the visualizer stayed
+# blank. Drop this once a release has the fix.
+[patch.crates-io]
+nsh-platform-windows = { path = "patches/nsh-platform-windows" }
 
 [dev-dependencies]
 tempfile = "3.20"

@@ -15,6 +15,7 @@ mod store;
 mod tab_store;
 mod tabs;
 mod view;
+mod visualizer;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

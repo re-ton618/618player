@@ -1,0 +1,28 @@
+{
+  "cssVars": {
+    "theme": {
+      "radius": "0px",
+      "background": "#fbf1c7",
+      "foreground": "#3c3836",
+      "card": "#f2e5bc",
+      "card-foreground": "#3c3836",
+      "popover": "#f9f5d7",
+      "popover-foreground": "#3c3836",
+      "primary": "#af3a03",
+      "primary-foreground": "#fbf1c7",
+      "secondary": "#d5c4a1",
+      "secondary-foreground": "#3c3836",
+      "muted": "#d5c4a1",
+      "muted-foreground": "#665c54",
+      "accent": "#d5c4a1",
+      "accent-foreground": "#3c3836",
+      "destructive": "#9d0006",
+      "border": "#d5c4a1",
+      "input": "#d5c4a1",
+      "ring": "#af3a03",
+      "text-faint": "#928374",
+      "warning": "#b57614",
+      "success": "#79740e"
+    }
+  }
+}
