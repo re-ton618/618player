@@ -4,9 +4,9 @@
 //! spaced evenly in pitch, from [`LOWEST_HZ`] to [`HIGHEST_HZ`]; each band
 //! rises fast and falls slowly, under a peak that holds a moment and then
 //! drops. Besides, the newest of the sound as a waveform ([`WAVE`]
-//! points), and a clock that runs faster the louder ([`Picture::drift`]):
-//! what the styles ([`Style`]) draw. UI-free, so its numbers are tested
-//! here.
+//! points), a clock that runs faster the louder ([`Picture::drift`]), and
+//! the spectrum's last couple of seconds ([`Picture::history`]): what the
+//! styles ([`Style`]) draw. UI-free, so its numbers are tested here.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -63,6 +63,14 @@ const WAVE_GAIN_RISE_SECONDS: f32 = 0.6;
 /// How fast the drift runs in silence, and how much faster at full level.
 const DRIFT_QUIET: f32 = 0.25;
 const DRIFT_LOUD: f32 = 1.5;
+/// The spectrum's past: [`COLUMNS`] columns (each the louder of two
+/// bands), a row kept every [`ROW_SECONDS`], the newest [`ROWS`] of them.
+pub(crate) const COLUMNS: usize = BANDS / 2;
+pub(crate) const ROWS: usize = 64;
+pub(crate) const HISTORY: usize = COLUMNS * ROWS;
+const ROW_SECONDS: f32 = 0.03;
+/// In silence the past fades this fast, so that it comes to rest too.
+const HISTORY_FADE_SECONDS: f32 = 0.25;
 
 const _: () = assert!(WAVE_SPAN + TRIGGER_SEARCH <= WINDOW);
 const _: () = assert!(WAVE_SPAN.is_multiple_of(WAVE) && WAVE.is_multiple_of(4));
@@ -79,6 +87,14 @@ pub(crate) struct Picture {
     pub(crate) wave: [f32; WAVE],
     /// Seconds that run faster the louder: what moves with the music.
     pub(crate) drift: f32,
+    /// The spectrum's past, 0 to 1: [`ROWS`] rows of [`COLUMNS`], the
+    /// newest first.
+    pub(crate) history: [f32; HISTORY],
+    /// How far, 0 to 1, toward keeping the next row: drawn, the past
+    /// scrolls smoothly between them.
+    pub(crate) scroll: f32,
+    /// The rows kept so far, wrapping: where a row is among them.
+    pub(crate) rows: u32,
 }
 
 impl Default for Picture {
@@ -89,6 +105,9 @@ impl Default for Picture {
             energy: [0.0; 4],
             wave: [0.0; WAVE],
             drift: 0.0,
+            history: [0.0; HISTORY],
+            scroll: 0.0,
+            rows: 0,
         }
     }
 }
@@ -101,7 +120,18 @@ impl Picture {
             .chain(&self.peaks)
             .chain(&self.energy)
             .chain(&self.wave)
+            .chain(&self.history)
             .all(|&value| value == 0.0)
+    }
+
+    /// Column `column` of the past now: the louder of its two bands.
+    pub(crate) fn live(&self, column: usize) -> f32 {
+        self.bands[2 * column].max(self.bands[2 * column + 1])
+    }
+
+    /// Column `column` of the row kept `row` rows ago.
+    pub(crate) fn kept(&self, row: usize, column: usize) -> f32 {
+        self.history[row.min(ROWS - 1) * COLUMNS + column.min(COLUMNS - 1)]
     }
 }
 
@@ -206,6 +236,26 @@ impl Analyzer {
         }
 
         picture.drift += dt * (DRIFT_QUIET + DRIFT_LOUD * picture.energy[3]);
+
+        if !heard {
+            let kept = (-dt / HISTORY_FADE_SECONDS).exp();
+            for value in &mut picture.history {
+                *value *= kept;
+                if *value < REST {
+                    *value = 0.0;
+                }
+            }
+        }
+        picture.scroll += dt / ROW_SECONDS;
+        let passed = picture.scroll.floor();
+        picture.scroll -= passed;
+        for _ in 0..(passed as usize).min(ROWS) {
+            picture.history.copy_within(..HISTORY - COLUMNS, COLUMNS);
+            for column in 0..COLUMNS {
+                picture.history[column] = picture.live(column);
+            }
+            picture.rows = picture.rows.wrapping_add(1);
+        }
         picture
     }
 
@@ -342,18 +392,45 @@ pub(crate) enum Style {
     Halo,
     /// The waveform, as an oscilloscope traces it.
     Scope,
+    /// The spectrum as segmented bars under falling caps, the waveform
+    /// behind: the old players' look.
+    Bars,
+    /// The spectrum's past as a wireframe landscape rolling away to the
+    /// horizon.
+    Mesh,
+    /// The spectrum's past painted as a studio's spectrogram.
+    Studio,
+    /// Rings of dots growing with the spectrum, each beat rippling out.
+    Dots,
+    /// The plane folded by mirrors again and again into stars and
+    /// triangles, its lines lit by the spectrum.
+    Kaleidoscope,
 }
 
 const STYLE_HEADER: &str = "618player-visualizer-v1";
 
 impl Style {
-    pub(crate) const ALL: [Self; 3] = [Self::Nebula, Self::Halo, Self::Scope];
+    pub(crate) const ALL: [Self; 8] = [
+        Self::Nebula,
+        Self::Halo,
+        Self::Scope,
+        Self::Bars,
+        Self::Mesh,
+        Self::Studio,
+        Self::Dots,
+        Self::Kaleidoscope,
+    ];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Nebula => "Nebula",
             Self::Halo => "Halo",
             Self::Scope => "Scope",
+            Self::Bars => "Bars",
+            Self::Mesh => "Mesh",
+            Self::Studio => "Studio",
+            Self::Dots => "Dots",
+            Self::Kaleidoscope => "Kaleidoscope",
         }
     }
 
@@ -362,6 +439,11 @@ impl Style {
             Self::Nebula => "nebula",
             Self::Halo => "halo",
             Self::Scope => "scope",
+            Self::Bars => "bars",
+            Self::Mesh => "mesh",
+            Self::Studio => "studio",
+            Self::Dots => "dots",
+            Self::Kaleidoscope => "kaleidoscope",
         }
     }
 
@@ -502,6 +584,28 @@ mod tests {
     }
 
     #[test]
+    fn the_past_keeps_a_tone_and_scrolls_it_back() {
+        let mut analyzer = Analyzer::new();
+        let tone = sine(1_000.0, 0.5);
+        let column = band_of(1_000.0) / 2;
+        for _ in 0..30 {
+            analyzer.step(&tone, RATE, true, FRAME);
+        }
+        let picture = analyzer.picture;
+        assert!(picture.kept(0, column) > 0.5, "{}", picture.kept(0, column));
+        assert!(picture.kept(0, (column + COLUMNS / 2) % COLUMNS) < 0.2);
+        assert!(picture.rows >= 15, "{}", picture.rows);
+        assert!((0.0..1.0).contains(&picture.scroll));
+
+        // Silence after it: kept rows move back, the newest go quiet.
+        for _ in 0..8 {
+            analyzer.step(&tone, RATE, false, FRAME);
+        }
+        let picture = analyzer.picture;
+        assert!(picture.kept(0, column) < picture.kept(4, column));
+    }
+
+    #[test]
     fn a_steady_tone_traces_the_same_wave_lifted_to_the_height() {
         let mut analyzer = Analyzer::new();
         let long: Vec<f32> = (0..WINDOW + 400)
@@ -536,9 +640,10 @@ mod tests {
     fn scrolling_goes_round_the_styles() {
         assert_eq!(Style::default(), Style::Nebula);
         assert_eq!(Style::Nebula.step(1), Style::Halo);
-        assert_eq!(Style::Scope.step(1), Style::Nebula);
-        assert_eq!(Style::Nebula.step(-1), Style::Scope);
-        assert_eq!(Style::Halo.step(-4), Style::Nebula);
+        assert_eq!(Style::Scope.step(1), Style::Bars);
+        assert_eq!(Style::Kaleidoscope.step(1), Style::Nebula);
+        assert_eq!(Style::Nebula.step(-1), Style::Kaleidoscope);
+        assert_eq!(Style::Halo.step(-9), Style::Nebula);
     }
 
     #[test]

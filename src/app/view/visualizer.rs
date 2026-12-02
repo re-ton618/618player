@@ -8,11 +8,23 @@
 //!   the waveform circling inside it.
 //! - Scope: the waveform as an oscilloscope traces it, a glowing beam on a
 //!   grid.
+//! - Bars: segmented bars under caps that hold and fall, the waveform
+//!   behind and a reflection under them, as the old players drew it.
+//! - Mesh: the spectrum's past as a wireframe landscape, the bass in its
+//!   middle, rolling away to a horizon that glows with the bass.
+//! - Studio: the spectrum's past painted as a spectrogram filling the
+//!   tab, the newest at the right.
+//! - Dots: square rings of dots, the bass in the middle and the treble at
+//!   the edge, growing with their part of the spectrum while each beat
+//!   ripples out through them.
+//! - Kaleidoscope: the plane folded by mirrors again and again into
+//!   stars and triangles, each fold's lines lit by a part of the spectrum,
+//!   the facets between them by the past.
 //!
 //! The GPU draws it where the platform has one ([`shaders_available`]): a
 //! WGSL shader per style that colors every pixel. A machine without one
 //! (or a shader that fails to compile) gets a simpler picture of the same
-//! drawn on a canvas by the CPU. The corner says which.
+//! drawn on a canvas by the CPU.
 //!
 //! While the tab shows, the output keeps what it plays ([`tap`]); each
 //! display frame takes the newest of it through the analysis
@@ -29,9 +41,14 @@ use nsh_core::prelude::*;
 use nsh_core::shader::{Shader, UniformValue};
 use nsh_core::WheelEvent;
 
-use crate::app::visualizer::{Analyzer, Picture, Style, BANDS, WAVE, WINDOW};
+use crate::app::visualizer::{
+    Analyzer, Picture, Style, BANDS, COLUMNS, HISTORY, ROWS, WAVE, WINDOW,
+};
 use crate::audio::tap;
 use crate::ui::caption;
+
+mod sketch;
+mod styles;
 
 /// At rest, how often to look for something playing.
 const IDLE_POLL: Duration = Duration::from_millis(120);
@@ -40,9 +57,8 @@ const IDLE_POLL: Duration = Duration::from_millis(120);
 const STILL_FRESH: Duration = Duration::from_millis(100);
 /// The longest step the analysis takes: after a stall, no jump.
 const LONGEST_STEP: f32 = 0.1;
-/// Scope: how much of the width the trace spans, and how far it swings
-/// either side of the middle, of the height.
-const SPAN: f32 = 0.92;
+/// Scope: how far the trace, edge to edge, swings either side of the
+/// middle, of the height.
 const SWING: f32 = 0.36;
 /// Halo: the ring, of the shorter side, and how much it swells with the
 /// bass; the longest spoke, of the shorter side; how much of its slot a
@@ -56,21 +72,22 @@ const FILL: f32 = 0.6;
 const SWIPE: f32 = 40.0;
 const SWIPE_PAUSE: Duration = Duration::from_millis(250);
 /// A style's name at the top after a scroll: shown this long, then fading
-/// this many milliseconds; inset, its text and its dots.
+/// this many milliseconds; inset, its dots over its text.
 const TOAST_SHOWN: Duration = Duration::from_millis(1400);
 const TOAST_FADE_MS: f32 = 400.0;
 const TOAST_INSET: f32 = 12.0;
 const TOAST_PADDING_X: f32 = 12.0;
 const TOAST_PADDING_Y: f32 = 6.0;
-const TOAST_GAP: f32 = 8.0;
+const TOAST_GAP: f32 = 4.0;
 const TOAST_TEXT_SIZE: f32 = 12.0;
 const DOT: f32 = 4.0;
 const DOT_GAP: f32 = 4.0;
-/// The note of what draws it, in the top right corner.
-const BADGE_TEXT_SIZE: f32 = 9.0;
-const BADGE_INSET: f32 = 8.0;
-const BADGE_LETTER_SPACING: f32 = 0.8;
 const IDLE_TEXT_SIZE: f32 = 11.0;
+/// The spectrum's past goes to a shader three values to a number, eight
+/// bits each: its uniforms hold at most 4 KiB, too few for a number each.
+const PER_WORD: usize = 3;
+const HISTORY_QUADS: usize = HISTORY.div_ceil(PER_WORD).div_ceil(4);
+const _: () = assert!(HISTORY_QUADS == 171, "COMMON's `history` has 171");
 
 /// What every style's program starts with, after the constants above
 /// ([`constants`]): the uniforms, how to read them, and a band's color.
@@ -81,10 +98,12 @@ struct Uniforms {
     wave: array<vec4f, 32>,
     // The bass, the mids, the treble and the whole.
     energy: vec4f,
-    // The drift.
+    // The drift; how far toward the next row of the past (0 to 1); the
+    // rows kept so far, modulo 8.
     motion: vec4f,
     accent: vec4f,
     ground: vec4f,
+    history: array<vec4f, 171>,
 }
 
 fn band(index: i32) -> f32 {
@@ -112,14 +131,59 @@ fn tint(along: f32, value: f32) -> vec3f {
 fn finish(color: vec3f) -> vec4f {
     return vec4f(clamp(color, vec3f(0.0), vec3f(1.0)), 1.0);
 }
-"#;
 
-/// Scope on the GPU.
-const SCOPE: &str = r#"
-// The trace's point `index`, in points.
-fn trace(index: i32, size: vec2f) -> vec2f {
-    let along = f32(index) / f32(WAVE - 1);
-    return vec2f((0.5 + (along - 0.5) * SPAN) * size.x, (0.5 - wave_at(index) * SWING) * size.y);
+// The spectrum along `x`, 0 the lowest band to 1 the highest, smoothly
+// between them.
+fn spectrum(x: f32) -> f32 {
+    let at = clamp(x, 0.0, 1.0) * (BANDS - 1.0);
+    let below = floor(at);
+    return mix(band(i32(below)), band(i32(below) + 1), at - below);
+}
+
+// Column `column` of the row of the past kept `row` rows ago.
+fn kept(row: i32, column: i32) -> f32 {
+    let i = clamp(row, 0, ROWS - 1) * COLUMNS + clamp(column, 0, COLUMNS - 1);
+    let word = i / 3;
+    let three = uniforms.history[word / 4][word % 4];
+    let high = floor(three / 65536.0);
+    let middle = floor((three - high * 65536.0) / 256.0);
+    let low = three - high * 65536.0 - middle * 256.0;
+    let slot = i % 3;
+    return select(select(low, middle, slot == 1), high, slot == 0) / 255.0;
+}
+
+// Column `column` of the past now: the louder of its two bands.
+fn live(column: i32) -> f32 {
+    let c = clamp(column, 0, COLUMNS - 1);
+    return max(band(2 * c), band(2 * c + 1));
+}
+
+// Column `column` `age` rows ago, smoothly between the rows; nothing past
+// the oldest kept.
+fn past(age: f32, column: i32) -> f32 {
+    let scroll = uniforms.motion.y;
+    if (age <= scroll) {
+        return mix(live(column), kept(0, column), age / max(scroll, 1e-3));
+    }
+    let a = age - scroll;
+    let row = i32(floor(a));
+    let gone = clamp(a - f32(ROWS - 1), 0.0, 1.0);
+    return mix(kept(row, column), kept(row + 1, column), fract(a)) * (1.0 - gone);
+}
+
+// The past `age` rows ago along `x`, 0 the lowest column to 1 the highest,
+// smoothly between them.
+fn past_along(age: f32, x: f32) -> f32 {
+    let at = clamp(x, 0.0, 1.0) * f32(COLUMNS - 1);
+    let below = floor(at);
+    return mix(past(age, i32(below)), past(age, i32(below) + 1), at - below);
+}
+
+// A turn by `angle`.
+fn turn(angle: f32) -> mat2x2f {
+    let c = cos(angle);
+    let s = sin(angle);
+    return mat2x2f(c, s, -s, c);
 }
 
 // How far `p` is from the segment from `a` to `b`.
@@ -127,6 +191,19 @@ fn segment(p: vec2f, a: vec2f, b: vec2f) -> f32 {
     let ab = b - a;
     let t = clamp(dot(p - a, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
     return length(p - a - ab * t);
+}
+
+fn hash(p: vec2f) -> f32 {
+    return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453);
+}
+"#;
+
+/// Scope on the GPU.
+const SCOPE: &str = r#"
+// The trace's point `index`, in points.
+fn trace(index: i32, size: vec2f) -> vec2f {
+    let along = f32(index) / f32(WAVE - 1);
+    return vec2f(along * size.x, (0.5 - wave_at(index) * SWING) * size.y);
 }
 
 fn shade(uv: vec2f) -> vec4f {
@@ -145,7 +222,7 @@ fn shade(uv: vec2f) -> vec4f {
     color += accent * (1.0 - smoothstep(0.0, 1.0, abs(p.y - size.y * 0.5))) * 0.08;
 
     // The nearest of the trace, among the segments around this column.
-    let at = ((uv.x - 0.5) / SPAN + 0.5) * f32(WAVE - 1);
+    let at = uv.x * f32(WAVE - 1);
     let index = i32(floor(at));
     var nearest = 1e6;
     for (var k = -4; k <= 4; k = k + 1) {
@@ -238,10 +315,6 @@ fn shade(uv: vec2f) -> vec4f {
 
 /// Nebula on the GPU.
 const NEBULA: &str = r#"
-fn hash(p: vec2f) -> f32 {
-    return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453);
-}
-
 fn noise(p: vec2f) -> f32 {
     let i = floor(p);
     let f = fract(p);
@@ -404,8 +477,9 @@ fn direction(along: f32) -> isize {
     }
 }
 
-/// The style's name at the top, fading out a moment after a scroll, with
-/// dots for where it is among the others.
+/// The style's name at the top, fading out a moment after a scroll, under
+/// dots for where it is among the others: the dots stay put while the
+/// name's width changes.
 fn toast(style: Signal<Style>, named_until: Signal<Option<Instant>>) -> impl IntoElement {
     let shown = computed(move || named_until.get().is_some());
     let dots = Style::ALL.map(|dot| {
@@ -429,7 +503,7 @@ fn toast(style: Signal<Style>, named_until: Signal<Option<Instant>>) -> impl Int
         .items_center()
         .child(
             view()
-                .flex_row()
+                .flex_col()
                 .items_center()
                 .gap(px(TOAST_GAP))
                 .px(px(TOAST_PADDING_X))
@@ -441,14 +515,14 @@ fn toast(style: Signal<Style>, named_until: Signal<Option<Instant>>) -> impl Int
                 .transition_opacity()
                 .duration(TOAST_FADE_MS)
                 .ease_out()
+                .child(view().flex_row().gap(px(DOT_GAP)).children(dots))
                 .child(
                     caption(
                         move || SharedString::from(style.get().label()),
                         TOAST_TEXT_SIZE,
                     )
                     .text_color(move || theme().popover_foreground),
-                )
-                .child(view().flex_row().gap(px(DOT_GAP)).children(dots)),
+                ),
         )
 }
 
@@ -499,18 +573,28 @@ fn constants() -> String {
     let floats = [
         ("BANDS", BANDS as f32),
         ("TAU", TAU),
-        ("SPAN", SPAN),
         ("SWING", SWING),
         ("RADIUS", RADIUS),
         ("SWELL", SWELL),
         ("REACH", REACH),
         ("FILL", FILL),
-    ];
+    ]
+    .into_iter()
+    .chain(styles::FLOATS.iter().copied());
+    let integers = [
+        ("WAVE", WAVE as i32),
+        ("COLUMNS", COLUMNS as i32),
+        ("ROWS", ROWS as i32),
+    ]
+    .into_iter()
+    .chain(styles::INTEGERS.iter().copied());
     let mut source = String::new();
     for (name, value) in floats {
         source += &format!("const {name}: f32 = {value:?};\n");
     }
-    source += &format!("const WAVE: i32 = {WAVE};\n");
+    for (name, value) in integers {
+        source += &format!("const {name}: i32 = {value};\n");
+    }
     source
 }
 
@@ -520,6 +604,11 @@ fn source(style: Style) -> String {
         Style::Nebula => NEBULA,
         Style::Halo => HALO,
         Style::Scope => SCOPE,
+        Style::Bars => styles::BARS,
+        Style::Mesh => styles::MESH,
+        Style::Studio => styles::STUDIO,
+        Style::Dots => styles::DOTS,
+        Style::Kaleidoscope => styles::KALEIDOSCOPE,
     };
     format!("{}{COMMON}{body}", constants())
 }
@@ -539,7 +628,7 @@ fn program(style: Style) -> Option<Shader> {
 
 /// The picture drawn by the GPU.
 fn gpu(program: Shader, picture: Signal<Picture>, resting: Memo<bool>) -> impl IntoElement {
-    let drawing = shader()
+    shader()
         .source(program)
         .uniform("bands", move || picture.with(|picture| quads(&picture.bands)))
         .uniform("peaks", move || picture.with(|picture| quads(&picture.peaks)))
@@ -548,7 +637,13 @@ fn gpu(program: Shader, picture: Signal<Picture>, resting: Memo<bool>) -> impl I
             picture.with(|picture| UniformValue::from(picture.energy))
         })
         .uniform("motion", move || {
-            picture.with(|picture| UniformValue::from([picture.drift, 0.0, 0.0, 0.0]))
+            picture.with(|picture| {
+                let rows = (picture.rows % 8) as f32;
+                UniformValue::from([picture.drift, picture.scroll, rows, 0.0])
+            })
+        })
+        .uniform("history", move || {
+            picture.with(|picture| quads(&packed(&picture.history)))
         })
         .uniform("accent", move || {
             UniformValue::from(resolved(theme().primary))
@@ -558,21 +653,23 @@ fn gpu(program: Shader, picture: Signal<Picture>, resting: Memo<bool>) -> impl I
         })
         // At rest it stops: its haze and colors stand still.
         .paused(move || resting.get())
-        .flex_1();
-    stage(drawing, "GPU")
+        .flex_1()
+        .min_h(px(0.0))
 }
 
 /// The picture drawn by the CPU: a simpler one of the same.
 fn cpu(style: Style, picture: Signal<Picture>) -> impl IntoElement {
     let room = signal((0.0_f32, 0.0_f32));
-    let drawing = view()
+    view()
         .flex_1()
+        .min_h(px(0.0))
         .on_layout(move |frame: &Bounds<Points>| {
             room.set((frame.size.width.0, frame.size.height.0));
         })
         .child(
             canvas(move || {
                 let accent = resolved(theme().primary);
+                let ground = resolved(theme().background);
                 let room = room.get();
                 let painter = Painter::new();
                 if room.0 <= 0.0 || room.1 <= 0.0 {
@@ -582,11 +679,15 @@ fn cpu(style: Style, picture: Signal<Picture>) -> impl IntoElement {
                     Style::Nebula => nebula(painter, picture, room, accent),
                     Style::Halo => halo(painter, picture, room, accent),
                     Style::Scope => scope(painter, picture, room, accent),
+                    Style::Bars => sketch::bars(painter, picture, room, accent),
+                    Style::Mesh => sketch::mesh(painter, picture, room, accent, ground),
+                    Style::Studio => sketch::studio(painter, picture, room, accent),
+                    Style::Dots => sketch::dots(painter, picture, room, accent),
+                    Style::Kaleidoscope => sketch::kaleidoscope(painter, picture, room, accent),
                 })
             })
             .flex_1(),
-        );
-    stage(drawing, "CPU")
+        )
 }
 
 /// The waveform over the middle line, in a glow.
@@ -598,14 +699,13 @@ fn scope(
 ) -> Painter {
     let [bass, _, _, whole] = picture.energy;
     let middle = height * 0.5;
-    let left = width * (1.0 - SPAN) / 2.0;
-    let step = width * SPAN / (WAVE - 1) as f32;
+    let step = width / (WAVE - 1) as f32;
     let mut painter = painter
         .fill_color(accent.opacity(0.15))
         .fill_rect(0.0, middle - 0.5, width, 1.0)
         .begin_path();
     for (index, &value) in picture.wave.iter().enumerate() {
-        let (x, y) = (left + index as f32 * step, middle - value * SWING * height);
+        let (x, y) = (index as f32 * step, middle - value * SWING * height);
         painter = if index == 0 {
             painter.move_to(x, y)
         } else {
@@ -706,18 +806,6 @@ fn nebula(
     painter
 }
 
-/// `drawing` filling the tab, with what draws it in the corner.
-fn stage(drawing: impl IntoElement, engine: &'static str) -> impl IntoElement {
-    view().flex_1().min_h(px(0.0)).child(drawing).child(
-        caption(engine, BADGE_TEXT_SIZE)
-            .letter_spacing(AbsoluteLength::from(px(BADGE_LETTER_SPACING)))
-            .text_color(move || theme().muted_foreground)
-            .absolute()
-            .top(px(BADGE_INSET))
-            .right(px(BADGE_INSET)),
-    )
-}
-
 /// Over the picture at rest: what brings it to life.
 fn idle() -> impl IntoElement {
     view()
@@ -747,6 +835,20 @@ fn quads(values: &[f32]) -> UniformValue {
     )
 }
 
+/// The spectrum's past as a shader takes it: three values to a number,
+/// the first in its highest eight bits, whole numbers below 2^24 that an
+/// `f32` holds exactly.
+fn packed(history: &[f32; HISTORY]) -> [f32; HISTORY_QUADS * 4] {
+    let mut words = [0.0; HISTORY_QUADS * 4];
+    for (word, values) in words.iter_mut().zip(history.chunks(PER_WORD)) {
+        *word = (0..PER_WORD).fold(0.0, |packed, slot| {
+            let value = values.get(slot).copied().unwrap_or_default();
+            packed * 256.0 + (value.clamp(0.0, 1.0) * 255.0).round()
+        });
+    }
+    words
+}
+
 /// `color` in the appearance the app is drawn in.
 fn resolved(color: AdaptiveColor) -> Hsla {
     if dark() { color.dark } else { color.light }
@@ -774,6 +876,21 @@ mod tests {
         };
         assert_eq!(count(quads(&picture.bands)), 16);
         assert_eq!(count(quads(&picture.wave)), 32);
+        assert_eq!(count(quads(&packed(&picture.history))), HISTORY_QUADS);
+    }
+
+    #[test]
+    fn the_past_unpacks_as_the_shaders_read_it() {
+        let history: [f32; HISTORY] = std::array::from_fn(|i| (i * 37 % 256) as f32 / 255.0);
+        let words = packed(&history);
+        for (i, &value) in history.iter().enumerate() {
+            let three = words[i / 3];
+            let high = (three / 65536.0).floor();
+            let middle = ((three - high * 65536.0) / 256.0).floor();
+            let low = three - high * 65536.0 - middle * 256.0;
+            let read = [high, middle, low][i % 3] / 255.0;
+            assert!((read - value).abs() < 1e-6, "{i}: {read} for {value}");
+        }
     }
 
     #[test]

@@ -6,14 +6,15 @@ use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
 use super::format::timestamp;
+use super::track_rows::{cover, cover_room, row_height};
 use crate::app::listing::Listing;
+use crate::app::lists::Density;
 use crate::app::store::{store, Store};
+use crate::app::thumbnails::Source;
 use crate::app::Message;
 use crate::library::{SortColumn, SortDirection, Track};
 use crate::ui::{caption, menu_divider, menu_row, menu_submenu, subject_menu, Icon};
 
-/// A track row, its bottom line included.
-const ROW_HEIGHT: f32 = 32.0;
 /// The column titles: 28 and their bottom line.
 const HEADER_HEIGHT: f32 = 29.0;
 const HEADER_TEXT_SIZE: f32 = 10.0;
@@ -127,25 +128,38 @@ impl Row {
 }
 
 /// The column titles of `listing` over the virtualized list of its rows.
+/// Rows of another density are other rows, of another height: the list is
+/// made again when the user chooses one.
 pub(super) fn track_list(listing: Listing) -> impl IntoElement {
     let store = store();
     let count = store.select(move |model| model.rows(listing).len());
-    let list = virtual_list(move || count.get(), move |at| track_row(store, listing, at))
-        .estimated_item_size(px(ROW_HEIGHT))
-        .flex_1()
-        .element_ref(&store.list(listing));
+    let density = store.select(|model| model.list_preferences.density);
 
-    view()
-        .flex_1()
-        .min_h(px(0.0))
-        .child(header(store, listing))
-        .child(list)
+    view().flex_1().min_h(px(0.0)).child(dynamic(move || {
+        let density = density.get();
+        untracked(move || {
+            let list = virtual_list(
+                move || count.get(),
+                move |at| track_row(store, listing, density, at),
+            )
+            .estimated_item_size(px(row_height(density)))
+            .flex_1()
+            .element_ref(&store.list(listing));
+
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(header(store, listing, density))
+                .child(list)
+                .into_element()
+        })
+    }))
 }
 
 /// The column titles: `card`, 10pt semibold and spaced, with their bottom
 /// line, the order the list is in marked. A press on one sorts by it,
-/// where the listing sorts.
-fn header(store: Store, listing: Listing) -> impl IntoElement {
+/// where the listing sorts. They leave the room the rows' covers take.
+fn header(store: Store, listing: Listing, density: Density) -> impl IntoElement {
     let sort = store.select(move |model| model.sort_of(listing));
     let column = move |&Column {
                            title,
@@ -195,19 +209,28 @@ fn header(store: Store, listing: Listing) -> impl IntoElement {
         .h(px(HEADER_HEIGHT))
         .flex_shrink_0()
         .flex_row()
-        .gap(px(CELL_GAP))
-        .px(px(HORIZONTAL_PADDING))
         .bg(move || theme().card)
         .border_b_1()
         .border_color(move || theme().border)
-        .children(columns(listing).iter().map(column))
+        .when_some(cover_room(density), |header, room| header.child(room))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .flex_row()
+                .gap(px(CELL_GAP))
+                .px(px(HORIZONTAL_PADDING))
+                .children(columns(listing).iter().map(column)),
+        )
 }
 
 /// A cell of the list: it shows whichever row it is given. A line with
-/// its bottom edge; the current track is `card` with accent text. A press
-/// plays it; the secondary button opens the menu that queues it, puts it
-/// in a playlist, or takes it out of the one listed.
-fn track_row(store: Store, listing: Listing, at: Position) -> impl IntoElement {
+/// its bottom edge, a detailed one behind its track's cover; the current
+/// track is `card` with accent text. A press plays it; the secondary
+/// button opens the menu that queues it, puts it in a playlist, or takes
+/// it out of the one listed.
+fn track_row(store: Store, listing: Listing, density: Density, at: Position) -> impl IntoElement {
     let row = store.select(move |model| {
         model
             .listed_track(listing, at.index())
@@ -251,11 +274,12 @@ fn track_row(store: Store, listing: Listing, at: Position) -> impl IntoElement {
         }
     };
 
+    let cover = cover(store, density, move |model| {
+        model.listed_track(listing, at.index()).map(Source::of)
+    });
     let line = button()
-        .h(px(ROW_HEIGHT))
+        .h(px(row_height(density)))
         .flex_row()
-        .gap(px(CELL_GAP))
-        .px(px(HORIZONTAL_PADDING))
         .border_b_1()
         .border_color(move || theme().border)
         .transition_colors()
@@ -263,11 +287,21 @@ fn track_row(store: Store, listing: Listing, at: Position) -> impl IntoElement {
         .hover(|s| s.bg(move || theme().card))
         .active(|s| s.bg(move || theme().border))
         .on_press(move || ask(&|id| Message::TrackPressed(listing, id)))
-        .children(
-            columns(listing)
-                .iter()
-                .enumerate()
-                .map(|(index, column)| cell(index, column.width)),
+        .when_some(cover, |line, cover| line.child(cover))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .flex_row()
+                .gap(px(CELL_GAP))
+                .px(px(HORIZONTAL_PADDING))
+                .children(
+                    columns(listing)
+                        .iter()
+                        .enumerate()
+                        .map(|(index, column)| cell(index, column.width)),
+                ),
         );
 
     let playlists = store.select(|model| {

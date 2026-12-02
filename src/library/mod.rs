@@ -24,7 +24,7 @@ mod watcher;
 
 use std::path::PathBuf;
 
-pub(crate) use artwork::load_embedded_data_uri;
+pub(crate) use artwork::{Thumbnail, load_embedded_data_uri, load_embedded_thumbnail};
 #[cfg(target_os = "windows")]
 pub(crate) use artwork::load_embedded_picture;
 pub(crate) use catalog::Catalog;

@@ -16,6 +16,9 @@ path = "src/main.rs"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 cpal = "0.18.2"
 env_logger = "0.11"
+# Scales the covers the lists show (`src/library/artwork.rs`). Already built
+# for nsh; the JPEG decoder is the one its SVGs bring, so it adds no crate.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 lofty = "0.22"
 # Tells the library what changed under its folders (ReadDirectoryChangesW,
 # FSEvents, inotify); polling a 50,000-file tree instead would never rest.

@@ -23,6 +23,47 @@ pub(crate) fn load_embedded_picture(path: &Path) -> lofty::error::Result<Option<
     Ok(embedded(path)?.map(Picture::into_data))
 }
 
+/// A cover scaled down for a list: a square of `side` pixels cut from its
+/// middle, as straight 8-bit RGBA, its rows from the top.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Thumbnail {
+    pub(crate) side: u32,
+    pub(crate) rgba: Vec<u8>,
+}
+
+/// The embedded cover of `path`, scaled to a square of `side` pixels.
+pub(crate) fn load_embedded_thumbnail(path: &Path, side: u32) -> Result<Option<Thumbnail>, String> {
+    let Some(picture) = embedded(path).map_err(|error| error.to_string())? else {
+        return Ok(None);
+    };
+    thumbnail(picture.data(), side).map(Some)
+}
+
+/// The picture in `bytes`, its short side scaled to `side` and its long
+/// one cut to its middle.
+fn thumbnail(bytes: &[u8], side: u32) -> Result<Thumbnail, String> {
+    let picture = image::load_from_memory(bytes).map_err(|error| error.to_string())?;
+    let short = picture.width().min(picture.height());
+    if short == 0 || side == 0 {
+        return Err("a picture with no pixels".to_owned());
+    }
+    let scaled = |length: u32| {
+        let length = (u64::from(length) * u64::from(side)).div_ceil(u64::from(short));
+        u32::try_from(length).unwrap_or(u32::MAX).max(side)
+    };
+    let fitted = picture.thumbnail_exact(scaled(picture.width()), scaled(picture.height()));
+    let cut = fitted.crop_imm(
+        (fitted.width() - side) / 2,
+        (fitted.height() - side) / 2,
+        side,
+        side,
+    );
+    Ok(Thumbnail {
+        side,
+        rgba: cut.into_rgba8().into_raw(),
+    })
+}
+
 fn embedded(path: &Path) -> lofty::error::Result<Option<Picture>> {
     let tagged_file = Probe::open(path)?
         .options(
@@ -121,6 +162,24 @@ mod tests {
             data_uri("image/jpeg", b"foobar"),
             "data:image/jpeg;base64,Zm9vYmFy"
         );
+    }
+
+    #[test]
+    fn a_thumbnail_is_the_middle_of_the_picture_at_its_size() {
+        // Eight by four: red on the left, blue on the right.
+        let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+        let wide =
+            image::RgbaImage::from_fn(8, 4, |x, _| image::Rgba(if x < 4 { red } else { blue }));
+        let mut png = Vec::new();
+        wide.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        let Thumbnail { side, rgba } = thumbnail(&png, 2).unwrap();
+        assert_eq!(side, 2);
+        assert_eq!(rgba, [red, blue, red, blue].concat());
+        // A smaller picture is scaled up to it.
+        assert_eq!(thumbnail(&png, 16).unwrap().rgba.len(), 16 * 16 * 4);
+        assert!(thumbnail(b"not a picture", 2).is_err());
     }
 
     #[test]

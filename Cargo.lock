@@ -3521,6 +3521,7 @@ dependencies = [
  "cpal",
  "dirs",
  "env_logger",
+ "image",
  "lofty",
  "log",
  "ndk-context",

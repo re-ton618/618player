@@ -2,6 +2,7 @@ mod input;
 mod layout;
 mod listening;
 mod listing;
+mod lists;
 mod lyrics;
 mod media_session;
 mod mobile;
@@ -14,6 +15,7 @@ mod stats_tab;
 mod store;
 mod tab_store;
 mod tabs;
+mod thumbnails;
 mod view;
 mod visualizer;
 
@@ -87,6 +89,8 @@ pub(crate) struct Model {
     theme: crate::theme::Id,
     /// Whether what plays shows on Discord (the Settings tab).
     discord_presence: bool,
+    /// How the lists of tracks are drawn (the Settings tab).
+    list_preferences: lists::Preferences,
     playback: playback::State,
     /// The tracks that play one after another, and which of them is
     /// current.
@@ -138,6 +142,7 @@ impl Default for Model {
             settings_category: settings_tab::Category::default(),
             theme: crate::theme::Id::default(),
             discord_presence: false,
+            list_preferences: lists::Preferences::default(),
             playback: playback::State::default(),
             queue: queue::State::default(),
             playback_failures: 0,
@@ -209,6 +214,8 @@ enum Message {
     ListenPercentChosen(u8),
     /// What plays is to show on Discord, or not (the Settings tab).
     DiscordPresenceChosen(bool),
+    /// How much the rows of the lists show (the Settings tab).
+    ListDensityChosen(lists::Density),
     /// The user asked for a newer version of the app (the Settings tab).
     CheckForUpdatesPressed,
     /// The Playlists tab is to show the playlist of this id.
@@ -272,6 +279,8 @@ enum Effect {
     SaveListenPercent(u8),
     /// Shows what plays on Discord or takes it down, and keeps the choice.
     ChooseDiscordPresence(bool),
+    /// Keeps how the lists are drawn for the next launch.
+    SaveListPreferences(lists::Preferences),
     /// Asks for a newer version of the app and shows what came of it.
     CheckForUpdates,
     /// Waits a moment for the library to write what it was sent: the app
@@ -557,6 +566,12 @@ impl Model {
                     return vec![Effect::ChooseDiscordPresence(shown)];
                 }
             }
+            Message::ListDensityChosen(density) => {
+                if self.list_preferences.density != density {
+                    self.list_preferences.density = density;
+                    return vec![Effect::SaveListPreferences(self.list_preferences)];
+                }
+            }
             Message::CheckForUpdatesPressed => return vec![Effect::CheckForUpdates],
             Message::PlaylistChosen(id) => {
                 if self.playlists.choose(id) {
@@ -643,6 +658,7 @@ impl Model {
         let mut model = Self {
             theme: crate::theme::saved(),
             discord_presence: crate::platform::presence::saved(),
+            list_preferences: lists::saved(),
             ..Self::default()
         };
         model.playback.set_listen_percent(listening::saved());
@@ -2598,6 +2614,24 @@ mod tests {
             !effects
                 .iter()
                 .any(|effect| matches!(effect, Effect::ApplyTheme(_)))
+        );
+    }
+
+    #[test]
+    fn choosing_how_the_lists_are_drawn_keeps_it_once() {
+        let mut app = Model::default();
+        assert_eq!(app.list_preferences.density, lists::Density::Detailed);
+        let compact = lists::Preferences {
+            density: lists::Density::Compact,
+        };
+        let effects = update(&mut app, Message::ListDensityChosen(lists::Density::Compact));
+        assert!(effects.contains(&Effect::SaveListPreferences(compact)));
+        assert_eq!(app.list_preferences, compact);
+        let effects = update(&mut app, Message::ListDensityChosen(lists::Density::Compact));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::SaveListPreferences(_)))
         );
     }
 

@@ -1,8 +1,11 @@
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
+use super::track_rows::{cover, cover_room, row_height};
+use crate::app::lists::Density;
 use crate::app::queue::Entry;
 use crate::app::store::{store, Store};
+use crate::app::thumbnails::Source;
 use crate::app::Message;
 use crate::library::Track;
 use crate::theme as tokens;
@@ -12,8 +15,6 @@ use crate::ui::{caption, chrome_button, strip, Icon, Tone};
 const HEADER_HEIGHT: f32 = 29.0;
 const HEADER_TEXT_SIZE: f32 = 10.0;
 const HEADER_LETTER_SPACING: f32 = 0.8;
-/// A queue row, its bottom line included: a library row.
-const ROW_HEIGHT: f32 = 32.0;
 const CELL_TEXT_SIZE: f32 = 12.0;
 /// The place in the queue: room for four digits.
 const NUMBER_WIDTH: f32 = 32.0;
@@ -23,7 +24,8 @@ const ALBUM_PORTION: f32 = 3.0;
 const TIME_WIDTH: f32 = 58.0;
 const CELL_GAP: f32 = 12.0;
 const HORIZONTAL_PADDING: f32 = 10.0;
-/// The cells that move and remove a row: square, with small glyphs.
+/// The cells that move and remove a row: square to it (a library row,
+/// [`row_height`]), with small glyphs.
 const ACTION_ICON_SIZE: f32 = 10.0;
 
 /// What a queue row shows of its entry.
@@ -44,9 +46,8 @@ struct Row {
 
 impl Row {
     fn of(index: usize, entry: Entry, track: Option<&Track>, current: bool) -> Self {
-        let text = |read: fn(&Track) -> Option<String>| {
-            track.and_then(read).unwrap_or_default().into()
-        };
+        let text =
+            |read: fn(&Track) -> Option<String>| track.and_then(read).unwrap_or_default().into();
         Self {
             key: entry.key,
             index,
@@ -65,12 +66,24 @@ impl Row {
 
 /// The Queue tab: what plays, in the order it plays, as a list across the
 /// tab; the current entry marked as in the library. A press on a row
-/// plays it; its cells move it up or down and remove it.
+/// plays it; its cells move it up or down and remove it. Rows of another
+/// density are other rows: the list is made again when the user chooses
+/// one.
 pub(super) fn queue_list() -> impl IntoElement {
     let store = store();
+    let density = store.select(|model| model.list_preferences.density);
+    view().flex_1().min_h(px(0.0)).child(dynamic(move || {
+        let density = density.get();
+        untracked(move || queue(store, density).into_element())
+    }))
+}
+
+/// The queue in rows of `density`: its column titles over its list.
+fn queue(store: Store, density: Density) -> View {
     let count = store.select(|model| model.queue.entries().len());
     let empty = computed(move || count.get() == 0);
     let border = move || theme().border;
+    let row_height = row_height(density);
 
     let title = |said: &'static str| {
         caption(said, HEADER_TEXT_SIZE)
@@ -135,7 +148,7 @@ pub(super) fn queue_list() -> impl IntoElement {
                 .child(title("TIME")),
         );
     let order = view()
-        .w(px(ROW_HEIGHT * 2.0))
+        .w(px(row_height * 2.0))
         .h_full()
         .flex_shrink_0()
         .items_center()
@@ -150,7 +163,7 @@ pub(super) fn queue_list() -> impl IntoElement {
         Tone::Danger,
         move || store.dispatch(Message::QueueClearPressed),
     )
-    .w(px(ROW_HEIGHT))
+    .w(px(row_height))
     .border_l_1()
     .border_color(border);
 
@@ -161,12 +174,13 @@ pub(super) fn queue_list() -> impl IntoElement {
         .bg(move || theme().card)
         .border_b_1()
         .border_color(border)
+        .when_some(cover_room(density), |header, room| header.child(room))
         .child(columns)
         .child(order)
         .child(clear);
 
-    let list = virtual_list(move || count.get(), move |at| queue_row(store, at))
-        .estimated_item_size(px(ROW_HEIGHT))
+    let list = virtual_list(move || count.get(), move |at| queue_row(store, density, at))
+        .estimated_item_size(px(row_height))
         .flex_1();
 
     view()
@@ -181,9 +195,11 @@ pub(super) fn queue_list() -> impl IntoElement {
         .child(list)
 }
 
-/// A cell of the list: it shows whichever entry it is given. The current
-/// one is `card` with accent text; one whose file is gone is faint.
-fn queue_row(store: Store, at: Position) -> impl IntoElement {
+/// A cell of the list: it shows whichever entry it is given, a detailed
+/// one behind its track's cover. The current one is `card` with accent
+/// text; one whose file is gone is faint.
+fn queue_row(store: Store, density: Density, at: Position) -> impl IntoElement {
+    let row_height = row_height(density);
     let row = store.select(move |model| {
         let index = at.index();
         model
@@ -230,13 +246,15 @@ fn queue_row(store: Store, at: Position) -> impl IntoElement {
             .flex_shrink_0()
             .child(cell(read, false))
     };
+    let cover = cover(store, density, move |model| {
+        let (_, track, _) = model.queued_track(at.index())?;
+        track.map(Source::of)
+    });
     let entry = button()
         .flex_1()
         .min_w(px(0.0))
         .h_full()
         .flex_row()
-        .gap(px(CELL_GAP))
-        .px(px(HORIZONTAL_PADDING))
         .transition_colors()
         .hover(|s| s.bg(move || theme().card))
         .active(|s| s.bg(move || theme().border))
@@ -245,11 +263,21 @@ fn queue_row(store: Store, at: Position) -> impl IntoElement {
                 store.dispatch(Message::QueueEntryPressed(key));
             }
         })
-        .child(fixed(|row| row.number.clone(), NUMBER_WIDTH))
-        .child(flexible(|row| row.title.clone(), TITLE_PORTION, true))
-        .child(flexible(|row| row.artist.clone(), ARTIST_PORTION, false))
-        .child(flexible(|row| row.album.clone(), ALBUM_PORTION, false))
-        .child(fixed(|row| row.time.clone(), TIME_WIDTH));
+        .when_some(cover, |entry, cover| entry.child(cover))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .flex_row()
+                .gap(px(CELL_GAP))
+                .px(px(HORIZONTAL_PADDING))
+                .child(fixed(|row| row.number.clone(), NUMBER_WIDTH))
+                .child(flexible(|row| row.title.clone(), TITLE_PORTION, true))
+                .child(flexible(|row| row.artist.clone(), ARTIST_PORTION, false))
+                .child(flexible(|row| row.album.clone(), ALBUM_PORTION, false))
+                .child(fixed(|row| row.time.clone(), TIME_WIDTH)),
+        );
 
     let action = move |icon, label, tone, message: fn(u64, usize) -> Message| {
         chrome_button(icon, ACTION_ICON_SIZE, label, tone, move || {
@@ -257,13 +285,13 @@ fn queue_row(store: Store, at: Position) -> impl IntoElement {
                 store.dispatch(message(key, index));
             }
         })
-        .w(px(ROW_HEIGHT))
+        .w(px(row_height))
         .border_l_1()
         .border_color(border)
     };
 
     view()
-        .h(px(ROW_HEIGHT))
+        .h(px(row_height))
         .flex_row()
         .border_b_1()
         .border_color(border)

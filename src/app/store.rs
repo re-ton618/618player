@@ -5,6 +5,7 @@ use nsh_core::file_dialog::OpenDialog;
 use nsh_core::prelude::*;
 use tokio::sync::mpsc::unbounded_channel;
 
+use super::thumbnails::{self, Thumbnails};
 use super::{Effect, Listing, Message, Model, lyrics, playback, playlists, session, update};
 use crate::audio;
 use crate::library::{self, Library};
@@ -17,6 +18,8 @@ pub(crate) struct Store {
     player: Stored<audio::Player>,
     library: Stored<Library>,
     session: Stored<session::Writer>,
+    /// The covers the lists show beside their tracks.
+    thumbnails: Thumbnails,
 }
 
 impl Store {
@@ -40,6 +43,7 @@ impl Store {
                 library_events.send(event).is_ok()
             })),
             session: stored(session::Writer::spawn()),
+            thumbnails: Thumbnails::new(),
         };
         spawn(async move {
             while let Some(event) = reports.recv().await {
@@ -100,6 +104,15 @@ impl Store {
         computed(move || model.with(&read))
     }
 
+    /// The cover `source` names, small, once it is read: what a row of a
+    /// list shows of its track.
+    pub(super) fn cover(
+        &self,
+        source: Memo<Option<thumbnails::Source>>,
+    ) -> Memo<Option<nsh_core::element::ImageSrc>> {
+        self.thumbnails.cover(source)
+    }
+
     /// The window is about to close: the session is saved before it does.
     pub(crate) fn closing(&self) {
         self.dispatch(Message::Closing);
@@ -141,6 +154,7 @@ impl Store {
                 }
                 Effect::SaveListenPercent(percent) => super::listening::save(percent),
                 Effect::ChooseDiscordPresence(shown) => crate::platform::presence::choose(shown),
+                Effect::SaveListPreferences(preferences) => super::lists::save(preferences),
                 Effect::CheckForUpdates => crate::platform::updates::check(false),
                 Effect::SyncLibrary => self
                     .library
