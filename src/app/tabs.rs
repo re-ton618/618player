@@ -167,7 +167,7 @@ pub(super) struct Outcome {
 /// maximized window.
 const DEFAULT_LEFT_WIDTH: f32 = 630.0;
 
-/// The first workspace: the Visualizer and Settings on the left, about a
+/// The first workspace: the Visualizer alone on the left, about a
 /// third of the room, and the library's tabs and Now Playing on the right.
 impl Default for State {
     fn default() -> Self {
