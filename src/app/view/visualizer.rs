@@ -2,8 +2,8 @@
 //! styles ([`Style`]). A scroll over the tab moves to the next or the one
 //! before, its name showing a moment at the top:
 //!
-//! - Nebula: a cloud that folds into itself with the mids, beats with the
-//!   bass and sparks with the treble, drifting faster the louder.
+//! - Nebula: a cloud that folds into itself with the mids and beats with
+//!   the bass, drifting faster the louder.
 //! - Halo: the spectrum as spokes around a ring that swells with the bass,
 //!   the waveform circling inside it.
 //! - Scope: the waveform as an oscilloscope traces it, a glowing beam on a
@@ -352,7 +352,6 @@ fn shade(uv: vec2f) -> vec4f {
     let p = (uv - 0.5) * vec2f(size.x / size.y, 1.0) * 2.4;
     let bass = uniforms.energy.x;
     let mids = uniforms.energy.y;
-    let treble = uniforms.energy.z;
     let whole = uniforms.energy.w;
     let t = uniforms.motion.x * 0.12;
     let accent = uniforms.accent.rgb;
@@ -375,16 +374,6 @@ fn shade(uv: vec2f) -> vec4f {
     // A heart that beats with the bass.
     color += accent * exp(-length(p) * (2.8 - 1.4 * bass)) * 0.4 * bass * bass;
 
-    // Sparks with the treble: a star in a cell now and then, twinkling.
-    let cell_size = 22.0;
-    let cell = floor(uv * size / cell_size);
-    let seed = hash(cell);
-    if (seed > 0.86) {
-        let star = (cell + vec2f(hash(cell + 3.1), hash(cell + 7.7))) * cell_size;
-        let away = length(uv * size - star);
-        let twinkle = 0.5 + 0.5 * sin(nsh.time * (2.0 + 4.0 * seed) + seed * 40.0);
-        color += mix(hue, vec3f(1.0), 0.6) * exp(-away * 0.7) * treble * (0.4 + 1.2 * twinkle);
-    }
     return finish(color);
 }
 "#;

@@ -24,8 +24,8 @@ const MAX_ARTISTS: usize = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Size {
     Small,
-    #[default]
     Medium,
+    #[default]
     Large,
 }
 
@@ -57,13 +57,13 @@ impl Size {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Order {
     /// By who they are filed under, each artist's oldest first.
-    #[default]
     Artist,
     /// By title.
     Title,
     /// The newest music first; an album that tells no year last.
     Year,
     /// The last to come into the library first.
+    #[default]
     Added,
 }
 
@@ -491,6 +491,7 @@ mod tests {
         assert!(state.is_stale());
 
         // Filed under Ann, Bo, and for the shared one various artists.
+        state.preferences.order = Order::Artist;
         assert_eq!(listed(&mut state, &tracks, ""), ["Blue", "Amber", "Cyan"]);
         assert!(!state.is_stale());
         state.preferences.order = Order::Title;

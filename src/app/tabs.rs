@@ -9,7 +9,7 @@ use nsh_base::dock::{
     DockAreaLayout, DockNode, InsertTarget, NodeId, PaneRef, PaneTree, PanelId, RootKind,
 };
 use nsh_core::element::Placement;
-use nsh_core::geometry::Axis;
+use nsh_core::geometry::{px, Axis};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Kind {
@@ -163,12 +163,32 @@ pub(super) struct Outcome {
     pub(super) persist: bool,
 }
 
+/// What the left group of the first workspace takes: about a third of a
+/// maximized window.
+const DEFAULT_LEFT_WIDTH: f32 = 630.0;
+
+/// The first workspace: the Visualizer and Settings on the left, about a
+/// third of the room, and the library's tabs and Now Playing on the right.
 impl Default for State {
     fn default() -> Self {
-        Self::from_node(&DockNode::Tabs {
+        let tabs = |kinds: &[Kind]| DockNode::Tabs {
             id: None,
-            panels: vec![Kind::Library.panel()],
+            panels: kinds.iter().map(|&kind| kind.panel()).collect(),
             active_index: 0,
+        };
+        Self::from_node(&DockNode::Split {
+            id: None,
+            axis: Axis::Horizontal,
+            children: vec![
+                tabs(&[Kind::Visualizer, Kind::Settings]),
+                tabs(&[
+                    Kind::Library,
+                    Kind::Playlists,
+                    Kind::Albums,
+                    Kind::NowPlaying,
+                ]),
+            ],
+            sizes: vec![Some(px(DEFAULT_LEFT_WIDTH)), None],
         })
     }
 }
@@ -528,8 +548,21 @@ mod tests {
     }
 
     #[test]
+    fn the_first_workspace_has_the_visualizer_beside_the_library() {
+        let tabs = State::default();
+        assert_eq!(
+            (text(&tabs).as_str(), tabs.focus()),
+            (
+                "h(t(visualizer*,settings):630,t(library*,playlists,albums,now-playing))",
+                Some(Kind::Visualizer)
+            )
+        );
+        assert!(tabs.shows(L) && !tabs.shows(G));
+    }
+
+    #[test]
     fn one_group_opens_shows_closes_and_cycles_its_tabs() {
-        let mut tabs = State::default();
+        let mut tabs = state("h(t(library*))");
         assert_eq!(
             (text(&tabs).as_str(), tabs.focus()),
             ("h(t(library*))", Some(L))

@@ -77,7 +77,8 @@ macro_rules! themes {
 // The default's file is also named by `nsh.json`'s `"theme"`. Dark ones
 // first, then light.
 themes! {
-    Graphite: "618 Graphite", "graphite", "../../theme.json", false;
+    DarkModern: "Dark Modern", "dark-modern", "../../themes/dark-modern.json", false;
+    Graphite: "Graphite", "graphite", "../../theme.json", false;
     OneDarkPro: "One Dark Pro", "one-dark-pro", "../../themes/one-dark-pro.json", false;
     Dracula: "Dracula", "dracula", "../../themes/dracula.json", false;
     Monokai: "Monokai", "monokai", "../../themes/monokai.json", false;
@@ -122,7 +123,6 @@ themes! {
     Omni: "Omni", "omni", "../../themes/omni.json", false;
     BeardedArc: "Bearded Arc", "bearded-arc", "../../themes/bearded-arc.json", false;
     GitHubDarkDimmed: "GitHub Dark Dimmed", "github-dark-dimmed", "../../themes/github-dark-dimmed.json", false;
-    DarkModern: "Dark Modern", "dark-modern", "../../themes/dark-modern.json", false;
     DarkPlus: "Dark+", "dark-plus", "../../themes/dark-plus.json", false;
     OceanicNext: "Oceanic Next", "oceanic-next", "../../themes/oceanic-next.json", false;
     Mariana: "Mariana", "mariana", "../../themes/mariana.json", false;

@@ -1635,6 +1635,11 @@ mod tests {
         let _ = update(&mut app, loaded(&tracks));
         assert_eq!(app.rows(Listing::Library).len(), 3);
         assert!(app.rows(recent).is_empty());
+        // In the library's group, so that showing the library hides it.
+        let _ = app.tabs.update(tabs::Message::OpenBeside {
+            kind: tabs::Kind::RecentlyAdded,
+            beside: tabs::Kind::Library,
+        });
         show(&mut app, tabs::Kind::RecentlyAdded);
         assert_eq!(app.rows(recent).len(), 3);
 
@@ -2833,7 +2838,7 @@ mod tests {
 
         assert!(kept(&update(
             &mut app,
-            Message::ListColumnToggled(library, Column::Added)
+            Message::ListColumnToggled(library, Column::Time)
         )));
         assert!(kept(&update(
             &mut app,
@@ -2841,7 +2846,7 @@ mod tests {
         )));
         let moved = Message::ListColumnMoved {
             list: library,
-            column: Column::Added,
+            column: Column::Year,
             earlier: true,
         };
         assert!(kept(&update(&mut app, moved)));
@@ -2851,9 +2856,8 @@ mod tests {
                 Column::Title,
                 Column::Artist,
                 Column::Album,
-                Column::Format,
-                Column::Quality,
                 Column::Added,
+                Column::Year,
                 Column::Time
             ]
         );
@@ -3162,10 +3166,10 @@ mod tests {
             })
         };
 
-        let large = Message::AlbumSizeChosen(albums::Size::Large);
-        let saved = kept(&update(&mut app, large.clone())).expect("the size is kept");
-        assert_eq!(saved.size, albums::Size::Large);
-        assert_eq!(kept(&update(&mut app, large)), None);
+        let small = Message::AlbumSizeChosen(albums::Size::Small);
+        let saved = kept(&update(&mut app, small.clone())).expect("the size is kept");
+        assert_eq!(saved.size, albums::Size::Small);
+        assert_eq!(kept(&update(&mut app, small)), None);
 
         // Another order is other tiles, from the top.
         let by_year = Message::AlbumOrderChosen(albums::Order::Year);

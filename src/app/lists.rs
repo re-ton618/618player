@@ -194,9 +194,9 @@ impl List {
 
     /// The columns it shows until the user chooses others.
     pub(super) const fn defaults(self) -> &'static [Column] {
-        use Column::{Added, Album, Artist, Format, Plays, Quality, Time, Title, Track, Year};
+        use Column::{Added, Album, Artist, Plays, Time, Title, Track, Year};
         match self {
-            Self::Library => &[Title, Artist, Album, Year, Format, Quality, Time],
+            Self::Library => &[Title, Artist, Album, Added],
             Self::Playlists => &[Title, Artist, Album, Year, Time],
             Self::RecentlyAdded => &[Title, Artist, Album, Added, Time],
             Self::MostPlayed => &[Title, Artist, Album, Plays, Time],
@@ -379,7 +379,7 @@ mod tests {
                 ..Preferences::default()
             };
             assert!(preferences.toggle(List::Queue, Column::Genre));
-            assert!(preferences.shift(List::Library, Column::Year, true));
+            assert!(preferences.shift(List::Library, Column::Added, true));
             save_to(&path, &preferences).unwrap();
             assert_eq!(load_from(&path).unwrap(), Some(preferences));
         }
