@@ -2,6 +2,7 @@ mod add_tab_menu;
 mod albums;
 mod artists;
 mod columns;
+mod equalizer;
 mod format;
 mod now_playing;
 mod playback;

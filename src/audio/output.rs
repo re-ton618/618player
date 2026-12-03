@@ -1,5 +1,5 @@
 //! The system's default output (CPAL): a stream whose callback drains the
-//! ring the engine feeds, at the engine's volume.
+//! ring the engine feeds, through the equalizer, at the engine's volume.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, Sample, SampleFormat, SizedSample};
 
+use super::equalizer::{self, Curve};
 use super::{Format, tap};
 
 /// What the ring holds, in seconds: the room decoding has to fall behind.
@@ -28,6 +29,8 @@ struct Shared {
     playing: AtomicBool,
     /// The volume, as the bits of an `f32` factor.
     gain: AtomicU32,
+    /// The curve the equalizer is asked for.
+    equalizer: equalizer::Control,
     /// The stream broke and has to be opened again.
     failed: AtomicBool,
     /// The feed that replaces the callback's, set aside until it runs.
@@ -40,6 +43,7 @@ impl Shared {
         Self {
             playing: AtomicBool::new(false),
             gain: AtomicU32::new(1.0_f32.to_bits()),
+            equalizer: equalizer::Control::new(),
             failed: AtomicBool::new(false),
             incoming: Mutex::new(None),
             has_incoming: AtomicBool::new(false),
@@ -206,6 +210,11 @@ impl Output {
     pub(super) fn set_gain(&self, gain: f32) {
         self.shared.gain.store(gain.to_bits(), Ordering::Relaxed);
     }
+
+    /// Has the equalizer move to `curve`.
+    pub(super) fn set_equalizer(&self, curve: Curve) {
+        self.shared.equalizer.set(curve, self.format.rate);
+    }
 }
 
 fn build<T>(
@@ -242,6 +251,7 @@ struct Renderer {
     source: Option<Source>,
     /// The feed that takes over once `source` has faded out.
     next: Option<Source>,
+    equalizer: equalizer::Processor,
     /// The volume now, on its way to the one asked for.
     gain: f32,
     /// How far the volume moves in a frame.
@@ -256,6 +266,7 @@ impl Renderer {
             channels: format.channels,
             source: None,
             next: None,
+            equalizer: equalizer::Processor::new(format),
             gain: 0.0,
             ramp_step: 1.0 / (RAMP_SECONDS * format.rate as f32),
             block: vec![0.0; BLOCK_FRAMES * format.channels],
@@ -325,6 +336,9 @@ impl Renderer {
                 source
                     .played_frames
                     .fetch_add((taken / self.channels) as u64, Ordering::Relaxed);
+                // Before the tap: what is drawn is what is heard.
+                self.equalizer
+                    .process(&self.shared.equalizer, &mut block[..taken]);
                 if tap::listening() {
                     tap::write(&block[..taken], self.channels);
                 }

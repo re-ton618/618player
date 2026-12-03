@@ -1,6 +1,7 @@
 mod albums;
 mod artists;
 mod dates;
+mod equalizer;
 mod input;
 mod layout;
 mod listening;
@@ -99,6 +100,13 @@ pub(crate) struct Model {
     /// How dates are written (the Settings tab).
     dates: dates::Format,
     playback: playback::State,
+    /// What the Equalizer tab sets, and the presets it offers.
+    equalizer: equalizer::State,
+    /// What the Equalizer tab tells of the filter list that was last read,
+    /// until another is, the mode or the preset changes, or the filters
+    /// are reset. It stays while filters are added and taken out: rows
+    /// that moved under the pointer then would take the next press.
+    equalizer_notice: Option<equalizer::Notice>,
     /// The tracks that play one after another, and which of them is
     /// current.
     queue: queue::State,
@@ -157,6 +165,8 @@ impl Default for Model {
             settings_list: lists::List::default(),
             dates: dates::Format::default(),
             playback: playback::State::default(),
+            equalizer: equalizer::State::default(),
+            equalizer_notice: None,
             queue: queue::State::default(),
             playback_failures: 0,
             resume_at: None,
@@ -219,6 +229,56 @@ enum Message {
     /// The user took the folder of this id out of the library.
     RemoveFolderPressed(i64),
     VolumeChanged(u8),
+    /// The equalizer is to play, or not (the Equalizer tab).
+    EqualizerChosen(bool),
+    /// The level is to make room for what the bands lift, or not.
+    EqualizerHeadroomChosen(bool),
+    /// Peaks over full scale are to be held to it, or not.
+    EqualizerLimiterChosen(bool),
+    /// The equalizer is to have this many bands.
+    EqualizerLayoutChosen(equalizer::Layout),
+    /// The compressor is to play, or not.
+    EqualizerCompressorChosen(bool),
+    /// The compressor's threshold, ratio, attack or release was moved.
+    EqualizerCompressionChanged(equalizer::Compression),
+    /// The preamp was moved, to this many tenths of a dB.
+    EqualizerPreampChanged(i16),
+    /// The bass or the treble was moved, to this many tenths of a dB.
+    EqualizerBassChanged(i16),
+    EqualizerTrebleChanged(i16),
+    /// The balance was moved, to this many percent: left below 0.
+    EqualizerBalanceChanged(i8),
+    /// The band was moved, to this many tenths of a dB.
+    EqualizerBandChanged(usize, i16),
+    /// The filters are to play in place of the bands, or the bands in
+    /// place of the filters.
+    EqualizerModeChosen(bool),
+    /// A filter is to be added after the others.
+    EqualizerFilterAdded,
+    /// The filter at this place is to go.
+    EqualizerFilterRemoved(usize),
+    /// The filter at this place was set to this: one of its sliders was
+    /// moved, or one of its values was chosen or typed.
+    EqualizerFilterChanged(usize, equalizer::Filter),
+    /// What plays, the bands or the filters, is to be brought back to rest.
+    EqualizerReset,
+    /// The user asked for a filter list to be read from a file.
+    EqualizerImportPressed,
+    /// The file the user chose was read, or could not be: its name, then
+    /// its text or what went wrong.
+    EqualizerFiltersRead {
+        name: String,
+        text: Result<String, String>,
+    },
+    /// A move of the preamp, a band, the bass, the treble, the balance,
+    /// one of the compressor's settings or one of a filter's ended.
+    EqualizerSettled,
+    /// The preset of this name is to give the equalizer its sound.
+    EqualizerPresetChosen(SharedString),
+    /// The equalizer's sound is to be kept as a preset of this name.
+    EqualizerPresetKept(String),
+    /// The kept preset of this name is to go.
+    EqualizerPresetForgotten(SharedString),
     Tabs(tabs::Message),
     /// The Settings tab is to show this category.
     SettingsCategoryPressed(settings_tab::Category),
@@ -344,6 +404,8 @@ enum Effect {
     /// [`Message::FolderPicked`].
     PickFolder,
     Library(LibraryCommand),
+    /// Keeps the workspace, as its file holds it, for the next launch.
+    SaveWorkspace(String),
     /// Saves the session for the next launch, soon and off the UI thread.
     SaveSession(session::Session),
     /// Saves the session before the app goes: waited for.
@@ -352,6 +414,12 @@ enum Effect {
     ApplyTheme(crate::theme::Id),
     /// Keeps the listening threshold, in percent, for the next launch.
     SaveListenPercent(u8),
+    /// Keeps the equalizer and its presets for the next launch.
+    SaveEqualizer(equalizer::State),
+    /// Shows the system's file dialog for a filter list and reads the
+    /// file chosen; its text comes back as
+    /// [`Message::EqualizerFiltersRead`].
+    PickFilters,
     /// Shows what plays on Discord or takes it down, and keeps the choice.
     ChooseDiscordPresence(bool),
     /// Keeps how the lists are drawn for the next launch.
@@ -386,6 +454,8 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     effects.extend(model.record_listens());
     if closing {
         effects.push(Effect::SyncLibrary);
+        // A move of the equalizer that never ended.
+        effects.extend(model.save_equalizer());
     }
     model.sync_catalog();
     model.sync_albums();
@@ -631,12 +701,90 @@ impl Model {
                     self.playback.volume(),
                 ))];
             }
+            Message::EqualizerChosen(enabled) => {
+                return self.tune(true, |equalizer| equalizer.enable(enabled));
+            }
+            Message::EqualizerHeadroomChosen(headroom) => {
+                return self.tune(true, |equalizer| equalizer.set_headroom(headroom));
+            }
+            Message::EqualizerLimiterChosen(limiter) => {
+                return self.tune(true, |equalizer| equalizer.set_limiter(limiter));
+            }
+            Message::EqualizerLayoutChosen(layout) => {
+                return self.tune(true, |equalizer| equalizer.set_layout(layout));
+            }
+            Message::EqualizerCompressorChosen(compressor) => {
+                return self.tune(true, |equalizer| equalizer.set_compressor(compressor));
+            }
+            // A drag moves it many times: it is kept once, when it ends.
+            Message::EqualizerCompressionChanged(compression) => {
+                return self.tune(false, |equalizer| equalizer.set_compression(compression));
+            }
+            Message::EqualizerPreampChanged(gain) => {
+                return self.tune(false, |equalizer| equalizer.set_preamp(gain));
+            }
+            Message::EqualizerBassChanged(gain) => {
+                return self.tune(false, |equalizer| equalizer.set_bass(gain));
+            }
+            Message::EqualizerTrebleChanged(gain) => {
+                return self.tune(false, |equalizer| equalizer.set_treble(gain));
+            }
+            Message::EqualizerBalanceChanged(balance) => {
+                return self.tune(false, |equalizer| equalizer.set_balance(balance));
+            }
+            Message::EqualizerBandChanged(band, gain) => {
+                return self.tune(false, |equalizer| equalizer.set_band(band, gain));
+            }
+            Message::EqualizerModeChosen(parametric) => {
+                self.equalizer_notice = None;
+                return self.tune(true, |equalizer| equalizer.set_parametric(parametric));
+            }
+            Message::EqualizerFilterAdded => {
+                return self.tune(true, equalizer::State::add_filter);
+            }
+            Message::EqualizerFilterRemoved(index) => {
+                return self.tune(true, |equalizer| equalizer.remove_filter(index));
+            }
+            Message::EqualizerFilterChanged(index, filter) => {
+                return self.tune(false, |equalizer| equalizer.set_filter(index, filter));
+            }
+            Message::EqualizerReset => {
+                self.equalizer_notice = None;
+                return self.tune(true, equalizer::State::reset);
+            }
+            Message::EqualizerImportPressed => return vec![Effect::PickFilters],
+            Message::EqualizerFiltersRead { name, text } => {
+                let list = match text {
+                    Ok(text) => equalizer::import::parse(&text),
+                    Err(error) => {
+                        self.equalizer_notice = Some(equalizer::Notice {
+                            said: format!("{name} could not be read: {error}").into(),
+                            warning: true,
+                        });
+                        return Vec::new();
+                    }
+                };
+                let effects = self.tune(true, |equalizer| equalizer.import(&list));
+                self.equalizer_notice = Some(equalizer::Notice {
+                    said: list.said(&name, self.equalizer.filters_room()).into(),
+                    warning: list.filters.is_empty() || list.left_out() > 0,
+                });
+                return effects;
+            }
+            Message::EqualizerSettled => return self.save_equalizer().into_iter().collect(),
+            Message::EqualizerPresetChosen(name) => {
+                self.equalizer_notice = None;
+                return self.tune(true, |equalizer| equalizer.choose(&name));
+            }
+            Message::EqualizerPresetKept(name) => {
+                return self.tune(true, |equalizer| equalizer.keep(&name));
+            }
+            Message::EqualizerPresetForgotten(name) => {
+                return self.tune(true, |equalizer| equalizer.forget(&name));
+            }
             Message::Tabs(message) => {
-                let outcome = self.tabs.update(message);
-                if outcome.persist
-                    && let Err(error) = tab_store::save(&self.tabs)
-                {
-                    eprintln!("Workspace save failed: {error}");
+                if self.tabs.update(message).persist {
+                    return vec![Effect::SaveWorkspace(tab_store::text(&self.tabs))];
                 }
             }
             Message::SettingsCategoryPressed(category) => self.settings_category = category,
@@ -874,6 +1022,34 @@ impl Model {
         Vec::new()
     }
 
+    /// Has `change` set the equalizer: the player is told the curve when
+    /// it is another, and what changed is kept for the next launch, at once
+    /// (`settled`) or when the move it is part of ends.
+    fn tune(
+        &mut self,
+        settled: bool,
+        change: impl FnOnce(&mut equalizer::State) -> bool,
+    ) -> Vec<Effect> {
+        let before = self.equalizer.curve();
+        change(&mut self.equalizer);
+        let curve = self.equalizer.curve();
+        let mut effects = Vec::new();
+        if curve != before {
+            effects.push(Effect::Player(audio::Command::Equalizer(curve)));
+        }
+        if settled {
+            effects.extend(self.save_equalizer());
+        }
+        effects
+    }
+
+    /// The equalizer, to be saved when it changed since it last was.
+    fn save_equalizer(&mut self) -> Option<Effect> {
+        self.equalizer
+            .take_unsaved()
+            .then(|| Effect::SaveEqualizer(self.equalizer.clone()))
+    }
+
     /// How the lists are drawn changed: it is kept for the next launch.
     fn save_list_preferences(&self) -> Vec<Effect> {
         vec![Effect::SaveListPreferences(self.list_preferences.clone())]
@@ -924,6 +1100,7 @@ impl Model {
             discord_presence: crate::platform::presence::saved(),
             list_preferences: lists::saved(),
             dates: dates::saved(),
+            equalizer: equalizer::saved(),
             ..Self::default()
         };
         model.playback.set_listen_percent(listening::saved());
@@ -1629,8 +1806,8 @@ mod tests {
         update(app, Message::QueueRemovePressed(key))
     }
 
-    /// Shows the tab of `kind` as opening it does, but for saving the
-    /// workspace: `Message::Tabs` writes the user's own.
+    /// Shows the tab of `kind` as opening it does, but for giving the
+    /// workspace out to be saved.
     fn show(app: &mut Model, kind: tabs::Kind) {
         let _ = app.tabs.update(tabs::Message::Open(kind));
         let _ = update(app, Message::PromptCancelled);
@@ -2137,6 +2314,219 @@ mod tests {
     }
 
     #[test]
+    fn the_equalizer_reaches_the_player_and_is_kept_once_a_move_ends() {
+        let saves = |effects: &[Effect]| {
+            effects
+                .iter()
+                .filter(|effect| matches!(effect, Effect::SaveEqualizer(_)))
+                .count()
+        };
+        let mut app = app_with_three_tracks();
+
+        // Off, a band moves nothing the player hears; the drag is kept
+        // when it ends, once.
+        let effects = update(&mut app, Message::EqualizerBandChanged(0, 60));
+        assert!(effects.is_empty());
+        let effects = update(&mut app, Message::EqualizerSettled);
+        assert_eq!(saves(&effects), 1);
+        assert!(update(&mut app, Message::EqualizerSettled).is_empty());
+
+        // On, the player has the curve, with room for what it lifts.
+        let effects = update(&mut app, Message::EqualizerChosen(true));
+        let [audio::Command::Equalizer(curve)] = commands(&effects)[..] else {
+            panic!("the curve was not sent: {effects:?}");
+        };
+        assert_eq!(curve.bands[0], 60);
+        assert!(curve.gain <= -60);
+        assert_eq!(saves(&effects), 1);
+        assert!(update(&mut app, Message::EqualizerChosen(true)).is_empty());
+
+        // A preset is another curve, kept at once; chosen again, nothing.
+        let name = SharedString::from("Rock");
+        let effects = update(&mut app, Message::EqualizerPresetChosen(name.clone()));
+        assert_eq!(commands(&effects).len(), 1);
+        assert_eq!(saves(&effects), 1);
+        assert_eq!(app.equalizer.preset(), Some(name.clone()));
+        assert!(update(&mut app, Message::EqualizerPresetChosen(name)).is_empty());
+
+        // Keeping the sound under a name changes nothing that plays.
+        let effects = update(&mut app, Message::EqualizerPresetKept("Mine".to_owned()));
+        assert!(commands(&effects).is_empty());
+        assert_eq!(saves(&effects), 1);
+
+        // A move the window closes on is kept as it goes.
+        let effects = update(&mut app, Message::EqualizerPreampChanged(-30));
+        assert_eq!(commands(&effects).len(), 1);
+        assert_eq!(saves(&effects), 0);
+        let effects = update(&mut app, Message::Closing);
+        assert_eq!(saves(&effects), 1);
+
+        // The bass, the balance and the limiter are part of the curve.
+        let effects = update(&mut app, Message::EqualizerBassChanged(40));
+        let [audio::Command::Equalizer(curve)] = commands(&effects)[..] else {
+            panic!("the curve was not sent: {effects:?}");
+        };
+        assert!(curve.limiter);
+        assert!(curve.bands[0] > app.equalizer.band(0));
+        let effects = update(&mut app, Message::EqualizerBalanceChanged(-40));
+        assert!(matches!(
+            commands(&effects)[..],
+            [audio::Command::Equalizer(equalizer::Curve { balance: -40, .. })]
+        ));
+        assert_eq!(saves(&effects), 0);
+        let effects = update(&mut app, Message::EqualizerLimiterChosen(false));
+        assert!(matches!(
+            commands(&effects)[..],
+            [audio::Command::Equalizer(equalizer::Curve { limiter: false, .. })]
+        ));
+        assert_eq!(saves(&effects), 1);
+
+        // Another layout is another curve: the preset's, on its bands.
+        let _ = update(&mut app, Message::EqualizerPresetChosen("Rock".into()));
+        let effects = update(
+            &mut app,
+            Message::EqualizerLayoutChosen(equalizer::Layout::ThirtyOne),
+        );
+        assert!(matches!(
+            commands(&effects)[..],
+            [audio::Command::Equalizer(equalizer::Curve {
+                layout: equalizer::Layout::ThirtyOne,
+                ..
+            })]
+        ));
+        assert_eq!(saves(&effects), 1);
+        assert_eq!(app.equalizer.preset().as_deref(), Some("Rock"));
+
+        // So is the compressor, while it is on.
+        let compression = equalizer::Compression {
+            ratio: 80,
+            ..equalizer::Compression::default()
+        };
+        let effects = update(&mut app, Message::EqualizerCompressionChanged(compression));
+        assert!(commands(&effects).is_empty());
+        let effects = update(&mut app, Message::EqualizerCompressorChosen(true));
+        assert!(matches!(
+            commands(&effects)[..],
+            [audio::Command::Equalizer(equalizer::Curve { compression: Some(sent), .. })]
+                if *sent == compression
+        ));
+        assert_eq!(saves(&effects), 1);
+
+        // Off again, the player plays the samples as they are.
+        let effects = update(&mut app, Message::EqualizerChosen(false));
+        assert_eq!(
+            commands(&effects),
+            [&audio::Command::Equalizer(equalizer::Curve::FLAT)]
+        );
+    }
+
+    #[test]
+    fn the_filters_reach_the_player_and_a_filter_list_is_read_outside_the_update() {
+        let saves = |effects: &[Effect]| {
+            effects
+                .iter()
+                .filter(|effect| matches!(effect, Effect::SaveEqualizer(_)))
+                .count()
+        };
+        let mut app = app_with_three_tracks();
+        let _ = update(&mut app, Message::EqualizerChosen(true));
+
+        // Added while the bands play, a filter is kept and not heard.
+        let effects = update(&mut app, Message::EqualizerFilterAdded);
+        assert!(commands(&effects).is_empty());
+        assert_eq!(saves(&effects), 1);
+        let lifted = equalizer::Filter {
+            gain: 60,
+            ..equalizer::Filter::default()
+        };
+        let effects = update(&mut app, Message::EqualizerFilterChanged(0, lifted));
+        assert!(effects.is_empty());
+
+        // The filters play: the player has them, with room for what they
+        // lift, and the bands at rest.
+        let effects = update(&mut app, Message::EqualizerModeChosen(true));
+        let [audio::Command::Equalizer(curve)] = commands(&effects)[..] else {
+            panic!("the curve was not sent: {effects:?}");
+        };
+        assert_eq!(curve.filters[0], Some(lifted));
+        assert_eq!(curve.gain, -60);
+        assert_eq!(saves(&effects), 1);
+
+        // A move of a filter's slider is heard at once and kept when it
+        // ends.
+        let moved = equalizer::Filter { hz: 1_250, ..lifted };
+        let effects = update(&mut app, Message::EqualizerFilterChanged(0, moved));
+        assert!(matches!(
+            commands(&effects)[..],
+            [audio::Command::Equalizer(equalizer::Curve { filters, .. })]
+                if filters[0] == Some(moved)
+        ));
+        assert_eq!(saves(&effects), 0);
+        assert_eq!(saves(&update(&mut app, Message::EqualizerSettled)), 1);
+
+        // A list is asked of the store, which shows the dialog and reads
+        // the file: the update touches no file.
+        let effects = update(&mut app, Message::EqualizerImportPressed);
+        assert_eq!(effects, [Effect::PickFilters]);
+        assert_eq!(app.equalizer.filters(), [moved]);
+
+        // Its text comes back: its filters play, kept at once, and the tab
+        // tells what it brought.
+        let text = "Preamp: -13.1267 dB\r\n\
+                    Filter 1: ON PK Fc 22 Hz Gain 1.7 dB Q 0.7\r\n\
+                    Filter 2: ON HSC Fc 10000 Hz Gain 5.6 dB Q 4.3\r\n\
+                    Filter 3: ON LP Fc 18000 Hz\r\n";
+        let read = |text: Result<&str, &str>| Message::EqualizerFiltersRead {
+            name: "Duo.txt".to_owned(),
+            text: text.map(str::to_owned).map_err(str::to_owned),
+        };
+        let effects = update(&mut app, read(Ok(text)));
+        let [audio::Command::Equalizer(curve)] = commands(&effects)[..] else {
+            panic!("the curve was not sent: {effects:?}");
+        };
+        assert_eq!(curve.gain, -131);
+        assert_eq!(curve.filters.iter().flatten().count(), 2);
+        assert_eq!(saves(&effects), 1);
+        assert_eq!(app.equalizer.filters().len(), 2);
+        let notice = app.equalizer_notice.clone().unwrap();
+        assert!(notice.warning);
+        assert!(notice.said.starts_with("2 filters were read from Duo.txt."), "{}", notice.said);
+        assert!(notice.said.contains("1 filter was left out"), "{}", notice.said);
+        // The headroom is on and stays on: it makes the room the list's
+        // preamp is for, and the level is the one the list names.
+        assert!(app.equalizer.headroom());
+        assert!(notice.said.contains("headroom makes"), "{}", notice.said);
+
+        // A file that is no list, or that could not be read, changes
+        // nothing and says so.
+        for text in [Ok("Just some notes.\n"), Err("access denied")] {
+            let effects = update(&mut app, read(text));
+            assert!(effects.is_empty(), "{effects:?}");
+            assert_eq!(app.equalizer.filters().len(), 2);
+            assert!(app.equalizer_notice.as_ref().unwrap().warning);
+        }
+        assert_eq!(
+            app.equalizer_notice.as_ref().unwrap().said.as_ref(),
+            "Duo.txt could not be read: access denied"
+        );
+
+        // A filter taken out leaves what was told, so that the rows stay
+        // where they are; at rest, the filters go and it with them.
+        let effects = update(&mut app, Message::EqualizerFilterRemoved(0));
+        assert_eq!(commands(&effects).len(), 1);
+        assert_eq!(saves(&effects), 1);
+        assert!(app.equalizer_notice.is_some());
+        let effects = update(&mut app, Message::EqualizerReset);
+        assert_eq!(app.equalizer_notice, None);
+        assert!(matches!(
+            commands(&effects)[..],
+            [audio::Command::Equalizer(equalizer::Curve { gain: 0, filters, .. })]
+                if filters.iter().all(Option::is_none)
+        ));
+        assert!(app.equalizer.parametric());
+    }
+
+    #[test]
     fn a_track_heard_for_its_share_is_counted_here_and_in_the_library() {
         let mut app = app_with_three_tracks();
         let effects = update(&mut app, Message::ListenPercentChosen(50));
@@ -2210,6 +2600,25 @@ mod tests {
             )))]
         );
         assert_eq!(app.tracks[app.track_positions[&1]].play_count, 1);
+    }
+
+    #[test]
+    fn a_changed_workspace_is_given_out_to_be_saved_and_never_written_here() {
+        let mut app = app_with_three_tracks();
+        let effects = update(
+            &mut app,
+            Message::Tabs(tabs::Message::Open(tabs::Kind::Queue)),
+        );
+        let [Effect::SaveWorkspace(workspace)] = &effects[..] else {
+            panic!("the workspace was not given out: {effects:?}");
+        };
+        assert!(workspace.contains("queue*"), "{workspace}");
+        // Shown again, nothing changed: nothing to save.
+        let effects = update(
+            &mut app,
+            Message::Tabs(tabs::Message::Open(tabs::Kind::Queue)),
+        );
+        assert!(effects.is_empty(), "{effects:?}");
     }
 
     #[test]
@@ -2735,7 +3144,10 @@ mod tests {
                         self.loaded = None;
                         self.queued = None;
                     }
-                    audio::Command::Play | audio::Command::Pause | audio::Command::Volume(_) => {}
+                    audio::Command::Play
+                    | audio::Command::Pause
+                    | audio::Command::Volume(_)
+                    | audio::Command::Equalizer(_) => {}
                 }
             }
         }

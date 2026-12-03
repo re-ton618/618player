@@ -4,11 +4,12 @@
 //!
 //! The engine runs on a thread of its own: it decodes (Symphonia), converts
 //! to the output's layout and rate (Rubato) and feeds a ring that the
-//! output's callback (CPAL) drains.
+//! output's callback (CPAL) drains, through the equalizer.
 
 mod convert;
 mod decoder;
 mod engine;
+pub(crate) mod equalizer;
 mod output;
 pub(crate) mod tap;
 
@@ -52,6 +53,8 @@ pub(crate) enum Command {
     },
     /// The volume, in percent.
     Volume(u8),
+    /// What the equalizer plays from now on.
+    Equalizer(equalizer::Curve),
     /// Drops the loaded file.
     Stop,
 }

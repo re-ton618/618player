@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use nsh_base::dock::DockNode;
-use nsh_core::geometry::{Axis, Points, px};
+use nsh_core::geometry::{px, Axis, Points};
 
 use super::tabs::{Kind, State};
 
@@ -28,8 +28,15 @@ pub(super) fn load() -> StoreResult<Option<State>> {
     }
 }
 
-pub(super) fn save(state: &State) -> StoreResult<()> {
-    save_to(&directory().join(FILE), state)
+/// Keeps the workspace `text` tells ([`text`]) for the next launch.
+pub(super) fn save(text: &str) -> StoreResult<()> {
+    write(&directory().join(FILE), text)
+}
+
+/// `state` as the file holds it.
+pub(super) fn text(state: &State) -> String {
+    let layout = encode(&state.layout().center);
+    format!("{HEADER}\nlayout={layout}\n")
 }
 
 fn directory() -> PathBuf {
@@ -109,12 +116,11 @@ fn parse_legacy(contents: &str) -> StoreResult<State> {
     }))
 }
 
-fn save_to(path: &Path, state: &State) -> StoreResult<()> {
+fn write(path: &Path, text: &str) -> StoreResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let layout = encode(&state.layout().center);
-    fs::write(path, format!("{HEADER}\nlayout={layout}\n"))?;
+    fs::write(path, text)?;
     Ok(())
 }
 
@@ -272,7 +278,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{decode, encode, load_from, load_legacy_from, parse, parse_legacy, save_to};
+    use super::{decode, encode, load_from, load_legacy_from, parse, parse_legacy, write};
     use crate::app::tabs::{Kind, State};
 
     fn state(layout: &str) -> State {
@@ -293,7 +299,7 @@ mod tests {
             "v(t(library*),t(queue*))",
             "h()",
         ] {
-            save_to(&path, &state(layout)).unwrap();
+            write(&path, &super::text(&state(layout))).unwrap();
             let loaded = load_from(&path).unwrap().unwrap();
             assert_eq!(text(&loaded), layout);
         }
@@ -410,7 +416,8 @@ mod tests {
 
         let blocking_file = directory.path().join("parent");
         fs::write(&blocking_file, "not a directory").unwrap();
-        assert!(save_to(&blocking_file.join("workspace"), &State::default()).is_err());
-        assert!(save_to(directory.path(), &State::default()).is_err());
+        let workspace = super::text(&State::default());
+        assert!(write(&blocking_file.join("workspace"), &workspace).is_err());
+        assert!(write(directory.path(), &workspace).is_err());
     }
 }

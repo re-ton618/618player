@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::convert::Converter;
 use super::decoder::Decoder;
+use super::equalizer::Curve;
 use super::output::{Feed, Output};
 use super::{Command, Event, Format};
 
@@ -27,6 +28,7 @@ pub(super) fn run(commands: Receiver<Command>, emit: impl FnMut(Event) -> bool) 
         session: None,
         playing: false,
         gain: 1.0,
+        curve: Curve::FLAT,
         rest_at: None,
         opened_at: None,
     };
@@ -79,6 +81,8 @@ struct Engine<E> {
     session: Option<Session>,
     playing: bool,
     gain: f32,
+    /// What the equalizer plays, on this output and the next one opened.
+    curve: Curve,
     /// When the silent output's stream may rest.
     rest_at: Option<Instant>,
     /// When the output was last opened.
@@ -190,6 +194,12 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                     output.set_gain(self.gain);
                 }
             }
+            Command::Equalizer(curve) => {
+                self.curve = curve;
+                if let Some(output) = &self.output {
+                    output.set_equalizer(curve);
+                }
+            }
             Command::Stop => {
                 self.session = None;
                 self.silence();
@@ -275,6 +285,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             self.output = None;
             let output = Output::open()?;
             output.set_gain(self.gain);
+            output.set_equalizer(self.curve);
             self.opened_at = Some(Instant::now());
             self.output = Some(output);
         }

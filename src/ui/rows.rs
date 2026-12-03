@@ -9,7 +9,7 @@ use crate::theme::CHROME_BORDER_WIDTH;
 /// A form row, and a single-line field in one.
 pub(crate) const ROW_HEIGHT: f32 = 36.0;
 /// The name column of a [`label_column_row`].
-const LABEL_COLUMN_WIDTH: f32 = 78.0;
+pub(crate) const LABEL_COLUMN_WIDTH: f32 = 78.0;
 /// A cell's inset, and its text.
 const CELL_PADDING: f32 = 10.0;
 const CELL_TEXT_SIZE: f32 = 11.0;

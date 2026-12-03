@@ -1,7 +1,7 @@
 //! The app's store: the [`Model`] in one signal, the only writer of it, and
 //! the effects its updates ask for.
 
-use nsh_core::file_dialog::OpenDialog;
+use nsh_core::file_dialog::{FileFilter, OpenDialog};
 use nsh_core::prelude::*;
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -40,8 +40,10 @@ impl Store {
         // The theme the last run was in, before anything is drawn.
         crate::theme::apply(model.theme);
         let player = audio::Player::spawn(move |event| events.send(event).is_ok());
-        // The volume the last run was at, before anything sounds.
+        // The volume and the equalizer of the last run, before anything
+        // sounds.
         player.send(audio::Command::Volume(model.playback.volume()));
+        player.send(audio::Command::Equalizer(model.equalizer.curve()));
         let player_for_media = player.sender();
         let store = Self {
             model: signal_with(model, SignalEquals::Never),
@@ -174,6 +176,11 @@ impl Store {
                 Effect::Player(command) => self.player.with(|player| player.send(command)),
                 Effect::PickFolder => self.pick_folder(),
                 Effect::Library(command) => self.library.with(|library| library.send(command)),
+                Effect::SaveWorkspace(workspace) => {
+                    if let Err(error) = super::tab_store::save(&workspace) {
+                        eprintln!("Workspace save failed: {error}");
+                    }
+                }
                 Effect::SaveSession(session) => self.session.with(|writer| writer.save(session)),
                 Effect::FlushSession(session) => {
                     self.session.with(|writer| writer.flush(session));
@@ -183,6 +190,8 @@ impl Store {
                     crate::theme::save(theme);
                 }
                 Effect::SaveListenPercent(percent) => super::listening::save(percent),
+                Effect::SaveEqualizer(equalizer) => super::equalizer::save(&equalizer),
+                Effect::PickFilters => self.pick_filters(),
                 Effect::ChooseDiscordPresence(shown) => crate::platform::presence::choose(shown),
                 Effect::SaveListPreferences(preferences) => super::lists::save(&preferences),
                 Effect::SaveDates(format) => super::dates::save(format),
@@ -252,6 +261,52 @@ impl Store {
             }
         });
     }
+
+    /// Asks the user for a filter list, in the system's dialog, and reads
+    /// the file off the UI thread; what it holds is the update's to make
+    /// sense of. Nothing when the user chose none.
+    fn pick_filters(&self) {
+        let store = *self;
+        let dialog = OpenDialog::files()
+            .filter(FileFilter::new("Filter list", ["txt"]))
+            .title("Import filters")
+            .button_label("Import");
+        spawn(async move {
+            let path = match pick_paths(dialog).await {
+                Ok(picked) => picked.into_iter().flatten().next(),
+                Err(error) => {
+                    eprintln!("Filter list dialog failed: {error}");
+                    None
+                }
+            };
+            let Some(path) = path else {
+                return;
+            };
+            let name = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            let text = blocking(move || read_filter_list(&path))
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+            store.dispatch(Message::EqualizerFiltersRead { name, text });
+        });
+    }
+}
+
+/// The text of the filter list at `path`: at most
+/// [`MOST_BYTES`](super::equalizer::import::MOST_BYTES) of it, and what is
+/// not UTF-8 in it replaced, as a list's lines are plain letters and
+/// numbers.
+fn read_filter_list(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(super::equalizer::import::MOST_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 pub(super) fn store() -> Store {
