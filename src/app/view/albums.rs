@@ -14,21 +14,22 @@ use super::BAR_ICON_SIZE;
 use crate::app::albums::{Size, Summary, Tile};
 use crate::app::listing::Listing;
 use crate::app::store::{store, Store};
+use crate::app::thumbnails::Source;
 use crate::app::Message;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{caption, chrome_button, menu_divider, menu_row, strip, subject_menu, Icon, Tone};
 
 /// The block under a tile's cover: the album's name over who is on it,
 /// inset 8.
-const INFO_HEIGHT: f32 = 46.0;
-const INFO_PADDING: f32 = 8.0;
-const INFO_GAP: f32 = 3.0;
-const TITLE_TEXT_SIZE: f32 = 12.0;
-const ARTISTS_TEXT_SIZE: f32 = 10.0;
+pub(super) const INFO_HEIGHT: f32 = 46.0;
+pub(super) const INFO_PADDING: f32 = 8.0;
+pub(super) const INFO_GAP: f32 = 3.0;
+pub(super) const TITLE_TEXT_SIZE: f32 = 12.0;
+pub(super) const ARTISTS_TEXT_SIZE: f32 = 10.0;
 /// What a tile is taller than it is wide by: the line under its cover,
 /// the block under that and its bottom line, less the right line its
 /// square cover is narrower by.
-const TILE_EXTRA: f32 = INFO_HEIGHT + CHROME_BORDER_WIDTH;
+pub(super) const TILE_EXTRA: f32 = INFO_HEIGHT + CHROME_BORDER_WIDTH;
 
 /// The open album's panel: at most this wide, and clear of the window's
 /// edges by its margin (less in a window as narrow as a phone's).
@@ -43,21 +44,21 @@ const BACKDROP_OPACITY: f32 = 0.6;
 /// The panel's header: what the album tells of itself, inset 16 across,
 /// 14 down, with its bottom line; its cover, where it shows one, a square
 /// as tall.
-const HEADER_HEIGHT: f32 = 132.0;
-const HEADER_PADDING_X: f32 = 16.0;
-const HEADER_PADDING_Y: f32 = 14.0;
+pub(super) const HEADER_HEIGHT: f32 = 132.0;
+pub(super) const HEADER_PADDING_X: f32 = 16.0;
+pub(super) const HEADER_PADDING_Y: f32 = 14.0;
 /// The cell that closes the album: square, at the header's top end.
-const CLOSE_CELL_SIZE: f32 = 32.0;
-const NAME_TEXT_SIZE: f32 = 20.0;
-const ARTIST_TEXT_SIZE: f32 = 12.0;
-const STAT_GAP: f32 = 28.0;
+pub(super) const CLOSE_CELL_SIZE: f32 = 32.0;
+pub(super) const NAME_TEXT_SIZE: f32 = 20.0;
+pub(super) const ARTIST_TEXT_SIZE: f32 = 12.0;
+pub(super) const STAT_GAP: f32 = 28.0;
 const STAT_TEXT_SIZE: f32 = 12.0;
 const TAG_TEXT_SIZE: f32 = 9.0;
 const TAG_LETTER_SPACING: f32 = 0.8;
 
 /// The least a tile's side is: the grid has as many columns as fit at it,
 /// and they share what room is left.
-const fn least_side(size: Size) -> f32 {
+pub(super) const fn least_side(size: Size) -> f32 {
     match size {
         Size::Small => 124.0,
         Size::Medium => 164.0,
@@ -66,12 +67,12 @@ const fn least_side(size: Size) -> f32 {
 }
 
 /// How many tiles at least `least` wide fit side by side in `width`.
-fn columns_in(width: f32, least: f32) -> u32 {
+pub(super) fn columns_in(width: f32, least: f32) -> u32 {
     ((width / least).floor() as u32).max(1)
 }
 
 /// How wide each of `columns` tiles is in `width`: they take all of it.
-fn side_in(width: f32, columns: u32) -> f32 {
+pub(super) fn side_in(width: f32, columns: u32) -> f32 {
     (width / columns.max(1) as f32).max(0.0)
 }
 
@@ -244,7 +245,28 @@ pub(in crate::app) fn album_view() -> impl IntoElement {
 /// it.
 fn opened(store: Store) -> impl IntoElement {
     let close = move || store.dispatch(Message::AlbumClosed);
-    let rows = store.select(|model| model.rows(Listing::Album).len());
+    overlay(
+        store,
+        Listing::Album,
+        ("Album", "Close album"),
+        close,
+        header(store, close),
+    )
+}
+
+/// A panel in the window's middle, `header` over the tracks of
+/// `listing`: as tall as they need and no taller than the window has room
+/// for. Escape and a press outside it `close` it; `labels` name the
+/// dialog and what closes it.
+pub(super) fn overlay(
+    store: Store,
+    listing: Listing,
+    labels: (&'static str, &'static str),
+    close: impl Fn() + Copy + 'static,
+    header: View,
+) -> impl IntoElement {
+    let (label, close_label) = labels;
+    let rows = store.select(move |model| model.rows(listing).len());
     let density = store.select(|model| model.list_preferences.density);
     // The room the window has, once it is laid out.
     let room = signal((0.0f32, 0.0f32));
@@ -278,12 +300,12 @@ fn opened(store: Store) -> impl IntoElement {
         .bg(move || theme().background)
         .border_1()
         .border_color(move || theme().border)
-        .child(header(store, close))
-        .child(track_list(Listing::Album));
+        .child(header)
+        .child(track_list(listing));
 
     dialog()
         .animation(ModalAnimation::Fade)
-        .label("Album")
+        .label(label)
         .on_cancel(close)
         .child(
             view()
@@ -303,7 +325,7 @@ fn opened(store: Store) -> impl IntoElement {
                         .left(px(0.0))
                         .right(px(0.0))
                         .bg(move || theme().background.opacity(BACKDROP_OPACITY))
-                        .accessibility_label("Close album")
+                        .accessibility_label(close_label)
                         .on_press(close),
                 )
                 .child(panel),
@@ -404,9 +426,21 @@ fn header(store: Store, close: impl Fn() + Copy + 'static) -> View {
 /// The open album's cover, a square as tall as the header with its right
 /// line: empty until it is read, and for an album that has none.
 fn art(store: Store) -> View {
-    let cover = store.album_cover(
+    cover_square(
+        store,
         store.select(|model| model.albums.summary().map(|summary| summary.cover.clone())),
-    );
+        "Album cover",
+    )
+}
+
+/// The cover `source` names, a square as tall as a panel's header with
+/// its right line: empty until it is read, and where there is none.
+pub(super) fn cover_square(
+    store: Store,
+    source: Memo<Option<Source>>,
+    label: &'static str,
+) -> View {
+    let cover = store.album_cover(source);
     let shown = computed(move || cover.with(Option::is_some));
     view()
         .w(px(HEADER_HEIGHT + CHROME_BORDER_WIDTH))
@@ -423,7 +457,7 @@ fn art(store: Store) -> View {
                     .w(px(HEADER_HEIGHT))
                     .h(px(HEADER_HEIGHT))
                     .object_fit(ResizeMode::Cover)
-                    .label("Album cover")
+                    .label(label)
                     .into_element()
             })
             .otherwise(move || {
@@ -436,14 +470,14 @@ fn art(store: Store) -> View {
 }
 
 /// A 9pt tag, semibold and spaced, muted.
-fn tag(label: &'static str) -> Text {
+pub(super) fn tag(label: &'static str) -> Text {
     caption(label, TAG_TEXT_SIZE)
         .letter_spacing(AbsoluteLength::from(px(TAG_LETTER_SPACING)))
         .text_color(move || theme().muted_foreground)
 }
 
 /// A figure of the header: its tag over it.
-fn stat(label: &'static str, value: impl Fn() -> SharedString + 'static) -> View {
+pub(super) fn stat(label: &'static str, value: impl Fn() -> SharedString + 'static) -> View {
     view()
         .gap(px(4.0))
         .role(AccessibilityRole::Text)

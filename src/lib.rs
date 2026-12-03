@@ -32,6 +32,9 @@ pub fn App() -> impl IntoElement {
         .title(TITLE)
         .default_size(settings::default_size())
         .default_position(WindowPosition::Center)
+        // Opens where, as large as and in the mode (maximized or not) the
+        // last run left it; the default size and place only the first time.
+        .restore_bounds(true)
         .attributes(settings::window_attributes())
         // However it is closed: where playback is goes into the session.
         .on_close_press(move |_| store.closing())

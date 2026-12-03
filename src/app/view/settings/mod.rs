@@ -5,6 +5,7 @@
 mod about;
 mod albums;
 mod appearance;
+mod artists;
 mod library;
 mod lists;
 mod playback;
@@ -49,6 +50,7 @@ pub(super) fn settings() -> impl IntoElement {
                 Category::Playback => playback::page(store),
                 Category::Lists => lists::page(store),
                 Category::Albums => albums::page(store),
+                Category::Artists => artists::page(store),
                 Category::Appearance => appearance::page(store),
                 Category::About => about::page(store),
             };

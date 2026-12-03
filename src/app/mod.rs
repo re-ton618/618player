@@ -1,4 +1,5 @@
 mod albums;
+mod artists;
 mod dates;
 mod input;
 mod layout;
@@ -112,6 +113,8 @@ pub(crate) struct Model {
     playlists: playlists::State,
     /// What the Albums tab shows, and the album open over the window.
     albums: albums::State,
+    /// What the Artists tab shows, and the artist open over the window.
+    artists: artists::State,
     /// The current track's lyrics, which the Now Playing tab shows.
     lyrics: lyrics::State,
     /// What the Stats tab shows.
@@ -160,6 +163,7 @@ impl Default for Model {
             saved: Saved::default(),
             playlists: playlists::State::default(),
             albums: albums::State::default(),
+            artists: artists::State::default(),
             lyrics: lyrics::State::default(),
             stats: stats_tab::State::default(),
             listens: HashMap::new(),
@@ -286,6 +290,31 @@ enum Message {
     AlbumOrderChosen(albums::Order),
     /// The open album is to show its cover, or not (the Settings tab).
     AlbumCoverChosen(bool),
+    /// A tile of the Artists tab was pressed: the artist of this key opens
+    /// over the window.
+    ArtistPressed(SharedString),
+    /// The open artist is to close.
+    ArtistClosed,
+    /// The artist's songs are to play from the first, as the queue.
+    ArtistPlayPressed(SharedString),
+    /// The artist's songs are to play right after the current one
+    /// (`next`), or after everything queued.
+    ArtistQueuePressed {
+        artist: SharedString,
+        next: bool,
+    },
+    /// How large the Artists tab's covers are (the Settings tab).
+    ArtistSizeChosen(albums::Size),
+    /// The order the Artists tab's artists are in (the Settings tab).
+    ArtistOrderChosen(artists::Order),
+    /// How a credit of more than one artist is read (the Settings tab).
+    ArtistCreditsChosen(artists::Credits),
+    /// Whether a track's album artist is on it too (the Settings tab).
+    ArtistAlbumArtistsChosen(bool),
+    /// The order of the open artist's songs (the Settings tab).
+    ArtistSongOrderChosen(artists::SongOrder),
+    /// The open artist is to show a cover, or not (the Settings tab).
+    ArtistCoverChosen(bool),
     LyricsLoaded {
         request_id: u64,
         result: Result<Option<crate::library::Lyrics>, String>,
@@ -333,6 +362,10 @@ enum Effect {
     SaveAlbumPreferences(albums::Preferences),
     /// Scrolls the Albums tab's grid to its top.
     ScrollAlbumsToTop,
+    /// Keeps how the Artists tab is shown for the next launch.
+    SaveArtistPreferences(artists::Preferences),
+    /// Scrolls the Artists tab's grid to its top.
+    ScrollArtistsToTop,
     /// Asks for a newer version of the app and shows what came of it.
     CheckForUpdates,
     /// Waits a moment for the library to write what it was sent: the app
@@ -356,6 +389,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     }
     model.sync_catalog();
     model.sync_albums();
+    model.sync_artists();
     model.sync_listings();
     effects.extend(model.sync_stats());
     effects.extend(model.sync_queued());
@@ -421,10 +455,11 @@ impl Model {
                 self.search_query = query;
                 self.mark_all_stale();
                 self.albums.mark_stale();
+                self.artists.mark_stale();
                 return Listing::ALL
                     .map(Effect::ScrollToTop)
                     .into_iter()
-                    .chain([Effect::ScrollAlbumsToTop])
+                    .chain([Effect::ScrollAlbumsToTop, Effect::ScrollArtistsToTop])
                     .collect();
             }
             Message::SortChanged(column) => {
@@ -724,17 +759,7 @@ impl Model {
             }
             Message::AlbumQueuePressed { album, next } => {
                 let listed = self.album_tracks(&album);
-                if next {
-                    // The last first: each goes right behind the current
-                    // one, so they come in their order.
-                    for &track_id in listed.iter().rev() {
-                        self.queue.play_next(track_id);
-                    }
-                } else {
-                    for track_id in listed {
-                        self.queue.add(track_id);
-                    }
-                }
+                self.enqueue(listed, next);
             }
             Message::AlbumSizeChosen(size) => {
                 if self.albums.preferences.size != size {
@@ -755,6 +780,68 @@ impl Model {
                 if self.albums.preferences.cover != shown {
                     self.albums.preferences.cover = shown;
                     return self.save_album_preferences();
+                }
+            }
+            Message::ArtistPressed(artist) => {
+                if self.artists.open(artist) {
+                    self.mark_stale(Listing::Artist);
+                }
+            }
+            Message::ArtistClosed => {
+                if self.artists.close() {
+                    self.mark_stale(Listing::Artist);
+                }
+            }
+            Message::ArtistPlayPressed(artist) => {
+                let listed = self.artist_tracks(&artist);
+                if let Some(&first) = listed.first() {
+                    return self.play_listed(listed, first);
+                }
+            }
+            Message::ArtistQueuePressed { artist, next } => {
+                let listed = self.artist_tracks(&artist);
+                self.enqueue(listed, next);
+            }
+            Message::ArtistSizeChosen(size) => {
+                if self.artists.preferences.size != size {
+                    self.artists.preferences.size = size;
+                    return self.save_artist_preferences();
+                }
+            }
+            Message::ArtistOrderChosen(order) => {
+                if self.artists.preferences.order != order {
+                    self.artists.preferences.order = order;
+                    self.artists.mark_stale();
+                    let mut effects = self.save_artist_preferences();
+                    effects.push(Effect::ScrollArtistsToTop);
+                    return effects;
+                }
+            }
+            Message::ArtistCreditsChosen(credits) => {
+                if self.artists.preferences.credits != credits {
+                    self.artists.preferences.credits = credits;
+                    return self.artist_credits_changed();
+                }
+            }
+            Message::ArtistAlbumArtistsChosen(counted) => {
+                if self.artists.preferences.album_artists != counted {
+                    self.artists.preferences.album_artists = counted;
+                    return self.artist_credits_changed();
+                }
+            }
+            Message::ArtistSongOrderChosen(order) => {
+                if self.artists.preferences.songs != order {
+                    self.artists.preferences.songs = order;
+                    self.mark_stale(Listing::Artist);
+                    let mut effects = self.save_artist_preferences();
+                    effects.push(Effect::ScrollToTop(Listing::Artist));
+                    return effects;
+                }
+            }
+            Message::ArtistCoverChosen(shown) => {
+                if self.artists.preferences.cover != shown {
+                    self.artists.preferences.cover = shown;
+                    return self.save_artist_preferences();
                 }
             }
             Message::LyricsLoaded { request_id, result } => {
@@ -797,6 +884,38 @@ impl Model {
         vec![Effect::SaveAlbumPreferences(self.albums.preferences)]
     }
 
+    /// How the Artists tab is shown changed: it is kept for the next
+    /// launch.
+    fn save_artist_preferences(&self) -> Vec<Effect> {
+        vec![Effect::SaveArtistPreferences(self.artists.preferences)]
+    }
+
+    /// Who the tracks are read as crediting changed: the artists are made
+    /// again, and the open one's songs with them.
+    fn artist_credits_changed(&mut self) -> Vec<Effect> {
+        self.artists.tracks_changed();
+        self.mark_stale(Listing::Artist);
+        let mut effects = self.save_artist_preferences();
+        effects.push(Effect::ScrollArtistsToTop);
+        effects
+    }
+
+    /// `listed` plays right after the current track (`next`), in its
+    /// order, or after everything queued.
+    fn enqueue(&mut self, listed: Vec<i64>, next: bool) {
+        if next {
+            // The last first: each goes right behind the current one, so
+            // they come in their order.
+            for &track_id in listed.iter().rev() {
+                self.queue.play_next(track_id);
+            }
+        } else {
+            for track_id in listed {
+                self.queue.add(track_id);
+            }
+        }
+    }
+
     /// The model at start: the workspace's tabs and the session as they
     /// were saved.
     fn restored() -> Self {
@@ -809,6 +928,7 @@ impl Model {
         };
         model.playback.set_listen_percent(listening::saved());
         model.albums.preferences = albums::saved();
+        model.artists.preferences = artists::saved();
         match tab_store::load() {
             Ok(Some(tabs)) => model.tabs = tabs,
             Ok(None) => {}
@@ -1235,7 +1355,7 @@ impl Model {
             Listing::Library => Some((self.sort_column, self.sort_direction)),
             Listing::RecentlyAdded => Some((SortColumn::Added, SortDirection::Descending)),
             Listing::MostPlayed => Some((SortColumn::Plays, SortDirection::Descending)),
-            Listing::Playlist | Listing::Album => None,
+            Listing::Playlist | Listing::Album | Listing::Artist => None,
         }
     }
 
@@ -1257,6 +1377,7 @@ impl Model {
         self.catalog = Catalog::default();
         self.stale_catalog = true;
         self.albums.tracks_changed();
+        self.artists.tracks_changed();
         self.retagged = false;
     }
 
@@ -1283,6 +1404,7 @@ impl Model {
             Listing::MostPlayed => self.tabs.shows(tabs::Kind::MostPlayed),
             Listing::Playlist => self.tabs.shows(tabs::Kind::Playlists),
             Listing::Album => self.albums.opened().is_some(),
+            Listing::Artist => self.artists.opened().is_some(),
         }
     }
 
@@ -1329,6 +1451,29 @@ impl Model {
         }
     }
 
+    /// Makes the Artists tab's tiles when they are behind and it shows,
+    /// and works out again what the open artist tells of themselves when
+    /// that is behind; an artist the library no longer credits closes.
+    fn sync_artists(&mut self) {
+        let closed = self.artists.needs_summary() && self.artists.summarize(&self.tracks);
+        if self.artists.is_stale() && self.tabs.shows(tabs::Kind::Artists) {
+            self.artists.list(&self.tracks, &self.search_query);
+        }
+        if closed {
+            self.mark_stale(Listing::Artist);
+        }
+    }
+
+    /// The ids of the songs the artist `key` names is on that are there,
+    /// in the order the open artist lists them.
+    fn artist_tracks(&self, key: &str) -> Vec<i64> {
+        self.artists
+            .songs(&self.tracks, key)
+            .into_iter()
+            .map(|position| self.tracks[position].id)
+            .collect()
+    }
+
     /// The ids of the tracks of the album `identity` names that are there,
     /// in disc and track order.
     fn album_tracks(&self, identity: &str) -> Vec<i64> {
@@ -1351,6 +1496,11 @@ impl Model {
             return self.albums.opened().map_or_else(Vec::new, |identity| {
                 crate::library::album_track_indices(&self.tracks, identity)
             });
+        }
+        if listing == Listing::Artist {
+            // Every song of the open artist: the search is of the lists
+            // behind them, too.
+            return self.artists.rows(&self.tracks);
         }
         let Some((column, direction)) = self.sort_of(listing) else {
             return self.playlist_rows();
@@ -3046,6 +3196,49 @@ mod tests {
         assert!(app.playlists.art().is_none());
         let summary = app.playlist_summary().unwrap();
         assert_eq!((summary.tracks, summary.missing), (0, 0));
+    }
+
+    #[test]
+    fn an_open_artist_lists_every_song_they_are_on_and_plays_them_as_the_queue() {
+        let mut tracks: Vec<Track> = (1..=3).map(album_track).collect();
+        for (track, artist) in tracks.iter_mut().zip(["Ann", "Bo feat. Ann", "Bo"]) {
+            let mut retagged = crate::library::test_update(track.id, &track.title.clone());
+            retagged.metadata.album = Some("album".to_owned());
+            retagged.metadata.artist = Some(artist.to_owned());
+            track.apply(retagged);
+        }
+        let mut app = Model::default();
+        let _ = update(&mut app, Message::LibraryEvent(LibraryEvent::Loaded(tracks)));
+        assert!(app.artists.tiles().is_empty());
+        show(&mut app, tabs::Kind::Artists);
+        let names: Vec<String> = app
+            .artists
+            .tiles()
+            .iter()
+            .map(|tile| tile.name.to_string())
+            .collect();
+        assert_eq!(names, ["Ann", "Bo"]);
+
+        let _ = update(&mut app, Message::ArtistPressed("ann".into()));
+        assert_eq!(app.rows(Listing::Artist).len(), 2);
+        assert_eq!(app.artists.summary().map(|summary| summary.songs), Some(2));
+        let _ = update(&mut app, Message::TrackPressed(Listing::Artist, 2));
+        assert_eq!(queued_ids(&app), [1, 2]);
+        assert_eq!(current_id(&app), Some(2));
+
+        // Read as tagged, Bo's song is his alone.
+        let _ = update(&mut app, Message::ArtistCreditsChosen(artists::Credits::Tagged));
+        assert_eq!(app.rows(Listing::Artist).len(), 1);
+
+        let _ = update(&mut app, Message::ArtistQueuePressed {
+            artist: "bo".into(),
+            next: false,
+        });
+        // "Bo feat. Ann" is someone else's.
+        assert_eq!(queued_ids(&app), [1, 2, 3]);
+        let _ = update(&mut app, Message::ArtistClosed);
+        assert!(app.artists.opened().is_none());
+        assert!(app.rows(Listing::Artist).is_empty());
     }
 
     /// Tracks 1 to 3 of "album" and track 4 of "other", and the two

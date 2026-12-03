@@ -1,5 +1,6 @@
 mod add_tab_menu;
 mod albums;
+mod artists;
 mod columns;
 mod format;
 mod now_playing;
@@ -21,6 +22,7 @@ mod window_frame;
 mod workspace;
 
 pub(super) use albums::album_view;
+pub(super) use artists::artist_view;
 pub(super) use playback::progress;
 pub(super) use playlist_prompt::playlist_prompt;
 pub(super) use song_information::{current_details, Details};
@@ -67,5 +69,6 @@ pub(crate) fn root() -> impl IntoElement {
     // The prompt after the album: it may be asked for from the album's
     // tracks, and goes over it.
     root.child(albums::album_view())
+        .child(artists::artist_view())
         .child(playlist_prompt::playlist_prompt())
 }

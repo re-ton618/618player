@@ -40,7 +40,7 @@ impl Size {
         }
     }
 
-    const fn slug(self) -> &'static str {
+    pub(super) const fn slug(self) -> &'static str {
         match self {
             Self::Small => "small",
             Self::Medium => "medium",
@@ -48,7 +48,7 @@ impl Size {
         }
     }
 
-    fn from_slug(slug: &str) -> Option<Self> {
+    pub(super) fn from_slug(slug: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|size| size.slug() == slug)
     }
 }

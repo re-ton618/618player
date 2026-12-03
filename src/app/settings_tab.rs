@@ -14,6 +14,9 @@ pub(super) enum Category {
     Lists,
     /// How the Albums tab and the album it opens are shown.
     Albums,
+    /// How the Artists tab, who it credits, and the artist it opens are
+    /// shown.
+    Artists,
     /// The theme the app is drawn in.
     Appearance,
     /// The app's version, and its updates.
@@ -22,11 +25,12 @@ pub(super) enum Category {
 
 impl Category {
     /// Every category, in the order the list shows them.
-    pub(super) const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 7] = [
         Self::Library,
         Self::Playback,
         Self::Lists,
         Self::Albums,
+        Self::Artists,
         Self::Appearance,
         Self::About,
     ];
@@ -37,6 +41,7 @@ impl Category {
             Self::Playback => "Playback",
             Self::Lists => "Lists",
             Self::Albums => "Albums",
+            Self::Artists => "Artists",
             Self::Appearance => "Appearance",
             Self::About => "About",
         }

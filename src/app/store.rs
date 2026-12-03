@@ -7,7 +7,7 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use super::thumbnails::{self, Limits, Thumbnails};
 use super::{
-    Effect, Listing, Message, Model, albums, lyrics, playback, playlists, session, update,
+    Effect, Listing, Message, Model, albums, artists, lyrics, playback, playlists, session, update,
 };
 use crate::audio;
 use crate::library::{self, Library};
@@ -19,6 +19,8 @@ pub(crate) struct Store {
     lists: [ElementRef; Listing::COUNT],
     /// The Albums tab's grid, which an update may scroll.
     album_grid: ElementRef,
+    /// The Artists tab's grid, which an update may scroll.
+    artist_grid: ElementRef,
     player: Stored<audio::Player>,
     library: Stored<Library>,
     session: Stored<session::Writer>,
@@ -45,6 +47,7 @@ impl Store {
             model: signal_with(model, SignalEquals::Never),
             lists: Listing::ALL.map(|_| element_ref()),
             album_grid: element_ref(),
+            artist_grid: element_ref(),
             player: stored(player),
             library: stored(Library::spawn(move |event| {
                 library_events.send(event).is_ok()
@@ -105,6 +108,11 @@ impl Store {
     /// The handle of the Albums tab's grid, which an update may scroll.
     pub(super) fn album_grid(&self) -> ElementRef {
         self.album_grid
+    }
+
+    /// The handle of the Artists tab's grid, which an update may scroll.
+    pub(super) fn artist_grid(&self) -> ElementRef {
+        self.artist_grid
     }
 
     /// A derived value of the model; its readers run again only when it
@@ -181,6 +189,10 @@ impl Store {
                 Effect::SaveAlbumPreferences(preferences) => albums::save(preferences),
                 Effect::ScrollAlbumsToTop => {
                     self.album_grid.scroll_to_offset(px(0.0), false);
+                }
+                Effect::SaveArtistPreferences(preferences) => artists::save(preferences),
+                Effect::ScrollArtistsToTop => {
+                    self.artist_grid.scroll_to_offset(px(0.0), false);
                 }
                 Effect::CheckForUpdates => crate::platform::updates::check(false),
                 Effect::SyncLibrary => self

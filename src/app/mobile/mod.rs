@@ -16,7 +16,7 @@ mod workspace;
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
-use super::view::{album_view, playlist_prompt};
+use super::view::{album_view, artist_view, playlist_prompt};
 use split::Split;
 
 /// The top bar, border included.
@@ -52,5 +52,6 @@ pub(crate) fn root() -> impl IntoElement {
                 .child(playback::playback_bar()),
         )
         .child(album_view())
+        .child(artist_view())
         .child(playlist_prompt())
 }

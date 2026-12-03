@@ -16,6 +16,8 @@ pub(super) enum Kind {
     Library,
     /// The library's albums, as a grid of covers.
     Albums,
+    /// Everyone the library credits, as a grid of covers.
+    Artists,
     RecentlyAdded,
     MostPlayed,
     NowPlaying,
@@ -31,9 +33,10 @@ pub(super) enum Kind {
 
 impl Kind {
     /// Every tab, in the order the + menu offers them.
-    pub(super) const ALL: [Self; 11] = [
+    pub(super) const ALL: [Self; 12] = [
         Self::Library,
         Self::Albums,
+        Self::Artists,
         Self::RecentlyAdded,
         Self::MostPlayed,
         Self::Playlists,
@@ -49,6 +52,7 @@ impl Kind {
         match self {
             Self::Library => "Library",
             Self::Albums => "Albums",
+            Self::Artists => "Artists",
             Self::RecentlyAdded => "Recently Added",
             Self::MostPlayed => "Most Played",
             Self::NowPlaying => "Now Playing",
@@ -65,6 +69,7 @@ impl Kind {
         match self {
             Self::Library => "library",
             Self::Albums => "albums",
+            Self::Artists => "artists",
             Self::RecentlyAdded => "recently-added",
             Self::MostPlayed => "most-played",
             Self::NowPlaying => "now-playing",
@@ -125,6 +130,9 @@ pub(super) enum Message {
     Cycle(Direction),
     /// Closes the focused tab.
     CloseActive,
+    /// The workspace was laid out this wide: the first workspace gives its
+    /// left group a third of it, once.
+    Fit(f32),
 }
 
 /// One of the two tab groups a phone stacks ([`State::stacked`]).
@@ -156,6 +164,9 @@ pub(super) struct State {
     focus: Option<Kind>,
     /// The workspace is a phone's ([`Self::stacked`]).
     stacked: bool,
+    /// The first workspace, not yet laid out: its left group takes a third
+    /// of the room it is first given ([`Message::Fit`]).
+    unfitted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,33 +174,45 @@ pub(super) struct Outcome {
     pub(super) persist: bool,
 }
 
-/// What the left group of the first workspace takes: about a third of a
-/// maximized window.
+/// What the left group of the first workspace takes until it is laid out:
+/// a third of a maximized window.
 const DEFAULT_LEFT_WIDTH: f32 = 630.0;
+/// The share of the room the left group of the first workspace takes.
+const DEFAULT_LEFT_SHARE: f32 = 1.0 / 3.0;
 
-/// The first workspace: the Visualizer alone on the left, about a
-/// third of the room, and the library's tabs and Now Playing on the right.
+/// The first workspace, its left group `left` wide: the Visualizer alone
+/// on the left, and the library's tabs and Now Playing on the right.
+fn first_workspace(left: f32) -> DockNode {
+    let tabs = |kinds: &[Kind]| DockNode::Tabs {
+        id: None,
+        panels: kinds.iter().map(|&kind| kind.panel()).collect(),
+        active_index: 0,
+    };
+    DockNode::Split {
+        id: None,
+        axis: Axis::Horizontal,
+        children: vec![
+            tabs(&[Kind::Visualizer]),
+            tabs(&[
+                Kind::Library,
+                Kind::Playlists,
+                Kind::Albums,
+                Kind::NowPlaying,
+            ]),
+        ],
+        sizes: vec![Some(px(left)), None],
+    }
+}
+
+/// The first workspace: the Visualizer alone on the left, a third of the
+/// room once it is laid out, and the library's tabs and Now Playing on the
+/// right, the other two thirds.
 impl Default for State {
     fn default() -> Self {
-        let tabs = |kinds: &[Kind]| DockNode::Tabs {
-            id: None,
-            panels: kinds.iter().map(|&kind| kind.panel()).collect(),
-            active_index: 0,
-        };
-        Self::from_node(&DockNode::Split {
-            id: None,
-            axis: Axis::Horizontal,
-            children: vec![
-                tabs(&[Kind::Visualizer, Kind::Settings]),
-                tabs(&[
-                    Kind::Library,
-                    Kind::Playlists,
-                    Kind::Albums,
-                    Kind::NowPlaying,
-                ]),
-            ],
-            sizes: vec![Some(px(DEFAULT_LEFT_WIDTH)), None],
-        })
+        Self {
+            unfitted: true,
+            ..Self::from_node(&first_workspace(DEFAULT_LEFT_WIDTH))
+        }
     }
 }
 
@@ -200,9 +223,16 @@ impl State {
             tree: PaneTree::from_node(node, RootKind::Split),
             focus: None,
             stacked: false,
+            unfitted: false,
         };
         state.settle_focus(None);
         state
+    }
+
+    /// Whether the workspace waits to be told how wide it is laid out
+    /// ([`Message::Fit`]).
+    pub(super) fn awaits_fit(&self) -> bool {
+        self.unfitted && !self.stacked
     }
 
     /// The workspace as a phone keeps it: two groups, one over the other,
@@ -287,6 +317,13 @@ impl State {
                 if let Some(focus) = self.focus {
                     self.close(focus);
                 }
+            }
+            Message::Fit(width) => {
+                if self.awaits_fit() && width > 0.0 {
+                    let left = (width * DEFAULT_LEFT_SHARE).round();
+                    *self = Self::from_node(&first_workspace(left));
+                }
+                self.unfitted = false;
             }
         }
 
@@ -549,15 +586,28 @@ mod tests {
 
     #[test]
     fn the_first_workspace_has_the_visualizer_beside_the_library() {
-        let tabs = State::default();
+        let mut tabs = State::default();
         assert_eq!(
             (text(&tabs).as_str(), tabs.focus()),
             (
-                "h(t(visualizer*,settings):630,t(library*,playlists,albums,now-playing))",
+                "h(t(visualizer*):630,t(library*,playlists,albums,now-playing))",
                 Some(Kind::Visualizer)
             )
         );
         assert!(tabs.shows(L) && !tabs.shows(G));
+
+        // Laid out, the visualizer takes a third of the room, once.
+        assert!(tabs.awaits_fit());
+        apply!(tabs; Message::Fit(1500.0));
+        assert_eq!(
+            text(&tabs),
+            "h(t(visualizer*):500,t(library*,playlists,albums,now-playing))"
+        );
+        assert!(!tabs.awaits_fit());
+        apply!(tabs; Message::Fit(900.0));
+        assert!(text(&tabs).contains(":500,"));
+        // A workspace that was kept is the user's: it is not fitted.
+        assert!(!state("h(t(library*))").awaits_fit());
     }
 
     #[test]
@@ -604,6 +654,7 @@ mod tests {
             match kind {
                 L
                 | Kind::Albums
+                | Kind::Artists
                 | Kind::RecentlyAdded
                 | Kind::MostPlayed
                 | Kind::Playlists

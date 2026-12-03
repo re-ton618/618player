@@ -5,8 +5,8 @@ use nsh_core::prelude::*;
 
 use super::track_list::track_list;
 use super::{
-    add_tab_menu, albums, now_playing, playlists, queue_list, settings, song_information, stats,
-    tab_strip, visualizer, REGION_GAP,
+    add_tab_menu, albums, artists, now_playing, playlists, queue_list, settings, song_information,
+    stats, tab_strip, visualizer, REGION_GAP,
 };
 use crate::app::listing::Listing;
 use crate::app::store::{store, Store};
@@ -37,6 +37,7 @@ const DROP_TINT: f32 = 0.15;
 pub(in crate::app) fn workspace() -> impl IntoElement {
     let store = store();
     let layout = store.select(|model| model.tabs.layout());
+    let fitting = store.select(|model| model.tabs.awaits_fit());
     let tabs = move |message| store.dispatch(Message::Tabs(message));
 
     dock_area()
@@ -63,6 +64,12 @@ pub(in crate::app) fn workspace() -> impl IntoElement {
         .render_empty(|_: &DockPlacement| empty())
         .flex_1()
         .min_h(px(0.0))
+        // The first workspace takes its proportions from the room it gets.
+        .on_layout(move |frame: &Bounds<Points>| {
+            if fitting.get_untracked() {
+                tabs(TabMessage::Fit(frame.size.width.0));
+            }
+        })
         // Every group keeps half the gap clear around it: at the outside
         // that half is taken back, so the groups end where the bars do.
         .m(px(-GROUP_GAP / 2.0))
@@ -110,6 +117,7 @@ pub(in crate::app) fn content(kind: Kind) -> AnyElement {
     match kind {
         Kind::Library => track_list(Listing::Library).into_element(),
         Kind::Albums => albums::albums().into_element(),
+        Kind::Artists => artists::artists().into_element(),
         Kind::RecentlyAdded => track_list(Listing::RecentlyAdded).into_element(),
         Kind::MostPlayed => track_list(Listing::MostPlayed).into_element(),
         Kind::NowPlaying => now_playing::now_playing().into_element(),

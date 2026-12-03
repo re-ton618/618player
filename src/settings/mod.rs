@@ -7,7 +7,9 @@ use nsh_core::prelude::*;
 
 pub const TITLE: &str = "618 Player";
 pub const APP_ID: &str = "com.player618.app";
-pub const DEFAULT_SIZE: (i32, i32) = (960, 640);
+/// The window's size on the first launch, fitted to a smaller display;
+/// later launches open it as the last one left it.
+pub const DEFAULT_SIZE: (i32, i32) = (1280, 800);
 const MIN_SIZE: (f32, f32) = (840.0, 520.0);
 /// The top bar's place in the window (`app::view`): the window's padding
 /// from its top left corner, and its height.

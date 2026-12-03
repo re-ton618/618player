@@ -118,15 +118,15 @@ pub(super) fn page(store: Store) -> View {
         )
         .child(section_title("Columns").child(reset))
         .child(label_column_row("List").children(List::ALL.map(of_list)))
-        .child(columns(store))
+        .child(columns(store, None))
 }
 
-/// The columns of the list Settings shows: the ones it has, in their
-/// order, then the ones it leaves out. Made again whenever they change,
-/// as every line's place may have.
-fn columns(store: Store) -> impl IntoElement {
-    let chosen = store.select(|model| {
-        let list = model.settings_list;
+/// The columns of `fixed`, else of the list Settings shows: the ones it
+/// has, in their order, then the ones it leaves out. Made again whenever
+/// they change, as every line's place may have.
+pub(super) fn columns(store: Store, fixed: Option<List>) -> impl IntoElement {
+    let chosen = store.select(move |model| {
+        let list = fixed.unwrap_or(model.settings_list);
         (list, model.list_preferences.columns(list).to_vec())
     });
     dynamic(move || {

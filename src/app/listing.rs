@@ -16,15 +16,19 @@ pub(super) enum Listing {
     Playlist,
     /// The album open over the window, in disc and track order.
     Album,
+    /// Every song of the artist open over the window, in the order the
+    /// user chose for them.
+    Artist,
 }
 
 impl Listing {
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 6] = [
         Self::Library,
         Self::RecentlyAdded,
         Self::MostPlayed,
         Self::Playlist,
         Self::Album,
+        Self::Artist,
     ];
     pub(super) const COUNT: usize = Self::ALL.len();
 
