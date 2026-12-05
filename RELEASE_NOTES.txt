@@ -1,5 +1,7 @@
-Visualizer fixes for Windows PCs with two graphics processors.
+An equalizer, an Artists tab and a new app icon.
 
-- Fixed the Visualizer staying blank on Windows PCs that have both a graphics card and the processor's built-in graphics turned on
-- The Visualizer is now drawn by the same graphics processor as the rest of the window, instead of being copied over from the other one every frame
-- Fixed a vertical seam in the Nebula style on NVIDIA graphics cards. Nebula and Kaleidoscope look slightly different as a result
+- New Equalizer tab: shape the sound with its bands, save and import presets
+- New Artists tab: browse your library by artist
+- The window opens at the size you left it
+- Better default settings; Settings no longer opens as a tab by default
+- 618 Player now has its own icon on Windows and Android

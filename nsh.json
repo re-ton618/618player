@@ -1,8 +1,9 @@
 {
   "name": "618player",
   "id": "com.player618.app",
-  "version": "0.1.5",
-  "build": 6,
+  "version": "0.1.6",
+  "build": 7,
+  "icon": "icon.png",
   "appearance": "dark",
   "theme": "themes/dark-modern.json",
   "rust": ".",
