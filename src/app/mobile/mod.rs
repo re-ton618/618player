@@ -19,10 +19,12 @@ use nsh_core::prelude::*;
 use super::view::{album_view, artist_view, playlist_prompt};
 use split::Split;
 
-/// The top bar, border included.
+/// The top bar, border included; its cells are squares inside its lines.
 const TOP_BAR_HEIGHT: f32 = 52.0;
-/// A square icon cell of a bar: a touch target.
-const BAR_CELL_SIZE: f32 = 52.0;
+/// Inside its lines, each bottom row (the Now Playing bar, the progress and
+/// the controls) is this tall, and its icon cells are squares this wide:
+/// touch targets.
+const ROW_HEIGHT: f32 = 62.0;
 /// Icons in the bars.
 const BAR_ICON_SIZE: f32 = 18.0;
 /// The screen's padding, and the room between top-level regions.

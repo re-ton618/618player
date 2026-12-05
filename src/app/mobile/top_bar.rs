@@ -2,7 +2,7 @@ use nsh_base::{input, theme};
 use nsh_core::prelude::*;
 
 use super::split::Split;
-use super::{BAR_CELL_SIZE, BAR_ICON_SIZE, TOP_BAR_HEIGHT};
+use super::{BAR_ICON_SIZE, TOP_BAR_HEIGHT};
 use crate::app::store::store;
 use crate::app::tabs::{Half, Kind, Message as TabMessage};
 use crate::app::Message;
@@ -13,6 +13,8 @@ use crate::ui::{chrome_button, Icon, Tone};
 const SEARCH_PADDING: f32 = 14.0;
 const SEARCH_ICON_GAP: f32 = 10.0;
 const SEARCH_TEXT_SIZE: f32 = 15.0;
+/// The settings cell: a square inside the bar's lines, and its right line.
+const SETTINGS_WIDTH: f32 = TOP_BAR_HEIGHT - 2.0 + 1.0;
 
 /// The screen's top bar: settings on the left, the search across the
 /// rest. No window buttons: the system owns the window. Settings open in
@@ -41,7 +43,7 @@ pub(super) fn top_bar(split: Signal<Split>) -> impl IntoElement {
             reveal(settings_in.get_untracked().unwrap_or(Half::Upper));
         },
     )
-    .w(px(BAR_CELL_SIZE))
+    .w(px(SETTINGS_WIDTH))
     .border_r_1()
     .border_color(border);
 

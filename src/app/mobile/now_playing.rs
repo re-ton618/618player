@@ -12,6 +12,7 @@ use nsh_core::element::ImageSrc;
 use nsh_core::geometry::Percentage;
 use nsh_core::prelude::*;
 
+use super::ROW_HEIGHT;
 use crate::app::lyrics::Shown;
 use crate::app::store::{store, Store};
 use crate::app::view::{current_details, Details};
@@ -21,15 +22,16 @@ use crate::theme as tokens;
 use crate::ui::{bar_menu, caption, chrome_glyph, menu_divider, menu_row, strip, Icon, Tone};
 
 /// The shut sheet, its lines included.
-pub(super) const BAR_HEIGHT: f32 = 64.0;
+pub(super) const BAR_HEIGHT: f32 = ROW_HEIGHT + 2.0;
 /// Its artwork fills it inside its lines.
-const BAR_ARTWORK_SIZE: f32 = BAR_HEIGHT - 2.0;
+const BAR_ARTWORK_SIZE: f32 = ROW_HEIGHT;
 const BAR_PADDING: f32 = 14.0;
 const BAR_GAP: f32 = 2.0;
 const BAR_TITLE_TEXT_SIZE: f32 = 15.0;
 const BAR_ARTIST_TEXT_SIZE: f32 = 13.0;
-/// The add to playlist cell: a touch target.
-const ADD_WIDTH: f32 = 56.0;
+/// The add to playlist cell: a square as tall as the bar inside its lines,
+/// and its left line.
+const ADD_WIDTH: f32 = ROW_HEIGHT + 1.0;
 const ADD_ICON_SIZE: f32 = 18.0;
 const MENU_ROW_HEIGHT: f32 = 44.0;
 /// The track's name, who made it, its album and its format: this tall,

@@ -1,7 +1,7 @@
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
-use super::{BAR_CELL_SIZE, BAR_ICON_SIZE};
+use super::{BAR_ICON_SIZE, ROW_HEIGHT};
 use crate::app::playback::Transport;
 use crate::app::queue::Repeat;
 use crate::app::store::store;
@@ -9,9 +9,10 @@ use crate::app::view::progress;
 use crate::app::Message;
 use crate::ui::{chrome_button, Icon, Tone};
 
-/// The progress row and the controls row, each with its line.
-const PROGRESS_ROW_HEIGHT: f32 = 44.0;
-const CONTROLS_ROW_HEIGHT: f32 = 56.0;
+/// The progress row with its bottom line, and the controls row: each as
+/// tall as the Now Playing bar inside its lines.
+const PROGRESS_ROW_HEIGHT: f32 = ROW_HEIGHT + 1.0;
+const CONTROLS_ROW_HEIGHT: f32 = ROW_HEIGHT;
 /// The progress takes presses this far around its line: a fingertip.
 const PROGRESS_HIT_HEIGHT: f32 = 32.0;
 const TIME_TEXT_SIZE: f32 = 13.0;
@@ -24,11 +25,12 @@ const PLAY_ICON_SIZE: f32 = 24.0;
 pub(super) fn playback_bar() -> impl IntoElement {
     let store = store();
     let border = move || theme().border;
-    let cell = move |icon, icon_size, label, tone, message: Message| {
+    // A square cell, and the `lines` it has beside it.
+    let cell = move |icon, icon_size, label, tone, message: Message, lines: f32| {
         chrome_button(icon, icon_size, label, tone, move || {
             store.dispatch(message.clone())
         })
-        .w(px(BAR_CELL_SIZE))
+        .w(px(ROW_HEIGHT + lines))
     };
     let playing = store.select(|model| model.playback.transport() == Transport::Playing);
     let shuffled = store.select(|model| model.queue.shuffled());
@@ -49,6 +51,7 @@ pub(super) fn playback_bar() -> impl IntoElement {
             "Shuffle, on",
             Tone::Accent,
             Message::ShufflePressed,
+            1.0,
         )
         .border_r_1()
         .border_color(border)
@@ -60,6 +63,7 @@ pub(super) fn playback_bar() -> impl IntoElement {
             "Shuffle, off",
             Tone::Quiet,
             Message::ShufflePressed,
+            1.0,
         )
         .border_r_1()
         .border_color(border)
@@ -78,6 +82,7 @@ pub(super) fn playback_bar() -> impl IntoElement {
                 "Previous",
                 Tone::Quiet,
                 Message::PreviousPressed,
+                2.0,
             )
             .border_l_1()
             .border_r_1()
@@ -91,6 +96,7 @@ pub(super) fn playback_bar() -> impl IntoElement {
                     "Pause",
                     Tone::Accent,
                     Message::PlayPausePressed,
+                    1.0,
                 )
                 .border_r_1()
                 .border_color(border)
@@ -102,6 +108,7 @@ pub(super) fn playback_bar() -> impl IntoElement {
                     "Play",
                     Tone::Accent,
                     Message::PlayPausePressed,
+                    1.0,
                 )
                 .border_r_1()
                 .border_color(border)
@@ -114,6 +121,7 @@ pub(super) fn playback_bar() -> impl IntoElement {
                 "Next",
                 Tone::Quiet,
                 Message::NextPressed,
+                1.0,
             )
             .border_r_1()
             .border_color(border),
@@ -125,10 +133,17 @@ pub(super) fn playback_bar() -> impl IntoElement {
             Repeat::All => (Icon::Repeat, "Repeat, all", Tone::Accent),
             Repeat::One => (Icon::RepeatOne, "Repeat, one", Tone::Accent),
         };
-        cell(icon, BAR_ICON_SIZE, label, tone, Message::RepeatPressed)
-            .border_l_1()
-            .border_color(border)
-            .into_element()
+        cell(
+            icon,
+            BAR_ICON_SIZE,
+            label,
+            tone,
+            Message::RepeatPressed,
+            1.0,
+        )
+        .border_l_1()
+        .border_color(border)
+        .into_element()
     });
 
     let controls_row = view()

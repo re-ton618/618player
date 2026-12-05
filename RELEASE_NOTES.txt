@@ -1,7 +1,4 @@
-An equalizer, an Artists tab and a new app icon.
+A refreshed app icon.
 
-- New Equalizer tab: shape the sound with its bands, save and import presets
-- New Artists tab: browse your library by artist
-- The window opens at the size you left it
-- Better default settings; Settings no longer opens as a tab by default
-- 618 Player now has its own icon on Windows and Android
+- The 618 Player icon now has a border, on Windows and Android
+- Android uses a version of the icon drawn for small launcher sizes
