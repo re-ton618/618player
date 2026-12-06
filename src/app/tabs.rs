@@ -209,30 +209,6 @@ fn first_workspace(left: f32) -> DockNode {
     }
 }
 
-/// The phone's first workspace: the library's tabs, then the Visualizer,
-/// over Now Playing.
-fn phone_workspace() -> DockNode {
-    let tabs = |kinds: &[Kind]| DockNode::Tabs {
-        id: None,
-        panels: kinds.iter().map(|&kind| kind.panel()).collect(),
-        active_index: 0,
-    };
-    DockNode::Split {
-        id: None,
-        axis: Axis::Vertical,
-        children: vec![
-            tabs(&[
-                Kind::Library,
-                Kind::Playlists,
-                Kind::Albums,
-                Kind::Visualizer,
-            ]),
-            tabs(&[Kind::NowPlaying]),
-        ],
-        sizes: vec![None, None],
-    }
-}
-
 /// The first workspace: the Visualizer alone on the left, a third of the
 /// room once it is laid out, and the library's tabs and Now Playing on the
 /// right, the other two thirds.
@@ -268,12 +244,7 @@ impl State {
     /// the lower Now Playing alone (the phone's own sheet, not a tab) and
     /// the upper every other tab, its last one staying. A workspace of
     /// another shape is made into one: every tab but Now Playing goes up.
-    /// The first workspace, the desktop's with the Visualizer first, is the
-    /// phone's own: the library's tabs first, the Library showing.
     pub(super) fn stacked(mut self) -> Self {
-        if self.unfitted {
-            self = Self::from_node(&phone_workspace());
-        }
         self.stacked = true;
         self.stack();
         self
@@ -832,19 +803,6 @@ mod tests {
             assert!(tabs.focus().is_some_and(|focus| tabs.shows(focus)));
             assert_eq!(tabs.half(Half::Lower), [N], "{layout}");
         }
-    }
-
-    #[test]
-    fn a_phone_starts_on_the_library_with_the_visualizer_last() {
-        let tabs = State::default().stacked();
-        assert_eq!(
-            (text(&tabs).as_str(), tabs.focus()),
-            (
-                "v(t(library*,playlists,albums,visualizer),t(now-playing*))",
-                Some(L)
-            )
-        );
-        assert!(!tabs.awaits_fit());
     }
 
     #[test]

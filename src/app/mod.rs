@@ -516,7 +516,7 @@ impl Model {
                         return vec![Effect::ScrollToTop(Listing::Playlist)];
                     }
                 }
-                LibraryEvent::Failed(error) => crate::platform::report_error(&format!("Library failed: {error}")),
+                LibraryEvent::Failed(error) => eprintln!("Library failed: {error}"),
             },
             Message::SearchChanged(query) => {
                 if self.search_query == query {

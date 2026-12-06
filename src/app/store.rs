@@ -12,14 +12,6 @@ use super::{
 use crate::audio;
 use crate::library::{self, Library};
 
-/// When the library looks again once the user lets the app read the
-/// device's music: at once, then twice more while Android lets it in.
-const RESCAN_AFTER_GRANT: [std::time::Duration; 3] = [
-    std::time::Duration::ZERO,
-    std::time::Duration::from_secs(2),
-    std::time::Duration::from_secs(6),
-];
-
 #[derive(Clone, Copy)]
 pub(crate) struct Store {
     model: Signal<Model>,
@@ -100,17 +92,9 @@ impl Store {
             asking.set(true);
             spawn(async move {
                 match request_audio_access().await {
-                    AudioAccess::Granted => {
-                        // Android's media storage lets the files in a
-                        // while after the grant, the first look listing
-                        // none: the library looks again until they are.
-                        for wait in RESCAN_AFTER_GRANT {
-                            nsh_core::element::timer(wait).await;
-                            store
-                                .library
-                                .with(|library| library.send(library::LibraryCommand::Rescan));
-                        }
-                    }
+                    AudioAccess::Granted => store
+                        .library
+                        .with(|library| library.send(library::LibraryCommand::Rescan)),
                     AudioAccess::Unasked => asking.set(false),
                     AudioAccess::Held | AudioAccess::Refused => {}
                 }
