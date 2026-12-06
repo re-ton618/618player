@@ -33,6 +33,11 @@ pub(crate) fn export_dir() -> Option<PathBuf> {
         .or_else(dirs::home_dir)
 }
 
+/// Tells stderr what failed.
+pub(crate) fn report_error(said: &str) {
+    eprintln!("{said}");
+}
+
 /// Nothing to ask: the desktop lets the app read the user's files.
 pub(crate) async fn request_audio_access() -> AudioAccess {
     AudioAccess::Held

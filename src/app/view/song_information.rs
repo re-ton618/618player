@@ -48,6 +48,14 @@ pub(in crate::app) struct Details {
     pub(in crate::app) album: Option<SharedString>,
     /// Codec, rate, depth and channels, as a tag.
     pub(in crate::app) format: SharedString,
+    /// The album and its year, apart.
+    pub(in crate::app) album_parts: Vec<SharedString>,
+    /// The codec, as a tag.
+    pub(in crate::app) codec: Option<SharedString>,
+    /// The rate and depth, as tags.
+    pub(in crate::app) quality: Vec<SharedString>,
+    /// Codec, rate, depth and channels, as tags.
+    pub(in crate::app) tags: Vec<SharedString>,
     /// What is wrong with what is known of it.
     notice: Option<SharedString>,
     sections: Vec<Section>,
@@ -92,18 +100,33 @@ impl Details {
             (None, Some(year)) => Some(year.to_string()),
             (None, None) => None,
         };
+        let album_parts = [album.clone(), track.year.map(|year| year.to_string())]
+            .into_iter()
+            .flatten()
+            .map(SharedString::from)
+            .collect();
         let channels = track.channels.map(channels);
-        let format = [
-            track.codec.clone(),
+        let tag = |value: String| SharedString::from(value.to_uppercase());
+        let codec = track.codec.clone().map(tag);
+        let quality: Vec<SharedString> = [
             track.sample_rate.map(sample_rate),
             track.bit_depth.map(|bits| format!("{bits}-bit")),
-            channels.clone(),
         ]
         .into_iter()
         .flatten()
-        .collect::<Vec<_>>()
-        .join(" \u{b7} ")
-        .to_uppercase();
+        .map(tag)
+        .collect();
+        let format_tags: Vec<SharedString> = codec
+            .iter()
+            .chain(&quality)
+            .cloned()
+            .chain(channels.clone().map(tag))
+            .collect();
+        let format = format_tags
+            .iter()
+            .map(SharedString::as_ref)
+            .collect::<Vec<&str>>()
+            .join(" \u{b7} ");
         let gain = |db: Option<f64>| db.map(|db| format!("{db:+.2} dB"));
         let peak = |peak: Option<f64>| peak.map(|peak| format!("{peak:.6}"));
         let gains = &track.replay_gain;
@@ -188,6 +211,10 @@ impl Details {
             artist: artist.map(SharedString::from),
             album: album_line.map(SharedString::from),
             format: format.into(),
+            album_parts,
+            codec,
+            quality,
+            tags: format_tags,
             notice: notice(track).map(SharedString::from),
             sections,
         }
@@ -589,6 +616,10 @@ mod tests {
             &*details.format,
             "FLAC \u{b7} 44.1 KHZ \u{b7} 16-BIT \u{b7} STEREO"
         );
+        assert_eq!(details.album_parts, ["Album", "1999"]);
+        assert_eq!(details.codec.as_deref(), Some("FLAC"));
+        assert_eq!(details.quality, ["44.1 KHZ", "16-BIT"]);
+        assert_eq!(details.tags, ["FLAC", "44.1 KHZ", "16-BIT", "STEREO"]);
 
         let track_fields = values(&details, "TRACK");
         assert!(track_fields.contains(&("Track", "3 of 12".to_owned())));

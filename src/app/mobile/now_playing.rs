@@ -1,6 +1,6 @@
 //! The phone's Now Playing sheet, under the tab group: no header, no
-//! tabs. Shut, a bar of the artwork, the track's name and who made it, and
-//! the cell that puts it in a playlist; open, the artwork as large as its
+//! tabs. Shut, a bar of the artwork, the track's name and who made it, its
+//! format's badges and the cell that puts it in a playlist; open, the artwork as large as its
 //! room lets it be over the name. A tap on the artwork blurs it under the
 //! lyrics; a double tap on them takes them away.
 
@@ -29,6 +29,13 @@ const BAR_PADDING: f32 = 14.0;
 const BAR_GAP: f32 = 2.0;
 const BAR_TITLE_TEXT_SIZE: f32 = 15.0;
 const BAR_ARTIST_TEXT_SIZE: f32 = 13.0;
+/// The format's badges at the bar's right: 9pt in a bordered block this
+/// tall, inset this much, this far apart and from the bar's edge.
+const BADGE_TEXT_SIZE: f32 = 9.0;
+const BADGE_HEIGHT: f32 = 18.0;
+const BADGE_PADDING: f32 = 6.0;
+const BADGE_GAP: f32 = 4.0;
+const BADGES_PADDING: f32 = 10.0;
 /// The add to playlist cell: a square as tall as the bar inside its lines,
 /// and its left line.
 const ADD_WIDTH: f32 = ROW_HEIGHT + 1.0;
@@ -43,7 +50,13 @@ const TITLE_TEXT_SIZE: f32 = 20.0;
 const BYLINE_TEXT_SIZE: f32 = 15.0;
 const TAG_TEXT_SIZE: f32 = 10.0;
 const TAG_LETTER_SPACING: f32 = 0.8;
+/// The square between the parts of a line, and the room either side of it.
+const DIVIDER_SIZE: f32 = 4.0;
+const DIVIDER_GAP: f32 = 8.0;
 const PLACEHOLDER_TEXT_SIZE: f32 = 12.0;
+/// The top of the open sheet, where a finger swiping down shuts it: the
+/// lyrics under it scroll only from below it.
+const EDGE_HEIGHT: f32 = 56.0;
 /// The smallest the artwork is over the name; with less room it goes
 /// beside it.
 const SMALLEST_OVER: f32 = 140.0;
@@ -108,8 +121,8 @@ fn artwork(store: Store) -> Memo<SharedString> {
     })
 }
 
-/// The shut sheet: the artwork, the track's name and who made it, and the
-/// add to playlist cell. A tap on the rest of it opens the sheet; `drag`
+/// The shut sheet: the artwork, the track's name and who made it, its
+/// format's badges, and the add to playlist cell. A tap on the rest of it opens the sheet; `drag`
 /// makes it the handle that drags the sheet open.
 pub(super) fn bar(drag: impl Fn(View) -> View, open: impl Fn() + 'static) -> impl IntoElement {
     let store = store();
@@ -178,7 +191,14 @@ pub(super) fn bar(drag: impl Fn(View) -> View, open: impl Fn() + 'static) -> imp
             .label("Show Now Playing")
             .on_press(open)
             .child(art)
-            .child(names),
+            .child(names)
+            .child(dynamic(move || {
+                details
+                    .get()
+                    .and_then(|details| badges(&details))
+                    .map(IntoElement::into_element)
+                    .unwrap_or_else(|| view().into_element())
+            })),
     );
 
     view()
@@ -190,6 +210,47 @@ pub(super) fn bar(drag: impl Fn(View) -> View, open: impl Fn() + 'static) -> imp
             move || track.get().is_some(),
             move || add_to_playlist(store, track),
         ))
+}
+
+/// The track's format at the bar's right, under one another: its codec,
+/// then its rate and depth. None without either.
+fn badges(details: &Details) -> Option<View> {
+    let codec = badge(details.codec.clone().into_iter());
+    let quality = badge(details.quality.iter().cloned());
+    if codec.is_none() && quality.is_none() {
+        return None;
+    }
+    Some(
+        view()
+            .flex_shrink_0()
+            .h_full()
+            .items_end()
+            .justify_center()
+            .gap(px(BADGE_GAP))
+            .pr(px(BADGES_PADDING))
+            .when_some(codec, View::child)
+            .when_some(quality, View::child),
+    )
+}
+
+/// A bordered block of `parts`, a square in the accent between each two;
+/// none without any.
+fn badge(parts: impl Iterator<Item = SharedString>) -> Option<View> {
+    let parts = parts.map(|part| {
+        caption(part, BADGE_TEXT_SIZE)
+            .letter_spacing(AbsoluteLength::from(px(TAG_LETTER_SPACING)))
+            .number_of_lines(1)
+            .text_color(move || theme().muted_foreground)
+            .into_element()
+    });
+    parted(parts).map(|row| {
+        row.h(px(BADGE_HEIGHT))
+            .px(px(BADGE_PADDING))
+            .gap(px(BADGE_PADDING))
+            .bg(move || theme().background)
+            .border_1()
+            .border_color(move || theme().border)
+    })
 }
 
 /// The cell with its left edge, and its menu that puts the current track
@@ -241,9 +302,10 @@ fn add_to_playlist(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
 }
 
 /// The open sheet, fitted to its room: tall, the artwork across it over
-/// the name; short (dragged small, or the phone on its side), the artwork
-/// beside the name. `drag` makes the name the handle that drags the sheet
-/// shut. With nothing playing, the empty artwork and a strip that says so.
+/// the name; short (the phone on its side), the artwork beside the name.
+/// `drag` makes its top edge and the name the handles that swipe the sheet
+/// shut; a tap on the edge is one on the artwork under it. With nothing
+/// playing, the empty artwork and a strip that says so.
 pub(super) fn now_playing(drag: impl Fn(View) -> View + Copy + 'static) -> impl IntoElement {
     let store = store();
     let details = store.select(current_details);
@@ -345,6 +407,16 @@ pub(super) fn now_playing(drag: impl Fn(View) -> View + Copy + 'static) -> impl 
             .into_element(),
         }));
 
+    let edge = drag(
+        view()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .h(px(EDGE_HEIGHT))
+            .on_press(tapped),
+    );
+
     view()
         .flex_1()
         .min_w(px(0.0))
@@ -361,6 +433,7 @@ pub(super) fn now_playing(drag: impl Fn(View) -> View + Copy + 'static) -> impl 
         })
         .child(art)
         .child(about)
+        .child(edge)
 }
 
 /// The artwork filling its square; a placeholder when there is none.
@@ -477,8 +550,9 @@ fn lines(
     .element_ref(&list)
 }
 
-/// The track's name, who made it, its album and its format, a line each,
-/// over its bottom line.
+/// The track's name, who made it, its album and year, and its format, a
+/// line each, centered over its bottom line; the parts of a line apart by
+/// squares in the accent.
 fn identity(details: &Details) -> View {
     let line =
         |value: SharedString, size: f32, weight: FontWeight, color: fn() -> AdaptiveColor| {
@@ -486,6 +560,7 @@ fn identity(details: &Details) -> View {
                 .text_size(px(size))
                 .font_weight(weight)
                 .number_of_lines(1)
+                .text_center()
                 .text_color(color)
         };
     let muted: fn() -> AdaptiveColor = || theme().muted_foreground;
@@ -493,12 +568,25 @@ fn identity(details: &Details) -> View {
         .artist
         .clone()
         .unwrap_or_else(|| SharedString::from("Unknown artist"));
-    let format = details.format.clone();
+    let album = parted(details.album_parts.iter().map(|part| {
+        line(part.clone(), BYLINE_TEXT_SIZE, FontWeight::NORMAL, muted)
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
+            .into_element()
+    }));
+    let format = parted(details.tags.iter().map(|tag| {
+        caption(tag.clone(), TAG_TEXT_SIZE)
+            .letter_spacing(AbsoluteLength::from(px(TAG_LETTER_SPACING)))
+            .number_of_lines(1)
+            .text_color(muted)
+            .into_element()
+    }));
 
     view()
         .w_full()
         .h(px(IDENTITY_HEIGHT))
         .flex_shrink_0()
+        .items_center()
         .justify_center()
         .overflow_hidden()
         .px(px(IDENTITY_PADDING))
@@ -512,16 +600,37 @@ fn identity(details: &Details) -> View {
             || theme().foreground,
         ))
         .child(line(artist, BYLINE_TEXT_SIZE, FontWeight::NORMAL, muted))
-        .when_some(details.album.clone(), |lines, album| {
-            lines.child(line(album, BYLINE_TEXT_SIZE, FontWeight::NORMAL, muted))
-        })
-        .when_some((!format.is_empty()).then_some(format), |lines, format| {
-            lines.child(
-                caption(format, TAG_TEXT_SIZE)
-                    .letter_spacing(AbsoluteLength::from(px(TAG_LETTER_SPACING)))
-                    .text_color(muted),
-            )
-        })
+        .when_some(album, View::child)
+        .when_some(format, View::child)
+}
+
+/// `parts` in a centered row, a square in the accent between each two;
+/// none without any.
+fn parted(parts: impl Iterator<Item = AnyElement>) -> Option<View> {
+    let mut row = view()
+        .max_w(Percentage(1.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(DIVIDER_GAP));
+    let mut any = false;
+    for part in parts {
+        if any {
+            row = row.child(divider());
+        }
+        row = row.child(part);
+        any = true;
+    }
+    any.then_some(row)
+}
+
+/// The square between the parts of a line.
+fn divider() -> View {
+    view()
+        .w(px(DIVIDER_SIZE))
+        .h(px(DIVIDER_SIZE))
+        .flex_shrink_0()
+        .bg(move || theme().primary)
 }
 
 #[cfg(test)]

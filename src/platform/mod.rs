@@ -19,7 +19,7 @@ pub(crate) use system::media;
 #[cfg(not(target_os = "android"))]
 pub(crate) use system::presence;
 pub(crate) use system::{
-    audio_dir, config_dir, data_local_dir, export_dir, init, request_audio_access,
+    audio_dir, config_dir, data_local_dir, export_dir, init, report_error, request_audio_access,
 };
 
 /// The app's own updates: on a phone, nsh's prompt opens the release's APK.
