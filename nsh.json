@@ -5,6 +5,7 @@
   "build": 8,
   "icon": {
     "windows": "icon.png",
+    "linux": "icon.png",
     "android": "icon-android.png"
   },
   "appearance": "dark",
@@ -28,6 +29,24 @@
     "application": [
       "<service android:name=\"com.player618.media.PlaybackService\" android:exported=\"false\" android:foregroundServiceType=\"mediaPlayback\" />"
     ]
+  },
+  "store": {
+    "locales": {
+      "en-US": {
+        "name": "618 Player",
+        "subtitle": "A fast local music player",
+        "shortDescription": "Play the music library on your own disk.",
+        "description": "618 Player plays the music on your own disk: a library that follows your folders, albums, artists, playlists, lyrics, an equalizer, a visualizer and listening stats.",
+        "keywords": "music,player,audio,flac,library",
+        "supportUrl": "https://github.com/re-ton618/618player/issues",
+        "marketingUrl": "https://github.com/re-ton618/618player"
+      }
+    },
+    "linux": {
+      "license": "GPL-3.0-only",
+      "developer": "re-ton618",
+      "categories": ["AudioVideo", "Audio", "Player"]
+    }
   },
   "dependencies": {
     "nsh-extra": {

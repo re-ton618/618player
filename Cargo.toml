@@ -65,6 +65,9 @@ nsh-extra = { version = "0.8.0", features = ["share"] }
 # (`src/platform/updates.rs`); `net` is the HTTP it checks with
 # (macOS always has its own, and no such feature).
 [target.'cfg(target_os = "linux")'.dependencies]
+# The system's media controls, an MPRIS player on the session bus
+# (`src/platform/desktop/media/mpris.rs`); GTK's own, so it adds no crate.
+gio = "0.22"
 nsh-platform-linux = { version = "0.8.0", default-features = false, features = ["svg", "updater", "net", "shader"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

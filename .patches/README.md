@@ -3,7 +3,7 @@
 Two crates from crates.io, each with the lines marked `Patched (618 Player)`.
 Both are in `.cargo/config.toml`'s `[patch.crates-io]`. To see what a patch
 changes, compare it with the crate in the registry:
-`git diff --no-index %USERPROFILE%\.cargo\registry\src\<index>\nsh-engine-0.8.0\src patches\nsh-engine\src`.
+`git diff --no-index %USERPROFILE%\.cargo\registry\src\<index>\nsh-engine-0.8.0\src .patches\nsh-engine\src`.
 
 ## Shaders on the window's GPU: nsh-engine and nsh-platform-windows 0.8.0
 
@@ -61,11 +61,21 @@ in a generated workspace (`.nsh/rust`) that ignores the app's own `[patch]`
 tables, so with a patch in `Cargo.toml` only plain `cargo` builds had the
 fix, and `nsh package` (the releases) did not. Check that a build used them:
 `nsh package -v` prints
-`Compiling nsh-engine v0.8.0 (…\patches\nsh-engine)` and
-`Compiling nsh-platform-windows v0.8.0 (…\patches\nsh-platform-windows)`;
+`Compiling nsh-engine v0.8.0 (…\.patches\nsh-engine)` and
+`Compiling nsh-platform-windows v0.8.0 (…\.patches\nsh-platform-windows)`;
 without the path, the crates.io copy was built. The patched `nsh-engine` is
 built for every target, Android's too; `nsh-platform-windows` for Windows
 alone.
 
 Remove an entry in `.cargo/config.toml` and its folder once an nsh release
 has the fix.
+
+## Why the folder's name starts with a dot
+
+`nsh package` decides whether the runner links WebKitGTK (Linux) and
+WebView2 (Windows) by searching every `.rs` file under the app's crate for
+`WebView` or `web_view`, skipping `target` and folders whose names start
+with a dot. These crates are full of both, so as `patches/` every package
+linked a web view the app never makes: on Linux, a WebKitGTK the user had to
+install for nothing. Keep any vendored Rust source in a dot folder, and
+`WebView` out of `src/`'s code and comments.

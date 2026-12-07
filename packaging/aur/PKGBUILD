@@ -1,0 +1,30 @@
+# 618 Player from its GitHub Release's Linux archive (AUR: 618player-bin).
+# Raise pkgver with each release, then `updpkgsums` and `makepkg -si`.
+# Installed under /opt, the app cannot update itself: pacman updates it.
+pkgname=618player-bin
+pkgver=0.1.8
+pkgrel=1
+pkgdesc="A fast local music player"
+arch=('x86_64')
+url="https://github.com/re-ton618/618player"
+license=('GPL-3.0-only')
+depends=('gtk4' 'alsa-lib' 'glib2' 'hicolor-icon-theme')
+optdepends=('playerctl: media keys through MPRIS')
+provides=('618player')
+conflicts=('618player')
+options=('!strip' '!debug')
+source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/618player-$pkgver-linux-x86_64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  local id=com.player618.app
+  install -d "$pkgdir/opt" "$pkgdir/usr/bin"
+  cp -a 618player "$pkgdir/opt/618player"
+  ln -s /opt/618player/618player "$pkgdir/usr/bin/618player"
+  install -Dm644 "618player/$id.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/$id.png"
+  install -Dm644 "618player/$id.metainfo.xml" "$pkgdir/usr/share/metainfo/$id.metainfo.xml"
+  sed -e 's|^Name=.*|Name=618 Player|' \
+      -e '/^Name=/a GenericName=Music Player\nComment=Play the music library on your own disk' \
+      "618player/$id.desktop" > "$srcdir/$id.desktop"
+  install -Dm644 "$srcdir/$id.desktop" "$pkgdir/usr/share/applications/$id.desktop"
+}

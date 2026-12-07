@@ -1,13 +1,19 @@
 //! The system's media controls. On Windows they are its media transport
 //! controls ([`smtc`]): the volume flyout's player, the lock screen, the
 //! keyboard's media keys, and whatever else reads them (Discord Music
-//! Presence among others). macOS and Linux have none yet.
+//! Presence among others). On Linux they are an MPRIS player ([`mpris`]):
+//! the media keys (`playerctl`), the desktop's controls and status bars.
+//! macOS has none yet.
 
+#[cfg(target_os = "linux")]
+mod mpris;
 #[cfg(target_os = "windows")]
 mod smtc;
 
 use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
+pub(crate) use mpris::listen;
 #[cfg(target_os = "windows")]
 pub(crate) use smtc::listen;
 
@@ -30,8 +36,12 @@ pub(crate) struct NowPlaying {
 pub(crate) enum Remote {
     Play,
     Pause,
-    /// Android's alone: Windows asks for play or pause, as playback is.
-    #[allow(dead_code, reason = "Android's controls toggle")]
+    /// Android's and Linux's (MPRIS' `PlayPause`): Windows asks for play
+    /// or pause, as playback is.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "Android's and Linux's controls toggle")
+    )]
     Toggle,
     Next,
     Previous,
@@ -44,12 +54,14 @@ pub(crate) enum Remote {
 }
 
 /// No controls to hear on this system.
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub(crate) fn listen(_listener: impl Fn(Remote) + Send + Sync + 'static) {}
 
 /// Shows `now` as playing, or nothing: in the system's controls (Windows'
-/// alone) and on Discord.
+/// and Linux's) and on Discord.
 pub(crate) fn show(now: Option<&NowPlaying>) {
+    #[cfg(target_os = "linux")]
+    mpris::show(now);
     #[cfg(target_os = "windows")]
     smtc::show(now);
     super::presence::show(now);

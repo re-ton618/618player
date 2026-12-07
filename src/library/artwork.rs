@@ -18,7 +18,7 @@ pub(crate) fn load_embedded_data_uri(path: &Path) -> lofty::error::Result<Option
 
 /// The embedded cover of `path`, its bytes as the file holds them (the
 /// system's media controls read them).
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn load_embedded_picture(path: &Path) -> lofty::error::Result<Option<Vec<u8>>> {
     Ok(embedded(path)?.map(Picture::into_data))
 }

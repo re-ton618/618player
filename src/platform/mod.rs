@@ -13,7 +13,7 @@ use android as system;
 #[cfg(not(target_os = "android"))]
 use desktop as system;
 
-/// The system's media controls (macOS and Linux have none yet).
+/// The system's media controls (macOS has none yet).
 pub(crate) use system::media;
 /// Discord's Rich Presence.
 #[cfg(not(target_os = "android"))]

@@ -1,4 +1,4 @@
-# Builds 618 Player for Windows and Android and publishes them as a GitHub
+# Builds 618 Player for Windows, Linux and Android and publishes them as a GitHub
 # Release when a version tag is pushed:
 #
 #   1. set "version" in nsh.json (and raise "build": it is also Android's
@@ -6,7 +6,9 @@
 #   2. commit, then: git tag v0.2.0 && git push origin main v0.2.0
 #
 # The release holds the Windows installer, the portable zip (also what
-# installed Windows apps update from), the Android APK, and latest.json
+# installed Windows apps update from), the Linux archive (also what
+# installed Linux apps update from) with its .deb and .rpm, the Android APK,
+# and latest.json
 # signed with the update key, which the apps check at launch (nsh.json
 # "updater"). On Android its `android` link is the APK, which the app's
 # prompt opens.
@@ -113,6 +115,63 @@ jobs:
           name: windows
           path: dist
 
+  # Built on the oldest Ubuntu with GTK 4.14: a newer glibc than the user's
+  # stops the app from starting, and Arch, Fedora and the rest are newer.
+  linux:
+    needs: version
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      # GTK 4 for nsh's runner, ALSA for cpal. No WebKitGTK: the app makes no
+      # web view, so nsh leaves it out (.patches/README.md).
+      - name: Install the build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libasound2-dev clang pkg-config
+
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install nsh
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="$NSH_VERSION" sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      # The archive (and what self-updates install), then the .deb and .rpm,
+      # which reuse the build.
+      - name: Package
+        run: |
+          nsh package --target linux --format deb
+          nsh package --target linux --format rpm
+
+      - name: Gather
+        run: |
+          version="${{ needs.version.outputs.version }}"
+          out=.nsh/out
+          archive="$out/618player-$version-linux-x86_64.tar.gz"
+          [ -f "$archive" ] || { echo "nsh package wrote no $archive"; ls -R "$out"; exit 1; }
+          deb=$(find "$out" -maxdepth 1 -name '*.deb' | head -n1)
+          rpm=$(find "$out" -maxdepth 1 -name '*.rpm' | head -n1)
+          [ -n "$deb" ] || { echo "nsh package wrote no .deb"; exit 1; }
+          [ -n "$rpm" ] || { echo "nsh package wrote no .rpm"; exit 1; }
+          mkdir -p dist
+          cp "$archive" dist/
+          cp "$deb" "dist/618player-$version-linux-amd64.deb"
+          cp "$rpm" "dist/618player-$version-linux-x86_64.rpm"
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist
+
   android:
     needs: version
     runs-on: windows-latest
@@ -182,7 +241,7 @@ jobs:
           path: dist
 
   publish:
-    needs: [version, windows, android]
+    needs: [version, windows, linux, android]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -206,27 +265,30 @@ jobs:
           $tag = "${{ needs.version.outputs.tag }}"
           $base = "https://github.com/${{ github.repository }}/releases/download/$tag/"
           $archive = "built\618player-$version-windows-x86_64.zip"
+          $linux = "built\618player-$version-linux-x86_64.tar.gz"
           $apk = "618player-$version-android.apk"
           if (-not (Test-Path $archive)) { throw "No $archive" }
+          if (-not (Test-Path $linux)) { throw "No $linux" }
           if (-not (Test-Path "built\$apk")) { throw "No built\$apk" }
           New-Item -ItemType Directory -Force dist, previous | Out-Null
 
-          # The last release's archive: Windows apps running it download a
-          # small patch instead of the whole app.
+          # The last release's archives: Windows and Linux apps running it
+          # download a small patch instead of the whole app.
           $previous = @()
-          gh release download --repo "${{ github.repository }}" --pattern "*-windows-x86_64.zip" --dir previous
-          if ($LASTEXITCODE -eq 0) {
-            $previous = Get-ChildItem previous -Filter *.zip | ForEach-Object { "--previous"; $_.FullName }
-          } else {
-            Write-Host "No earlier release: no patch this time."
-            $global:LASTEXITCODE = 0
+          foreach ($pattern in "*-windows-x86_64.zip", "*-linux-x86_64.tar.gz") {
+              gh release download --repo "${{ github.repository }}" --pattern $pattern --dir previous
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "No earlier ${pattern}: no patch for it this time."
+                $global:LASTEXITCODE = 0
+            }
           }
+          $previous = Get-ChildItem previous -File | ForEach-Object { "--previous"; $_.FullName }
 
           if (-not $env:NSH_UPDATE_KEY) { throw "The NSH_UPDATE_KEY secret is not set" }
           $key = Join-Path $env:RUNNER_TEMP update.secret
           Set-Content -Path $key -Value $env:NSH_UPDATE_KEY.Trim() -NoNewline -Encoding ascii
           try {
-            nsh update-manifest $archive --key $key --notes RELEASE_NOTES.txt `
+            nsh update-manifest $archive $linux --key $key --notes RELEASE_NOTES.txt `
               --base-url $base --link "android=$base$apk" `
               @previous -o dist
             if ($LASTEXITCODE -ne 0) { throw "nsh update-manifest failed" }
@@ -259,6 +321,15 @@ jobs:
           - **618player-${{ needs.version.outputs.version }}-windows-x86_64.zip**: portable; unzip anywhere you can write to and run ``618player.exe``.
 
           The app is not code-signed yet, so Windows SmartScreen may say "Windows protected your PC": choose **More info**, then **Run anyway**.
+
+          ### Linux (x86_64; GTK 4.14+)
+
+          - **Arch Linux, Omarchy, Manjaro, EndeavourOS**: ``curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install-linux.sh | sh`` installs for your user (or build ``packaging/aur/PKGBUILD`` with ``makepkg -si``).
+          - **618player-${{ needs.version.outputs.version }}-linux-x86_64.tar.gz**: any distribution; the same install script installs it for your user and keeps it updated.
+          - **618player-${{ needs.version.outputs.version }}-linux-amd64.deb**: Debian, Ubuntu 24.04+ (``sudo apt install ./618player-*.deb``).
+          - **618player-${{ needs.version.outputs.version }}-linux-x86_64.rpm**: Fedora, openSUSE (``sudo dnf install ./618player-*.rpm``).
+
+          Media keys, Waybar and the desktop's media controls see the app through MPRIS.
 
           ### Android (8.0+, 64-bit)
 
