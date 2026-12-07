@@ -1,5 +1,7 @@
 //! Discord's Rich Presence: what plays, on the user's Discord profile as
-//! "Listening to" with its title, artist, progress and album cover. Discord
+//! "Listening to" with its title, artist, progress and album cover; a pause
+//! shows as "Paused" with how long for, and after [`PAUSE_SHOWN`] the
+//! activity comes down until something plays again. Discord
 //! is spoken to over its local IPC (a named pipe on Windows, a Unix socket
 //! elsewhere) on a thread of its own, so the app neither waits on Discord nor
 //! needs it running; Discord takes the activity down as the app exits.
@@ -33,7 +35,9 @@ const MIN_GAP: Duration = Duration::from_secs(4);
 const RECONNECT: Duration = Duration::from_secs(15);
 /// How long to wait after Discord turned the app away (a wrong client id).
 const REFUSED: Duration = Duration::from_secs(600);
-/// Two starts this close are the same: what playing on drifts by.
+/// How long a pause shows before the activity comes down.
+const PAUSE_SHOWN: Duration = Duration::from_secs(30);
+/// Two starts (or pauses) this close are the same: what playing on drifts by.
 const SAME_START_MS: u64 = 2_000;
 /// A text field's length in Discord, in UTF-16 units.
 const MIN_FIELD: usize = 2;
@@ -54,12 +58,57 @@ const PONG: u32 = 4;
 const HEADER: &str = "618player-discord-v1";
 
 /// What Discord is to show: the track (its position left at zero), and
-/// when it would have started had it played straight through (none while
-/// paused, which shows no progress).
+/// where it is in time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Wanted {
     now: NowPlaying,
-    started_ms: Option<u64>,
+    clock: Clock,
+}
+
+/// In Unix milliseconds: Discord counts on from them by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Clock {
+    /// Playing: when it would have started had it played straight through
+    /// (Discord shows progress).
+    Started(u64),
+    /// Paused since (Discord shows how long for).
+    Paused(u64),
+}
+
+impl Wanted {
+    /// `now` at `at_ms`; a track still paused keeps the pause `last` shows,
+    /// whatever else (a seek) changed while paused.
+    fn new(now: &NowPlaying, last: Option<&Self>, at_ms: u64) -> Self {
+        let now_shown = NowPlaying {
+            position_ms: 0,
+            ..now.clone()
+        };
+        let clock = if now.playing {
+            Clock::Started(at_ms.saturating_sub(now.position_ms))
+        } else {
+            match last {
+                Some(Self {
+                    now: last,
+                    clock: Clock::Paused(since),
+                }) if *last == now_shown => Clock::Paused(*since),
+                _ => Clock::Paused(at_ms),
+            }
+        };
+        Self {
+            now: now_shown,
+            clock,
+        }
+    }
+
+    /// How long a pause has left to show at `at_ms`; none while playing.
+    fn left(&self, at_ms: u64) -> Option<Duration> {
+        match self.clock {
+            Clock::Started(_) => None,
+            Clock::Paused(since) => {
+                Some(PAUSE_SHOWN.saturating_sub(Duration::from_millis(at_ms.saturating_sub(since))))
+            }
+        }
+    }
 }
 
 struct Presence {
@@ -73,18 +122,11 @@ struct Presence {
 
 static PRESENCE: Mutex<Option<Presence>> = Mutex::new(None);
 
-/// Shows `now` as playing on Discord, or nothing.
+/// Shows `now` as playing (or paused) on Discord, or nothing.
 pub(crate) fn show(now: Option<&NowPlaying>) {
-    let wanted = now.map(|now| Wanted {
-        started_ms: now
-            .playing
-            .then(|| unix_ms().saturating_sub(now.position_ms)),
-        now: NowPlaying {
-            position_ms: 0,
-            ..now.clone()
-        },
-    });
+    let at_ms = unix_ms();
     with(|presence| {
+        let wanted = now.map(|now| Wanted::new(now, presence.last.as_ref(), at_ms));
         presence.last.clone_from(&wanted);
         if presence.shown {
             presence.send(wanted);
@@ -211,18 +253,37 @@ impl Worker {
         }
     }
 
-    /// Tells Discord the latest it was asked, no faster than it takes it.
+    /// Tells Discord the latest it was asked, no faster than it takes it,
+    /// and takes a pause down once it has shown long enough.
     fn run(mut self, orders: &Receiver<Option<Wanted>>) {
+        // The latest order, until Discord shows it.
         let mut pending: Option<Option<Wanted>> = None;
+        // When the pause last ordered comes down.
+        let mut lapse: Option<Instant> = None;
         loop {
-            let received = match pending {
+            let now = Instant::now();
+            let timeout = pending
+                .as_ref()
+                .map(|_| self.wait())
+                .into_iter()
+                .chain(lapse.map(|at| at.saturating_duration_since(now)))
+                .min();
+            let received = match timeout {
                 None => orders.recv().map_err(|_| RecvTimeoutError::Disconnected),
-                Some(_) => orders.recv_timeout(self.wait()),
+                Some(timeout) => orders.recv_timeout(timeout),
             };
             match received {
-                Ok(order) => pending = Some(order),
+                Ok(order) => {
+                    let left = order.as_ref().and_then(|wanted| wanted.left(unix_ms()));
+                    lapse = left.map(|left| Instant::now() + left);
+                    pending = Some(order);
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
+            }
+            if lapse.is_some_and(|at| at <= Instant::now()) {
+                lapse = None;
+                pending = Some(None);
             }
             if self.wait().is_zero()
                 && let Some(order) = &pending
@@ -284,14 +345,22 @@ impl Worker {
             "status_display_type": SHOWS_DETAILS,
             "details": field(&now.title),
         });
-        if let Some(artist) = &now.artist {
-            activity["state"] = field(artist).into();
+        match (wanted.clock, &now.artist) {
+            (Clock::Started(_), Some(artist)) => activity["state"] = field(artist).into(),
+            (Clock::Started(_), None) => {}
+            (Clock::Paused(_), Some(artist)) => {
+                activity["state"] = field(&format!("Paused \u{b7} {artist}")).into();
+            }
+            (Clock::Paused(_), None) => activity["state"] = "Paused".into(),
         }
-        if let (Some(start), Some(duration)) = (
-            wanted.started_ms,
-            now.duration_ms.filter(|&duration| duration > 0),
-        ) {
-            activity["timestamps"] = json!({ "start": start, "end": start + duration });
+        match wanted.clock {
+            Clock::Started(start) => {
+                if let Some(duration) = now.duration_ms.filter(|&duration| duration > 0) {
+                    activity["timestamps"] = json!({ "start": start, "end": start + duration });
+                }
+            }
+            // No end: Discord counts how long it has been paused.
+            Clock::Paused(since) => activity["timestamps"] = json!({ "start": since }),
         }
         let mut assets = Map::new();
         if let Some(cover) = self.cover(now) {
@@ -351,9 +420,9 @@ fn same(a: &Option<Wanted>, b: &Option<Wanted>) -> bool {
         (None, None) => true,
         (Some(a), Some(b)) => {
             a.now == b.now
-                && match (a.started_ms, b.started_ms) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => a.abs_diff(b) <= SAME_START_MS,
+                && match (a.clock, b.clock) {
+                    (Clock::Started(a), Clock::Started(b))
+                    | (Clock::Paused(a), Clock::Paused(b)) => a.abs_diff(b) <= SAME_START_MS,
                     _ => false,
                 }
         }
@@ -546,7 +615,7 @@ mod tests {
 
     use super::*;
 
-    fn wanted(started_ms: Option<u64>) -> Option<Wanted> {
+    fn wanted(clock: Clock) -> Option<Wanted> {
         Some(Wanted {
             now: NowPlaying {
                 title: "Song".into(),
@@ -555,9 +624,9 @@ mod tests {
                 path: PathBuf::from("song.flac"),
                 duration_ms: Some(200_000),
                 position_ms: 0,
-                playing: started_ms.is_some(),
+                playing: matches!(clock, Clock::Started(_)),
             },
-            started_ms,
+            clock,
         })
     }
 
@@ -574,11 +643,41 @@ mod tests {
 
     #[test]
     fn playing_on_is_not_told_again_but_a_seek_or_a_pause_is() {
-        assert!(same(&wanted(Some(10_000)), &wanted(Some(11_500))));
-        assert!(!same(&wanted(Some(10_000)), &wanted(Some(40_000))));
-        assert!(!same(&wanted(Some(10_000)), &wanted(None)));
-        assert!(!same(&wanted(None), &None));
+        let started = |ms| wanted(Clock::Started(ms));
+        assert!(same(&started(10_000), &started(11_500)));
+        assert!(!same(&started(10_000), &started(40_000)));
+        assert!(!same(&started(10_000), &wanted(Clock::Paused(10_000))));
+        assert!(!same(&wanted(Clock::Paused(10_000)), &None));
         assert!(same(&None, &None));
+    }
+
+    #[test]
+    fn a_pause_keeps_its_start_until_it_plays_again() {
+        let mut now = wanted(Clock::Paused(0)).unwrap().now;
+        let paused = Wanted::new(&now, None, 50_000);
+        assert_eq!(paused.clock, Clock::Paused(50_000));
+        now.position_ms = 90_000;
+        let seeked = Wanted::new(&now, Some(&paused), 60_000);
+        assert_eq!(seeked.clock, Clock::Paused(50_000));
+        now.playing = true;
+        let resumed = Wanted::new(&now, Some(&seeked), 200_000);
+        assert_eq!(resumed.clock, Clock::Started(110_000));
+        now.playing = false;
+        let repaused = Wanted::new(&now, Some(&resumed), 210_000);
+        assert_eq!(repaused.clock, Clock::Paused(210_000));
+        now.title = "Other".into();
+        let other = Wanted::new(&now, Some(&repaused), 215_000);
+        assert_eq!(other.clock, Clock::Paused(215_000));
+    }
+
+    #[test]
+    fn a_pause_shows_for_thirty_seconds_and_playing_for_good() {
+        let paused = wanted(Clock::Paused(100_000)).unwrap();
+        assert_eq!(paused.left(100_000), Some(PAUSE_SHOWN));
+        assert_eq!(paused.left(120_000), Some(Duration::from_secs(10)));
+        assert_eq!(paused.left(130_000), Some(Duration::ZERO));
+        assert_eq!(paused.left(500_000), Some(Duration::ZERO));
+        assert_eq!(wanted(Clock::Started(100_000)).unwrap().left(500_000), None);
     }
 
     #[test]
@@ -587,7 +686,7 @@ mod tests {
         worker
             .covers
             .insert("artist\0album\0album".into(), Some("https://cover".into()));
-        let activity = worker.activity(&wanted(Some(1_000)).unwrap());
+        let activity = worker.activity(&wanted(Clock::Started(1_000)).unwrap());
         assert_eq!(activity["type"], 2);
         assert_eq!(activity["details"], "Song");
         assert_eq!(activity["state"], "Artist");
@@ -595,8 +694,10 @@ mod tests {
         assert_eq!(activity["timestamps"]["end"], 201_000);
         assert_eq!(activity["assets"]["large_image"], "https://cover");
         assert_eq!(activity["assets"]["large_text"], "Album");
-        let paused = worker.activity(&wanted(None).unwrap());
-        assert!(paused.get("timestamps").is_none());
+        let paused = worker.activity(&wanted(Clock::Paused(5_000)).unwrap());
+        assert_eq!(paused["state"], "Paused \u{b7} Artist");
+        assert_eq!(paused["timestamps"]["start"], 5_000);
+        assert!(paused["timestamps"].get("end").is_none());
     }
 
     #[test]
