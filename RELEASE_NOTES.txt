@@ -1,9 +1,5 @@
-A better now playing bar on Android, Linux support and a refreshed app icon.
+Visualizer fix for Linux with NVIDIA graphics, and a paused status on Discord.
 
-- Android: the now playing bar shows the song's format and quality, with the song, album and year centred
-- Android: swipe down on the top edge of the open player to close it, and swipe to switch between the player and your library
-- Android: the app opens on your library, and finds your music right after you allow access to it
-- Android: the library is no longer included in device backups, which could restore it broken
-- 618 Player now runs on Linux, with media key, playerctl and desktop controls, as a .deb, .rpm or archive
-- The 618 Player icon now has a border, on Windows and Android
-- Android uses a version of the icon drawn for small launcher sizes
+- Fixed the Visualizer standing still on Linux with NVIDIA graphics cards: it now moves with the music
+- Discord shows a paused song as "Paused", with how long it has been paused
+- After 30 seconds of pause the song comes off your Discord profile, and comes back when you play again
