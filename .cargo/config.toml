@@ -8,6 +8,9 @@
 # - nsh-platform-windows: an app window sends a shader view whose shared
 #   texture fails to open back to reading its frames, instead of leaving it
 #   blank.
+# - wgpu-hal: on OpenGL below GLSL 4.20 (NVIDIA's driver on Linux gives
+#   wgpu a 3.3 context), a shader's uniforms are bound where it reads them,
+#   so the visualizer no longer stands still.
 # Drop each once a release has its fix.
 #
 # Here and not in Cargo.toml's `[patch]`: `nsh run` and `nsh package` build
@@ -18,3 +21,4 @@
 [patch.crates-io]
 nsh-engine = { path = ".patches/nsh-engine" }
 nsh-platform-windows = { path = ".patches/nsh-platform-windows" }
+wgpu-hal = { path = ".patches/wgpu-hal" }

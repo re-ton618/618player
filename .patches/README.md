@@ -1,7 +1,7 @@
 # Patched crates
 
-Two crates from crates.io, each with the lines marked `Patched (618 Player)`.
-Both are in `.cargo/config.toml`'s `[patch.crates-io]`. To see what a patch
+Three crates from crates.io, each with the lines marked `Patched (618 Player)`.
+All are in `.cargo/config.toml`'s `[patch.crates-io]`. To see what a patch
 changes, compare it with the crate in the registry:
 `git diff --no-index %USERPROFILE%\.cargo\registry\src\<index>\nsh-engine-0.8.0\src .patches\nsh-engine\src`.
 
@@ -54,6 +54,29 @@ Only `render::frame` called `reveal`; windows made with `desktop::window`
 (618 Player's main window) draw through `window_frame`, so the view stayed
 queued and drew nothing, forever.
 
+## Uniforms on OpenGL below GLSL 4.20: wgpu-hal 29.0.4
+
+On Linux nsh opens its shaders' device on OpenGL first. NVIDIA's driver
+gives wgpu the 3.3 core context it asks for (`Version: 3.3.0 NVIDIA …`),
+so naga writes GLSL 330, which has no `layout(binding = N)` for uniform
+blocks. wgpu-hal still took the driver's `GL_ARB_compute_shader` to mean
+that the shaders carry their bindings (`SHADER_BINDING_LAYOUT`) and skipped
+binding the blocks after linking (`glUniformBlockBinding`): every block
+stayed at binding 0, and a shader's `uniforms` (binding 1) read nsh's
+built-ins (binding 0) instead. The visualizer's bands, peaks, wave and
+history never changed; only what follows `nsh.time` moved.
+
+- `src/gles/adapter.rs`: `SHADER_BINDING_LAYOUT` only from GLSL 4.20 or
+  ES 3.10, where naga writes the bindings; below, the blocks and textures
+  are bound after linking, as wgpu-hal already does for a context without
+  compute shaders.
+
+Mesa (AMD, Intel) gives a 4.6 context for the same request, which was
+never affected. Nothing nsh draws uses storage buffers, the one binding
+wgpu-hal cannot set after linking. Checked on an RTX 4090 (driver
+620.73.04): a uniform set each frame reads back as set, where before it
+read `nsh.size.x`. Upstream (`gfx-rs/wgpu` trunk) still has the old test.
+
 ## Where the patches are applied
 
 `.cargo/config.toml`'s `[patch.crates-io]`, not `Cargo.toml`'s: nsh builds
@@ -61,14 +84,15 @@ in a generated workspace (`.nsh/rust`) that ignores the app's own `[patch]`
 tables, so with a patch in `Cargo.toml` only plain `cargo` builds had the
 fix, and `nsh package` (the releases) did not. Check that a build used them:
 `nsh package -v` prints
-`Compiling nsh-engine v0.8.0 (…\.patches\nsh-engine)` and
-`Compiling nsh-platform-windows v0.8.0 (…\.patches\nsh-platform-windows)`;
-without the path, the crates.io copy was built. The patched `nsh-engine` is
-built for every target, Android's too; `nsh-platform-windows` for Windows
-alone.
+`Compiling nsh-engine v0.8.0 (…\.patches\nsh-engine)`,
+`Compiling nsh-platform-windows v0.8.0 (…\.patches\nsh-platform-windows)` and
+`Compiling wgpu-hal v29.0.4 (…/.patches/wgpu-hal)`;
+without the path, the crates.io copy was built. The patched `nsh-engine` and
+`wgpu-hal` are built for every target, Android's too; `nsh-platform-windows`
+for Windows alone.
 
-Remove an entry in `.cargo/config.toml` and its folder once an nsh release
-has the fix.
+Remove an entry in `.cargo/config.toml` and its folder once a release
+(nsh's, or wgpu's that nsh moves to) has the fix.
 
 ## Why the folder's name starts with a dot
 
