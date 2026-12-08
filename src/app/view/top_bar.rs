@@ -148,6 +148,9 @@ fn window_controls() -> View {
     view()
 }
 
+/// Under a tiling window manager only Close: such managers minimize no
+/// window and lay it out themselves (Omarchy's Hyprland ignores maximize
+/// requests), so the other two would do nothing.
 #[cfg(not(target_os = "macos"))]
 fn window_controls() -> View {
     let border = move || theme().border;
@@ -156,27 +159,63 @@ fn window_controls() -> View {
             .w(px(BAR_CELL_WIDTH))
             .border_l_1()
             .border_color(border)
+            // Linux reads the bar's drag before the button: a press here
+            // would wait to drag the window and never press the button.
+            .window_drag(false)
             .window_control(control)
     };
-    view()
-        .flex_row()
-        .h_full()
-        .child(window_button(
-            Icon::Minimize,
-            "Minimize",
-            Tone::Warning,
-            WindowControl::Minimize,
-        ))
-        .child(window_button(
-            Icon::Maximize,
-            "Maximize",
-            Tone::Success,
-            WindowControl::Maximize,
-        ))
-        .child(window_button(
-            Icon::Close,
-            "Close",
-            Tone::Danger,
-            WindowControl::Close,
-        ))
+    let mut controls = view().flex_row().h_full();
+    if !tiling_window_manager() {
+        controls = controls
+            .child(window_button(
+                Icon::Minimize,
+                "Minimize",
+                Tone::Warning,
+                WindowControl::Minimize,
+            ))
+            .child(window_button(
+                Icon::Maximize,
+                "Maximize",
+                Tone::Success,
+                WindowControl::Maximize,
+            ));
+    }
+    controls.child(window_button(
+        Icon::Close,
+        "Close",
+        Tone::Danger,
+        WindowControl::Close,
+    ))
+}
+
+/// Whether the session's window manager tiles: named by
+/// `XDG_CURRENT_DESKTOP` (a `:`-separated list), or its IPC socket set.
+#[cfg(target_os = "linux")]
+fn tiling_window_manager() -> bool {
+    const DESKTOPS: [&str; 12] = [
+        "Hyprland",
+        "sway",
+        "i3",
+        "niri",
+        "river",
+        "qtile",
+        "bspwm",
+        "dwm",
+        "awesome",
+        "xmonad",
+        "herbstluftwm",
+        "leftwm",
+    ];
+    const SOCKETS: [&str; 3] = ["HYPRLAND_INSTANCE_SIGNATURE", "SWAYSOCK", "NIRI_SOCKET"];
+    let named = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktops| {
+        desktops
+            .split(':')
+            .any(|d| DESKTOPS.iter().any(|t| d.eq_ignore_ascii_case(t)))
+    });
+    named || SOCKETS.iter().any(|v| std::env::var_os(v).is_some())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn tiling_window_manager() -> bool {
+    false
 }
