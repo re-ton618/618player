@@ -50,10 +50,13 @@ log = "0.4"
 ndk-context = "0.1.1"
 # Asks for the device's music (`permissions`). Named here, as its library's
 # own name (`nsh`) is lost to the crate nsh generates from this file.
-# `updater` checks GitHub Releases for a newer version and opens its APK
-# (`src/platform/updates.rs`). `shader` draws the visualizer on the GPU
-# (wgpu), as on every platform.
+# `updater` is nsh's updater, as on the desktop; on Android the app downloads
+# and installs the release's APK itself (`src/platform/android/updates.rs`).
+# `shader` draws the visualizer on the GPU (wgpu), as on every platform.
 nsh-android = { package = "nsh-platform-android", version = "0.8.0", default-features = false, features = ["svg", "updater", "shader"] }
+# Reads the release's signed manifest (`src/platform/android/updates.rs`);
+# nsh's own, so it adds no crate.
+nsh-updater = "0.8.0"
 # The system's share sheet, for the listening recap
 # (`src/app/view/stats.rs`); out of nsh-core since 0.8.0. An nshm, added
 # with `nsh add nsh-extra --features share` and linked for Android only

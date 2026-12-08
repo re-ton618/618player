@@ -22,7 +22,8 @@ pub(crate) use system::{
     audio_dir, config_dir, data_local_dir, export_dir, init, report_error, request_audio_access,
 };
 
-/// The app's own updates: on a phone, nsh's prompt opens the release's APK.
+/// The app's own updates: on a phone, the app downloads the release's APK
+/// and hands it to the system's installer.
 pub(crate) mod updates;
 
 /// Discord shows no phone's music.

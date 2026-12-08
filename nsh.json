@@ -21,13 +21,15 @@
       "android.permission.READ_MEDIA_AUDIO",
       "android.permission.READ_EXTERNAL_STORAGE",
       "android.permission.FOREGROUND_SERVICE",
-      "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"
+      "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+      "android.permission.REQUEST_INSTALL_PACKAGES"
     ],
     "libraries": [
       "android/media.jar"
     ],
     "application": [
-      "<service android:name=\"com.player618.media.PlaybackService\" android:exported=\"false\" android:foregroundServiceType=\"mediaPlayback\" />"
+      "<service android:name=\"com.player618.media.PlaybackService\" android:exported=\"false\" android:foregroundServiceType=\"mediaPlayback\" />",
+      "<provider android:name=\"com.player618.update.UpdateFiles\" android:authorities=\"com.player618.app.updates\" android:exported=\"false\" android:grantUriPermissions=\"true\" />"
     ]
   },
   "store": {

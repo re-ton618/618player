@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use nsh_android::jni::errors::Result;
 use nsh_android::jni::objects::{GlobalRef, JClass, JObject, JValue};
-use nsh_android::jni::sys::{jint, jlong, jobject};
+use nsh_android::jni::sys::{jint, jlong};
 use nsh_android::jni::{JNIEnv, NativeMethod};
 
 /// `Playback`, as its class loader names it.
@@ -111,35 +111,15 @@ pub(crate) fn show(now: Option<&NowPlaying>) {
 /// application's `Context`.
 fn bound<'local>(env: &mut JNIEnv<'local>) -> Result<(&'static GlobalRef, JObject<'local>)> {
     static PLAYBACK: OnceLock<GlobalRef> = OnceLock::new();
-    // SAFETY: nsh sets it before the app's code runs, to a global reference
-    // that is never deleted (`nsh_android::context`).
-    let context = unsafe {
-        JObject::from_raw(ndk_context::android_context().context() as jobject)
-    };
+    let context = super::context();
     if let Some(class) = PLAYBACK.get() {
         return Ok((class, context));
     }
-    // The app's classes are its loader's: a thread Rust started finds only
-    // the system's by name.
-    let loader = env
-        .call_method(&context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
-        .l()?;
-    let name = JObject::from(env.new_string(CLASS)?);
-    let class = JClass::from(
-        env.call_method(
-            &loader,
-            "loadClass",
-            "(Ljava/lang/String;)Ljava/lang/Class;",
-            &[JValue::Object(&name)],
-        )?
-        .l()?,
-    );
-    env.register_native_methods(&class, &[NativeMethod {
+    let class = super::app_class(env, CLASS, &[NativeMethod {
         name: "command".into(),
         sig: "(IJ)V".into(),
         fn_ptr: command as *mut c_void,
     }])?;
-    let class = env.new_global_ref(class)?;
     Ok((PLAYBACK.get_or_init(|| class), context))
 }
 

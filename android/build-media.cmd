@@ -1,7 +1,8 @@
 @echo off
 rem Builds android\media.jar (nsh.json `android.libraries`) from android\java:
-rem the media session, its notification and the playback service.
-rem Run it after changing the Java; `nsh package` turns the jar into dex.
+rem the media session, its notification and the playback service, and the
+rem app's own updates. Run it after changing the Java (build-media.sh
+rem elsewhere); `nsh package` turns the jar into dex.
 setlocal
 if not defined JAVA_HOME set "JAVA_HOME=C:\Program Files\Android\Android Studio\jbr"
 if not defined ANDROID_HOME set "ANDROID_HOME=%LOCALAPPDATA%\Android\Sdk"

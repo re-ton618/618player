@@ -1,11 +1,17 @@
 //! Android: the app's own directory, which only the engine knows, the
-//! shared Music folder, the user's leave to read it, and the system's media
-//! controls ([`media`]).
+//! shared Music folder, the user's leave to read it, the system's media
+//! controls ([`media`]) and the app's own updates ([`updates`]).
 
 pub(crate) mod media;
+pub(super) mod updates;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
+
+use nsh_android::jni::errors::Result as JniResult;
+use nsh_android::jni::objects::{GlobalRef, JClass, JObject, JValue};
+use nsh_android::jni::sys::jobject;
+use nsh_android::jni::{JNIEnv, NativeMethod};
 
 use super::AudioAccess;
 
@@ -45,15 +51,11 @@ pub(crate) fn init() {
     }
 }
 
-fn no_backup_dir() -> nsh_android::jni::errors::Result<PathBuf> {
-    use nsh_android::jni::objects::{JObject, JString};
-    use nsh_android::jni::sys::jobject;
+fn no_backup_dir() -> JniResult<PathBuf> {
+    use nsh_android::jni::objects::JString;
 
     nsh_android::with_env(|env| {
-        // SAFETY: nsh sets it before the app's code runs, to a global
-        // reference that is never deleted (`nsh_android::context`).
-        let context =
-            unsafe { JObject::from_raw(ndk_context::android_context().context() as jobject) };
+        let context = context();
         let directory = env
             .call_method(&context, "getNoBackupFilesDir", "()Ljava/io/File;", &[])?
             .l()?;
@@ -63,6 +65,35 @@ fn no_backup_dir() -> nsh_android::jni::errors::Result<PathBuf> {
         let path: String = env.get_string(&JString::from(path))?.into();
         Ok(PathBuf::from(path))
     })
+}
+
+/// The application's `Context`.
+fn context<'local>() -> JObject<'local> {
+    // SAFETY: nsh sets it before the app's code runs, to a global reference
+    // that is never deleted (`nsh_android::context`).
+    unsafe { JObject::from_raw(ndk_context::android_context().context() as jobject) }
+}
+
+/// The app's class `name` (`android/media.jar`), `natives` bound to it.
+/// Found by the application's class loader: a thread Rust started finds
+/// only the system's classes by name.
+fn app_class(env: &mut JNIEnv<'_>, name: &str, natives: &[NativeMethod]) -> JniResult<GlobalRef> {
+    let context = context();
+    let loader = env
+        .call_method(&context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+        .l()?;
+    let name = JObject::from(env.new_string(name)?);
+    let class = JClass::from(
+        env.call_method(
+            &loader,
+            "loadClass",
+            "(Ljava/lang/String;)Ljava/lang/Class;",
+            &[JValue::Object(&name)],
+        )?
+        .l()?,
+    );
+    env.register_native_methods(&class, natives)?;
+    env.new_global_ref(class)
 }
 
 /// Moves the database the app kept in its backed-up directory to `to`,
