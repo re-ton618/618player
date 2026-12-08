@@ -12,14 +12,6 @@ use super::{
 use crate::audio;
 use crate::library::{self, Library};
 
-/// When the library looks again once the user lets the app read the
-/// device's music: at once, then twice more while Android lets it in.
-const RESCAN_AFTER_GRANT: [std::time::Duration; 3] = [
-    std::time::Duration::ZERO,
-    std::time::Duration::from_secs(2),
-    std::time::Duration::from_secs(6),
-];
-
 #[derive(Clone, Copy)]
 pub(crate) struct Store {
     model: Signal<Model>,
@@ -93,27 +85,25 @@ impl Store {
 
         let store = *self;
         let asking = signal(false);
+        // The store's: the prompt pauses the app, and the effect, running
+        // again then, would cancel a task of its own before the user
+        // answers, leaving the library unscanned until the next launch.
+        let owner = Owner::current();
         effect(move || {
             if lifecycle() != Lifecycle::Active || asking.get_untracked() {
                 return;
             }
             asking.set(true);
-            spawn(async move {
-                match request_audio_access().await {
-                    AudioAccess::Granted => {
-                        // Android's media storage lets the files in a
-                        // while after the grant, the first look listing
-                        // none: the library looks again until they are.
-                        for wait in RESCAN_AFTER_GRANT {
-                            nsh_core::element::timer(wait).await;
-                            store
-                                .library
-                                .with(|library| library.send(library::LibraryCommand::Rescan));
-                        }
+            owner.run(|| {
+                spawn(async move {
+                    match request_audio_access().await {
+                        AudioAccess::Granted => store
+                            .library
+                            .with(|library| library.send(library::LibraryCommand::Rescan)),
+                        AudioAccess::Unasked => asking.set(false),
+                        AudioAccess::Held | AudioAccess::Refused => {}
                     }
-                    AudioAccess::Unasked => asking.set(false),
-                    AudioAccess::Held | AudioAccess::Refused => {}
-                }
+                });
             });
         });
     }

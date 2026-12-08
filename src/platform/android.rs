@@ -111,45 +111,39 @@ pub(crate) fn export_dir() -> Option<PathBuf> {
 }
 
 /// Asks for the device's music: `READ_MEDIA_AUDIO` from Android 13,
-/// `READ_EXTERNAL_STORAGE` before it (both declared in `nsh.json`).
-/// Android shows the prompt only while the app is in front. Then, the
-/// leave to show notifications (Android 13+), for the playback
-/// notification ([`media`]).
+/// `READ_EXTERNAL_STORAGE` before it (both declared in `nsh.json`), and
+/// for the leave to show notifications (Android 13+): some systems
+/// (ColorOS) hide the playback notification ([`media`]) of an app without
+/// it, though media notifications are meant to be exempt.
+///
+/// One request, which Android shows as one prompt after the other. Android
+/// shows the prompts only while the app is in front.
 pub(crate) async fn request_audio_access() -> AudioAccess {
     use nsh_android::permissions::{self, Permission};
-    const WANTED: [&str; 2] = [
+    /// The music's permissions, then the notifications'.
+    const WANTED: [&str; 3] = [
         "android.permission.READ_MEDIA_AUDIO",
         "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.POST_NOTIFICATIONS",
     ];
-    let access = if permissions::states(&WANTED)
-        .is_ok_and(|states| states.contains(&Permission::Granted))
-    {
-        AudioAccess::Held
-    } else {
-        match permissions::request(&WANTED).await {
-            Ok(answers) if answers.contains(&Permission::Granted) => AudioAccess::Granted,
-            Ok(_) => AudioAccess::Refused,
-            Err(error) => {
-                log::warn!("Music access request failed: {error}");
-                return AudioAccess::Unasked;
-            }
-        }
-    };
-    request_notifications().await;
-    access
-}
-
-/// Asks to show notifications, once: Android 13+ hides the playback
-/// notification of an app without it on some systems (ColorOS), though
-/// media notifications are meant to be exempt.
-async fn request_notifications() {
-    use nsh_android::permissions::{self, Permission};
-    const WANTED: [&str; 1] = ["android.permission.POST_NOTIFICATIONS"];
-    if permissions::states(&WANTED).is_ok_and(|states| states.first() != Some(&Permission::Default)) {
-        // Granted, refused for good, or not a permission on this system.
-        return;
+    const MUSIC: usize = 2;
+    let states = permissions::states(&WANTED);
+    let held = states
+        .as_ref()
+        .is_ok_and(|states| states[..MUSIC].contains(&Permission::Granted));
+    // Notifications granted, refused for good, or not a permission on this
+    // system: nothing is left to ask.
+    if held && states.is_ok_and(|states| states[MUSIC] != Permission::Default) {
+        return AudioAccess::Held;
     }
-    if let Err(error) = permissions::request(&WANTED).await {
-        log::warn!("Notification permission request failed: {error}");
+    let answers = permissions::request(&WANTED).await;
+    if let Err(error) = &answers {
+        log::warn!("Permission request failed: {error}");
+    }
+    match answers {
+        _ if held => AudioAccess::Held,
+        Ok(answers) if answers[..MUSIC].contains(&Permission::Granted) => AudioAccess::Granted,
+        Ok(_) => AudioAccess::Refused,
+        Err(_) => AudioAccess::Unasked,
     }
 }
