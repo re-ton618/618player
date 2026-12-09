@@ -24,9 +24,13 @@ mod workspace;
 
 pub(super) use albums::album_view;
 pub(super) use artists::artist_view;
+pub(super) use format::total_duration;
 pub(super) use playback::progress;
 pub(super) use playlist_prompt::playlist_prompt;
+pub(super) use playlists::{confirm_delete, track_count, year_span};
+pub(super) use settings::category_page;
 pub(super) use song_information::{current_details, Details};
+pub(super) use track_list::track_list;
 pub(super) use workspace::content;
 
 use nsh_base::theme;

@@ -41,8 +41,8 @@ const BADGES_PADDING: f32 = 10.0;
 const ADD_WIDTH: f32 = ROW_HEIGHT + 1.0;
 const ADD_ICON_SIZE: f32 = 18.0;
 const MENU_ROW_HEIGHT: f32 = 44.0;
-/// The track's name, who made it, its album and its format: this tall,
-/// its bottom line included.
+/// The least room the track's name, who made it, its album and its format
+/// are left under the artwork; they fill whatever the artwork leaves.
 const IDENTITY_HEIGHT: f32 = 116.0;
 const IDENTITY_PADDING: f32 = 16.0;
 const IDENTITY_GAP: f32 = 4.0;
@@ -551,8 +551,8 @@ fn lines(
 }
 
 /// The track's name, who made it, its album and year, and its format, a
-/// line each, centered over its bottom line; the parts of a line apart by
-/// squares in the accent.
+/// line each, centered in all the room the artwork leaves; the parts of a
+/// line apart by squares in the accent.
 fn identity(details: &Details) -> View {
     let line =
         |value: SharedString, size: f32, weight: FontWeight, color: fn() -> AdaptiveColor| {
@@ -584,15 +584,13 @@ fn identity(details: &Details) -> View {
 
     view()
         .w_full()
-        .h(px(IDENTITY_HEIGHT))
-        .flex_shrink_0()
+        .flex_1()
+        .min_h(px(0.0))
         .items_center()
         .justify_center()
         .overflow_hidden()
         .px(px(IDENTITY_PADDING))
         .gap(px(IDENTITY_GAP))
-        .border_b_1()
-        .border_color(move || theme().border)
         .child(line(
             details.title.clone(),
             TITLE_TEXT_SIZE,

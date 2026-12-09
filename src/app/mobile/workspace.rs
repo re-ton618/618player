@@ -5,6 +5,9 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::now_playing::{self, now_playing};
+use super::pages::Pages;
+use super::playlists::playlists;
+use super::settings::settings;
 use super::split::Split;
 use super::{BAR_ICON_SIZE, REGION_GAP};
 use crate::app::store::{store, Store};
@@ -28,11 +31,13 @@ const MENU_ROW_HEIGHT: f32 = 44.0;
 /// touches.
 const DRAG_SLOP: f32 = 8.0;
 
-/// What the two regions share: which of them has the room.
+/// What the two regions share: which of them has the room, and the page
+/// each tab shows.
 #[derive(Clone, Copy)]
 struct Deck {
     store: Store,
     split: Signal<Split>,
+    pages: Pages,
 }
 
 impl Deck {
@@ -65,10 +70,11 @@ impl Deck {
 ///
 /// Every tab is in the group, which keeps its last; Now Playing is the
 /// sheet, never a tab.
-pub(super) fn workspace(split: Signal<Split>) -> impl IntoElement {
+pub(super) fn workspace(split: Signal<Split>, pages: Pages) -> impl IntoElement {
     let deck = Deck {
         store: store(),
         split,
+        pages,
     };
 
     let grip = resizer(
@@ -143,14 +149,13 @@ fn sheet(deck: Deck) -> impl IntoElement {
 /// The tab group: its header, then every tab's body, the shown one's
 /// showing.
 fn group(deck: Deck) -> impl IntoElement {
-    let store = deck.store;
-    let tabs = store.select(|model| model.tabs.half(Half::Upper));
+    let tabs = deck.store.select(|model| model.tabs.half(Half::Upper));
     region(deck, Half::Upper)
         .child(strip(deck, tabs))
         .child(each(
             tabs,
             |kind: &Kind| *kind,
-            move |kind, _| body(store, kind.get_untracked()),
+            move |kind, _| body(deck, kind.get_untracked()),
         ))
 }
 
@@ -232,7 +237,10 @@ fn tab(deck: Deck, kind: Kind) -> impl IntoElement {
                 CLOSE_ICON_SIZE,
                 "Close tab",
                 Tone::Danger,
-                move || store.dispatch(Message::Tabs(TabMessage::Close(kind))),
+                move || {
+                    store.dispatch(Message::Tabs(TabMessage::Close(kind)));
+                    deck.pages.back(kind);
+                },
             )
             .w(px(CLOSE_WIDTH))
         },
@@ -286,17 +294,24 @@ fn add_menu(deck: Deck, tabs: Memo<Vec<Kind>>) -> impl IntoElement {
 
 /// The body of the tab of `kind` under the group's header, showing while
 /// its tab does. The library stays made while hidden, keeping its place;
-/// the rest are made when their tab shows.
-fn body(store: Store, kind: Kind) -> impl IntoElement {
-    let shown = store.select(move |model| model.tabs.shows(kind));
+/// the rest are made when their tab shows, on the page they were left on
+/// (`super::pages`).
+fn body(deck: Deck, kind: Kind) -> impl IntoElement {
+    let shown = deck.store.select(move |model| model.tabs.shows(kind));
     let body = view()
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
         .overflow_hidden()
         .style_when(move || !shown.get(), |style| style.hidden());
+    let pages = deck.pages;
+    let made = move || match kind {
+        Kind::Playlists => playlists(pages).into_element(),
+        Kind::Settings => settings(pages).into_element(),
+        _ => content(kind),
+    };
     match kind {
         Kind::Library => body.child(content(kind)),
-        _ => body.child(when(move || shown.get(), move || content(kind))),
+        _ => body.child(when(move || shown.get(), made)),
     }
 }

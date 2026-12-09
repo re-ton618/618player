@@ -21,7 +21,7 @@ pub(super) fn file_size(bytes: u64) -> String {
 
 /// A length of time as people say it, to the minute past one: "2 hr 13
 /// min", "48 min", "35 sec".
-pub(super) fn total_duration(milliseconds: u64) -> String {
+pub(in crate::app) fn total_duration(milliseconds: u64) -> String {
     let seconds = milliseconds / 1_000;
     let (hours, minutes) = (seconds / 3_600, seconds / 60 % 60);
     match (hours, minutes) {

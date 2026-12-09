@@ -46,4 +46,20 @@ impl Category {
             Self::About => "About",
         }
     }
+
+    /// What its page holds, in a line under its name where there is room
+    /// for one (a phone's index of the categories).
+    pub(super) const fn summary(self) -> &'static str {
+        match self {
+            Self::Library => "The folders your music is in, and what they hold.",
+            Self::Playback => "Shuffle, repeat, the volume, and when a track counts as played.",
+            Self::Lists => "How rows and dates read, and the columns of each list.",
+            Self::Albums => "Cover size and order of the albums, and the open album's cover.",
+            Self::Artists => {
+                "Cover size and order of the artists, how credits split, and the open artist."
+            }
+            Self::Appearance => "The theme the app is drawn in.",
+            Self::About => "The version that runs, and updates.",
+        }
+    }
 }

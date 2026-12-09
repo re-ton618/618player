@@ -23,6 +23,12 @@ pub(crate) enum Icon {
     SortAscending,
     SortDescending,
     Search,
+    /// A page's way back to the index it was opened from (a phone's).
+    Back,
+    /// An index's row that opens a page (a phone's).
+    Open,
+    /// The menu of what a page shows (a phone's).
+    More,
 }
 
 impl Icon {
@@ -51,6 +57,11 @@ impl Icon {
             Self::SortAscending => r#"<path d="m18 15-6-6-6 6"/>"#,
             Self::SortDescending => r#"<path d="m6 9 6 6 6-6"/>"#,
             Self::Search => r#"<circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35"/>"#,
+            Self::Back => r#"<path d="m15 18-6-6 6-6"/>"#,
+            Self::Open => r#"<path d="m9 18 6-6-6-6"/>"#,
+            Self::More => {
+                r#"<rect x="4" y="11" width="2" height="2"/><rect x="11" y="11" width="2" height="2"/><rect x="18" y="11" width="2" height="2"/>"#
+            }
         }
     }
 

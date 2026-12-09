@@ -47,7 +47,7 @@ impl Row {
 /// The column titles of `listing` over the virtualized list of its rows.
 /// Rows of another density, or with other columns, are other rows: the
 /// list is made again when the user chooses how it is laid out.
-pub(super) fn track_list(listing: Listing) -> impl IntoElement {
+pub(in crate::app) fn track_list(listing: Listing) -> impl IntoElement {
     let store = store();
     let count = store.select(move |model| model.rows(listing).len());
     let layout = store.select(move |model| Layout::of(model, List::of(listing)));

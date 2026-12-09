@@ -40,24 +40,15 @@ pub(super) fn settings() -> impl IntoElement {
     let store = store();
     let category = store.select(|model| model.settings_category);
 
-    let page = view()
+    let shown = view()
         .flex_1()
         .min_w(px(0.0))
         .h_full()
         .child(dynamic(move || {
-            let sections = match category.get() {
-                Category::Library => library::page(store),
-                Category::Playback => playback::page(store),
-                Category::Lists => lists::page(store),
-                Category::Albums => albums::page(store),
-                Category::Artists => artists::page(store),
-                Category::Appearance => appearance::page(store),
-                Category::About => about::page(store),
-            };
             scroll()
                 .flex_1()
                 .min_h(px(0.0))
-                .child(sections)
+                .child(category_page(store, category.get()))
                 .into_element()
         }));
 
@@ -66,7 +57,21 @@ pub(super) fn settings() -> impl IntoElement {
         .min_h(px(0.0))
         .flex_row()
         .child(categories(store))
-        .child(page)
+        .child(shown)
+}
+
+/// The sections of `category`'s page, each block owning the line under it;
+/// whoever shows them scrolls them.
+pub(in crate::app) fn category_page(store: Store, category: Category) -> View {
+    match category {
+        Category::Library => library::page(store),
+        Category::Playback => playback::page(store),
+        Category::Lists => lists::page(store),
+        Category::Albums => albums::page(store),
+        Category::Artists => artists::page(store),
+        Category::Appearance => appearance::page(store),
+        Category::About => about::page(store),
+    }
 }
 
 /// The column of categories on `card`, with its right edge where it meets

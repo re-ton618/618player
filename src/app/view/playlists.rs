@@ -239,12 +239,18 @@ fn playlist_row(store: Store, entry: Entry) -> impl IntoElement {
             store.dispatch(Message::RenamePlaylistPressed(id));
         }))
         .child(menu_row("Delete\u{2026}", move || {
-            confirm_delete(store, id, name.clone());
+            confirm_delete(store, id, name.clone(), || ());
         }))
 }
 
-/// Asks, in the system's alert, whether to delete the playlist.
-fn confirm_delete(store: Store, id: i64, name: SharedString) {
+/// Asks, in the system's alert, whether to delete the playlist; `deleted`
+/// runs once it is sure.
+pub(in crate::app) fn confirm_delete(
+    store: Store,
+    id: i64,
+    name: SharedString,
+    deleted: impl FnOnce() + 'static,
+) {
     let answer = alert_dialog()
         .title(format!("Delete \u{201c}{name}\u{201d}?"))
         .description("The playlist goes; its tracks stay in the library.")
@@ -252,11 +258,12 @@ fn confirm_delete(store: Store, id: i64, name: SharedString) {
         .destructive("delete", "Delete")
         .show();
     spawn(async move {
-        let deleted = answer
+        let sure = answer
             .await
             .is_ok_and(|answer| answer.action.as_deref() == Some("delete"));
-        if deleted {
+        if sure {
             store.dispatch(Message::DeletePlaylistConfirmed(id));
+            deleted();
         }
     });
 }
@@ -310,8 +317,8 @@ fn header(store: Store) -> View {
         .flex_row()
         .flex_wrap()
         .gap(px(STAT_GAP))
-        .child(stat("TRACKS", read(|summary| tracks(summary).into())))
-        .child(stat("YEARS", read(|summary| years(summary).into())))
+        .child(stat("TRACKS", read(|summary| track_count(summary).into())))
+        .child(stat("YEARS", read(|summary| year_span(summary).into())))
         .child(stat(
             "DURATION",
             read(|summary| total_duration(summary.duration_ms).into()),
@@ -362,7 +369,7 @@ fn stat(label: &'static str, value: impl Fn() -> SharedString + 'static) -> View
 }
 
 /// "12", or "12 · 2 not found" when files of it are not there.
-fn tracks(summary: &Summary) -> String {
+pub(in crate::app) fn track_count(summary: &Summary) -> String {
     match summary.missing {
         0 => summary.tracks.to_string(),
         missing => format!("{} \u{b7} {missing} not found", summary.tracks),
@@ -370,7 +377,7 @@ fn tracks(summary: &Summary) -> String {
 }
 
 /// "1994 – 2021", "2021", or a dash when none of it says.
-fn years(summary: &Summary) -> String {
+pub(in crate::app) fn year_span(summary: &Summary) -> String {
     match summary.years {
         Some((first, last)) if first == last => first.to_string(),
         Some((first, last)) => format!("{first} \u{2013} {last}"),
@@ -394,13 +401,13 @@ mod tests {
 
     #[test]
     fn the_header_figures_read_as_people_write_them() {
-        assert_eq!(tracks(&summary(12, 0, None)), "12");
-        assert_eq!(tracks(&summary(12, 2, None)), "12 \u{b7} 2 not found");
-        assert_eq!(years(&summary(1, 0, Some((2021, 2021)))), "2021");
+        assert_eq!(track_count(&summary(12, 0, None)), "12");
+        assert_eq!(track_count(&summary(12, 2, None)), "12 \u{b7} 2 not found");
+        assert_eq!(year_span(&summary(1, 0, Some((2021, 2021)))), "2021");
         assert_eq!(
-            years(&summary(1, 0, Some((1994, 2021)))),
+            year_span(&summary(1, 0, Some((1994, 2021)))),
             "1994 \u{2013} 2021"
         );
-        assert_eq!(years(&summary(1, 0, None)), "\u{2014}");
+        assert_eq!(year_span(&summary(1, 0, None)), "\u{2014}");
     }
 }
