@@ -45,6 +45,7 @@ impl Renderer {
     }
 
     /// `None`: this build has no renderer.
+    // Patched (618 Player): `.patches/README.md`.
     #[cfg(windows)]
     pub fn on_adapter(format: PixelFormat, _adapter: AdapterLuid) -> Option<Renderer> {
         Self::new(format)
@@ -53,6 +54,17 @@ impl Renderer {
     /// Calls `done(None)` at once: this build has no renderer.
     pub fn open(_format: PixelFormat, done: impl FnOnce(Option<Renderer>) + Send + 'static) {
         done(None);
+    }
+
+    /// Calls `done(None)` at once: this build has no renderer.
+    // Patched (618 Player): `.patches/README.md`.
+    #[cfg(windows)]
+    pub fn open_on_adapter(
+        format: PixelFormat,
+        _adapter: AdapterLuid,
+        done: impl FnOnce(Option<Renderer>) + Send + 'static,
+    ) {
+        Self::open(format, done);
     }
 
     /// Does nothing: no pipeline is ever compiled (`f` is dropped).
@@ -80,6 +92,18 @@ impl Renderer {
         drop(f);
         false
     }
+}
+
+/// How a call to [`ShaderView::update_size`] changed the view's geometry.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeChange {
+    /// Same size and scale as before.
+    Unchanged,
+    /// New non-zero size or scale.
+    Resized,
+    /// Collapsed to zero pixels.
+    Collapsed,
 }
 
 /// One view's state, which never renders.
@@ -120,8 +144,32 @@ impl ShaderView {
     /// Does nothing: a transition ends at once.
     pub fn start_transition_backwards(&mut self, _duration: Duration, _now: Instant) {}
 
+    /// `false`: there is no transition.
+    #[doc(hidden)]
+    pub fn has_transition(&self) -> bool {
+        false
+    }
+
+    /// `false`: a transition ends at once.
+    #[doc(hidden)]
+    pub fn is_transitioning(&self, _now: Instant) -> bool {
+        false
+    }
+
+    /// `None`: there is no transition.
+    #[doc(hidden)]
+    pub fn transition_end(&self) -> Option<Instant> {
+        None
+    }
+
     /// `false`: a transition ends at once.
     pub fn transitioning(&mut self, _now: Instant) -> bool {
+        false
+    }
+
+    /// `false`: there is no transition to finish.
+    #[doc(hidden)]
+    pub fn finish_transition(&mut self) -> bool {
         false
     }
 
@@ -145,6 +193,18 @@ impl ShaderView {
 
     /// Does nothing.
     pub fn set_size(&mut self, _size: Size<Points>, _scale: f32) {}
+
+    /// Does nothing.
+    #[doc(hidden)]
+    pub fn update_size(&mut self, _size: Size<Points>, _scale: f32) -> SizeChange {
+        SizeChange::Unchanged
+    }
+
+    /// `false`: there are no frames.
+    #[doc(hidden)]
+    pub fn is_collapsed(&self) -> bool {
+        false
+    }
 
     /// `false`: there are no frames.
     pub fn wants_frame(&self) -> bool {
@@ -180,6 +240,27 @@ impl ShaderView {
     #[cfg(any(target_vendor = "apple", windows))]
     pub fn show_on_surfaces(&mut self, _on: bool) {}
 
+    /// `false`: there are no frames, so none go to `window`.
+    ///
+    /// # Safety
+    ///
+    /// The real view's contract: `window` must stay valid until it is
+    /// replaced or the view dropped (this one never uses it).
+    #[cfg(target_os = "android")]
+    pub unsafe fn show_on_window(
+        &mut self,
+        _renderer: &Renderer,
+        _window: Option<std::ptr::NonNull<std::ffi::c_void>>,
+    ) -> bool {
+        false
+    }
+
+    /// `false`: there are no frames.
+    #[cfg(target_os = "android")]
+    pub fn on_window(&self) -> bool {
+        false
+    }
+
     /// `None`: there are no frames.
     #[cfg(windows)]
     pub fn surface(&self) -> Option<SharedTexture> {
@@ -199,6 +280,21 @@ impl ShaderView {
 
     /// `false`: there are no frames.
     pub fn render(&mut self, _renderer: &Renderer, _now: Instant) -> bool {
+        false
+    }
+
+    /// None: there are no frames.
+    pub fn take_first_frame(&mut self) -> Option<u64> {
+        None
+    }
+
+    /// No frame and no pipeline refusal: there is no renderer.
+    pub fn render_with_refusal(
+        &mut self,
+        _renderer: &Renderer,
+        _now: Instant,
+        _refused: &mut dyn FnMut(u64),
+    ) -> bool {
         false
     }
 }

@@ -37,7 +37,7 @@ permissions:
 env:
   # The nsh CLI that packages the app; raise it on purpose, after trying the
   # new one locally.
-  NSH_VERSION: v0.8.0
+  NSH_VERSION: v0.9.0
   CARGO_TERM_COLOR: always
   # The release profile. The workspace nsh builds the app in (.nsh/rust) sets
   # none and a [profile.release] in Cargo.toml is not seen from it, so cargo

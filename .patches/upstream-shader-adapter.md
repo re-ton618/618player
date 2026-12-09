@@ -1,7 +1,7 @@
 # For nsh's issue tracker (not filed)
 
-Two reports, one fix each, as nsh's CONTRIBUTING asks. Both are against
-0.8.0 and still apply to `main` at 96acc34f2 (2026-12-02).
+Two reports, one fix each, as nsh's CONTRIBUTING asks. Both were found on
+0.8.0 and still apply to 0.9.0 (24aaed6, 2026-12-09).
 
 ## 1. windows: shaders render on another GPU than the window's
 
@@ -54,10 +54,12 @@ platforms call `Renderer::new` as before):
   the last entry. `shader_off.rs` gets the same function.
 - `nsh-platform-windows`: `gfx::adapter()` reads the LUID from the Direct3D
   11 device (`IDXGIDevice::GetAdapter`, `GetDesc`), and
-  `Surface::shader_renderer` calls `Renderer::on_adapter` with it.
+  `Surface::shader_renderer` opens the device with
+  `Renderer::open_on_adapter` (0.9 opens it off the UI thread; the LUID is
+  read on it first).
 
-The diff: `patches/nsh-engine/src/{shader,shader_off,shader_frame,shader_surfaces_windows}.rs`
-and `patches/nsh-platform-windows/src/{gfx,surface}.rs` against 0.8.0.
+The diff: `.patches/nsh-engine/src/{shader,shader_off,shader_frame,shader_surfaces_windows}.rs`
+and `.patches/nsh-platform-windows/src/{gfx,surface}.rs` against 0.9.0.
 
 **Not done here.**
 
@@ -91,4 +93,4 @@ the view stays queued and draws nothing. Seen on the machine above: a
 `shader()` view in the main window of a Rust app was blank.
 
 **Fix.** `crate::shader::reveal();` at the top of `render::window_frame`,
-as `render::frame` has (`patches/nsh-platform-windows/src/render.rs`).
+as `render::frame` has (`.patches/nsh-platform-windows/src/render.rs`).

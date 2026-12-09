@@ -116,7 +116,7 @@ pub(crate) fn adapter_luid(device: &wgpu::Device) -> Option<windows_sys::Win32::
 
 /// Direct3D 12's adapter `luid` names among `instance`'s; `None` when it
 /// has none there (a GPU older than Direct3D 12, another API).
-// Patched (618 Player): `patches/README.md`.
+// Patched (618 Player): `.patches/README.md`.
 pub(crate) fn adapter(instance: &wgpu::Instance, luid: AdapterLuid) -> Option<wgpu::Adapter> {
     pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12))
         .into_iter()

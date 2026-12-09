@@ -57,7 +57,7 @@ pub(super) fn track_list(listing: Listing) -> impl IntoElement {
         untracked(move || {
             let header = header(store, listing, &layout);
             let height = row_height(layout.density);
-            let list = virtual_list(
+            let list = list(
                 move || count.get(),
                 move |at| track_row(store, listing, layout.clone(), at),
             )

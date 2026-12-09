@@ -60,7 +60,7 @@ pub struct SharedTexture {
 /// Windows: a GPU adapter, by the LUID the system gave it
 /// (`DXGI_ADAPTER_DESC::AdapterLuid`): the one a backend's Direct3D 11
 /// device is on (`Renderer::on_adapter`).
-// Patched (618 Player): `patches/README.md`.
+// Patched (618 Player): `.patches/README.md`.
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdapterLuid {

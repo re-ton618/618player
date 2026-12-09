@@ -1,4 +1,4 @@
-# nsh 0.8.0's crates with two fixes of ours (`.patches/README.md`), for a
+# nsh 0.9.0's crates with two fixes of ours (`.patches/README.md`), for a
 # machine with two GPUs (a CPU's integrated one left on beside a graphics
 # card), where the window draws on the default GPU and the shaders on the
 # low-power one:

@@ -162,7 +162,7 @@ fn queue(store: Store, layout: Layout) -> View {
         .child(order)
         .child(clear);
 
-    let list = virtual_list(
+    let list = list(
         move || count.get(),
         move |at| queue_row(store, layout.clone(), at),
     )

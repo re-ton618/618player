@@ -58,7 +58,7 @@ pub(super) fn artists() -> impl IntoElement {
             None => view().into_element(),
         }))
         .child(when(measured, move || {
-            virtual_list(
+            list(
                 move || count.get(),
                 move |at| tile(store, at, side, columns),
             )

@@ -3,9 +3,9 @@
 Three crates from crates.io, each with the lines marked `Patched (618 Player)`.
 All are in `.cargo/config.toml`'s `[patch.crates-io]`. To see what a patch
 changes, compare it with the crate in the registry:
-`git diff --no-index %USERPROFILE%\.cargo\registry\src\<index>\nsh-engine-0.8.0\src .patches\nsh-engine\src`.
+`git diff --no-index %USERPROFILE%\.cargo\registry\src\<index>\nsh-engine-0.9.0\src .patches\nsh-engine\src`.
 
-## Shaders on the window's GPU: nsh-engine and nsh-platform-windows 0.8.0
+## Shaders on the window's GPU: nsh-engine and nsh-platform-windows 0.9.0
 
 A desktop with a graphics card and the CPU's integrated GPU both enabled
 (here: an RTX 4090 the monitor is on, and a Ryzen 7800X3D's Radeon) drew
@@ -17,14 +17,18 @@ the two devices share cannot be opened across GPUs.
 
 - `nsh-engine`: `shader::Renderer::on_adapter(format, AdapterLuid)`
   (Windows only) opens the shaders' device on the Direct3D 12 adapter with
-  that LUID, and where Direct3D 12 has none does what `Renderer::new` does
-  (`src/shader.rs`, `src/shader_surfaces_windows.rs`, `src/shader_frame.rs`;
-  `src/shader_off.rs` has the same function for a build without shaders).
+  that LUID, and where Direct3D 12 has none does what `Renderer::new` does;
+  `Renderer::open_on_adapter` does it on a thread of its own, as
+  `Renderer::open` does `new` (`src/shader.rs`,
+  `src/shader_surfaces_windows.rs`, `src/shader_frame.rs`;
+  `src/shader_off.rs` has the same functions for a build without shaders).
   `Renderer::new` picks as before, so macOS, Linux and Android are as they
   were.
 - `nsh-platform-windows`: `gfx::adapter()` is the LUID of the adapter its
-  Direct3D 11 device is on, and `Surface::shader_renderer` asks for the
-  renderer there (`src/gfx.rs`, `src/surface.rs`).
+  Direct3D 11 device is on, and `Surface::shader_renderer` opens the
+  renderer there (`src/gfx.rs`, `src/surface.rs`). Since 0.9 the device
+  opens off the UI thread; the LUID is still read on it, where the Direct3D
+  11 device lives.
 
 Checked on that machine with
 `RUST_LOG=nsh_engine::shader=debug,nsh_platform_windows::shader=debug`: the
@@ -35,7 +39,7 @@ Windows' Settings > System > Display > Graphics moves the window's device
 
 `upstream-shader-adapter.md` is the text for nsh's issue tracker.
 
-## Shader views in app windows: nsh-platform-windows 0.8.0
+## Shader views in app windows: nsh-platform-windows 0.9.0
 
 One line added: `crate::shader::reveal();` at the top of
 `render::window_frame` (`src/render.rs`), as `render::frame` already has.
@@ -84,8 +88,8 @@ in a generated workspace (`.nsh/rust`) that ignores the app's own `[patch]`
 tables, so with a patch in `Cargo.toml` only plain `cargo` builds had the
 fix, and `nsh package` (the releases) did not. Check that a build used them:
 `nsh package -v` prints
-`Compiling nsh-engine v0.8.0 (…\.patches\nsh-engine)`,
-`Compiling nsh-platform-windows v0.8.0 (…\.patches\nsh-platform-windows)` and
+`Compiling nsh-engine v0.9.0 (…\.patches\nsh-engine)`,
+`Compiling nsh-platform-windows v0.9.0 (…\.patches\nsh-platform-windows)` and
 `Compiling wgpu-hal v29.0.4 (…/.patches/wgpu-hal)`;
 without the path, the crates.io copy was built. The patched `nsh-engine` and
 `wgpu-hal` are built for every target, Android's too; `nsh-platform-windows`
@@ -93,6 +97,13 @@ for Windows alone.
 
 Remove an entry in `.cargo/config.toml` and its folder once a release
 (nsh's, or wgpu's that nsh moves to) has the fix.
+
+A patch only replaces the version it is: on an nsh upgrade, cargo leaves
+the old one out (`warning: patch … was not used in the crate graph`) and
+builds the crates.io copy, without the fix. Copy the new release's crate
+here (without `.cargo_vcs_info.json`, `Cargo.lock` and `Cargo.toml.orig`),
+carry over the lines marked `Patched (618 Player)`, and check that cargo
+prints no such warning.
 
 ## Why the folder's name starts with a dot
 

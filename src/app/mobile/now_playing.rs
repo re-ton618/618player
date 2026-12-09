@@ -493,19 +493,19 @@ fn lines(
     lyrics: Arc<Lyrics>,
     tapped: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
-    let list = element_ref();
+    let list_ref = element_ref();
     let current = store.select(|model| model.lyrics.line_at(model.playback.position_ms()));
     let synced = lyrics.synced;
     if synced {
         effect(move || {
             if let Some(index) = current.get() {
                 let index = u32::try_from(index).unwrap_or(u32::MAX);
-                list.scroll_to_index(index, Percentage(CURRENT_LINE_AT), px(0.0), true);
+                list_ref.scroll_to_index(index, Percentage(CURRENT_LINE_AT), px(0.0), true);
             }
         });
     }
     let count = lyrics.lines.len();
-    virtual_list(
+    list(
         move || count,
         move |at| {
             let lyrics = Arc::clone(&lyrics);
@@ -547,7 +547,7 @@ fn lines(
     .estimated_item_size(px(LINE_HEIGHT))
     .py(px(LIST_PADDING_Y))
     .flex_1()
-    .element_ref(&list)
+    .element_ref(&list_ref)
 }
 
 /// The track's name, who made it, its album and year, and its format, a

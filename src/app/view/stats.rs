@@ -728,7 +728,7 @@ fn actions(report: Arc<Report>) -> View {
         .border_b_1()
         .border_color(border)
         .child(ui::button("Copy recap", move || {
-            let written = set_clipboard(recap_text(&report));
+            let written = set_clipboard_text(recap_text(&report));
             spawn(async move {
                 if !matches!(written.await, nsh_core::element::ClipboardWrite::Failed) {
                     copied.set(true);

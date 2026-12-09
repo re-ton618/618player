@@ -99,25 +99,25 @@ fn lyrics() -> impl IntoElement {
 
 /// The lines in a list; timed ones follow the position.
 fn lines(store: Store, lyrics: Arc<Lyrics>) -> impl IntoElement {
-    let list = element_ref();
+    let list_ref = element_ref();
     let current = store.select(|model| model.lyrics.line_at(model.playback.position_ms()));
     if lyrics.synced {
         effect(move || {
             if let Some(index) = current.get() {
                 let index = u32::try_from(index).unwrap_or(u32::MAX);
-                list.scroll_to_index(index, Percentage(CURRENT_LINE_AT), px(0.0), true);
+                list_ref.scroll_to_index(index, Percentage(CURRENT_LINE_AT), px(0.0), true);
             }
         });
     }
     let count = lyrics.lines.len();
-    virtual_list(
+    list(
         move || count,
         move |at| line(store, Arc::clone(&lyrics), current, at),
     )
     .estimated_item_size(px(LINE_HEIGHT))
     .py(px(LIST_PADDING_Y))
     .flex_1()
-    .element_ref(&list)
+    .element_ref(&list_ref)
 }
 
 /// A line of the lyrics: the one being sung in the foreground, the rest
