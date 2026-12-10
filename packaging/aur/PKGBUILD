@@ -2,7 +2,7 @@
 # Raise pkgver with each release, then `updpkgsums` and `makepkg -si`.
 # Installed under /opt, the app cannot update itself: pacman updates it.
 pkgname=618player-bin
-pkgver=0.1.8
+pkgver=0.1.9
 pkgrel=1
 pkgdesc="A fast local music player"
 arch=('x86_64')
