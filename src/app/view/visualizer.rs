@@ -20,6 +20,12 @@
 //! - Kaleidoscope: the plane folded by mirrors again and again into
 //!   stars and triangles, each fold's lines lit by a part of the spectrum,
 //!   the facets between them by the past.
+//! - Meadow: a photo of barley in the wind, drawn in ASCII: each cell of
+//!   text a stroke turned as the strands under it turn. They sway like a
+//!   school of fish, stirring where they stand; every sudden rise in the
+//!   sound, a drum or a clap or a horn coming in, is a gust from the right
+//!   (or now and then from the bottom left) that turns stretches of the
+//!   whole field at once, and they swing back and settle.
 //!
 //! The GPU draws it where the platform has one ([`shaders_available`]): a
 //! WGSL shader per style that colors every pixel. A machine without one
@@ -42,11 +48,13 @@ use nsh_core::shader::{Shader, UniformValue};
 use nsh_core::WheelEvent;
 
 use crate::app::visualizer::{
-    Analyzer, Picture, Style, BANDS, COLUMNS, HISTORY, ROWS, WAVE, WINDOW,
+    Analyzer, Picture, Style, BANDS, COLUMNS, GUSTS, HISTORY, ROWS, WAVE, WINDOW,
 };
 use crate::audio::tap;
 use crate::ui::caption;
 
+mod field;
+mod glyphs;
 mod sketch;
 mod styles;
 
@@ -88,6 +96,7 @@ const IDLE_TEXT_SIZE: f32 = 11.0;
 const PER_WORD: usize = 3;
 const HISTORY_QUADS: usize = HISTORY.div_ceil(PER_WORD).div_ceil(4);
 const _: () = assert!(HISTORY_QUADS == 171, "COMMON's `history` has 171");
+const _: () = assert!(GUSTS == 12, "COMMON's `gusts` has 12");
 
 /// What every style's program starts with, after the constants above
 /// ([`constants`]): the uniforms, how to read them, and a band's color.
@@ -104,6 +113,13 @@ struct Uniforms {
     accent: vec4f,
     ground: vec4f,
     history: array<vec4f, 171>,
+    // The sound's sudden rises lately: which way each blows (radians up
+    // from the right), how strong it is (0: no gust), a number of its own,
+    // and how long ago it landed, in seconds.
+    gusts: array<vec4f, 12>,
+    // A steady clock, in seconds; how loud it has been lately, and how
+    // loud it is this moment.
+    air: vec4f,
 }
 
 fn band(index: i32) -> f32 {
@@ -128,8 +144,12 @@ fn tint(along: f32, value: f32) -> vec3f {
     return mix(uniforms.accent.rgb, wave, 0.45) * (0.65 + 0.6 * value);
 }
 
-fn finish(color: vec3f) -> vec4f {
-    return vec4f(clamp(color, vec3f(0.0), vec3f(1.0)), 1.0);
+// The color at `uv`, dithered by about a step of eight bits either way so
+// that faint glows on the ground fade without bands.
+fn finish(color: vec3f, uv: vec2f) -> vec4f {
+    let q = floor(uv * nsh.size * nsh.scale);
+    let dither = (hash(q) + hash(q + vec2f(17.0, 31.0)) - 1.0) / 255.0;
+    return vec4f(clamp(color + vec3f(dither), vec3f(0.0), vec3f(1.0)), 1.0);
 }
 
 // The spectrum along `x`, 0 the lowest band to 1 the highest, smoothly
@@ -247,7 +267,7 @@ fn shade(uv: vec2f) -> vec4f {
     let core = 1.0 - smoothstep(width * 0.5, width * 0.5 + 1.0, nearest);
     color += hue * exp(-nearest / (5.0 + 9.0 * bass)) * (0.3 + 0.5 * whole);
     color = mix(color, mix(hue, vec3f(1.0), 0.4), core);
-    return finish(color);
+    return finish(color, uv);
 }
 "#;
 
@@ -318,7 +338,7 @@ fn shade(uv: vec2f) -> vec4f {
         let trace = 1.0 - smoothstep(0.8 * pixel, 2.0 * pixel, abs(r - circle));
         color = mix(color, mix(tint(angle / TAU, whole), vec3f(1.0), 0.3), trace * 0.8);
     }
-    return finish(color);
+    return finish(color, uv);
 }
 "#;
 
@@ -374,7 +394,7 @@ fn shade(uv: vec2f) -> vec4f {
     // A heart that beats with the bass.
     color += accent * exp(-length(p) * (2.8 - 1.4 * bass)) * 0.4 * bass * bass;
 
-    return finish(color);
+    return finish(color, uv);
 }
 "#;
 
@@ -394,7 +414,7 @@ pub(super) fn visualizer() -> impl IntoElement {
         .child(dynamic(move || {
             let style = style.get();
             when(shaders_available, move || match program(style) {
-                Some(program) => gpu(program, picture, resting).into_element(),
+                Some(program) => gpu(style, program, picture, resting).into_element(),
                 None => cpu(style, picture).into_element(),
             })
             .otherwise(move || cpu(style, picture).into_element())
@@ -551,7 +571,8 @@ fn listen(picture: Signal<Picture>, named_until: Signal<Option<Instant>>) {
                 named_until.set(None);
             }
             let taken = tap::take(&mut samples);
-            if heard.is_some_and(|heard| heard != taken.written) {
+            let news = heard.map_or(0, |heard| taken.written.saturating_sub(heard));
+            if news > 0 {
                 played_at = Some(now);
             }
             heard = Some(taken.written);
@@ -561,7 +582,8 @@ fn listen(picture: Signal<Picture>, named_until: Signal<Option<Instant>>) {
             if resting && !fresh {
                 continue;
             }
-            picture.set(*analyzer.step(&samples, taken.rate, fresh, step));
+            let news = fresh.then_some(usize::try_from(news).unwrap_or(WINDOW));
+            picture.set(*analyzer.step(&samples, taken.rate, news, step));
         }
     });
 }
@@ -583,6 +605,7 @@ fn constants() -> String {
         ("WAVE", WAVE as i32),
         ("COLUMNS", COLUMNS as i32),
         ("ROWS", ROWS as i32),
+        ("GUSTS", GUSTS as i32),
     ]
     .into_iter()
     .chain(styles::INTEGERS.iter().copied());
@@ -607,8 +630,14 @@ fn source(style: Style) -> String {
         Style::Studio => styles::STUDIO,
         Style::Dots => styles::DOTS,
         Style::Kaleidoscope => styles::KALEIDOSCOPE,
+        Style::Meadow => styles::MEADOW,
     };
-    format!("{}{COMMON}{body}", constants())
+    let glyphs = if style == Style::Meadow {
+        field::wgsl() + &glyphs::wgsl()
+    } else {
+        String::new()
+    };
+    format!("{}{COMMON}{glyphs}{body}", constants())
 }
 
 /// The GPU's program for `style`, or `None` (said why) when it does not
@@ -624,10 +653,27 @@ fn program(style: Style) -> Option<Shader> {
         .ok()
 }
 
-/// The picture drawn by the GPU.
-fn gpu(program: Shader, picture: Signal<Picture>, resting: Memo<bool>) -> impl IntoElement {
-    shader()
-        .source(program)
+/// The picture drawn by the GPU. Meadow's draws through its photo, which
+/// its program reads as what it draws (`sample_content`).
+fn gpu(
+    style: Style,
+    program: Shader,
+    picture: Signal<Picture>,
+    resting: Memo<bool>,
+) -> impl IntoElement {
+    let view = match (style, field::picture()) {
+        (Style::Meadow, Some(photo)) => shader_effect().child(
+            image(photo)
+                .object_fit(ResizeMode::Stretch)
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0)),
+        ),
+        _ => shader(),
+    };
+    view.source(program)
         .uniform("bands", move || picture.with(|picture| quads(&picture.bands)))
         .uniform("peaks", move || picture.with(|picture| quads(&picture.peaks)))
         .uniform("wave", move || picture.with(|picture| quads(&picture.wave)))
@@ -642,6 +688,16 @@ fn gpu(program: Shader, picture: Signal<Picture>, resting: Memo<bool>) -> impl I
         })
         .uniform("history", move || {
             picture.with(|picture| quads(&packed(&picture.history)))
+        })
+        .uniform("gusts", move || {
+            picture.with(|picture| {
+                UniformValue::List(picture.gusts.map(UniformValue::from).to_vec())
+            })
+        })
+        .uniform("air", move || {
+            picture.with(|picture| {
+                UniformValue::from([picture.clock, picture.air, picture.loud, 0.0])
+            })
         })
         .uniform("accent", move || {
             UniformValue::from(resolved(theme().primary))
@@ -682,6 +738,7 @@ fn cpu(style: Style, picture: Signal<Picture>) -> impl IntoElement {
                     Style::Studio => sketch::studio(painter, picture, room, accent),
                     Style::Dots => sketch::dots(painter, picture, room, accent),
                     Style::Kaleidoscope => sketch::kaleidoscope(painter, picture, room, accent),
+                    Style::Meadow => sketch::meadow(painter, picture, room, accent),
                 })
             })
             .flex_1(),

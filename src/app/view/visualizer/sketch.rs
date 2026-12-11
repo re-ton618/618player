@@ -307,6 +307,87 @@ fn frame(painter: Painter, accent: Hsla, low: (f32, f32), high: (f32, f32)) -> P
         .stroke()
 }
 
+/// A field of short strokes, each turned as the grass under it stirs
+/// where it stands, more the louder it has been; each gust turns stretches
+/// of the whole field toward the way it blows, which swing back and settle,
+/// and light with it; coarser than the GPU's.
+pub(super) fn meadow(
+    mut painter: Painter,
+    picture: &Picture,
+    (width, height): (f32, f32),
+    accent: Hsla,
+) -> Painter {
+    const CELL: f32 = 14.0;
+    let t = picture.clock;
+    let wind = super::field::wind();
+    let amp = MEADOW_CALM * (1.0 + MEADOW_AIR * picture.air);
+    painter = painter
+        .fill_color(Hsla { l: 0.08, ..accent })
+        .fill_rect(0.0, 0.0, width, height);
+    let columns = (width / CELL).ceil() as u32;
+    let rows = (height / CELL).ceil() as u32;
+    for row in 0..rows {
+        for column in 0..columns {
+            let (x, y) = ((column as f32 + 0.5) * CELL, (row as f32 + 0.5) * CELL);
+            let (qx, qy) = (x / height, (height - y) / height);
+            let id = jitter(column, row);
+            let up = 0.3 + 0.7 * jitter(row + 911, column).sqrt();
+            let phase = jitter(column + 577, row);
+            // Still air, as the GPU's but of plain waves that stand.
+            let z = t - MEADOW_LAG * up;
+            let stir = (TAU * (1.1 * qx + 0.3 * (TAU * 0.8 * qy).sin()) + 0.9 * z).sin()
+                * (TAU * (1.4 * qy + 0.3 * (TAU * 0.6 * qx).sin()) - 0.7 * z).sin();
+            let ruffle = (TAU * (2.9 * qx - 1.3 * qy) + 1.6 * z).sin()
+                * (TAU * (2.3 * qy + 1.1 * qx) - 1.3 * z).sin();
+            let rest = wind + (id - 0.5) * 0.25;
+            let (mut struck, mut beat) = (0.0_f32, 0.0_f32);
+            for &[toward, strength, own, age] in &picture.gusts {
+                if strength <= 0.0 {
+                    continue;
+                }
+                // Where it falls, as the GPU's but of plain waves.
+                let waves =
+                    (TAU * (1.3 * qx + 0.618 * own)).sin() * (TAU * (1.7 * qy + 0.382 * own)).sin();
+                let fallen = ((0.5 + 0.5 * waves - (0.6 - 0.6 * strength)) / 0.2).clamp(0.0, 1.0);
+                let turn = (MEADOW_BEAT * (0.45 + 0.55 * strength) * (toward - rest).sin())
+                    .clamp(-1.1, 1.1);
+                let pressed = fallen
+                    * (1.0 - (-(age + 0.012) / 0.02).exp())
+                    * (-age / (MEADOW_SETTLE * (0.7 + 0.6 * id))).exp();
+                struck += turn * pressed * (TAU * (0.5 + 0.5 * phase) * age).cos();
+                beat += strength * pressed;
+            }
+            let bend =
+                ((0.6 * stir + 0.4 * ruffle) * amp + struck).clamp(-1.45, 1.45) * up.powf(1.1);
+            let heading = rest + bend;
+            let hills = 0.5 + 0.5 * (TAU * (1.2 * qx + 0.7 * qy + 0.3 * (2.6 * qy).sin())).sin();
+            let lum = hills * (0.6 + 0.4 * id) * up;
+            let half = CELL * 0.45;
+            let (dx, dy) = (heading.cos() * half, -heading.sin() * half);
+            painter = painter
+                .stroke_color(Hsla {
+                    l: 0.12 + 0.45 * lum * (0.75 + 0.35 * beat.min(1.0)),
+                    ..accent
+                })
+                .line_width(1.5)
+                .begin_path()
+                .move_to(x - dx, y - dy)
+                .line_to(x + dx, y + dy)
+                .stroke();
+        }
+    }
+    painter
+}
+
+/// A number from 0 to 1 for `a` and `b`, the same each time.
+fn jitter(a: u32, b: u32) -> f32 {
+    let mut n = a.wrapping_mul(0x9e37_79b1) ^ b.wrapping_mul(0x85eb_ca6b);
+    n = (n ^ (n >> 16)).wrapping_mul(0x7feb_352d);
+    n = (n ^ (n >> 15)).wrapping_mul(0x846c_a68b);
+    n ^= n >> 16;
+    (n >> 8) as f32 / 16_777_216.0
+}
+
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
