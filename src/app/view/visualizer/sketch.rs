@@ -348,7 +348,7 @@ pub(super) fn meadow(
                 // Where it falls, as the GPU's but of plain waves.
                 let waves =
                     (TAU * (1.3 * qx + 0.618 * own)).sin() * (TAU * (1.7 * qy + 0.382 * own)).sin();
-                let fallen = ((0.5 + 0.5 * waves - (0.6 - 0.6 * strength)) / 0.2).clamp(0.0, 1.0);
+                let fallen = ((0.5 + 0.5 * waves - (0.62 - 0.22 * strength)) / 0.3).clamp(0.0, 1.0);
                 let turn = (MEADOW_BEAT * (0.45 + 0.55 * strength) * (toward - rest).sin())
                     .clamp(-1.1, 1.1);
                 let pressed = fallen
@@ -366,7 +366,7 @@ pub(super) fn meadow(
             let (dx, dy) = (heading.cos() * half, -heading.sin() * half);
             painter = painter
                 .stroke_color(Hsla {
-                    l: 0.12 + 0.45 * lum * (0.75 + 0.35 * beat.min(1.0)),
+                    l: 0.12 + 0.45 * lum * (0.75 + 0.15 * beat.min(1.0)),
                     ..accent
                 })
                 .line_width(1.5)

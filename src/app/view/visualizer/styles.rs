@@ -499,9 +499,10 @@ fn shade(uv: vec2f) -> vec4f {
 /// it is heard, from the right or now and then from the bottom left. A
 /// gust comes from nowhere in the view and crosses nothing: it falls on
 /// ragged stretches of the whole field at once, the more of it the
-/// stronger, and turns their strands toward the way it blows (flat, from
-/// the right; up and over, from below), those square to it the most; they
-/// swing back and settle, each at its own pace. A sheen and glints go over
+/// stronger but never all of it, and in its lee only half as hard; it
+/// turns their strands toward the way it blows (flat, from the right; up
+/// and over, from below), those square to it the most; they swing back
+/// and settle, each at its own pace. A faint sheen and glints go over
 /// them as they turn, and a little of the accent. How loud it has been
 /// lately stirs the whole more, the mids ruffle it, and tufts flutter
 /// while it is loud.
@@ -633,7 +634,8 @@ fn shade(uv: vec2f) -> vec4f {
     let rest = PHOTO_WIND + mix((id - 0.5) * 0.9, off_wind, clarity) + curl;
 
     // The gusts. Each falls on ragged stretches of the whole field at once
-    // (the more of it the stronger, where its own number says), blowing a
+    // (the more of it the stronger, where its own number says, but never
+    // all of it, and in its lee half as hard), blowing a
     // little another way from place to place, and turns the strands toward
     // the way it blows, those square to it the most: at once, then back
     // past their rest and settling, each at its own pace.
@@ -645,7 +647,8 @@ fn shade(uv: vec2f) -> vec4f {
             continue;
         }
         let falls = 37.0 * vec2f(hash(vec2f(gust.z, 0.5)), hash(vec2f(0.5, gust.z)));
-        let fallen = smoothstep(0.0, 0.18, meadow_fbm(q * 3.0 + falls, 2) - mix(0.535, 0.11, gust.y));
+        let fallen = smoothstep(0.0, 0.22, meadow_fbm(q * 3.0 + falls, 2) - mix(0.44, 0.24, gust.y))
+            * mix(0.5, 1.0, smoothstep(0.2, 0.55, meadow_noise(q * 1.3 + falls.yx + vec2f(9.1, 4.3))));
         if (fallen <= 0.0) {
             continue;
         }
@@ -722,14 +725,14 @@ fn shade(uv: vec2f) -> vec4f {
     let accent = pow(max(uniforms.accent.rgb, vec3f(0.0)), vec3f(2.2));
     let albedo = accent / max(max(accent.r, max(accent.g, accent.b)), 1e-4);
     color *= 0.6 + 0.4 * smoothstep(0.0, 0.8, whole);
-    color *= 0.85 + 0.3 * beat;
-    color = mix(color, color * albedo * 1.25, 0.3 * beat);
+    color *= 0.85 + 0.1 * beat;
+    color = mix(color, color * albedo * 1.15, 0.15 * beat);
     let sheen = beat * (0.5 + 0.5 * up);
-    color *= 1.0 + 0.15 * sheen;
-    color += mix(PHOTO_TINT, albedo, 0.5) * sheen * 0.1 * (0.1 + meadow_luma(color));
+    color *= 1.0 + 0.06 * sheen;
+    color += mix(PHOTO_TINT, albedo, 0.5) * sheen * 0.04 * (0.1 + meadow_luma(color));
     let off = (abs(bend) - 0.4) / 0.08;
     let glint = exp(-off * off) * smoothstep(0.2, 1.0, up);
-    color += vec3f(1.0, 0.94, 0.7) * glint * (0.05 + 0.2 * flurry + 0.2 * beat + 0.25 * treble) * (0.1 + meadow_luma(color));
+    color += vec3f(1.0, 0.94, 0.7) * glint * (0.05 + 0.2 * flurry + 0.08 * beat + 0.25 * treble) * (0.1 + meadow_luma(color));
 
     // A shoulder: the brightest ease toward full in their own color, and
     // none clip to white.
