@@ -1,8 +1,5 @@
-Updates that install inside the app on Android, new Playlists and Settings pages, and working window buttons on Linux.
+A new Visualizer style, Meadow: a field of barley drawn in text that moves with the music.
 
-- Android: updates download inside the app, with their progress in a notification and in Settings > About, then install when you confirm
-- Android: Playlists and Settings open as a list, then the chosen entry on its own page; the back button takes you back
-- Android: a playlist's page shows its artwork, full name and details, and its ⋯ menu renames or deletes it
-- Android: your library shows up right after you first allow access to your music
-- Android: the app icon no longer has a border
-- Linux: Minimize, Maximize and Close work again; on tiling window managers (Hyprland, sway, i3, niri and others) only Close shows
+- Visualizer: the new Meadow style draws a photo of barley in characters, each one a blade of it; scroll over the Visualizer to reach it
+- Every drum hit, clap or sudden rise in the music is a gust that turns part of the field at once, from the right or from the bottom left; the blades swing back and settle
+- A stronger hit moves more of the field, never all of it; in quiet passages it only stirs
