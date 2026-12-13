@@ -1,5 +1,7 @@
-A new Visualizer style, Meadow: a field of barley drawn in text that moves with the music.
+Mornye support, a new Visualizer style, and new defaults.
 
-- Visualizer: the new Meadow style draws a photo of barley in characters, each one a blade of it; scroll over the Visualizer to reach it
-- Every drum hit, clap or sudden rise in the music is a gust that turns part of the field at once, from the right or from the bottom left; the blades swing back and settle
-- A stronger hit moves more of the field, never all of it; in quiet passages it only stirs
+- Mornye: pair with the Mornye desktop app in Settings > Library and fetch music from the new Mornye tab
+- Visualizer: the new Bloom style colors Nebula's cloud with each hit in the music
+- Visualizer: Meadow is now the default style; Dots and Kaleidoscope are gone
+- Library: sorted by date added, newest first, at launch
+- Warning strips no longer show a stray left edge

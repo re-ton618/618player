@@ -3574,7 +3574,7 @@ dependencies = [
 
 [[package]]
 name = "rust-music-poc"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "chrono",
  "cpal",
