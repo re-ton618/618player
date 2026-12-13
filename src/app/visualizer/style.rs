@@ -31,12 +31,15 @@ pub(crate) enum Style {
     /// A field of barley in ASCII, every sudden rise in the sound a gust
     /// that turns its strands, which swing back and settle.
     Meadow,
+    /// Nebula's cloud as thin smoke, every sudden rise in the sound a
+    /// bloom of a color of its own that unfurls along its folds and fades.
+    Bloom,
 }
 
 const STYLE_HEADER: &str = "618player-visualizer-v1";
 
 impl Style {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Nebula,
         Self::Halo,
         Self::Scope,
@@ -46,6 +49,7 @@ impl Style {
         Self::Dots,
         Self::Kaleidoscope,
         Self::Meadow,
+        Self::Bloom,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -59,6 +63,7 @@ impl Style {
             Self::Dots => "Dots",
             Self::Kaleidoscope => "Kaleidoscope",
             Self::Meadow => "Meadow",
+            Self::Bloom => "Bloom",
         }
     }
 
@@ -73,6 +78,7 @@ impl Style {
             Self::Dots => "dots",
             Self::Kaleidoscope => "kaleidoscope",
             Self::Meadow => "meadow",
+            Self::Bloom => "bloom",
         }
     }
 
@@ -152,9 +158,10 @@ mod tests {
         assert_eq!(Style::Nebula.step(1), Style::Halo);
         assert_eq!(Style::Scope.step(1), Style::Bars);
         assert_eq!(Style::Kaleidoscope.step(1), Style::Meadow);
-        assert_eq!(Style::Meadow.step(1), Style::Nebula);
-        assert_eq!(Style::Nebula.step(-1), Style::Meadow);
-        assert_eq!(Style::Halo.step(-10), Style::Nebula);
+        assert_eq!(Style::Meadow.step(1), Style::Bloom);
+        assert_eq!(Style::Bloom.step(1), Style::Nebula);
+        assert_eq!(Style::Nebula.step(-1), Style::Bloom);
+        assert_eq!(Style::Halo.step(-11), Style::Nebula);
     }
 
     #[test]

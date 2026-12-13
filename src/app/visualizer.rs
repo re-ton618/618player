@@ -21,7 +21,7 @@ mod gusts;
 mod style;
 
 use gusts::Wind;
-pub(crate) use gusts::GUSTS;
+pub(crate) use gusts::{GUSTS, GUST_SECONDS};
 pub(crate) use style::Style;
 
 /// The bands drawn: a multiple of 4, as a shader takes them in `vec4f`s.
@@ -105,7 +105,7 @@ pub(crate) struct Picture {
     /// The sound's sudden rises lately, for a field they blow on: which way
     /// each blows (radians up from the right), how strong it is (0 to 1; 0
     /// is no gust), a number of its own to tell where it falls, and how
-    /// long ago it landed, in seconds.
+    /// long ago it landed, in seconds ([`GUST_SECONDS`] at most).
     pub(crate) gusts: [[f32; 4]; GUSTS],
     /// Seconds of sound, at the one pace: what moves however loud it is.
     pub(crate) clock: f32,

@@ -8,7 +8,7 @@ use super::{fraction, Picture, HISTORY_FADE_SECONDS, REST};
 /// The gusts kept at once, each this long: by when what it turned has
 /// settled.
 pub(crate) const GUSTS: usize = 12;
-const GUST_SECONDS: f32 = 1.2;
+pub(crate) const GUST_SECONDS: f32 = 1.2;
 /// The sound's loudness is taken a block of this long at a time, two ways
 /// ([`Ear`]): as it is, over this many blocks (a bass note's cycle), and
 /// its edge (frame to frame, which the highs carry: a clap, a hat, a horn's

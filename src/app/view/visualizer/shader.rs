@@ -12,7 +12,9 @@ use nsh_core::shader::{Shader, UniformValue};
 
 use super::resolved;
 use super::styles::{design, Design};
-use crate::app::visualizer::{Picture, Style, BANDS, COLUMNS, GUSTS, HISTORY, ROWS, WAVE};
+use crate::app::visualizer::{
+    Picture, Style, BANDS, COLUMNS, GUSTS, GUST_SECONDS, HISTORY, ROWS, WAVE,
+};
 
 /// The spectrum's past goes to a shader three values to a number, eight
 /// bits each: its uniforms hold at most 4 KiB, too few for a number each.
@@ -29,9 +31,13 @@ const COMMON: &str = include_str!("common.wgsl");
 /// The constants a program shares with the CPU's drawing: what every
 /// style reads of the picture, then `design`'s own.
 fn constants(design: &Design) -> String {
-    let floats = [("BANDS", BANDS as f32), ("TAU", TAU)]
-        .into_iter()
-        .chain(design.floats.iter().copied());
+    let floats = [
+        ("BANDS", BANDS as f32),
+        ("TAU", TAU),
+        ("GUST_SECONDS", GUST_SECONDS),
+    ]
+    .into_iter()
+    .chain(design.floats.iter().copied());
     let integers = [
         ("WAVE", WAVE as i32),
         ("COLUMNS", COLUMNS as i32),

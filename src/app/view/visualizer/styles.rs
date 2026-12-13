@@ -15,6 +15,7 @@ use super::canvas::Scene;
 use crate::app::visualizer::Style;
 
 mod bars;
+mod bloom;
 mod dots;
 mod halo;
 mod kaleidoscope;
@@ -69,5 +70,6 @@ pub(super) fn design(style: Style) -> &'static Design {
         Style::Dots => &dots::DESIGN,
         Style::Kaleidoscope => &kaleidoscope::DESIGN,
         Style::Meadow => &meadow::DESIGN,
+        Style::Bloom => &bloom::DESIGN,
     }
 }

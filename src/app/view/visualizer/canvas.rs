@@ -91,6 +91,17 @@ pub(super) fn tinted(accent: Hsla, along: f32) -> Hsla {
     }
 }
 
+/// A number from 0 to 1 for a point, out of its bits, as the programs'
+/// `hash`: what they place by a number of its own, the CPU's pictures
+/// place where they do.
+pub(super) fn hash(x: f32, y: f32) -> f32 {
+    let mut n = x.to_bits().wrapping_mul(0x9e37_79b1) ^ y.to_bits().wrapping_mul(0x85eb_ca6b);
+    n = (n ^ (n >> 16)).wrapping_mul(0x7feb_352d);
+    n = (n ^ (n >> 15)).wrapping_mul(0x846c_a68b);
+    n ^= n >> 16;
+    (n >> 8) as f32 / 16_777_216.0
+}
+
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
