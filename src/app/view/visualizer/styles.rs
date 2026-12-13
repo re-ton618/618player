@@ -16,9 +16,7 @@ use crate::app::visualizer::Style;
 
 mod bars;
 mod bloom;
-mod dots;
 mod halo;
-mod kaleidoscope;
 mod meadow;
 mod mesh;
 mod nebula;
@@ -73,8 +71,6 @@ pub(super) fn design(style: Style) -> &'static Design {
         Style::Bars => &bars::DESIGN,
         Style::Mesh => &mesh::DESIGN,
         Style::Studio => &studio::DESIGN,
-        Style::Dots => &dots::DESIGN,
-        Style::Kaleidoscope => &kaleidoscope::DESIGN,
         Style::Meadow => &meadow::DESIGN,
         Style::Bloom => &bloom::DESIGN,
     }

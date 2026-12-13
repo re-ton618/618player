@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Style {
     /// A cloud that drifts and churns with the music.
-    #[default]
     Nebula,
     /// The spectrum around a ring that beats with the bass.
     Halo,
@@ -23,13 +22,10 @@ pub(crate) enum Style {
     Mesh,
     /// The spectrum's past painted as a studio's spectrogram.
     Studio,
-    /// Rings of dots growing with the spectrum, each beat rippling out.
-    Dots,
-    /// The plane folded by mirrors again and again into stars and
-    /// triangles, its lines lit by the spectrum.
-    Kaleidoscope,
     /// A field of barley in ASCII, every sudden rise in the sound a gust
-    /// that turns its strands, which swing back and settle.
+    /// that turns its strands, which swing back and settle. The one the
+    /// app starts with.
+    #[default]
     Meadow,
     /// Nebula's cloud as thin smoke, every sudden rise in the sound a
     /// bloom of a color of its own that unfurls along its folds and fades.
@@ -39,15 +35,13 @@ pub(crate) enum Style {
 const STYLE_HEADER: &str = "618player-visualizer-v1";
 
 impl Style {
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Nebula,
         Self::Halo,
         Self::Scope,
         Self::Bars,
         Self::Mesh,
         Self::Studio,
-        Self::Dots,
-        Self::Kaleidoscope,
         Self::Meadow,
         Self::Bloom,
     ];
@@ -60,8 +54,6 @@ impl Style {
             Self::Bars => "Bars",
             Self::Mesh => "Mesh",
             Self::Studio => "Studio",
-            Self::Dots => "Dots",
-            Self::Kaleidoscope => "Kaleidoscope",
             Self::Meadow => "Meadow",
             Self::Bloom => "Bloom",
         }
@@ -75,8 +67,6 @@ impl Style {
             Self::Bars => "bars",
             Self::Mesh => "mesh",
             Self::Studio => "studio",
-            Self::Dots => "dots",
-            Self::Kaleidoscope => "kaleidoscope",
             Self::Meadow => "meadow",
             Self::Bloom => "bloom",
         }
@@ -154,14 +144,14 @@ mod tests {
 
     #[test]
     fn scrolling_goes_round_the_styles() {
-        assert_eq!(Style::default(), Style::Nebula);
+        assert_eq!(Style::default(), Style::Meadow);
         assert_eq!(Style::Nebula.step(1), Style::Halo);
         assert_eq!(Style::Scope.step(1), Style::Bars);
-        assert_eq!(Style::Kaleidoscope.step(1), Style::Meadow);
+        assert_eq!(Style::Studio.step(1), Style::Meadow);
         assert_eq!(Style::Meadow.step(1), Style::Bloom);
         assert_eq!(Style::Bloom.step(1), Style::Nebula);
         assert_eq!(Style::Nebula.step(-1), Style::Bloom);
-        assert_eq!(Style::Halo.step(-11), Style::Nebula);
+        assert_eq!(Style::Halo.step(-9), Style::Nebula);
     }
 
     #[test]

@@ -159,8 +159,9 @@ impl Default for Model {
             catalog: Catalog::default(),
             stale_catalog: false,
             search_query: String::new(),
-            sort_column: SortColumn::Title,
-            sort_direction: SortDirection::Ascending,
+            // The newest first: what was just added is what is looked for.
+            sort_column: SortColumn::Added,
+            sort_direction: SortDirection::Descending,
             tabs: tabs::State::default(),
             settings_category: settings_tab::Category::default(),
             theme: crate::theme::Id::default(),
@@ -2091,8 +2092,26 @@ mod tests {
     }
 
     #[test]
+    fn the_library_starts_with_what_was_added_last_on_top() {
+        let mut tracks: Vec<Track> = (1..=3).map(album_track).collect();
+        for (track, added) in tracks.iter_mut().zip([10, 30, 20]) {
+            track.modified_ns = added;
+        }
+        let mut app = Model::default();
+        let _ = update(&mut app, Message::LibraryEvent(LibraryEvent::Loaded(tracks)));
+        let listed: Vec<i64> = app
+            .rows(Listing::Library)
+            .iter()
+            .map(|&position| app.tracks[position].id)
+            .collect();
+        assert_eq!(listed, [2, 3, 1]);
+    }
+
+    #[test]
     fn the_end_of_a_scan_sorts_again_only_for_tags_that_came_in() {
         let mut app = app_with_three_tracks();
+        // By title, which the tags that come in change.
+        let _ = update(&mut app, Message::SortChanged(SortColumn::Title));
         let listed = |app: &Model| -> Vec<i64> {
             app.rows(Listing::Library)
                 .iter()

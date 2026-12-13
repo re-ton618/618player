@@ -9,7 +9,7 @@ use nsh_core::prelude::*;
 
 use super::resolved;
 use super::styles::design;
-use crate::app::visualizer::{Picture, Style, BANDS, ROWS};
+use crate::app::visualizer::{Picture, Style};
 
 /// What a style's picture is drawn from: what plays, the room it has, in
 /// points, and the theme's colors.
@@ -55,34 +55,6 @@ pub(super) fn cpu(style: Style, picture: Signal<Picture>) -> impl IntoElement {
         )
 }
 
-/// The spectrum along `x`, 0 the lowest band to 1 the highest.
-pub(super) fn spectrum(picture: &Picture, x: f32) -> f32 {
-    let at = x.clamp(0.0, 1.0) * (BANDS - 1) as f32;
-    let below = at.floor() as usize;
-    let next = (below + 1).min(BANDS - 1);
-    lerp(picture.bands[below], picture.bands[next], at.fract())
-}
-
-/// Column `column` `age` rows ago, as the programs read it.
-pub(super) fn past(picture: &Picture, age: f32, column: usize) -> f32 {
-    let scroll = picture.scroll;
-    if age <= scroll {
-        return lerp(
-            picture.live(column),
-            picture.kept(0, column),
-            age / scroll.max(1e-3),
-        );
-    }
-    let a = age - scroll;
-    let row = a.floor() as usize;
-    let gone = (a - (ROWS - 1) as f32).clamp(0.0, 1.0);
-    lerp(
-        picture.kept(row, column),
-        picture.kept(row + 1, column),
-        a.fract(),
-    ) * (1.0 - gone)
-}
-
 /// The accent turned `along` the rainbow a little.
 pub(super) fn tinted(accent: Hsla, along: f32) -> Hsla {
     Hsla {
@@ -100,8 +72,4 @@ pub(super) fn hash(x: f32, y: f32) -> f32 {
     n = (n ^ (n >> 15)).wrapping_mul(0x846c_a68b);
     n ^= n >> 16;
     (n >> 8) as f32 / 16_777_216.0
-}
-
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
 }
