@@ -1,8 +1,9 @@
 //! macOS, Windows and Linux: the user's own folders, music any program may
-//! read, the system's media controls ([`media`]) and Discord's Rich
-//! Presence ([`presence`]).
+//! read, the system's media controls ([`media`]), Discord's Rich Presence
+//! ([`presence`]) and the Mornye that fetches music ([`mornye`]).
 
 pub(crate) mod media;
+pub(crate) mod mornye;
 pub(crate) mod presence;
 
 use std::path::PathBuf;

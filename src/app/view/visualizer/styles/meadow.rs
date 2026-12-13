@@ -17,7 +17,8 @@
 //! In still air the strands stir where they stand, like a school of fish:
 //! whole regions turn together one way and then another, smaller ones
 //! ruffle within them, the whole leans a little and each strand adds a
-//! motion of its own, none of it crossing the field.
+//! motion of its own, none of it crossing the field. With nothing playing
+//! they go on so, slower and dim.
 //!
 //! The sound blows on them in gusts ([`Picture::gusts`]): every sudden
 //! rise of it, a drum or a clap or a horn coming in, is a gust the frame
@@ -95,6 +96,7 @@ pub(super) static DESIGN: Design = Design {
     ],
     prelude: || field::wgsl() + &glyphs::wgsl(),
     backdrop: field::picture,
+    idles: true,
     ..Design::new(include_str!("meadow.wgsl"), sketch)
 };
 

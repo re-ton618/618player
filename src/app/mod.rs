@@ -10,6 +10,7 @@ mod lists;
 mod lyrics;
 mod media_session;
 mod mobile;
+mod mornye;
 mod playback;
 mod playlists;
 mod queue;
@@ -93,6 +94,9 @@ pub(crate) struct Model {
     theme: crate::theme::Id,
     /// Whether what plays shows on Discord (the Settings tab).
     discord_presence: bool,
+    /// The Mornye that fetches music, and what was last asked of it (the
+    /// Settings tab).
+    mornye: mornye::State,
     /// How the lists of tracks are drawn (the Settings tab).
     list_preferences: lists::Preferences,
     /// The list whose columns the Settings tab shows.
@@ -161,6 +165,7 @@ impl Default for Model {
             settings_category: settings_tab::Category::default(),
             theme: crate::theme::Id::default(),
             discord_presence: false,
+            mornye: mornye::State::default(),
             list_preferences: lists::Preferences::default(),
             settings_list: lists::List::default(),
             dates: dates::Format::default(),
@@ -288,7 +293,51 @@ enum Message {
     /// listened to (the Settings tab).
     ListenPercentChosen(u8),
     /// What plays is to show on Discord, or not (the Settings tab).
+    #[cfg_attr(
+        target_os = "android",
+        allow(dead_code, reason = "Discord shows no phone's music")
+    )]
     DiscordPresenceChosen(bool),
+    /// The app is to pair with the Mornye at this address, which shows this
+    /// PIN (the Settings tab).
+    #[cfg_attr(
+        target_os = "android",
+        allow(dead_code, reason = "a phone pairs with no Mornye")
+    )]
+    MornyePairPressed {
+        address: String,
+        pin: String,
+    },
+    /// What came of pairing with Mornye.
+    MornyePaired(Result<crate::platform::mornye::Paired, String>),
+    /// The Mornye paired with is to be forgotten (the Settings tab).
+    #[cfg_attr(
+        target_os = "android",
+        allow(dead_code, reason = "a phone pairs with no Mornye")
+    )]
+    MornyeForgetPressed,
+    /// What was typed in the Mornye tab was entered: a link is Mornye's to
+    /// fetch, anything else is searched for.
+    MornyeEntered(String),
+    /// What the search for these words found.
+    MornyeSearched(String, Result<Vec<crate::platform::mornye::Found>, String>),
+    /// Mornye is to fetch the found track the catalog calls this (the
+    /// Mornye tab).
+    MornyeFetchPressed(String),
+    /// What came of asking Mornye for a link or a found track: how many
+    /// tracks it queued.
+    MornyeQueued(Result<usize, String>),
+    /// Mornye was not running when it was asked: it is being opened first.
+    MornyeOpening,
+    /// The Mornye on this computer is to be opened (the Mornye tab).
+    MornyeOpenPressed,
+    /// What came of opening Mornye.
+    MornyeOpened(Result<(), String>),
+    /// What Mornye told of its downloads, the newest last.
+    MornyeWatched(Result<Vec<crate::platform::mornye::Download>, String>),
+    /// A track Mornye fetched is to play, with the rest it fetched as the
+    /// queue (the Mornye tab).
+    MornyeTrackPressed(i64),
     /// How much the rows of the lists show (the Settings tab).
     ListDensityChosen(lists::Density),
     /// The Settings tab is to show the columns of this list.
@@ -422,6 +471,29 @@ enum Effect {
     PickFilters,
     /// Shows what plays on Discord or takes it down, and keeps the choice.
     ChooseDiscordPresence(bool),
+    /// Pairs with the Mornye at the address, which shows the PIN, and keeps
+    /// it; what came of it comes back as [`Message::MornyePaired`].
+    PairWithMornye {
+        address: String,
+        pin: String,
+    },
+    /// Forgets the Mornye paired with.
+    ForgetMornye,
+    /// Asks the Mornye paired with to download what the link names; how
+    /// many tracks it queued comes back as [`Message::MornyeQueued`].
+    QueueInMornye(String),
+    /// Searches the catalog for the words; what it found comes back as
+    /// [`Message::MornyeSearched`].
+    SearchForMornye(String),
+    /// Asks the Mornye paired with to download the found track; how many
+    /// tracks it queued comes back as [`Message::MornyeQueued`].
+    FetchInMornye(crate::platform::mornye::Found),
+    /// Asks the Mornye paired with for its downloads after this long; they
+    /// come back as [`Message::MornyeWatched`].
+    WatchMornye(std::time::Duration),
+    /// Opens the Mornye on this computer; what came of it comes back as
+    /// [`Message::MornyeOpened`].
+    OpenMornye,
     /// Keeps how the lists are drawn for the next launch.
     SaveListPreferences(lists::Preferences),
     /// Keeps how dates are written for the next launch.
@@ -447,6 +519,9 @@ enum Effect {
 /// session that differs from the saved one is given out to be saved.
 fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     let closing = matches!(message, Message::Closing);
+    if matches!(message, Message::LibraryEvent(_)) {
+        model.mornye.library_changed();
+    }
     let mut effects = model.handle(message);
     if closing {
         model.playback.flush_listen();
@@ -465,6 +540,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     effects.extend(model.sync_queued());
     effects.extend(model.sync_playlist_artwork());
     effects.extend(model.sync_lyrics());
+    effects.extend(model.sync_mornye());
     effects.extend(model.save_session(closing));
     effects
 }
@@ -807,6 +883,27 @@ impl Model {
                     return vec![Effect::ChooseDiscordPresence(shown)];
                 }
             }
+            Message::MornyePairPressed { address, pin } => {
+                return self.mornye.pair(address, pin).into_iter().collect();
+            }
+            Message::MornyePaired(result) => self.mornye.pairing_ended(result),
+            Message::MornyeForgetPressed => return self.mornye.forget().into_iter().collect(),
+            Message::MornyeEntered(typed) => {
+                return self.mornye.enter(&typed).into_iter().collect();
+            }
+            Message::MornyeSearched(query, result) => self.mornye.searched(query, result),
+            Message::MornyeFetchPressed(id) => {
+                return self.mornye.fetch(&id).into_iter().collect();
+            }
+            Message::MornyeQueued(result) => self.mornye.queued(result),
+            Message::MornyeOpening => self.mornye.opening(),
+            Message::MornyeOpenPressed => return self.mornye.open().into_iter().collect(),
+            Message::MornyeOpened(result) => self.mornye.opened(result),
+            Message::MornyeWatched(result) => self.mornye.watched(result),
+            Message::MornyeTrackPressed(track_id) => {
+                let fetched = self.mornye.fetched();
+                return self.play_listed(fetched, track_id);
+            }
             Message::ListDensityChosen(density) => {
                 if self.list_preferences.density != density {
                     self.list_preferences.density = density;
@@ -1098,6 +1195,7 @@ impl Model {
         let mut model = Self {
             theme: crate::theme::saved(),
             discord_presence: crate::platform::presence::saved(),
+            mornye: mornye::State::restored(),
             list_preferences: lists::saved(),
             dates: dates::saved(),
             equalizer: equalizer::saved(),
@@ -1239,6 +1337,14 @@ impl Model {
             self.stats.stale();
         }
         effects
+    }
+
+    /// Gives Mornye's downloads that ended the library's tracks they
+    /// became, and asks Mornye how far its downloads are while its tab
+    /// shows.
+    fn sync_mornye(&mut self) -> Option<Effect> {
+        self.mornye.match_tracks(&self.tracks);
+        self.mornye.watch(self.tabs.shows(tabs::Kind::Mornye))
     }
 
     /// Asks the library for the Stats tab's stats while it shows and they
@@ -2036,6 +2142,106 @@ mod tests {
         let told = Message::LibraryEvent(LibraryEvent::Folders(folders.clone()));
         assert!(update(&mut app, told).is_empty());
         assert_eq!(app.folders, folders);
+    }
+
+    #[test]
+    fn mornye_is_asked_outside_the_update_and_watched_while_its_tab_shows() {
+        use crate::platform::mornye::{Download, Found, Paired, Stage};
+        use std::time::Duration;
+
+        let mut app = Model::default();
+        let pressed = Message::MornyePairPressed {
+            address: "192.168.1.20".to_owned(),
+            pin: "428113".to_owned(),
+        };
+        assert_eq!(
+            update(&mut app, pressed),
+            [Effect::PairWithMornye {
+                address: "192.168.1.20".to_owned(),
+                pin: "428113".to_owned(),
+            }]
+        );
+        let studio = Paired {
+            name: "Studio".to_owned(),
+            address: "192.168.1.20:47710".to_owned(),
+            code: "f7a3 1a56".to_owned(),
+        };
+        // Its tab does not show: nothing asks how far its downloads are.
+        assert!(update(&mut app, Message::MornyePaired(Ok(studio.clone()))).is_empty());
+        assert_eq!(app.mornye.paired(), Some(&studio));
+
+        let link = "https://music.example/album/1".to_owned();
+        assert_eq!(
+            update(&mut app, Message::MornyeEntered(link.clone())),
+            [Effect::QueueInMornye(link)]
+        );
+        assert!(update(&mut app, Message::MornyeQueued(Ok(3))).is_empty());
+
+        let found = Found {
+            id: "3135556".to_owned(),
+            title: "Aerodynamic".to_owned(),
+            artist: "Daft Punk".to_owned(),
+            album: "Discovery".to_owned(),
+            seconds: 212,
+            cover: None,
+            thumb: None,
+        };
+        let words = "aerodynamic".to_owned();
+        assert_eq!(
+            update(&mut app, Message::MornyeEntered(words.clone())),
+            [Effect::SearchForMornye(words.clone())]
+        );
+        let searched = Message::MornyeSearched(words, Ok(vec![found.clone()]));
+        assert!(update(&mut app, searched).is_empty());
+        assert_eq!(
+            update(&mut app, Message::MornyeFetchPressed(found.id.clone())),
+            [Effect::FetchInMornye(found)]
+        );
+        assert!(update(&mut app, Message::MornyeQueued(Ok(1))).is_empty());
+
+        // The tab shows: Mornye is asked at once, and again once it told.
+        let shown = update(
+            &mut app,
+            Message::Tabs(tabs::Message::Open(tabs::Kind::Mornye)),
+        );
+        assert!(shown.contains(&Effect::WatchMornye(Duration::ZERO)));
+        let download = |stage| Download {
+            id: "a".to_owned(),
+            title: "Aerodynamic".to_owned(),
+            artist: "Daft Punk".to_owned(),
+            stage,
+            percent: 50,
+        };
+        let told = Message::MornyeWatched(Ok(vec![download(Stage::Downloading)]));
+        assert!(matches!(
+            update(&mut app, told)[..],
+            [Effect::WatchMornye(delay)] if delay > Duration::ZERO
+        ));
+
+        // It ended, and the library has it: it plays from the tab.
+        let mut track = crate::library::test_track(7, PathBuf::from("/music/a.flac"), None);
+        track.title = "Aerodynamic".to_owned();
+        track.artist = Some("Daft Punk".to_owned());
+        let _ = update(
+            &mut app,
+            Message::LibraryEvent(LibraryEvent::Loaded(vec![track])),
+        );
+        let _ = update(
+            &mut app,
+            Message::MornyeWatched(Ok(vec![download(Stage::Completed)])),
+        );
+        assert_eq!(app.mornye.fetched(), [7]);
+        let played = update(&mut app, Message::MornyeTrackPressed(7));
+        assert!(
+            played
+                .iter()
+                .any(|effect| matches!(effect, Effect::Player(_)))
+        );
+        assert_eq!(app.current_track().map(|track| track.id), Some(7));
+
+        let _ = update(&mut app, Message::MornyeWatched(Ok(Vec::new())));
+        assert!(update(&mut app, Message::MornyeForgetPressed).contains(&Effect::ForgetMornye));
+        assert_eq!(app.mornye.paired(), None);
     }
 
     /// How long the model takes over a library of 50,000 tracks:

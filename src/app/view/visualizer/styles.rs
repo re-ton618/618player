@@ -42,10 +42,15 @@ pub(super) struct Design {
     pub(super) backdrop: fn() -> Option<ImageSrc>,
     /// Its picture on the CPU: a simpler one of the same.
     pub(super) sketch: fn(Painter, &Scene<'_>) -> Painter,
+    /// With nothing playing it still moves, barely: a cloud that drifts, a
+    /// field that stirs, by the picture's clocks. Another stands as silence
+    /// draws it until something plays.
+    pub(super) idles: bool,
 }
 
 impl Design {
-    /// A style of a program and a picture on the CPU, and nothing more.
+    /// A style of a program and a picture on the CPU, and nothing more:
+    /// still with nothing playing.
     const fn new(program: &'static str, sketch: fn(Painter, &Scene<'_>) -> Painter) -> Self {
         Self {
             program,
@@ -54,6 +59,7 @@ impl Design {
             prelude: String::new,
             backdrop: || None,
             sketch,
+            idles: false,
         }
     }
 }

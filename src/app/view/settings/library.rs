@@ -1,4 +1,5 @@
-//! Library: the folders it is made of, and what it holds.
+//! Library: the folders it is made of, what it holds, and (on a computer)
+//! the Mornye that fetches more of it.
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
@@ -18,7 +19,8 @@ const FOLDER_TEXT_SIZE: f32 = 11.0;
 const REMOVE_ICON_SIZE: f32 = 10.0;
 
 /// Library: the folders it is made of, each with the cell that takes it
-/// out, under the title whose cell adds one; then what it holds.
+/// out, under the title whose cell adds one; then what it holds; then, on
+/// a computer, Mornye.
 pub(super) fn page(store: Store) -> View {
     let border = move || theme().border;
     let folders = store.select(|model| model.folders.clone());
@@ -33,7 +35,7 @@ pub(super) fn page(store: Store) -> View {
         ))
     });
 
-    view()
+    let page = view()
         .w_full()
         .child(
             section_title("Folders").child(
@@ -55,7 +57,10 @@ pub(super) fn page(store: Store) -> View {
             |folder: &Folder| (folder.id, folder.available),
             move |folder, _| folder_row(store, folder.get_untracked()),
         ))
-        .child(ui::strip(summary).border_b_1().border_color(border))
+        .child(ui::strip(summary).border_b_1().border_color(border));
+    #[cfg(not(target_os = "android"))]
+    let page = page.child(super::mornye::section(store));
+    page
 }
 
 /// A folder: its path, `NOT FOUND` while it is not there (an unplugged

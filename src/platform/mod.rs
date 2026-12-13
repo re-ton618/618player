@@ -36,6 +36,10 @@ pub(crate) mod presence {
     pub(crate) fn choose(_shown: bool) {}
 }
 
+/// The Mornye that fetches music, which the app asks for a link or for
+/// what a search found.
+pub(crate) mod mornye;
+
 /// What came of asking for the device's music.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(

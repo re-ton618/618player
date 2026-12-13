@@ -8,7 +8,10 @@
 //! spectrum's last couple of seconds ([`Picture::history`]), and the
 //! sound's every sudden rise as a gust on a field ([`Picture::gusts`]),
 //! heard in the newest frames themselves so that none shows late: what the
-//! styles ([`Style`]) draw. UI-free, so its numbers are tested here.
+//! styles ([`Style`]) draw. In silence all of it comes to rest
+//! ([`Picture::at_rest`]) but its two clocks, which go on slower: what a
+//! style still moves by with nothing playing. UI-free, so its numbers are
+//! tested here.
 
 use std::sync::Arc;
 
@@ -70,6 +73,12 @@ const WAVE_GAIN_RISE_SECONDS: f32 = 0.6;
 /// How fast the drift runs in silence, and how much faster at full level.
 const DRIFT_QUIET: f32 = 0.25;
 const DRIFT_LOUD: f32 = 1.5;
+/// In silence the clocks run at this much of their pace, slowing to it
+/// this gradually (a gap between two tracks hardly shows); sound brings
+/// them back this fast.
+const REST_PACE: f32 = 0.4;
+const SLOWING_SECONDS: f32 = 2.0;
+const WAKING_SECONDS: f32 = 0.3;
 /// The spectrum's past: [`COLUMNS`] columns (each the louder of two
 /// bands), a row kept every [`ROW_SECONDS`], the newest [`ROWS`] of them.
 pub(crate) const COLUMNS: usize = BANDS / 2;
@@ -92,7 +101,8 @@ pub(crate) struct Picture {
     /// The newest of the sound, -1 to 1, oldest first, from where it rises
     /// through zero.
     pub(crate) wave: [f32; WAVE],
-    /// Seconds that run faster the louder: what moves with the music.
+    /// Seconds that run faster the louder, and slower in silence
+    /// ([`REST_PACE`]): what moves with the music.
     pub(crate) drift: f32,
     /// The spectrum's past, 0 to 1: [`ROWS`] rows of [`COLUMNS`], the
     /// newest first.
@@ -107,7 +117,8 @@ pub(crate) struct Picture {
     /// is no gust), a number of its own to tell where it falls, and how
     /// long ago it landed, in seconds ([`GUST_SECONDS`] at most).
     pub(crate) gusts: [[f32; 4]; GUSTS],
-    /// Seconds of sound, at the one pace: what moves however loud it is.
+    /// Seconds at the one pace however loud it is, and slower in silence
+    /// ([`REST_PACE`]): what moves whatever plays.
     pub(crate) clock: f32,
     /// How loud it has been lately, 0 to 1: beats do not show in it.
     pub(crate) air: f32,
@@ -135,7 +146,7 @@ impl Default for Picture {
 }
 
 impl Picture {
-    /// Nothing moves: drawing it again would draw the same.
+    /// Nothing of the sound is left in it: only its clocks go on.
     pub(crate) fn at_rest(&self) -> bool {
         self.bands
             .iter()
@@ -174,6 +185,8 @@ pub(crate) struct Analyzer {
     wave_gain: f32,
     /// What lands the gusts.
     wind: Wind,
+    /// How fast the clocks run, of their pace: 1 in sound.
+    pace: f32,
 }
 impl Analyzer {
     pub(crate) fn new() -> Self {
@@ -195,6 +208,7 @@ impl Analyzer {
             holds: [0.0; BANDS],
             wave_gain: 1.0,
             wind: Wind::new(),
+            pace: 1.0,
         }
     }
 
@@ -268,7 +282,14 @@ impl Analyzer {
             }
         }
 
-        picture.drift += dt * (DRIFT_QUIET + DRIFT_LOUD * picture.energy[3]);
+        let (pace, seconds) = if heard {
+            (1.0, WAKING_SECONDS)
+        } else {
+            (REST_PACE, SLOWING_SECONDS)
+        };
+        self.pace += (pace - self.pace) * (1.0 - (-dt / seconds).exp());
+        picture.drift += dt * self.pace * (DRIFT_QUIET + DRIFT_LOUD * picture.energy[3]);
+        picture.clock += dt * self.pace;
 
         if !heard {
             let kept = (-dt / HISTORY_FADE_SECONDS).exp();
@@ -485,6 +506,33 @@ mod tests {
         }
         assert!(analyzer.picture.at_rest(), "{:?}", analyzer.picture);
     }
+
+    #[test]
+    fn at_rest_the_clocks_go_on_slower() {
+        let mut analyzer = Analyzer::new();
+        let tone = sine(1_000.0, 0.5);
+        for _ in 0..60 {
+            analyzer.step(&tone, RATE, Some(NEWS), FRAME);
+        }
+        let clock = analyzer.picture.clock;
+        assert!((clock - 1.0).abs() < 0.01, "{clock}");
+
+        // Long after the sound stopped, a second is less of one to both.
+        for _ in 0..1200 {
+            analyzer.step(&tone, RATE, None, FRAME);
+        }
+        let before = analyzer.picture;
+        assert!(before.at_rest());
+        for _ in 0..60 {
+            analyzer.step(&tone, RATE, None, FRAME);
+        }
+        let after = analyzer.picture;
+        assert!(after.at_rest());
+        let (clock, drift) = (after.clock - before.clock, after.drift - before.drift);
+        assert!((clock - REST_PACE).abs() < 0.01, "{clock}");
+        assert!((drift - REST_PACE * DRIFT_QUIET).abs() < 0.01, "{drift}");
+    }
+
     #[test]
     fn the_past_keeps_a_tone_and_scrolls_it_back() {
         let mut analyzer = Analyzer::new();

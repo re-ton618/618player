@@ -4,6 +4,7 @@ mod artists;
 mod columns;
 mod equalizer;
 mod format;
+mod mornye;
 mod now_playing;
 mod playback;
 mod playlist_prompt;

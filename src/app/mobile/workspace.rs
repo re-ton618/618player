@@ -280,7 +280,7 @@ fn add_menu(deck: Deck, tabs: Memo<Vec<Kind>>) -> impl IntoElement {
     };
     let offered = Kind::ALL
         .into_iter()
-        .filter(|&kind| kind != Kind::NowPlaying);
+        .filter(|&kind| kind != Kind::NowPlaying && kind.offered());
 
     bar_menu(
         chrome_glyph(Icon::Add, BAR_ICON_SIZE, "Open tab", Tone::Quiet)

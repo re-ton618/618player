@@ -11,8 +11,10 @@
 //!
 //! While the tab shows, the output keeps what it plays ([`tap`]); each
 //! display frame takes the newest of it through the analysis
-//! ([`Analyzer`]). With nothing playing the picture comes to rest, and
-//! then nothing is drawn again until something plays.
+//! ([`Analyzer`]). With nothing playing the picture comes to rest: most
+//! styles then stand as silence draws them, and nothing is drawn again
+//! until something plays; a few go on moving, barely, by its clocks
+//! ([`styles::Design::idles`]).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -30,8 +32,13 @@ mod canvas;
 mod shader;
 mod styles;
 
+use styles::design;
+
 /// At rest, how often to look for something playing.
 const IDLE_POLL: Duration = Duration::from_millis(120);
+/// At rest, how often a style that idles is drawn again: it moves too
+/// slowly to need every display frame.
+const IDLE_FRAME: Duration = Duration::from_millis(33);
 /// After the output last played something, how long what it played still
 /// counts as playing: its callback may not run every display frame.
 const STILL_FRESH: Duration = Duration::from_millis(100);
@@ -52,15 +59,14 @@ const TOAST_GAP: f32 = 4.0;
 const TOAST_TEXT_SIZE: f32 = 12.0;
 const DOT: f32 = 4.0;
 const DOT_GAP: f32 = 4.0;
-const IDLE_TEXT_SIZE: f32 = 11.0;
 
 pub(super) fn visualizer() -> impl IntoElement {
     let picture = signal(Picture::default());
     // The style's name shows as the tab opens, and after each scroll.
     let named_until = signal(Some(Instant::now() + TOAST_SHOWN));
-    listen(picture, named_until);
-    let resting = computed(move || picture.with(Picture::at_rest));
     let style = signal(Style::saved());
+    listen(picture, style, named_until);
+    let resting = computed(move || picture.with(Picture::at_rest));
 
     view()
         .flex_1()
@@ -75,7 +81,6 @@ pub(super) fn visualizer() -> impl IntoElement {
             })
             .otherwise(move || canvas::cpu(style, picture).into_element())
         }))
-        .child(when(move || resting.get(), idle))
         .child(toast(style, named_until))
 }
 
@@ -197,9 +202,11 @@ fn toast(style: Signal<Style>, named_until: Signal<Option<Instant>>) -> impl Int
 }
 
 /// Has the output keep what it plays while the tab shows, and steps the
-/// analysis with it every display frame; at rest, only now and then. Puts
-/// away the style's name once its time is up.
-fn listen(picture: Signal<Picture>, named_until: Signal<Option<Instant>>) {
+/// analysis with it every display frame. At rest a style that idles is
+/// stepped on through the silence, less often; for another it only looks
+/// now and then for something playing. Puts away the style's name once
+/// its time is up.
+fn listen(picture: Signal<Picture>, style: Signal<Style>, named_until: Signal<Option<Instant>>) {
     let listener = tap::Listener::new();
     cleanup(move || drop(listener));
     spawn(async move {
@@ -210,10 +217,13 @@ fn listen(picture: Signal<Picture>, named_until: Signal<Option<Instant>>) {
         let mut last = Instant::now();
         loop {
             let resting = picture.with_untracked(Picture::at_rest);
-            if resting {
-                timer(IDLE_POLL).await;
-            } else {
+            let idles = design(style.get_untracked()).idles;
+            if !resting {
                 next_frame().await;
+            } else if idles {
+                timer(IDLE_FRAME).await;
+            } else {
+                timer(IDLE_POLL).await;
             }
             let now = Instant::now();
             if named_until
@@ -231,30 +241,13 @@ fn listen(picture: Signal<Picture>, named_until: Signal<Option<Instant>>) {
             let fresh = played_at.is_some_and(|at| now.duration_since(at) < STILL_FRESH);
             let step = now.duration_since(last).as_secs_f32().min(LONGEST_STEP);
             last = now;
-            if resting && !fresh {
+            if resting && !fresh && !idles {
                 continue;
             }
             let news = fresh.then_some(usize::try_from(news).unwrap_or(WINDOW));
             picture.set(*analyzer.step(&samples, taken.rate, news, step));
         }
     });
-}
-
-/// Over the picture at rest: what brings it to life.
-fn idle() -> impl IntoElement {
-    view()
-        .absolute()
-        .top(px(0.0))
-        .left(px(0.0))
-        .right(px(0.0))
-        .bottom(px(0.0))
-        .items_center()
-        .justify_center()
-        .child(
-            text("Play something to see it here.")
-                .text_size(px(IDLE_TEXT_SIZE))
-                .text_color(move || theme().muted_foreground),
-        )
 }
 
 /// `color` in the appearance the app is drawn in.

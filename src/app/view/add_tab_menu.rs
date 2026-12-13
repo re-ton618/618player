@@ -58,5 +58,10 @@ pub(super) fn add_tab_menu(beside: Option<Kind>) -> impl IntoElement {
                 .border_r_1()
                 .border_color(move || theme().border),
         )
-        .children(Kind::ALL.map(item))
+        .children(
+            Kind::ALL
+                .into_iter()
+                .filter(|kind| kind.offered())
+                .map(item),
+        )
 }

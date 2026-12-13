@@ -11,6 +11,7 @@ use super::{
 };
 use crate::audio;
 use crate::library::{self, Library};
+use crate::platform::mornye;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Store {
@@ -28,6 +29,9 @@ pub(crate) struct Store {
     thumbnails: Thumbnails,
     /// The covers of the Albums tab's tiles.
     album_covers: Thumbnails,
+    /// The root's owner, which the store was made under: what its effects
+    /// start lives as long as it does.
+    owner: Owner,
 }
 
 impl Store {
@@ -57,6 +61,7 @@ impl Store {
             session: stored(session::Writer::spawn()),
             thumbnails: Thumbnails::new(Limits::ROWS),
             album_covers: Thumbnails::new(Limits::TILES),
+            owner: Owner::current(),
         };
         spawn(async move {
             while let Some(event) = reports.recv().await {
@@ -159,6 +164,16 @@ impl Store {
     pub(super) fn dispatch(&self, message: Message) {
         let mut effects = Vec::new();
         self.model.update(|model| effects = update(model, message));
+        // A task ends with the owner it was started under, and a press is
+        // handled under its view's: what an effect starts is the store's,
+        // so it outlives the view that asked (a cell drawn again, a tab
+        // left) and its answer always comes back.
+        let owner = self.owner;
+        owner.run(|| self.carry_out(effects));
+    }
+
+    /// Carries out what an update asked for.
+    fn carry_out(&self, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
                 Effect::LoadArtwork(playback::ArtworkRequest { request_id, path }) => {
@@ -199,6 +214,35 @@ impl Store {
                 Effect::SaveEqualizer(equalizer) => super::equalizer::save(&equalizer),
                 Effect::PickFilters => self.pick_filters(),
                 Effect::ChooseDiscordPresence(shown) => crate::platform::presence::choose(shown),
+                Effect::PairWithMornye { address, pin } => self.ask_mornye(
+                    false,
+                    move || mornye::pair(&address, &pin),
+                    Message::MornyePaired,
+                ),
+                Effect::ForgetMornye => mornye::forget(),
+                Effect::QueueInMornye(link) => {
+                    self.ask_mornye(true, move || mornye::queue(&link), Message::MornyeQueued);
+                }
+                Effect::SearchForMornye(query) => {
+                    let words = query.clone();
+                    self.ask_mornye(
+                        false,
+                        move || mornye::search(&words),
+                        move |found| Message::MornyeSearched(query, found),
+                    );
+                }
+                Effect::FetchInMornye(found) => {
+                    self.ask_mornye(true, move || mornye::fetch(&found), Message::MornyeQueued);
+                }
+                Effect::WatchMornye(after) => self.ask_mornye(
+                    false,
+                    move || {
+                        std::thread::sleep(after);
+                        mornye::downloads()
+                    },
+                    Message::MornyeWatched,
+                ),
+                Effect::OpenMornye => self.ask_mornye(false, mornye::open, Message::MornyeOpened),
                 Effect::SaveListPreferences(preferences) => super::lists::save(&preferences),
                 Effect::SaveDates(format) => super::dates::save(format),
                 Effect::SaveAlbumPreferences(preferences) => albums::save(preferences),
@@ -245,6 +289,30 @@ impl Store {
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()));
             store.dispatch(Message::LyricsLoaded { request_id, result });
+        });
+    }
+
+    /// Asks Mornye (or, for it, the catalog) off the UI thread: it answers
+    /// over the network, and takes its time with a long playlist. What
+    /// came of it is told in the message `done` makes. With `wake`, a
+    /// Mornye on this computer that is not running is opened first.
+    fn ask_mornye<T: Send + 'static>(
+        &self,
+        wake: bool,
+        ask: impl FnOnce() -> Result<T, String> + Send + 'static,
+        done: impl FnOnce(Result<T, String>) -> Message + 'static,
+    ) {
+        let store = *self;
+        spawn(async move {
+            if wake && blocking(mornye::asleep).await.unwrap_or(false) {
+                store.dispatch(Message::MornyeOpening);
+                // What comes of it shows in what is asked next.
+                let _ = blocking(mornye::open).await;
+            }
+            let result = blocking(ask)
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+            store.dispatch(done(result));
         });
     }
 

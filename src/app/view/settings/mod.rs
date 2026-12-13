@@ -8,6 +8,8 @@ mod appearance;
 mod artists;
 mod library;
 mod lists;
+#[cfg(not(target_os = "android"))]
+mod mornye;
 mod playback;
 
 use nsh_base::{button, theme, ButtonElement};

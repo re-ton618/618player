@@ -134,7 +134,8 @@ pub(super) fn gpu(
         .uniform("ground", move || {
             UniformValue::from(resolved(theme().background))
         })
-        // At rest it stops: its haze and colors stand still.
+        // At rest its own clock stops: it is drawn again only as the
+        // picture changes, which a style that idles has it do.
         .paused(move || resting.get())
         .flex_1()
         .min_h(px(0.0))

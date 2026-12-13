@@ -1,7 +1,8 @@
 //! Bloom: Nebula's cloud as thin smoke that the sound colors. Every sudden
 //! rise in it, a drum or a clap or a horn coming in, is a bloom of a color
 //! of its own somewhere in the cloud, which unfurls along the folds and
-//! fades; the stronger, the wider.
+//! fades; the stronger, the wider. With nothing playing the smoke drifts
+//! on, barely.
 //!
 //! On the GPU: the cloud as Nebula folds it, drifting faster the louder
 //! and folding with the mids, but thin and in the accent alone, the
@@ -45,6 +46,7 @@ pub(super) static DESIGN: Design = Design {
         ("BLOOM_DOWN", BLOOM_DOWN),
         ("BLOOM_HUES", BLOOM_HUES),
     ],
+    idles: true,
     ..Design::new(include_str!("bloom.wgsl"), sketch)
 };
 

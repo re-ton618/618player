@@ -1,7 +1,7 @@
 //! The sound's every sudden rise as a gust on a field
 //! ([`Picture::gusts`]): a drum, a clap, a horn coming in, heard in the
-//! newest frames themselves so that none shows late; with them a steady
-//! clock and how loud it is, lately and this moment.
+//! newest frames themselves so that none shows late; with them how loud
+//! it is, lately and this moment.
 
 use super::{fraction, Picture, HISTORY_FADE_SECONDS, REST};
 
@@ -155,8 +155,8 @@ impl Wind {
 
     /// `picture`'s gusts `dt` seconds on, a new one landed for each sudden
     /// rise in `news` (the frames since the last step, their rate and how
-    /// loud the whole is; `None` in silence); its clock, its air and how
-    /// loud it is with them.
+    /// loud the whole is; `None` in silence); its air and how loud it is
+    /// with them.
     pub(super) fn blow(
         &mut self,
         picture: &mut Picture,
@@ -181,7 +181,6 @@ impl Wind {
             self.lull = 0.0;
             return;
         };
-        picture.clock += dt;
         picture.air += (whole - picture.air) * (1.0 - (-dt / AIR_SECONDS).exp());
         picture.loud *= (-dt / LOUD_FALL_SECONDS).exp();
         self.lull += dt;

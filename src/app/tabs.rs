@@ -30,12 +30,14 @@ pub(super) enum Kind {
     Playlists,
     /// Listening stats, and the recap of a period.
     Stats,
+    /// What the Mornye paired with is asked to fetch, and how far it is.
+    Mornye,
     Settings,
 }
 
 impl Kind {
     /// Every tab, in the order the + menu offers them.
-    pub(super) const ALL: [Self; 13] = [
+    pub(super) const ALL: [Self; 14] = [
         Self::Library,
         Self::Albums,
         Self::Artists,
@@ -43,6 +45,7 @@ impl Kind {
         Self::MostPlayed,
         Self::Playlists,
         Self::Stats,
+        Self::Mornye,
         Self::NowPlaying,
         Self::Queue,
         Self::SongInformation,
@@ -65,6 +68,7 @@ impl Kind {
             Self::Equalizer => "Equalizer",
             Self::Playlists => "Playlists",
             Self::Stats => "Stats",
+            Self::Mornye => "Mornye",
             Self::Settings => "Settings",
         }
     }
@@ -83,8 +87,14 @@ impl Kind {
             Self::Equalizer => "equalizer",
             Self::Playlists => "playlists",
             Self::Stats => "stats",
+            Self::Mornye => "mornye",
             Self::Settings => "settings",
         }
+    }
+
+    /// Whether the + menus offer it: a phone pairs with no Mornye.
+    pub(super) const fn offered(self) -> bool {
+        !(cfg!(target_os = "android") && matches!(self, Self::Mornye))
     }
 
     pub(super) fn from_slug(slug: &str) -> Option<Self> {
@@ -693,6 +703,7 @@ mod tests {
                 | Kind::MostPlayed
                 | Kind::Playlists
                 | Kind::Stats
+                | Kind::Mornye
                 | Kind::Visualizer
                 | Kind::Equalizer
                 | N

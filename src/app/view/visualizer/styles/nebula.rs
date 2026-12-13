@@ -1,5 +1,6 @@
 //! Nebula: a cloud that folds into itself with the mids and beats with the
-//! bass, drifting faster the louder.
+//! bass, drifting faster the louder; with nothing playing it drifts on,
+//! barely.
 
 use std::f32::consts::TAU;
 
@@ -9,7 +10,10 @@ use super::super::canvas::Scene;
 use super::Design;
 use crate::app::visualizer::BANDS;
 
-pub(super) static DESIGN: Design = Design::new(include_str!("nebula.wgsl"), sketch);
+pub(super) static DESIGN: Design = Design {
+    idles: true,
+    ..Design::new(include_str!("nebula.wgsl"), sketch)
+};
 
 /// Glowing clouds that wander with the drift and swell with their bands.
 fn sketch(mut painter: Painter, scene: &Scene<'_>) -> Painter {
