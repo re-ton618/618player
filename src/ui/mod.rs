@@ -29,8 +29,6 @@ const STRIP_PADDING_X: f32 = 10.0;
 const STRIP_PADDING_Y: f32 = 5.0;
 /// A fitted label cell's inset in a bar.
 const LABEL_CELL_PADDING: f32 = 12.0;
-/// The edge that tells a meaningful strip from a plain one.
-const STRIP_EDGE_WIDTH: f32 = 3.0;
 /// The tint of a meaningful strip: 10% of its color.
 const STRIP_TINT: f32 = 0.1;
 /// A tooltip: at most 420 wide, inset 6 across and 4 down, 10pt.
@@ -169,17 +167,14 @@ pub(crate) fn strip(said: impl IntoReactive<SharedString>) -> View {
         )
 }
 
-/// A strip for what needs a look or is being waited for: a 3pt
-/// `warning` edge, a 10% tint of it, its text in it. The caller gives it
-/// the stack's line.
+/// A strip for what needs a look or is being waited for: a 10% tint of
+/// `warning`, its text in it. The caller gives it the stack's line.
 pub(crate) fn warning_strip(said: impl IntoReactive<SharedString>) -> View {
     view()
         .w_full()
         .flex_shrink_0()
         .px(px(STRIP_PADDING_X))
         .py(px(STRIP_PADDING_Y))
-        .border_l(px(STRIP_EDGE_WIDTH))
-        .border_l_color(tokens::warning)
         .bg(move || tokens::warning().opacity(STRIP_TINT))
         .role(AccessibilityRole::Text)
         .child(
