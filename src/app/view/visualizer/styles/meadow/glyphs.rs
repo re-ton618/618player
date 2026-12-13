@@ -1,5 +1,5 @@
 //! Meadow's glyphs: 5×7 cells of text, drawn as bits for its program
-//! (`super::styles::MEADOW`). First a density ramp, darkest to brightest,
+//! (`meadow.wgsl`). First a density ramp, darkest to brightest,
 //! for cells where no strand clearly shows; then strokes, 12 angles × 4
 //! weights (a twelfth of a half turn apart: as fine as 5×7 pixels tell
 //! apart), turned in small steps as the grass turns. Each weight lights
