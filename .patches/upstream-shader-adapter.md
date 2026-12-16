@@ -1,7 +1,7 @@
 # For nsh's issue tracker (not filed)
 
 Two reports, one fix each, as nsh's CONTRIBUTING asks. Both were found on
-0.8.0 and still apply to 0.9.0 (24aaed6, 2026-12-09).
+0.8.0 and still apply to 0.10.0 (138a434, 2026-12-16).
 
 ## 1. windows: shaders render on another GPU than the window's
 
@@ -58,8 +58,14 @@ platforms call `Renderer::new` as before):
   `Renderer::open_on_adapter` (0.9 opens it off the UI thread; the LUID is
   read on it first).
 
-The diff: `.patches/nsh-engine/src/{shader,shader_off,shader_frame,shader_surfaces_windows}.rs`
-and `.patches/nsh-platform-windows/src/{gfx,surface}.rs` against 0.9.0.
+That two-crate form is in this repository's history (0.9.0, commit
+`ed119f8`). Since 0.10 the CLI refuses an app that patches
+nsh-platform-windows, so `.patches/nsh-engine` now carries a nsh-engine-only
+form: on the Direct3D 12 entry, the adapter whose LUID is DXGI's default
+adapter's (`EnumAdapters1(0)`), which is the one `D3D11CreateDevice(None, …)`
+picks (`src/{shader,shader_surfaces_windows}.rs` against 0.10.0). Upstream
+should still take the LUID from the backend's device, which also covers a
+WARP fallback.
 
 **Not done here.**
 

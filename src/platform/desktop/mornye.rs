@@ -635,6 +635,10 @@ fn open_stream(
     address: &str,
     pinned: Option<&str>,
 ) -> Result<(StreamOwned<ClientConnection, TcpStream>, String), String> {
+    // ring, which nsh already builds. rustls 0.23.48 deprecates it for its
+    // lack of post-quantum key exchange, which a certificate pinned on the
+    // local network does without; aws-lc-rs would add a C build.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(Pinned {
         provider: Arc::clone(&provider),

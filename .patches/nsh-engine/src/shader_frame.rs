@@ -57,19 +57,6 @@ pub struct SharedTexture {
     pub height: u32,
 }
 
-/// Windows: a GPU adapter, by the LUID the system gave it
-/// (`DXGI_ADAPTER_DESC::AdapterLuid`): the one a backend's Direct3D 11
-/// device is on (`Renderer::on_adapter`).
-// Patched (618 Player): `.patches/README.md`.
-#[cfg(windows)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AdapterLuid {
-    /// `LUID::LowPart`.
-    pub low: u32,
-    /// `LUID::HighPart`.
-    pub high: i32,
-}
-
 impl Frame {
     /// The rows, without their padding.
     pub fn rows(&self) -> impl Iterator<Item = &[u8]> {

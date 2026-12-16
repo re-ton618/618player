@@ -46,7 +46,7 @@ use windows::Win32::{
     },
 };
 
-use crate::shader_frame::{AdapterLuid, SharedTexture};
+use crate::shader_frame::SharedTexture;
 
 /// The format of the textures: Direct2D's premultiplied BGRA.
 pub(crate) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
@@ -114,10 +114,19 @@ pub(crate) fn adapter_luid(device: &wgpu::Device) -> Option<windows_sys::Win32::
     })
 }
 
-/// Direct3D 12's adapter `luid` names among `instance`'s; `None` when it
-/// has none there (a GPU older than Direct3D 12, another API).
+/// Direct3D 12's adapter among `instance`'s that is DXGI's default one:
+/// the adapter the backend's Direct3D 11 device is made on
+/// (`D3D11CreateDevice` without one), whose order Windows' per-app graphics
+/// preference sets. `None` when Direct3D 12 does not have it (a GPU older
+/// than Direct3D 12).
 // Patched (618 Player): `.patches/README.md`.
-pub(crate) fn adapter(instance: &wgpu::Instance, luid: AdapterLuid) -> Option<wgpu::Adapter> {
+pub(crate) fn window_adapter(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    // SAFETY: plain DXGI queries on a factory of our own.
+    let luid = unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        factory.EnumAdapters1(0).ok()?.GetDesc1().ok()?.AdapterLuid
+    };
     pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12))
         .into_iter()
         .find(|adapter| {
@@ -127,7 +136,8 @@ pub(crate) fn adapter(instance: &wgpu::Instance, luid: AdapterLuid) -> Option<wg
             };
             // SAFETY: a plain query on the live adapter.
             unsafe { hal.raw_adapter().GetDesc1() }.is_ok_and(|desc| {
-                desc.AdapterLuid.LowPart == luid.low && desc.AdapterLuid.HighPart == luid.high
+                desc.AdapterLuid.LowPart == luid.LowPart
+                    && desc.AdapterLuid.HighPart == luid.HighPart
             })
         })
 }
@@ -435,6 +445,7 @@ fn slot(device: &wgpu::Device, raw: &ID3D12Device, width: u32, height: u32) -> O
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             },
+            wgpu::TextureUses::UNINITIALIZED,
         )
     };
     Some(Slot {

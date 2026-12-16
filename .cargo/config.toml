@@ -1,17 +1,18 @@
-# nsh 0.9.0's crates with two fixes of ours (`.patches/README.md`), for a
-# machine with two GPUs (a CPU's integrated one left on beside a graphics
-# card), where the window draws on the default GPU and the shaders on the
-# low-power one:
-# - nsh-engine and nsh-platform-windows: the shaders' device opens on the
-#   window's GPU, so the visualizer's frames no longer cross from one GPU to
-#   the other through system memory.
-# - nsh-platform-windows: an app window sends a shader view whose shared
-#   texture fails to open back to reading its frames, instead of leaving it
-#   blank.
+# nsh 0.10.0's crates with two fixes of ours (`.patches/README.md`):
+# - nsh-engine: on Windows the shaders' device opens on the window's GPU
+#   (DXGI's default adapter), not the low-power one, so on a machine with
+#   two GPUs (a CPU's integrated one left on beside a graphics card) the
+#   visualizer's frames no longer cross from one GPU to the other through
+#   system memory.
 # - wgpu-hal: on OpenGL below GLSL 4.20 (NVIDIA's driver on Linux gives
 #   wgpu a 3.3 context), a shader's uniforms are bound where it reads them,
 #   so the visualizer no longer stands still.
 # Drop each once a release has its fix.
+#
+# Never patch a crate the app's Cargo.toml names itself (nsh-core,
+# nsh-platform-*, …): since nsh 0.10 the CLI takes such a crate patched to a
+# path for nsh built from a checkout, and stops every `nsh build`, `run` and
+# `package` with "depends on … at …, which is in no nsh checkout".
 #
 # Here and not in Cargo.toml's `[patch]`: `nsh run` and `nsh package` build
 # in a workspace of their own (`.nsh/rust`), which never copies the app's
@@ -20,5 +21,4 @@
 # root (the directory holding `.cargo`).
 [patch.crates-io]
 nsh-engine = { path = ".patches/nsh-engine" }
-nsh-platform-windows = { path = ".patches/nsh-platform-windows" }
 wgpu-hal = { path = ".patches/wgpu-hal" }

@@ -15,7 +15,7 @@ use nsh_core::{
 };
 
 #[cfg(windows)]
-pub use crate::shader_frame::{AdapterLuid, SharedTexture};
+pub use crate::shader_frame::SharedTexture;
 pub use crate::shader_frame::{Frame, MAX_SIDE, PixelFormat};
 
 /// This build has no renderer: a platform reports `Environment::shaders`
@@ -44,27 +44,9 @@ impl Renderer {
         None
     }
 
-    /// `None`: this build has no renderer.
-    // Patched (618 Player): `.patches/README.md`.
-    #[cfg(windows)]
-    pub fn on_adapter(format: PixelFormat, _adapter: AdapterLuid) -> Option<Renderer> {
-        Self::new(format)
-    }
-
     /// Calls `done(None)` at once: this build has no renderer.
     pub fn open(_format: PixelFormat, done: impl FnOnce(Option<Renderer>) + Send + 'static) {
         done(None);
-    }
-
-    /// Calls `done(None)` at once: this build has no renderer.
-    // Patched (618 Player): `.patches/README.md`.
-    #[cfg(windows)]
-    pub fn open_on_adapter(
-        format: PixelFormat,
-        _adapter: AdapterLuid,
-        done: impl FnOnce(Option<Renderer>) + Send + 'static,
-    ) {
-        Self::open(format, done);
     }
 
     /// Does nothing: no pipeline is ever compiled (`f` is dropped).
