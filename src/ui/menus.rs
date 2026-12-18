@@ -52,6 +52,32 @@ pub(crate) fn menu_row(
         )
 }
 
+/// A line of a menu that says something and takes no press: what it
+/// says, and at its end, muted, what is said of that.
+pub(crate) fn menu_line(says: impl Into<SharedString>, of_it: &'static str) -> View {
+    let says: SharedString = says.into();
+    view()
+        .h(px(ROW_HEIGHT))
+        .flex_row()
+        .items_center()
+        .gap(px(ROW_PADDING))
+        .px(px(ROW_PADDING))
+        .child(
+            text(says)
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(ROW_TEXT_SIZE))
+                .number_of_lines(1)
+                .text_color(move || theme().popover_foreground),
+        )
+        .child(
+            text(of_it)
+                .text_size(px(ROW_TEXT_SIZE))
+                .number_of_lines(1)
+                .text_color(move || theme().muted_foreground),
+        )
+}
+
 /// A row of a menu that opens the menu beside it, which the caller gives
 /// its rows ([`menu_row`]); it ends with a chevron.
 pub(crate) fn menu_submenu(label: &'static str) -> SubmenuElement {

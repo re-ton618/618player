@@ -3,6 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, Sample, SampleFormat, SizedSample};
@@ -17,6 +18,13 @@ const RING_SECONDS: usize = 2;
 const RAMP_SECONDS: f32 = 0.012;
 /// The frames the callback converts at a time.
 const BLOCK_FRAMES: usize = 1024;
+/// The longest an output is believed to take from its callback to the ear.
+const MOST_DELAY: Duration = Duration::from_secs(1);
+/// How much of the delay an output tells with a callback moves the one that
+/// is reckoned with: what it tells wavers from one callback to the next.
+const DELAY_SHARE: f64 = 0.1;
+/// How long what the callback last told of a feed stays true of it.
+const TOLD_FOR: Duration = Duration::from_millis(250);
 
 pub(super) struct Output {
     stream: cpal::Stream,
@@ -61,10 +69,77 @@ impl Shared {
     }
 }
 
+/// How far the output is in a feed, as its callback tells it: without
+/// waiting, to the engine that reads it.
+struct Meter {
+    played: AtomicU64,
+    /// Odd while the two below are written, and none while never.
+    turn: AtomicU32,
+    /// The frames the callback had taken before it last took some, and
+    /// when the first of those it took then is heard: in nanoseconds after
+    /// `since`.
+    before: AtomicU64,
+    heard: AtomicU64,
+    since: Instant,
+}
+
+impl Meter {
+    fn new() -> Self {
+        Self {
+            played: AtomicU64::new(0),
+            turn: AtomicU32::new(0),
+            before: AtomicU64::new(0),
+            heard: AtomicU64::new(0),
+            since: Instant::now(),
+        }
+    }
+
+    /// The callback's: it took `taken` frames, the first of them heard at
+    /// `heard`.
+    fn take(&self, taken: u64, heard: Instant) {
+        let before = self.played.load(Ordering::Relaxed);
+        let heard = heard.saturating_duration_since(self.since).as_nanos();
+        self.turn.fetch_add(1, Ordering::AcqRel);
+        self.before.store(before, Ordering::Relaxed);
+        self.heard
+            .store(u64::try_from(heard).unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.turn.fetch_add(1, Ordering::Release);
+        self.played.store(before + taken, Ordering::Relaxed);
+    }
+
+    /// What the callback last told, when it told anything and was not
+    /// telling just then.
+    fn told(&self) -> Option<Taken> {
+        for _ in 0..8 {
+            let turn = self.turn.load(Ordering::Acquire);
+            if turn == 0 {
+                return None;
+            }
+            let before = self.before.load(Ordering::Relaxed);
+            let heard = self.heard.load(Ordering::Relaxed);
+            if turn.is_multiple_of(2) && self.turn.load(Ordering::Acquire) == turn {
+                return Some(Taken {
+                    frame: before,
+                    heard: self.since + Duration::from_nanos(heard),
+                });
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
+}
+
+/// A frame of a feed, and when it is heard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Taken {
+    pub(super) frame: u64,
+    pub(super) heard: Instant,
+}
+
 /// The callback's end of a feed.
 pub(super) struct Source {
     samples: rtrb::Consumer<f32>,
-    played_frames: Arc<AtomicU64>,
+    meter: Arc<Meter>,
 }
 
 #[cfg(test)]
@@ -77,8 +152,7 @@ impl Source {
         self.samples
             .pop_entire_slice(&mut out[start..])
             .expect("what is ready can be taken");
-        self.played_frames
-            .fetch_add((ready / channels) as u64, Ordering::Relaxed);
+        self.meter.take((ready / channels) as u64, Instant::now());
     }
 }
 
@@ -86,7 +160,8 @@ impl Source {
 /// output has played.
 pub(super) struct Feed {
     samples: rtrb::Producer<f32>,
-    played_frames: Arc<AtomicU64>,
+    meter: Arc<Meter>,
+    rate: u32,
 }
 
 impl Feed {
@@ -94,14 +169,15 @@ impl Feed {
     pub(super) fn new(format: Format) -> (Self, Source) {
         let capacity = format.rate as usize * format.channels * RING_SECONDS;
         let (producer, consumer) = rtrb::RingBuffer::new(capacity);
-        let played_frames = Arc::new(AtomicU64::new(0));
+        let meter = Arc::new(Meter::new());
         let source = Source {
             samples: consumer,
-            played_frames: played_frames.clone(),
+            meter: meter.clone(),
         };
         let feed = Self {
             samples: producer,
-            played_frames,
+            meter,
+            rate: format.rate,
         };
         (feed, source)
     }
@@ -114,7 +190,37 @@ impl Feed {
 
     /// The frames the output took from this feed.
     pub(super) fn played_frames(&self) -> u64 {
-        self.played_frames.load(Ordering::Relaxed)
+        self.meter.played.load(Ordering::Relaxed)
+    }
+
+    /// A frame of the feed and when it is heard, as the output last told
+    /// it: none before it took any.
+    pub(super) fn taken(&self) -> Option<Taken> {
+        self.meter.told()
+    }
+
+    /// The frame of the feed that is heard at `when`, and how far into it:
+    /// while the output takes from the feed, which it tells every few
+    /// milliseconds. Before the feed's first frame is heard, less than
+    /// none.
+    pub(super) fn heard_at(&self, when: Instant) -> Option<f64> {
+        let told = self.taken()?;
+        let rate = f64::from(self.rate);
+        let frame = if when >= told.heard {
+            let since = when.duration_since(told.heard);
+            if since > TOLD_FOR {
+                return None;
+            }
+            told.frame as f64 + since.as_secs_f64() * rate
+        } else {
+            told.frame as f64 - told.heard.duration_since(when).as_secs_f64() * rate
+        };
+        Some(frame)
+    }
+
+    /// The samples the output has yet to take.
+    pub(super) fn queued(&self) -> usize {
+        self.samples.buffer().capacity() - self.samples.slots()
     }
 
     /// Everything queued was taken.
@@ -230,7 +336,11 @@ where
     let shared = shared.clone();
     device.build_output_stream(
         config,
-        move |data: &mut [T], _: &cpal::OutputCallbackInfo| renderer.render(data),
+        move |data: &mut [T], told: &cpal::OutputCallbackInfo| {
+            let stamp = told.timestamp();
+            renderer.stamp(stamp.playback.duration_since(stamp.callback));
+            renderer.render(data);
+        },
         move |error: cpal::Error| match error.kind() {
             // The stream goes on: it moved to the new default device, or
             // it glitched.
@@ -257,6 +367,12 @@ struct Renderer {
     /// How far the volume moves in a frame.
     ramp_step: f32,
     block: Vec<f32>,
+    rate: f64,
+    /// When the callback was called, where the output told how long what
+    /// it is given then takes to be heard.
+    called: Option<Instant>,
+    /// That time, in seconds, evened out over the callbacks.
+    delay: Option<f64>,
 }
 
 impl Renderer {
@@ -270,7 +386,21 @@ impl Renderer {
             gain: 0.0,
             ramp_step: 1.0 / (RAMP_SECONDS * format.rate as f32),
             block: vec![0.0; BLOCK_FRAMES * format.channels],
+            rate: f64::from(format.rate),
+            called: None,
+            delay: None,
         }
+    }
+
+    /// The callback is called now, and the output takes `delay` from now
+    /// to have what it is given heard.
+    fn stamp(&mut self, delay: Duration) {
+        let told = delay.min(MOST_DELAY).as_secs_f64();
+        self.called = Some(Instant::now());
+        self.delay = Some(match self.delay {
+            Some(delay) => delay + (told - delay) * DELAY_SHARE,
+            None => told,
+        });
     }
 
     fn render<T>(&mut self, data: &mut [T])
@@ -290,6 +420,10 @@ impl Renderer {
         }
         let playing = self.shared.playing.load(Ordering::Relaxed);
         let volume = f32::from_bits(self.shared.gain.load(Ordering::Relaxed));
+        // When the first frame of `data` is heard.
+        let first = self.called.take().unwrap_or_else(Instant::now)
+            + Duration::from_secs_f64(self.delay.unwrap_or(0.0));
+        let whole = data.len();
 
         let mut rest = data;
         while !rest.is_empty() {
@@ -312,6 +446,7 @@ impl Renderer {
             let length = (frames * self.channels).min(rest.len());
             let (out, tail) = std::mem::take(&mut rest).split_at_mut(length);
             rest = tail;
+            let done = (whole - rest.len() - length) / self.channels;
 
             let source = match &mut self.source {
                 // A paused feed is still taken from until it has faded out.
@@ -333,9 +468,10 @@ impl Renderer {
                 block.fill(0.0);
             } else {
                 block[taken..].fill(0.0);
-                source
-                    .played_frames
-                    .fetch_add((taken / self.channels) as u64, Ordering::Relaxed);
+                if taken > 0 {
+                    let heard = first + Duration::from_secs_f64(done as f64 / self.rate);
+                    source.meter.take((taken / self.channels) as u64, heard);
+                }
                 // Before the tap: what is drawn is what is heard.
                 self.equalizer
                     .process(&self.shared.equalizer, &mut block[..taken]);
@@ -454,5 +590,37 @@ mod tests {
         renderer.render(&mut out);
         assert_eq!(feed.played_frames(), held);
         assert!(out.iter().all(|&sample| sample == 0.0));
+    }
+
+    #[test]
+    fn a_feed_tells_which_of_its_frames_is_heard_when() {
+        let (mut renderer, shared) = renderer();
+        let feed = feed(&shared, 0.5);
+        assert_eq!(feed.taken(), None);
+        assert_eq!(feed.heard_at(Instant::now()), None);
+
+        // The output says what it is given is heard 30 ms from now.
+        let mut out = vec![0.0_f32; 4_800 * FORMAT.channels];
+        renderer.stamp(Duration::from_millis(30));
+        renderer.render(&mut out);
+        renderer.stamp(Duration::from_millis(30));
+        let called = renderer.called.unwrap();
+        renderer.render(&mut out);
+
+        // The second callback's frames follow the 4,800 of the first; a
+        // block of 1,024 is taken at a time, and the last one told is the
+        // one that began at frame 4,096 of the callback's.
+        let taken = feed.taken().unwrap();
+        assert_eq!(taken.frame, 4_800 + 4_096);
+        let heard = taken.heard.duration_since(called);
+        let expected = Duration::from_millis(30) + Duration::from_secs_f64(4_096.0 / 48_000.0);
+        assert!(heard.abs_diff(expected) < Duration::from_millis(2), "{heard:?}");
+        // Between two callbacks the frame that is heard moves with the clock.
+        let frame = feed.heard_at(taken.heard + Duration::from_millis(10)).unwrap();
+        assert!((frame - (taken.frame as f64 + 480.0)).abs() < 1e-6);
+        let frame = feed.heard_at(taken.heard - Duration::from_millis(10)).unwrap();
+        assert!((frame - (taken.frame as f64 - 480.0)).abs() < 1e-6);
+        // Long after the last callback, nothing is known.
+        assert_eq!(feed.heard_at(taken.heard + Duration::from_secs(1)), None);
     }
 }

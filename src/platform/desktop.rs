@@ -22,6 +22,12 @@ pub(crate) fn data_local_dir() -> Option<PathBuf> {
     dirs::data_local_dir()
 }
 
+/// Where what the app can make again is kept (`618player/` under it): the
+/// files a room sends, while this player is in it.
+pub(crate) fn cache_dir() -> Option<PathBuf> {
+    dirs::cache_dir()
+}
+
 /// The user's Music folder, the library's first.
 pub(crate) fn audio_dir() -> Option<PathBuf> {
     dirs::audio_dir()

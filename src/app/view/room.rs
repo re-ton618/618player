@@ -5,9 +5,11 @@
 //! beside the cell that copies it and the cell that closes the room, and in
 //! a second piece the room's participants: who asks to be let in and who
 //! is in, each beside what the host may do with them. A guest has the
-//! participants over the cell that leaves, and in a second piece what
-//! played in the room, the last first, which stays to look back in once
-//! the room is left.
+//! participants over how the room is heard here, when that is not simply
+//! the room, and the cell that leaves; and in a second piece what played
+//! in the room, the last first, which stays to look back in once the room
+//! is left. A track of the room the guest is in has the cell that keeps
+//! its file there: what is not kept goes with the room.
 //!
 //! Two pieces are side by side, one under the other where the tab is
 //! narrow, and no taller than the tab leaves them room for: a list that is
@@ -17,7 +19,7 @@ use nsh_base::{input, theme};
 use nsh_core::prelude::*;
 
 use super::mornye::{action, names, row};
-use crate::app::room::{Message as RoomMessage, Person, Stage};
+use crate::app::room::{Cell, Message as RoomMessage, Person, Stage};
 use crate::app::store::{store, Store};
 use crate::app::Message;
 use crate::platform::room::Song;
@@ -379,11 +381,21 @@ fn hosting(store: Store) -> View {
         .h_full(),
     );
 
+    // What the guests are not sent of what plays, when they are not.
+    let note = store.select(|model| model.room.host_note());
+    let noted = computed(move || note.with(Option::is_some));
+    let said = move || SharedString::from(note.get().unwrap_or_default());
+
     view()
         .w_full()
         .child(title("Room open for other listeners"))
         .child(code)
         .child(close)
+        .child(when(noted, move || {
+            ui::warning_strip(said)
+                .border_t_1()
+                .border_color(move || theme().border)
+        }))
 }
 
 /// The cell that puts what `written` gives on the clipboard, and says so
@@ -428,7 +440,7 @@ fn participants(store: Store) -> View {
             return nothing("Nobody is in the room yet.").into_element();
         }
         let list = asking.into_iter().fold(view().w_full(), |list, person| {
-            let Person { id, name } = person;
+            let Person { id, name, .. } = person;
             list.child(
                 person_row(format!("{name} asks to be let in"))
                     .child(cell("Accept", true, move || {
@@ -440,8 +452,15 @@ fn participants(store: Store) -> View {
             )
         });
         let list = guests.into_iter().fold(list, |list, person| {
-            let Person { id, name } = person;
-            list.child(person_row(name).child(cell("Remove", false, move || {
+            let Person { id, name, sound } = person;
+            let shown = person_row(name);
+            // A player from before rooms had sound sees what plays.
+            let shown = if sound {
+                shown
+            } else {
+                shown.child(label_cell("No sound: older version"))
+            };
+            list.child(shown.child(cell("Remove", false, move || {
                 store.dispatch(Message::Room(RoomMessage::RemovePressed(id)));
             })))
         });
@@ -527,17 +546,93 @@ fn guest(store: Store, joining: Signal<bool>, beside: bool) -> View {
         .h_full(),
     );
 
+    // How the room is heard here, when that is not simply the room; and
+    // the cell that listens to it again, for who went on to its own music.
+    let note = store.select(|model| model.room.note());
+    let noted = computed(move || note.with(Option::is_some));
+    let said = move || SharedString::from(note.get().unwrap_or_default());
+    let away = store.select(|model| model.room.can_listen());
+    let listen = move || {
+        row(ui::ROW_HEIGHT).child(
+            action("Listen to the room", true, move || {
+                store.dispatch(Message::Room(RoomMessage::ListenPressed));
+            })
+            .flex_1()
+            .h_full(),
+        )
+    };
+
+    // How late this device's output is, for who hears the room: wireless
+    // headphones take a moment no player knows of.
+    let hears = store.select(|model| model.room.keeps().is_some());
+    let delay = store.select(|model| {
+        let delay = model.room.delay_ms();
+        SharedString::from(match delay {
+            0 => "None".to_owned(),
+            delay => format!("{delay} ms"),
+        })
+    });
+    let nudge = move |says, by: i32| {
+        action(says, false, move || {
+            store.dispatch(Message::Room(RoomMessage::DelayNudged(by)));
+        })
+        .w(px(ui::ROW_HEIGHT))
+        .h_full()
+        .border_l_1()
+        .border_color(move || theme().border)
+    };
+    let delayed = move || {
+        let step = crate::app::room::DELAY_STEP;
+        row(ui::ROW_HEIGHT)
+            .child(label("Delay"))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .px(px(CELL_PADDING))
+                    .justify_center()
+                    .tooltip(hint(
+                        "How late this device plays, as wireless headphones do: the room's                          track is played that much sooner.",
+                    ))
+                    .child(
+                        text(move || delay.get())
+                            .text_size(px(TEXT_SIZE))
+                            .number_of_lines(1)
+                            .tabular_nums()
+                            .text_color(move || theme().foreground),
+                    ),
+            )
+            .child(nudge("−", -step))
+            .child(nudge("+", step))
+    };
+
     listing()
         .child(title("Room participants"))
         .child(list(rows, (!beside).then_some(PEOPLE_OVER)))
+        .child(when(hears, delayed))
+        .child(when(noted, move || {
+            ui::warning_strip(said)
+                .border_t_1()
+                .border_color(move || theme().border)
+        }))
+        .child(when(away, listen))
         .child(leave)
 }
 
 /// What played in the rooms this player was a guest of, the last first: a
 /// row a track, its name over its tags, the one that plays now marked.
-/// Its title has the cells that copy the list and clear it.
+/// A track of the room this player is in has, at the end of its row, the
+/// cell that keeps its file, or what became of it; a line under the title
+/// says that what is not kept goes with the room. The title has the cells
+/// that keep every track, copy the list and clear it.
 fn played(store: Store) -> View {
     let songs = store.select(|model| (model.room.played().to_vec(), model.room.playing().cloned()));
+    let cells = store.select(|model| model.room.cells());
+    let keeps = store.select(|model| model.room.keeps());
+    let keepable = computed(move || {
+        cells.with(|cells| cells.iter().any(|cell| matches!(cell, Cell::Keep(_))))
+    });
     let empty = move || songs.with(|(played, _)| played.is_empty());
     // What is on the clipboard is the list as it was: no longer, once it
     // changed.
@@ -548,6 +643,15 @@ fn played(store: Store) -> View {
     });
 
     let heading = title("Played")
+        .child(when(keepable, move || {
+            action("Keep all", true, move || {
+                store.dispatch(Message::Room(RoomMessage::KeepAllPressed));
+            })
+            .w(px(ACTION_WIDTH))
+            .h_full()
+            .border_l_1()
+            .border_color(move || theme().border)
+        }))
         .child(copy(
             move || songs.with_untracked(|(played, _)| written(played)),
             copied,
@@ -568,20 +672,44 @@ fn played(store: Store) -> View {
         if played.is_empty() {
             return nothing("Nothing has played yet.").into_element();
         }
+        let cells = cells.get();
         let rows = played.into_iter().enumerate();
         rows.fold(view().w_full(), |list, (index, song)| {
             let now = index == 0 && playing.as_ref() == Some(&song);
             let shown = row(SONG_HEIGHT).child(names(song.title.clone(), byline(&song)));
-            if now {
-                list.child(shown.child(label_cell("Playing")))
+            let shown = if now {
+                shown.child(label_cell("Playing"))
             } else {
-                list.child(shown)
-            }
+                shown
+            };
+            let keep = |track: u32| {
+                move || store.dispatch(Message::Room(RoomMessage::KeepPressed(track)))
+            };
+            list.child(match cells.get(index).cloned().unwrap_or(Cell::None) {
+                Cell::None => shown,
+                Cell::Receiving => shown.child(label_cell("Receiving")),
+                Cell::Keep(track) => shown.child(cell("Keep", true, keep(track))),
+                Cell::Keeping => shown.child(label_cell("Keeping")),
+                Cell::Kept => shown.child(label_cell("Kept")),
+                Cell::Failed(track, why) => shown.child(
+                    view()
+                        .h_full()
+                        .flex_shrink_0()
+                        .tooltip(hint(why))
+                        .child(cell("Retry", false, keep(track))),
+                ),
+            })
         })
         .into_element()
     });
+    // What becomes of the room's tracks, to who is in a room with sound.
+    let fate = dynamic(move || match keeps.get() {
+        Some(true) => nothing("Tracks you do not keep are removed when you leave.").into_element(),
+        Some(false) => nothing("The host does not let this room's tracks be kept.").into_element(),
+        None => view().into_element(),
+    });
 
-    listing().child(heading).child(list(rows, None))
+    listing().child(heading).child(fate).child(list(rows, None))
 }
 
 /// A track's tags under its name: who it is by, its album and its year,

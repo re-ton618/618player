@@ -22,6 +22,10 @@ static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// (`Context.getNoBackupFilesDir`): the library's database, whose folders
 /// are this device's and which a backup taken mid-write restores broken.
 static NO_BACKUP_DIR: OnceLock<PathBuf> = OnceLock::new();
+/// The app's directory for what it can make again (`Context.getCacheDir`),
+/// which Android empties when the device runs short: the files a room
+/// sends, while this player is in it.
+static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// The library's directory under either.
 const LIBRARY_DIR: &str = "618player";
@@ -42,22 +46,28 @@ pub(crate) fn init() {
     if let Some(directory) = nsh_core::element::data_dir() {
         let _ = DATA_DIR.set(directory);
     }
-    match no_backup_dir() {
+    match app_dir("getNoBackupFilesDir") {
         Ok(directory) => {
             move_database(DATA_DIR.get(), &directory);
             let _ = NO_BACKUP_DIR.set(directory);
         }
         Err(error) => log::warn!("No no-backup directory: {error}"),
     }
+    match app_dir("getCacheDir") {
+        Ok(directory) => drop(CACHE_DIR.set(directory)),
+        Err(error) => log::warn!("No cache directory: {error}"),
+    }
 }
 
-fn no_backup_dir() -> JniResult<PathBuf> {
+/// One of the app's own directories: the one the `Context`'s `method`
+/// gives.
+fn app_dir(method: &str) -> JniResult<PathBuf> {
     use nsh_android::jni::objects::JString;
 
     nsh_android::with_env(|env| {
         let context = context();
         let directory = env
-            .call_method(&context, "getNoBackupFilesDir", "()Ljava/io/File;", &[])?
+            .call_method(&context, method, "()Ljava/io/File;", &[])?
             .l()?;
         let path = env
             .call_method(&directory, "getAbsolutePath", "()Ljava/lang/String;", &[])?
@@ -129,6 +139,11 @@ pub(crate) fn config_dir() -> Option<PathBuf> {
 /// Android never backs it up.
 pub(crate) fn data_local_dir() -> Option<PathBuf> {
     NO_BACKUP_DIR.get().or(DATA_DIR.get()).cloned()
+}
+
+/// Where what the app can make again is kept (`618player/` under it).
+pub(crate) fn cache_dir() -> Option<PathBuf> {
+    CACHE_DIR.get().cloned()
 }
 
 /// The shared Music folder, the library's first.

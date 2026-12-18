@@ -14,7 +14,9 @@ use crate::settings::TRAFFIC_LIGHTS_CELL_WIDTH;
 use crate::theme as tokens;
 #[cfg(not(target_os = "macos"))]
 use crate::ui::chrome_glyph;
-use crate::ui::{bar_menu, chrome_button, chrome_text_glyph, menu_row, Icon, Tone};
+use crate::ui::{
+    bar_menu, chrome_button, chrome_text_glyph, menu_divider, menu_line, menu_row, Icon, Tone,
+};
 
 /// The search cell, its edges included.
 const SEARCH_WIDTH: f32 = 300.0;
@@ -22,12 +24,15 @@ const SEARCH_WIDTH: f32 = 300.0;
 const SEARCH_PADDING: f32 = 10.0;
 const SEARCH_ICON_GAP: f32 = 6.0;
 const SEARCH_TEXT_SIZE: f32 = 11.0;
+/// The cell beside the search that shows while this player is in a room.
+const ROOM_WIDTH: f32 = 56.0;
 
 /// The window's title bar: quick access on the left, the search centered,
 /// the window buttons on the right (macOS: the system's traffic lights, on
 /// the left). Its background drags the window.
 /// Leading cells own their right edge, the search both, and trailing cells
-/// their left, so every seam is one line.
+/// their left, so every seam is one line. While this player is in a room,
+/// a cell beside the search says so ([`room_cell`]).
 pub(super) fn top_bar() -> impl IntoElement {
     let store = store();
     let border = move || theme().border;
@@ -68,6 +73,9 @@ pub(super) fn top_bar() -> impl IntoElement {
         .text_size(px(SEARCH_TEXT_SIZE))
         .text_color(move || theme().foreground);
 
+    // As wide a gap before the search as the room's cell is behind it,
+    // so that the search stays in the middle.
+    let in_room = store.select(|model| model.room.in_a_room());
     let centered_search = view()
         .absolute()
         .top(px(0.0))
@@ -77,6 +85,11 @@ pub(super) fn top_bar() -> impl IntoElement {
         .flex_row()
         .justify_center()
         .pointer_events(PointerEvents::BoxNone)
+        .child(when(in_room, || {
+            view()
+                .w(px(ROOM_WIDTH))
+                .pointer_events(PointerEvents::None)
+        }))
         .child(
             view()
                 .w(px(SEARCH_WIDTH))
@@ -96,7 +109,16 @@ pub(super) fn top_bar() -> impl IntoElement {
                         .text_color(tokens::text_faint),
                 )
                 .child(search),
-        );
+        )
+        .child(when(in_room, move || {
+            view()
+                .w(px(ROOM_WIDTH))
+                .h_full()
+                .border_r_1()
+                .border_color(border)
+                .window_drag(false)
+                .child(room_cell(|| {}))
+        }));
 
     view()
         .h(px(TOP_BAR_HEIGHT))
@@ -110,6 +132,36 @@ pub(super) fn top_bar() -> impl IntoElement {
         .child(view().flex_1())
         .child(window_controls())
         .child(centered_search)
+}
+
+/// The cell that shows while this player is in a room, the one it hosts
+/// or the one it listens to: pressed, a menu of who is in the room, the
+/// host first, over how the room is heard here when that is not simply
+/// the room, and the row that opens the Room tab (`opened` is told),
+/// where the rest of the room is. The room goes on whether that tab is
+/// open or not.
+pub(in crate::app) fn room_cell(opened: impl Fn() + 'static) -> nsh_base::MenuElement {
+    let store = store();
+    let people = store.select(|model| model.room.people());
+    let note = store.select(|model| model.room.note().or_else(|| model.room.host_note()));
+    let rows = dynamic(move || {
+        let people = people.get().into_iter();
+        let list = people.fold(view().w_full(), |list, (name, said)| {
+            list.child(menu_line(name, said))
+        });
+        match note.get() {
+            Some(note) => list.child(menu_divider()).child(menu_line(note, "")),
+            None => list,
+        }
+        .into_element()
+    });
+    bar_menu(chrome_text_glyph("Room"))
+        .child(rows)
+        .child(menu_divider())
+        .child(menu_row("Open Listen Together", move || {
+            store.dispatch(Message::Tabs(TabMessage::Open(Kind::Room)));
+            opened();
+        }))
 }
 
 /// The cell macOS draws its traffic lights centered in

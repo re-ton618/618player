@@ -32,7 +32,7 @@ pub(super) enum Kind {
     Stats,
     /// What the Mornye paired with is asked to fetch, and how far it is.
     Mornye,
-    /// The room friends are let into, to see what plays here.
+    /// The room friends are let into, to hear what plays here.
     Room,
     Settings,
 }

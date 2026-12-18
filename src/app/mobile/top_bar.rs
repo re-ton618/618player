@@ -17,7 +17,7 @@ const SEARCH_TEXT_SIZE: f32 = 15.0;
 const SETTINGS_WIDTH: f32 = TOP_BAR_HEIGHT - 2.0 + 1.0;
 
 /// The screen's top bar: settings on the left, the search across the
-/// rest. No window buttons: the system owns the window. Settings open in
+/// rest, and at its end, in a room, the cell that says so. No window buttons: the system owns the window. Settings open in
 /// the upper tab group unless they are open in the lower, and the group
 /// they are in takes the room when it was its header alone; so does the
 /// upper group when the search is typed in.
@@ -79,6 +79,17 @@ pub(super) fn top_bar(split: Signal<Split>) -> impl IntoElement {
         )
         .child(field);
 
+    // In a room, the cell that says so, at the bar's end: its menu opens
+    // the Room tab above.
+    let in_room = store.select(|model| model.room.in_a_room());
+    let room = when(in_room, move || {
+        view()
+            .h_full()
+            .border_l_1()
+            .border_color(border)
+            .child(crate::app::view::room_cell(move || reveal(Half::Upper)))
+    });
+
     view()
         .h(px(TOP_BAR_HEIGHT))
         .flex_shrink_0()
@@ -88,4 +99,5 @@ pub(super) fn top_bar(split: Signal<Split>) -> impl IntoElement {
         .border_color(border)
         .child(settings)
         .child(search)
+        .child(room)
 }

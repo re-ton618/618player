@@ -56,7 +56,7 @@ pub(crate) fn load_embedded_jpeg(
 
 /// The square of `side` pixels `rgba` holds, as a JPEG of no more than
 /// `most` bytes; none when it is more however it is written.
-fn jpeg(side: u32, rgba: Vec<u8>, most: usize) -> Result<Option<Vec<u8>>, String> {
+pub(super) fn jpeg(side: u32, rgba: Vec<u8>, most: usize) -> Result<Option<Vec<u8>>, String> {
     /// How well a cover is written, the first that fits.
     const QUALITIES: [u8; 3] = [82, 60, 40];
 
@@ -84,6 +84,12 @@ pub(crate) fn jpeg_data_uri(jpeg: &[u8]) -> String {
 /// one cut to its middle.
 fn thumbnail(bytes: &[u8], side: u32) -> Result<Thumbnail, String> {
     let picture = image::load_from_memory(bytes).map_err(|error| error.to_string())?;
+    cut(&picture, side)
+}
+
+/// `picture`, its short side scaled to `side` and its long one cut to its
+/// middle.
+pub(super) fn cut(picture: &image::DynamicImage, side: u32) -> Result<Thumbnail, String> {
     let short = picture.width().min(picture.height());
     if short == 0 || side == 0 {
         return Err("a picture with no pixels".to_owned());
@@ -140,7 +146,7 @@ fn data_uri(mime: &str, bytes: &[u8]) -> String {
     uri
 }
 
-fn preferred_picture(tags: &[Tag]) -> Option<&Picture> {
+pub(super) fn preferred_picture(tags: &[Tag]) -> Option<&Picture> {
     tags.iter()
         .find_map(|tag| tag.get_picture_type(PictureType::CoverFront))
         .or_else(|| tags.iter().find_map(|tag| tag.pictures().first()))

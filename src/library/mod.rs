@@ -14,6 +14,7 @@ mod listens;
 mod lyrics;
 mod metadata;
 mod migrations;
+pub(crate) mod received;
 #[cfg(test)]
 mod scale;
 mod scanner;

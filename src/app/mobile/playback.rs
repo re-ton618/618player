@@ -2,7 +2,6 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::{BAR_ICON_SIZE, ROW_HEIGHT};
-use crate::app::playback::Transport;
 use crate::app::queue::Repeat;
 use crate::app::store::store;
 use crate::app::view::progress;
@@ -32,7 +31,7 @@ pub(super) fn playback_bar() -> impl IntoElement {
         })
         .w(px(ROW_HEIGHT + lines))
     };
-    let playing = store.select(|model| model.playback.transport() == Transport::Playing);
+    let playing = store.select(crate::app::room::sounding);
     let shuffled = store.select(|model| model.queue.shuffled());
     let repeat = store.select(|model| model.queue.repeat());
 

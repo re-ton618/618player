@@ -472,7 +472,8 @@ impl State {
             Event::Started { .. }
             | Event::Position { .. }
             | Event::Finished { .. }
-            | Event::Failed { .. } => Report::Handled,
+            | Event::Failed { .. }
+            | Event::Waiting { .. } => Report::Handled,
         }
     }
 

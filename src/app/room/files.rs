@@ -1,0 +1,149 @@
+//! Where the files a room sends are while this player is in it: a folder
+//! of this run's, under the system's place for what an app can make again
+//! (not its temporary one, which is memory on many a Linux). A room's
+//! files go when the room is left or ends and when the app goes; what a
+//! run that was killed left behind goes at the next launch, told from the
+//! folder of a player that still runs by the lock each run holds on its
+//! own.
+
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The file a run holds locked in its folder for as long as it lives.
+const LOCK: &str = "lock";
+/// How old a folder without a lock is before it is taken for abandoned:
+/// a run makes its folder a moment before it locks it.
+const UNLOCKED_FOR: Duration = Duration::from_secs(60);
+/// How often a folder that does not go is tried again, and how many times:
+/// on Windows a file goes only once nothing has it open.
+const TRIES: u32 = 10;
+const TRY_PAUSE: Duration = Duration::from_millis(200);
+
+/// What this run's folder is called, and the lock the run holds on it
+/// once it has made it.
+static NAME: OnceLock<String> = OnceLock::new();
+static HELD: OnceLock<Option<File>> = OnceLock::new();
+
+/// Where every run's folder is.
+fn root() -> PathBuf {
+    crate::platform::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("618player/room")
+}
+
+/// This run's folder: named by what no other run is.
+fn run() -> PathBuf {
+    let name = NAME.get_or_init(|| {
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        format!("{}-{:x}", std::process::id(), since.as_nanos())
+    });
+    root().join(name)
+}
+
+/// Makes `folder` and locks it: the lock is held while what this returns
+/// is.
+fn make_run(folder: &Path) -> std::io::Result<File> {
+    fs::create_dir_all(folder)?;
+    let lock = File::create(folder.join(LOCK))?;
+    lock.try_lock().map_err(std::io::Error::other)?;
+    Ok(lock)
+}
+
+/// Makes this run's folder and holds it for as long as the app runs:
+/// before the first file of a room is put in it.
+pub(super) fn hold() {
+    HELD.get_or_init(|| {
+        make_run(&run())
+            .inspect_err(|error| eprintln!("No folder for a room's files: {error}"))
+            .ok()
+    });
+}
+
+/// Where the files of the room `session` names go: a folder of its own
+/// in this run's, which the room's link makes.
+pub(super) fn folder(session: u64) -> PathBuf {
+    run().join(session.to_string())
+}
+
+/// Removes a room's files, trying again for a moment where something
+/// still has one of them open.
+pub(super) fn clear(folder: &Path) {
+    for _ in 0..TRIES {
+        match fs::remove_dir_all(folder) {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => std::thread::sleep(TRY_PAUSE),
+        }
+    }
+    eprintln!("A room's files are still there: {}", folder.display());
+}
+
+/// Removes what the runs before this one left behind: every folder whose
+/// run is gone. Called once, as the app starts.
+pub(super) fn sweep() {
+    sweep_under(&root(), Some(&run()));
+}
+
+fn sweep_under(root: &Path, own: Option<&Path>) {
+    let Ok(folders) = fs::read_dir(root) else {
+        return;
+    };
+    for folder in folders.flatten().map(|folder| folder.path()) {
+        if Some(folder.as_path()) != own && abandoned(&folder) {
+            let _ = fs::remove_dir_all(&folder);
+        }
+    }
+}
+
+/// Whether the run a folder is of is gone: nothing holds its lock, or it
+/// never had one and is not just being made.
+fn abandoned(folder: &Path) -> bool {
+    match File::open(folder.join(LOCK)) {
+        // The lock goes with this handle.
+        Ok(lock) => lock.try_lock().is_ok(),
+        Err(_) => fs::metadata(folder)
+            .and_then(|folder| folder.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_none_or(|age| age >= UNLOCKED_FOR),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_run_that_is_gone_left_is_swept_and_a_running_ones_is_not() {
+        let root = tempfile::tempdir().unwrap();
+        let (own, other) = (root.path().join("1-a"), root.path().join("2-b"));
+        let _own_lock = make_run(&own).unwrap();
+        let other_lock = make_run(&other).unwrap();
+        for folder in [&own, &other] {
+            fs::create_dir_all(folder.join("3")).unwrap();
+            fs::write(folder.join("3/1"), b"a track").unwrap();
+        }
+        // A folder a run is only just making has no lock yet.
+        let making = root.path().join("making");
+        fs::create_dir_all(&making).unwrap();
+
+        // Another player still runs: its files stay, and so do this one's.
+        sweep_under(root.path(), Some(&own));
+        assert!(own.join("3/1").exists() && other.join("3/1").exists() && making.exists());
+
+        // Killed, it holds its lock no more: its files go at the next
+        // launch of any player.
+        drop(other_lock);
+        sweep_under(root.path(), Some(&own));
+        assert!(own.join("3/1").exists() && making.exists());
+        assert!(!other.exists());
+
+        // A room's files go when it is left, and it is no matter when
+        // there are none.
+        clear(&own.join("3"));
+        clear(&own.join("3"));
+        assert!(own.exists() && !own.join("3").exists());
+    }
+}

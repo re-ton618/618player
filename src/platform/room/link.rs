@@ -9,24 +9,48 @@
 //! does not show the secret is turned away unasked, and nobody is told
 //! anything of the room before the host accepts them.
 //!
+//! What plays is heard by every guest whose player has sound. The host
+//! offers each the file of what plays and of what follows, and sends the
+//! file's own bytes on a stream of its own ([`send_file`]): first what a
+//! decoder reads to tell what a file is, its start and its end, then the
+//! rest in order. A guest writes what arrives where it was told to put the
+//! room's files ([`Arriving`]) and, when its player reads for bytes that
+//! have not arrived, says which it wants: the host then sends those in
+//! place of what it was sending. The host says where what plays is by its
+//! own clock, which each guest reads against its own by asking for it now
+//! and then ([`Offsets`]).
+//!
+//! All a guest is sent is its host's word. A file's bytes go only where
+//! they lie within the length it was offered with, which is no more than a
+//! room sends; no name of the host's reaches the disk; and a file counts
+//! as received only when its hash is the one the host said.
+//!
 //! The link's thread waits for a room to be opened or joined, and runs a
 //! runtime only while there is one.
 
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use iroh::endpoint::{
     presets, ApplicationClose, Connection, ConnectionError, Incoming, RecvStream, SendStream,
     VarInt,
 };
 use iroh::{Endpoint, EndpointAddr, EndpointId};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
-use tokio::time::timeout;
+use tokio::time::{timeout, MissedTickBehavior};
 
-use super::wire::{self, Frame};
-use super::{note, Carrying, Command, Event, Heard, Invite, KEY_LENGTH, SECRET_LENGTH};
+use super::wire::{self, Frame, Stand};
+use super::{
+    note, Carrying, Command, Entered, Event, Heard, Invite, Timing, HASH_LENGTH, KEY_LENGTH,
+    MOST_ARRIVED, MOST_TRACK, SECRET_LENGTH,
+};
+use crate::audio::{Arriving, Clock, Timeline};
 
 /// What the two ends of a room's connection agree to speak.
 const ALPN: &[u8] = b"618player/room/1";
@@ -36,13 +60,23 @@ const REFUSED: u32 = 1;
 const FULL: u32 = 2;
 const REMOVED: u32 = 3;
 const CLOSED: u32 = 4;
+/// Why a file's stream was cut short: its guest wants other bytes, or the
+/// host has the file no more.
+const MOVED_ON: u32 = 1;
+/// Why a guest takes no more of a file's stream: it is of no file it was
+/// offered, or its bytes go nowhere in it.
+const UNWANTED: u32 = 2;
 
 /// Who asks and who is in, at most; and who may be connecting, not yet
 /// having shown the invite, at once.
 const MOST_PEOPLE: usize = 16;
 const MOST_ADMITTING: usize = 8;
-/// The bytes of the frame that asks, at most.
+/// The bytes of the frame that asks, and of any a guest says after, at
+/// most.
 const MOST_ASK: usize = 4096;
+/// The streams a guest takes files on at once: one for what plays, one for
+/// what follows, and those being cut short as others take over.
+const MOST_STREAMS: u32 = 8;
 /// How long a connection has to show the invite.
 const ASK_TIME: Duration = Duration::from_secs(10);
 /// How long a host is looked for, asked again every so often: a room just
@@ -57,6 +91,33 @@ const REASON_TIME: Duration = Duration::from_secs(1);
 const DECLINE_TIME: Duration = Duration::from_secs(5);
 /// How long the link's runtime has to wind down once its room is left.
 const SHUTDOWN_TIME: Duration = Duration::from_secs(2);
+/// How often a host looks where what plays is; how far from where it last
+/// said, in microseconds, that is news to its guests; and how long it goes
+/// without saying it again all the same, which keeps the guests where the
+/// host's output is, whatever their own clocks make of the time between.
+const STAND_TIME: Duration = Duration::from_millis(200);
+const STAND_SLACK: u64 = 20_000;
+const STAND_AGAIN: Duration = Duration::from_secs(2);
+/// How often a guest asks for its host's clock: a few times as it comes
+/// in, then every so often. And how many answers it reckons with.
+const PING_TIME: Duration = Duration::from_secs(2);
+const FIRST_PING_TIME: Duration = Duration::from_millis(150);
+const FIRST_PINGS: u32 = 5;
+const PINGS_KEPT: usize = 8;
+/// How far the reckoned clock may move, in microseconds, without the
+/// guest's player being told where the track is anew.
+const CLOCK_SLACK: i64 = 1_000;
+/// How long the file of what plays may go without a byte before the guest
+/// asks for the rest again.
+const STALL_TIME: Duration = Duration::from_secs(5);
+/// How long the stream of a file waits for the file to have been offered,
+/// looked for every so often.
+const OFFER_TIME: Duration = Duration::from_secs(2);
+const OFFER_PAUSE: Duration = Duration::from_millis(10);
+/// Where in a track a host may say it is, at most, in microseconds; and
+/// how far from now, by the guest's clock, it may say that was.
+const MOST_POSITION: u64 = 24 * 3600 * 1_000_000;
+const MOST_APART: Duration = Duration::from_secs(600);
 
 const OFFLINE: &str = "The room could not be opened: the network could not be reached.";
 const UNREACHED: &str = "The room could not be reached. Its host may have closed it, or be \
@@ -85,6 +146,7 @@ pub(super) fn run(
     mut commands: UnboundedReceiver<Command>,
     mut emit: impl FnMut(Event) -> bool,
     carrying: &Carrying,
+    clock: &Clock,
 ) {
     let mut next = None;
     while let Some(command) = next.take().or_else(|| commands.blocking_recv()) {
@@ -101,7 +163,7 @@ pub(super) fn run(
             .build();
         match runtime {
             Ok(runtime) => {
-                next = runtime.block_on(room(command, &mut commands, &mut emit));
+                next = runtime.block_on(room(command, &mut commands, &mut emit, clock));
                 if next.is_none() {
                     carrying.set(false);
                 }
@@ -127,9 +189,14 @@ async fn room(
     first: Command,
     commands: &mut UnboundedReceiver<Command>,
     emit: &mut impl FnMut(Event) -> bool,
+    clock: &Clock,
 ) -> Option<Command> {
     match first {
-        Command::Open { session, name } => match until_left(commands, open()).await {
+        Command::Open {
+            session,
+            name,
+            keeping,
+        } => match until_left(commands, open()).await {
             Err(next) => next,
             Ok(Err(why)) => {
                 note(format_args!("the room did not open: {why}"));
@@ -145,7 +212,12 @@ async fn room(
                     host: *endpoint.id().as_bytes(),
                     secret,
                 };
-                let next = host(endpoint, session, invite, name, commands, emit).await;
+                let hosting = Hosting {
+                    name,
+                    keeping,
+                    clock: clock.clone(),
+                };
+                let next = host(endpoint, session, invite, hosting, commands, emit).await;
                 note("the room is closed");
                 next
             }
@@ -154,6 +226,7 @@ async fn room(
             session,
             invite,
             name,
+            folder,
         } => {
             let bound = until_left(commands, async {
                 let host = EndpointId::from_bytes(&invite.host).map_err(|_| WRONG.to_owned())?;
@@ -179,6 +252,7 @@ async fn room(
                         secret: invite.secret,
                         name,
                         patience: CONNECT_TIME,
+                        folder,
                     };
                     guest(endpoint, asking, session, commands, emit).await
                 }
@@ -188,6 +262,8 @@ async fn room(
         | Command::Remove(_)
         | Command::Tell(_)
         | Command::Show(_)
+        | Command::Carry { .. }
+        | Command::Keeping(_)
         | Command::Leave => None,
     }
 }
@@ -212,7 +288,9 @@ async fn until_left<T>(
                     Command::Answer { .. }
                     | Command::Remove(_)
                     | Command::Tell(_)
-                    | Command::Show(_),
+                    | Command::Show(_)
+                    | Command::Carry { .. }
+                    | Command::Keeping(_),
                 ) => {}
             },
         }
@@ -240,6 +318,16 @@ async fn open() -> Result<(Endpoint, [u8; SECRET_LENGTH]), String> {
     Ok((endpoint, secret))
 }
 
+/// What a host opens its room with.
+struct Hosting {
+    /// What the host is called.
+    name: String,
+    /// Its guests may keep what plays.
+    keeping: bool,
+    /// Where the engine tells what is heard.
+    clock: Clock,
+}
+
 /// Someone who showed the invite, as the host's loop keeps them.
 struct Peer {
     connection: Connection,
@@ -252,18 +340,99 @@ enum Met {
     Asked {
         peer: u64,
         name: String,
+        sound: bool,
         connection: Connection,
         decide: oneshot::Sender<bool>,
     },
     Gone(u64),
 }
 
+/// A file the host has for its guests, which `track` names to them.
+struct Sent {
+    track: u32,
+    path: PathBuf,
+    size: u64,
+    file: File,
+    /// Its hash, once it is reckoned.
+    hash: watch::Receiver<Option<[u8; HASH_LENGTH]>>,
+}
+
+impl Sent {
+    /// The file at `path` as it is now, its hash being reckoned.
+    fn open(track: u32, path: PathBuf) -> io::Result<Arc<Self>> {
+        let file = File::open(&path)?;
+        let size = file.metadata()?.len();
+        let (reckoned, hash) = watch::channel(None);
+        let sent = Self {
+            track,
+            path,
+            size,
+            file,
+            hash,
+        };
+        if sent.is_sent() {
+            let path = sent.path.clone();
+            tokio::task::spawn_blocking(move || match hash_of(&path) {
+                Ok(hash) => drop(reckoned.send(Some(hash))),
+                Err(error) => note(format_args!("track {track} was not hashed: {error}")),
+            });
+        }
+        Ok(Arc::new(sent))
+    }
+
+    /// Whether its bytes are sent: not those of a file longer than a room
+    /// sends, nor of an empty one.
+    fn is_sent(&self) -> bool {
+        (1..=MOST_TRACK).contains(&self.size)
+    }
+}
+
+/// The SHA-256 of the file at `path`.
+fn hash_of(path: &Path) -> io::Result<[u8; HASH_LENGTH]> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 256 * 1024];
+    loop {
+        match file.read(&mut buffer)? {
+            0 => return Ok(hasher.finalize().into()),
+            read => hasher.update(&buffer[..read]),
+        }
+    }
+}
+
+/// Reads the bytes of `file` at `offset` that fill `buffer`, wherever
+/// others read it.
+#[cfg(unix)]
+fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buffer, offset)
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt as _;
+
+    let mut read = 0;
+    while read < buffer.len() {
+        match file.seek_read(&mut buffer[read..], offset + read as u64)? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            more => read += more,
+        }
+    }
+    Ok(())
+}
+
 /// What the host has its guests told, as it is sent: the frame that tells
-/// what plays now and the frame of its cover, each once the host gave it.
+/// what plays now, the frame of its cover and the frame that says where
+/// it is, each once the host gave it; the files of what plays and of what
+/// follows; and whether the guests may keep what plays.
 #[derive(Clone, Default)]
 struct Said {
     told: Option<Arc<[u8]>>,
     cover: Option<Arc<[u8]>>,
+    stand: Option<Arc<[u8]>>,
+    playing: Option<Arc<Sent>>,
+    next: Option<Arc<Sent>>,
+    keeping: bool,
 }
 
 /// What every connection's task has of its room.
@@ -274,6 +443,8 @@ struct Door {
     name: Arc<str>,
     met: UnboundedSender<Met>,
     said: watch::Receiver<Said>,
+    /// When the room was opened: where the host's clock starts.
+    opened: Instant,
 }
 
 /// Hosts the room of `invite` on `endpoint` until it is closed: what it
@@ -282,22 +453,33 @@ async fn host(
     endpoint: Endpoint,
     session: u64,
     invite: Invite,
-    name: String,
+    hosting: Hosting,
     commands: &mut UnboundedReceiver<Command>,
     emit: &mut impl FnMut(Event) -> bool,
 ) -> Option<Command> {
     let mut emit = |heard| emit(Event { session, heard });
     let (met, mut meets) = unbounded_channel();
-    let (say, said) = watch::channel(Said::default());
+    let (say, said) = watch::channel(Said {
+        keeping: hosting.keeping,
+        ..Said::default()
+    });
+    let opened = Instant::now();
     let door = Door {
         secret: invite.secret,
-        name: name.into(),
+        name: hosting.name.into(),
         met,
         said,
+        opened,
     };
     let admitting = Arc::new(Semaphore::new(MOST_ADMITTING));
     let mut peers: HashMap<u64, Peer> = HashMap::new();
     let mut last_peer = 0;
+    let mut last_track = 0;
+    // Where what plays was last said to be, and when it was said: nothing
+    // plays in a room just opened, which goes without saying.
+    let mut stood = Some((None, opened));
+    let mut looking = tokio::time::interval(STAND_TIME);
+    looking.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     let mut listening = emit(Heard::Opened(Ok(invite)));
     let next = loop {
@@ -331,7 +513,50 @@ async fn host(
                     let cover = Frame::Cover(cover).written().into();
                     say.send_modify(|said| said.cover = Some(cover));
                 }
+                Some(Command::Carry { playing, next }) => {
+                    let had = say.borrow().clone();
+                    // The file of what follows is the same one once it plays.
+                    let mut carried = |path: Option<PathBuf>| {
+                        let path = path?;
+                        let known = [&had.playing, &had.next].into_iter().flatten();
+                        if let Some(known) = known.into_iter().find(|sent| sent.path == path) {
+                            return Some(Arc::clone(known));
+                        }
+                        last_track += 1;
+                        tokio::task::block_in_place(|| Sent::open(last_track, path))
+                            .inspect_err(|error| {
+                                note(format_args!("track {last_track} is not sent: {error}"));
+                            })
+                            .ok()
+                    };
+                    let (playing, next) = (carried(playing), carried(next));
+                    let track = |sent: &Option<Arc<Sent>>| sent.as_ref().map(|sent| sent.track);
+                    if let Some(sent) = playing.as_ref().filter(|_| track(&playing) != track(&had.playing)) {
+                        listening = emit(Heard::Carrying {
+                            size: sent.size,
+                            sent: sent.is_sent(),
+                        });
+                    }
+                    say.send_modify(|said| {
+                        said.playing = playing;
+                        said.next = next;
+                    });
+                }
+                Some(Command::Keeping(keeping)) => say.send_modify(|said| said.keeping = keeping),
             },
+            _ = looking.tick() => {
+                let playing = say.borrow().playing.clone();
+                let stand = match &playing {
+                    None => Some(None),
+                    // Not said while the engine is still at the file before.
+                    Some(sent) => stand_of(&hosting.clock, sent, opened).map(Some),
+                };
+                if let Some(stand) = stand.filter(|stand| moved(stood.as_ref(), stand)) {
+                    stood = Some((stand, Instant::now()));
+                    let frame = Frame::State(stand).written().into();
+                    say.send_modify(|said| said.stand = Some(frame));
+                }
+            }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else {
                     note("the room's endpoint takes no more connections");
@@ -349,11 +574,11 @@ async fn host(
                 }
             }
             Some(met) = meets.recv() => match met {
-                Met::Asked { peer, name, connection, decide } => {
+                Met::Asked { peer, name, sound, connection, decide } => {
                     if peers.len() < MOST_PEOPLE {
                         let decide = Some(decide);
                         peers.insert(peer, Peer { connection, decide });
-                        listening = emit(Heard::Asked { peer, name });
+                        listening = emit(Heard::Asked { peer, name, sound });
                     } else {
                         note(format_args!("connection {peer} was turned away: the room is full"));
                         connection.close(VarInt::from_u32(FULL), b"full");
@@ -375,14 +600,63 @@ async fn host(
     next
 }
 
+/// Where the file that plays is, by the host's clock, when it is the file
+/// the engine says is heard.
+fn stand_of(clock: &Clock, sent: &Sent, opened: Instant) -> Option<Stand> {
+    let heard = clock.heard()?;
+    if heard.path.as_deref() != Some(sent.path.as_path()) {
+        return None;
+    }
+    Some(Stand {
+        track: sent.track,
+        playing: heard.timeline.playing,
+        position: micros(heard.timeline.position),
+        at: micros(heard.timeline.at.saturating_duration_since(opened)),
+    })
+}
+
+/// Whether where what plays is now is news to the guests, who were last
+/// told `stood`: another track, played or paused, somewhere a track
+/// playing on from where it was would not be, or the same again after a
+/// while.
+fn moved(stood: Option<&(Option<Stand>, Instant)>, now: &Option<Stand>) -> bool {
+    let Some((was, when)) = stood else {
+        return true;
+    };
+    match (was, now) {
+        (None, None) => false,
+        (Some(was), Some(now)) => {
+            let leapt = if now.playing {
+                let ahead = |stand: &Stand| i128::from(stand.position) - i128::from(stand.at);
+                (ahead(now) - ahead(was)).unsigned_abs() > u128::from(STAND_SLACK)
+            } else {
+                now.position.abs_diff(was.position) > STAND_SLACK
+            };
+            was.track != now.track
+                || was.playing != now.playing
+                || leapt
+                || when.elapsed() >= STAND_AGAIN
+        }
+        _ => true,
+    }
+}
+
+fn micros(time: Duration) -> u64 {
+    u64::try_from(time.as_micros()).unwrap_or(u64::MAX)
+}
+
 /// One connection to the host, from its handshake to its end: it has
 /// [`ASK_TIME`] to show the invite, then waits for the host's word, and
-/// once let in is told what plays and shown its cover whenever they change.
+/// once let in is told what plays and shown its cover whenever they
+/// change, and sent its sound when its player has any.
 async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphorePermit) {
     let asked = timeout(ASK_TIME, async {
         let connection = incoming
             .await
             .map_err(|error| format!("its handshake failed: {error}"))?;
+        // A guest speaks on the one stream it opens, and sends no file.
+        connection.set_max_concurrent_uni_streams(VarInt::from_u32(0));
+        connection.set_max_concurrent_bi_streams(VarInt::from_u32(1));
         let (send, mut recv) = connection
             .accept_bi()
             .await
@@ -392,7 +666,7 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
     })
     .await;
     drop(permit);
-    let (connection, mut send, _recv, frame) = match asked {
+    let (connection, mut send, recv, frame) = match asked {
         Ok(Ok(asked)) => asked,
         Ok(Err(why)) => {
             note(format_args!("connection {peer} came to nothing: {why}"));
@@ -405,8 +679,12 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
             return;
         }
     };
-    let name = match Frame::read(&frame) {
-        Some(Frame::Ask { secret, name }) if same(&secret, &door.secret) => name,
+    let (name, sound) = match Frame::read(&frame) {
+        Some(Frame::Ask {
+            secret,
+            name,
+            sound,
+        }) if same(&secret, &door.secret) => (name, sound),
         _ => {
             note(format_args!(
                 "connection {peer} was turned away: it did not show the room's invite"
@@ -420,6 +698,7 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
     let asked = Met::Asked {
         peer,
         name,
+        sound,
         connection: connection.clone(),
         decide,
     };
@@ -446,10 +725,23 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
         return;
     }
 
-    note(format_args!("connection {peer} is let in: guest {peer}"));
-    let host = door.name.to_string();
-    match send.write_all(&Frame::Accepted { host }.written()).await {
-        Ok(()) => keep_told(peer, &mut send, door.said, &connection).await,
+    note(format_args!(
+        "connection {peer} is let in: guest {peer}, {} sound",
+        if sound { "with" } else { "without" }
+    ));
+    let accepted = Frame::Accepted {
+        host: door.name.to_string(),
+        sound: true,
+        keeping: door.said.borrow().keeping,
+    };
+    match send.write_all(&accepted.written()).await {
+        Ok(()) => {
+            let recv = sound.then_some(recv);
+            let Frame::Accepted { keeping, .. } = accepted else {
+                return;
+            };
+            serve(peer, &mut send, recv, door.said, &connection, (door.opened, keeping)).await;
+        }
         Err(error) => note(format_args!("connection {peer} could not be let in: {error}")),
     }
     let _ = door.met.send(Met::Gone(peer));
@@ -457,39 +749,242 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
 
 /// Has a guest told what plays and shown its cover, as the host said them
 /// last and whenever it says either anew, until the guest's connection
-/// ends or the room does.
-async fn keep_told(
+/// ends or the room does. One whose player has sound (`recv`, what it
+/// says) is offered the files of what plays and what follows, sent the
+/// bytes of them it wants, and told where what plays is, what the host's
+/// clock reads (it started when the room `opened`), and whether what
+/// plays may be kept when that is no longer as it was let in with
+/// (`kept`).
+async fn serve(
     peer: u64,
     send: &mut SendStream,
+    recv: Option<RecvStream>,
     mut said: watch::Receiver<Said>,
     connection: &Connection,
+    (opened, kept): (Instant, bool),
 ) {
+    let sound = recv.is_some();
+    let (asked, mut asks) = unbounded_channel();
+    let reading = recv.map(|recv| tokio::spawn(read_frames(recv, MOST_ASK, asked)));
+    let (summed, mut sums) = unbounded_channel();
     let mut has = Said::default();
-    loop {
+    // The files it was offered, whether it was told it may keep what
+    // plays, and the streams it is being sent files on: one a track,
+    // cut short when its end here is dropped.
+    let mut offered: Vec<Arc<Sent>> = Vec::new();
+    let mut keeping = kept;
+    let mut sending: HashMap<u32, oneshot::Sender<()>> = HashMap::new();
+    'served: loop {
         let latest = said.borrow_and_update().clone();
+        let mut frames: Vec<Arc<[u8]>> = Vec::new();
         // What plays before its cover: a guest takes a cover to be of
         // what it was last told plays.
-        for (frame, had) in [(latest.told, &mut has.told), (latest.cover, &mut has.cover)] {
+        for (frame, had) in [(&latest.told, &mut has.told), (&latest.cover, &mut has.cover)] {
             let Some(frame) = frame else { continue };
-            if had.as_ref().is_some_and(|had| Arc::ptr_eq(had, &frame)) {
-                continue;
+            if had.as_ref().is_none_or(|had| !Arc::ptr_eq(had, frame)) {
+                frames.push(Arc::clone(frame));
+                *had = Some(Arc::clone(frame));
             }
+        }
+        if sound {
+            if keeping != latest.keeping {
+                keeping = latest.keeping;
+                frames.push(Frame::Keeping(latest.keeping).written().into());
+            }
+            let carried = [(&latest.playing, false), (&latest.next, true)];
+            let carried = carried
+                .into_iter()
+                .filter_map(|(sent, next)| Some((sent.as_ref()?, next)));
+            let carried: Vec<(&Arc<Sent>, bool)> = carried.collect();
+            offered.retain(|sent| {
+                let still = carried.iter().any(|(carried, _)| carried.track == sent.track);
+                if !still {
+                    sending.remove(&sent.track);
+                    frames.push(Frame::Gone { track: sent.track }.written().into());
+                }
+                still
+            });
+            for &(sent, next) in &carried {
+                let track = sent.track;
+                if offered.iter().any(|had| had.track == track) {
+                    continue;
+                }
+                offered.push(Arc::clone(sent));
+                let size = sent.size;
+                frames.push(Frame::Offer { track, size, next }.written().into());
+                if !sent.is_sent() {
+                    continue;
+                }
+                let (mut hash, summed) = (sent.hash.clone(), summed.clone());
+                tokio::spawn(async move {
+                    let hash = hash.wait_for(Option::is_some).await.ok().and_then(|hash| *hash);
+                    if let Some(hash) = hash {
+                        let _ = summed.send((track, hash));
+                    }
+                });
+                // What plays is sent unasked; what follows when the guest
+                // has what plays, and asks.
+                if !next {
+                    sending.insert(track, start(connection, sent, 0, whole_of(size)));
+                }
+            }
+            // Where a track is, once it was offered.
+            if let Some(stand) = &latest.stand
+                && has.stand.as_ref().is_none_or(|had| !Arc::ptr_eq(had, stand))
+            {
+                frames.push(Arc::clone(stand));
+                has.stand = Some(Arc::clone(stand));
+            }
+        }
+        for frame in frames {
             if let Err(error) = send.write_all(&frame).await {
                 note(format_args!("guest {peer} could not be told: {error}"));
-                return;
+                break 'served;
             }
-            *had = Some(frame);
         }
         tokio::select! {
             changed = said.changed() => {
                 if changed.is_err() {
-                    return;
+                    break;
                 }
             }
             why = connection.closed() => {
                 note(format_args!("guest {peer} is gone: {why}"));
+                break;
+            }
+            Some(body) = asks.recv() => {
+                let answer = match Frame::read(&body) {
+                    Some(Frame::Ping { sent }) => Some(Frame::Pong {
+                        sent,
+                        at: micros(opened.elapsed()),
+                    }),
+                    Some(Frame::Want { track, stream, from, to }) => {
+                        let wanted = offered.iter().find(|sent| sent.track == track);
+                        match wanted {
+                            Some(sent) if sent.is_sent() && from < to && to <= sent.size => {
+                                let spans = vec![(from, to)];
+                                sending.insert(track, start(connection, sent, stream, spans));
+                            }
+                            _ => note(format_args!(
+                                "guest {peer} wants what there is not of track {track}"
+                            )),
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(answer) = answer
+                    && send.write_all(&answer.written()).await.is_err()
+                {
+                    break;
+                }
+            }
+            Some((track, hash)) = sums.recv() => {
+                let sum = Frame::Sum { track, hash };
+                if offered.iter().any(|sent| sent.track == track)
+                    && send.write_all(&sum.written()).await.is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(reading) = reading {
+        reading.abort();
+    }
+}
+
+/// The spans of a file of `size` bytes in the order its guest is sent
+/// them unasked: its start and its end, which a decoder reads to tell
+/// what the file is, then all between.
+fn whole_of(size: u64) -> Vec<(u64, u64)> {
+    let piece = wire::MOST_RECORD as u64;
+    if size <= 2 * piece {
+        return vec![(0, size)];
+    }
+    let tail = size - piece;
+    vec![(0, piece), (tail, size), (piece, tail)]
+}
+
+/// Starts sending the `spans` of a file on a stream of its own, which
+/// says it answers the guest's request `stream`: until what this
+/// returns is dropped.
+fn start(
+    connection: &Connection,
+    sent: &Arc<Sent>,
+    stream: u32,
+    spans: Vec<(u64, u64)>,
+) -> oneshot::Sender<()> {
+    let (cancel, cancelled) = oneshot::channel();
+    let (connection, sent) = (connection.clone(), Arc::clone(sent));
+    tokio::spawn(send_file(connection, sent, stream, spans, cancelled));
+    cancel
+}
+
+/// Sends the `spans` of a file, in records, on a stream that starts
+/// with the track it is of and the request it answers. Cut short
+/// (`cancelled`), the stream is reset: what was written and not sent
+/// is not sent.
+async fn send_file(
+    connection: Connection,
+    sent: Arc<Sent>,
+    id: u32,
+    spans: Vec<(u64, u64)>,
+    mut cancelled: oneshot::Receiver<()>,
+) {
+    let track = sent.track;
+    let mut stream = tokio::select! {
+        biased;
+        _ = &mut cancelled => return,
+        opened = connection.open_uni() => match opened {
+            Ok(stream) => stream,
+            Err(error) => {
+                note(format_args!("no stream opened for track {track}: {error}"));
                 return;
             }
+        },
+    };
+    let sending = async {
+        stream.write_all(&wire::stream_head(track, id)).await.map_err(io::Error::other)?;
+        let mut buffer = vec![0; wire::MOST_RECORD];
+        for (from, to) in spans {
+            let mut at = from;
+            while at < to {
+                let length = usize::try_from(to - at).map_or(buffer.len(), |left| left.min(buffer.len()));
+                let bytes = &mut buffer[..length];
+                tokio::task::block_in_place(|| read_at(&sent.file, bytes, at))?;
+                stream.write_all(&wire::record(at, length)).await.map_err(io::Error::other)?;
+                stream.write_all(bytes).await.map_err(io::Error::other)?;
+                at += length as u64;
+            }
+        }
+        Ok::<_, io::Error>(())
+    };
+    let sent = tokio::select! {
+        biased;
+        _ = &mut cancelled => None,
+        sent = sending => Some(sent),
+    };
+    match sent {
+        Some(Ok(())) => {
+            let _ = stream.finish();
+        }
+        Some(Err(error)) => {
+            note(format_args!("track {track} stopped being sent: {error}"));
+            let _ = stream.reset(VarInt::from_u32(MOVED_ON));
+        }
+        None => {
+            let _ = stream.reset(VarInt::from_u32(MOVED_ON));
+        }
+    }
+}
+
+/// Passes on the frames that come in on `recv`, none longer than `most`,
+/// until the stream ends or nobody takes them.
+async fn read_frames(mut recv: RecvStream, most: usize, frames: UnboundedSender<Vec<u8>>) {
+    while let Some(frame) = read(&mut recv, most).await {
+        if frames.send(frame).is_err() {
+            return;
         }
     }
 }
@@ -502,6 +997,8 @@ struct Asking {
     name: String,
     /// How long the host is looked for.
     patience: Duration,
+    /// Where the files the room sends are put.
+    folder: PathBuf,
 }
 
 /// Asks the host to be let into its room and stays in it until it ends or
@@ -525,7 +1022,9 @@ async fn guest(
                     Command::Answer { .. }
                     | Command::Remove(_)
                     | Command::Tell(_)
-                    | Command::Show(_),
+                    | Command::Show(_)
+                    | Command::Carry { .. }
+                    | Command::Keeping(_),
                 ) => {}
             },
             heard = hears.recv() => match heard {
@@ -546,8 +1045,9 @@ async fn guest(
 
 /// A guest's side of its connection: what came of asking, then what the
 /// host tells, then why it ended.
-async fn visit(endpoint: Endpoint, asking: Asking, heard: UnboundedSender<Heard>) {
-    let (connection, _send, mut recv, host) = match enter(&endpoint, asking).await {
+async fn visit(endpoint: Endpoint, mut asking: Asking, heard: UnboundedSender<Heard>) {
+    let folder = std::mem::take(&mut asking.folder);
+    let (connection, send, mut recv, entered) = match enter(&endpoint, asking).await {
         Ok(entered) => entered,
         Err(why) => {
             note(format_args!("the room was not joined: {why}"));
@@ -555,19 +1055,28 @@ async fn visit(endpoint: Endpoint, asking: Asking, heard: UnboundedSender<Heard>
             return;
         }
     };
-    note("let into the room");
-    if heard.send(Heard::Joined(Ok(host))).is_err() {
+    let sound = entered.sound;
+    note(format_args!(
+        "let into the room, {} sound",
+        if sound { "with" } else { "without" }
+    ));
+    if heard.send(Heard::Joined(Ok(entered))).is_err() {
         return;
     }
-    while let Some(frame) = read(&mut recv, wire::MOST_FRAME).await {
-        let told = match Frame::read(&frame) {
-            Some(Frame::Told(programme)) => Heard::Told(programme),
-            Some(Frame::Cover(cover)) => Heard::Shown(cover),
-            // A frame a later version tells is passed over.
-            _ => continue,
-        };
-        if heard.send(told).is_err() {
-            return;
+    if sound {
+        listen(&connection, send, recv, folder, &heard).await;
+    } else {
+        // A host from before rooms had sound tells what plays, no more.
+        while let Some(frame) = read(&mut recv, wire::MOST_FRAME).await {
+            let told = match Frame::read(&frame) {
+                Some(Frame::Told(programme)) => Heard::Told(programme),
+                Some(Frame::Cover(cover)) => Heard::Shown(cover),
+                // A frame a later version tells is passed over.
+                _ => continue,
+            };
+            if heard.send(told).is_err() {
+                return;
+            }
         }
     }
     let why = match closed_for(&connection).await {
@@ -579,18 +1088,470 @@ async fn visit(endpoint: Endpoint, asking: Asking, heard: UnboundedSender<Heard>
     let _ = heard.send(Heard::Ended(why.to_owned()));
 }
 
+/// What happened to a file a guest is being sent.
+enum Did {
+    /// The player read for a byte of it that has not arrived.
+    Lacked { track: u32, offset: u64 },
+    /// The stream that answered a request for bytes of it ended.
+    Ended { track: u32, stream: u32 },
+    /// It could not be written.
+    Failed { track: u32 },
+    /// Whole, its hash was reckoned: whether it is the one the host said.
+    Checked { track: u32, whole: bool },
+}
+
+/// A file a guest is being sent.
+struct Taking {
+    source: Arriving,
+    /// The last request for bytes of it: the stream that answers it is
+    /// the one whose end matters.
+    stream: u32,
+    /// A stream is bringing bytes of it, as far as this end knows.
+    coming: bool,
+    /// When bytes of it were last asked for.
+    asked: Instant,
+    /// The hash the host said it has.
+    hash: Option<[u8; HASH_LENGTH]>,
+    /// Whole, its own hash is being reckoned or was.
+    checking: bool,
+}
+
+/// The files a guest is being sent, by the track each is of, where the
+/// tasks that write them find them.
+type Files = Arc<Mutex<HashMap<u32, Arriving>>>;
+
+/// How a guest's clock reads against its host's: what the last few
+/// answers to its pings made of it, each with how long the answer took.
+/// The one that took least is the one least held up on the way, and the
+/// one reckoned with.
+#[derive(Default)]
+struct Offsets(VecDeque<(u64, i64)>);
+
+impl Offsets {
+    /// Takes in an answer: the ping was `sent` and is answered `now` by
+    /// the guest's clock, and read `at` by the host's, all in microseconds.
+    fn add(&mut self, sent: u64, now: u64, at: u64) {
+        let Some(took) = now.checked_sub(sent) else {
+            return;
+        };
+        let middle = i128::from(sent) + i128::from(took / 2);
+        let Ok(ahead) = i64::try_from(i128::from(at) - middle) else {
+            return;
+        };
+        self.0.push_back((took, ahead));
+        if self.0.len() > PINGS_KEPT {
+            self.0.pop_front();
+        }
+    }
+
+    /// How far the host's clock is ahead of the guest's, in microseconds.
+    fn ahead(&self) -> Option<i64> {
+        self.0.iter().min().map(|&(_, ahead)| ahead)
+    }
+}
+
+/// Where a track is by the guest's own clock, which started at `entered`
+/// and which the host's is `ahead` of; none for what no host says of a
+/// track.
+fn timing(stand: Stand, ahead: i64, entered: Instant) -> Option<Timing> {
+    if stand.position > MOST_POSITION {
+        return None;
+    }
+    let at = i64::try_from(stand.at).ok()?.checked_sub(ahead)?;
+    let at = if at >= 0 {
+        entered.checked_add(Duration::from_micros(at.unsigned_abs()))?
+    } else {
+        entered.checked_sub(Duration::from_micros(at.unsigned_abs()))?
+    };
+    let now = Instant::now();
+    let apart = now.saturating_duration_since(at).max(at.saturating_duration_since(now));
+    (apart <= MOST_APART).then_some(Timing {
+        track: stand.track,
+        timeline: Timeline {
+            position: Duration::from_micros(stand.position),
+            at,
+            playing: stand.playing,
+        },
+    })
+}
+
+/// A guest in a room with sound: tells what the host tells, takes the
+/// files it is offered into `folder`, asks for the bytes its player
+/// lacks and for the rest of what a stream left out, and keeps its clock
+/// read against the host's; until the host's stream ends.
+async fn listen(
+    connection: &Connection,
+    mut send: SendStream,
+    recv: RecvStream,
+    folder: PathBuf,
+    heard: &UnboundedSender<Heard>,
+) {
+    connection.set_max_concurrent_uni_streams(VarInt::from_u32(MOST_STREAMS));
+    let entered = Instant::now();
+    let (say, mut says) = unbounded_channel::<Frame>();
+    let saying = tokio::spawn(async move {
+        while let Some(frame) = says.recv().await {
+            if send.write_all(&frame.written()).await.is_err() {
+                return;
+            }
+        }
+    });
+    let (told, mut frames) = unbounded_channel();
+    let reading = tokio::spawn(read_frames(recv, wire::MOST_FRAME, told));
+    let (did, mut done) = unbounded_channel();
+    let files = Files::default();
+    let taking = tokio::spawn(take_streams(connection.clone(), Arc::clone(&files), did.clone()));
+
+    let mut tracks: HashMap<u32, Taking> = HashMap::new();
+    // The tracks whose files are here, the first to arrive first; the one
+    // that plays, and the one last offered as what follows.
+    let mut arrived: VecDeque<u32> = VecDeque::new();
+    let mut following = None;
+    let mut stand: Option<Stand> = None;
+    let mut offsets = Offsets::default();
+    let mut reckoned = None;
+    let mut pings = 0;
+    let mut ping = tokio::time::interval(FIRST_PING_TIME);
+    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    // Asks for the first bytes missing of a track's file at or after
+    // `from`, or before it when none are after: on a stream of their
+    // own, in place of what was coming.
+    let want = |tracks: &mut HashMap<u32, Taking>, track: u32, from: u64| {
+        let Some(taking) = tracks.get_mut(&track) else {
+            return;
+        };
+        let gap = taking.source.gap(from).or_else(|| taking.source.gap(0));
+        let Some((from, to)) = gap else {
+            return;
+        };
+        taking.stream += 1;
+        taking.coming = true;
+        taking.asked = Instant::now();
+        let _ = say.send(Frame::Want {
+            track,
+            stream: taking.stream,
+            from,
+            to,
+        });
+    };
+
+    loop {
+        tokio::select! {
+            frame = frames.recv() => {
+                let Some(frame) = frame else {
+                    break;
+                };
+                let told = match Frame::read(&frame) {
+                    Some(Frame::Told(programme)) => Some(Heard::Told(programme)),
+                    Some(Frame::Cover(cover)) => Some(Heard::Shown(cover)),
+                    Some(Frame::Keeping(keeping)) => Some(Heard::Keeping(keeping)),
+                    Some(Frame::Offer { track, size, next }) => {
+                        if next {
+                            following = Some(track);
+                        }
+                        if tracks.contains_key(&track) {
+                            None
+                        } else if !(1..=MOST_TRACK).contains(&size) {
+                            note(format_args!("track {track} is not taken: {size} bytes"));
+                            Some(Heard::Refused { track, size })
+                        } else {
+                            // The files that arrived first make way.
+                            let held = |tracks: &HashMap<u32, Taking>| -> u64 {
+                                tracks.values().map(|taking| taking.source.size()).sum()
+                            };
+                            let playing = stand.map(|stand| stand.track);
+                            while held(&tracks).saturating_add(size) > MOST_ARRIVED {
+                                let oldest = arrived
+                                    .iter()
+                                    .position(|&had| Some(had) != playing && Some(had) != following);
+                                let Some(gone) = oldest.and_then(|index| arrived.remove(index)) else {
+                                    break;
+                                };
+                                drop_file(&mut tracks, &files, gone);
+                                let _ = heard.send(Heard::Withdrawn(gone));
+                            }
+                            let path = folder.join(track.to_string());
+                            let made = tokio::task::block_in_place(|| {
+                                std::fs::create_dir_all(&folder)?;
+                                Arriving::create(path, size)
+                            });
+                            match made {
+                                Ok(source) => {
+                                    let lacked = did.clone();
+                                    source.on_lack(move |offset| {
+                                        let _ = lacked.send(Did::Lacked { track, offset });
+                                    });
+                                    files
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .insert(track, source.clone());
+                                    arrived.push_back(track);
+                                    tracks.insert(track, Taking {
+                                        source: source.clone(),
+                                        stream: 0,
+                                        // What plays is sent unasked.
+                                        coming: !next,
+                                        asked: Instant::now(),
+                                        hash: None,
+                                        checking: false,
+                                    });
+                                    Some(Heard::Offered { track, source, next })
+                                }
+                                Err(error) => {
+                                    note(format_args!("track {track} has nowhere to go: {error}"));
+                                    Some(Heard::Withdrawn(track))
+                                }
+                            }
+                        }
+                    }
+                    Some(Frame::Sum { track, hash }) => {
+                        if let Some(taking) = tracks.get_mut(&track) {
+                            taking.hash = Some(hash);
+                            check(taking, track, &did);
+                        }
+                        None
+                    }
+                    Some(Frame::Gone { track }) => {
+                        // What is whole stays: it played, and may be kept.
+                        let partial = tracks
+                            .get(&track)
+                            .is_some_and(|taking| !taking.source.is_whole());
+                        if partial {
+                            arrived.retain(|&had| had != track);
+                            drop_file(&mut tracks, &files, track);
+                        }
+                        partial.then_some(Heard::Withdrawn(track))
+                    }
+                    Some(Frame::State(now)) => {
+                        stand = now;
+                        match (now, reckoned) {
+                            (None, _) => Some(Heard::Timed(None)),
+                            (Some(now), Some(ahead)) => {
+                                timing(now, ahead, entered).map(|timing| Heard::Timed(Some(timing)))
+                            }
+                            // Said once the host's clock is read.
+                            (Some(_), None) => None,
+                        }
+                    }
+                    Some(Frame::Pong { sent, at }) => {
+                        offsets.add(sent, micros(entered.elapsed()), at);
+                        let ahead = offsets.ahead();
+                        let news = match (reckoned, ahead) {
+                            (Some(was), Some(now)) => was.abs_diff(now) > CLOCK_SLACK.unsigned_abs(),
+                            (None, Some(_)) => true,
+                            _ => false,
+                        };
+                        if news {
+                            reckoned = ahead;
+                        }
+                        match (stand, reckoned) {
+                            (Some(stand), Some(ahead)) if news => {
+                                timing(stand, ahead, entered).map(|timing| Heard::Timed(Some(timing)))
+                            }
+                            _ => None,
+                        }
+                    }
+                    // A frame a later version tells is passed over.
+                    _ => None,
+                };
+                if let Some(told) = told
+                    && heard.send(told).is_err()
+                {
+                    break;
+                }
+            }
+            Some(happened) = done.recv() => match happened {
+                Did::Lacked { track, offset } => {
+                    let piece = wire::MOST_RECORD as u64;
+                    want(&mut tracks, track, offset / piece * piece);
+                }
+                Did::Ended { track, stream } => {
+                    let Some(taking) = tracks.get_mut(&track).filter(|taking| taking.stream == stream)
+                    else {
+                        continue;
+                    };
+                    taking.coming = false;
+                    let _ = say.send(Frame::Have { track, bytes: taking.source.have() });
+                    if taking.source.is_whole() {
+                        check(taking, track, &did);
+                    } else if !taking.source.is_gone() {
+                        // The stream left bytes out: the rest is asked for.
+                        want(&mut tracks, track, 0);
+                    }
+                }
+                Did::Failed { track } => {
+                    arrived.retain(|&had| had != track);
+                    drop_file(&mut tracks, &files, track);
+                    if heard.send(Heard::Withdrawn(track)).is_err() {
+                        break;
+                    }
+                }
+                Did::Checked { track, whole } => {
+                    if !whole {
+                        note(format_args!("track {track} is not the file its host said"));
+                    }
+                    if heard.send(Heard::Received { track, whole }).is_err() {
+                        break;
+                    }
+                }
+            },
+            _ = ping.tick() => {
+                pings += 1;
+                if pings == FIRST_PINGS {
+                    ping = tokio::time::interval(PING_TIME);
+                    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                    ping.reset();
+                }
+                let _ = say.send(Frame::Ping { sent: micros(entered.elapsed()) });
+                // What plays and stopped coming is asked for again.
+                if let Some(track) = stand.map(|stand| stand.track)
+                    && tracks.get(&track).is_some_and(|taking| {
+                        !taking.source.is_whole()
+                            && taking.asked.elapsed() >= STALL_TIME
+                            && taking.source.idle() >= STALL_TIME
+                    })
+                {
+                    want(&mut tracks, track, 0);
+                }
+            }
+        }
+        // What plays is fetched, whatever was coming of it; and what
+        // follows, once what plays is here.
+        let waits = |track: u32| {
+            let taking = tracks.get(&track);
+            taking.is_some_and(|taking| !taking.coming && !taking.source.is_whole())
+        };
+        let here = |track: u32| {
+            let taking = tracks.get(&track);
+            taking.is_none_or(|taking| taking.source.is_whole())
+        };
+        if let Some(playing) = stand.map(|stand| stand.track) {
+            if waits(playing) {
+                want(&mut tracks, playing, 0);
+            } else if let Some(next) = following.filter(|&next| here(playing) && waits(next)) {
+                want(&mut tracks, next, 0);
+            }
+        }
+    }
+    saying.abort();
+    reading.abort();
+    taking.abort();
+    // What is not whole is no file: nothing reads it any more.
+    for taking in tracks.values().filter(|taking| !taking.source.is_whole()) {
+        taking.source.withdraw();
+    }
+}
+
+/// Has the own hash of a file reckoned once it is whole and the host said
+/// what its hash is.
+fn check(taking: &mut Taking, track: u32, did: &UnboundedSender<Did>) {
+    let Some(said) = taking.hash else {
+        return;
+    };
+    if taking.checking || !taking.source.is_whole() {
+        return;
+    }
+    taking.checking = true;
+    let (path, did) = (taking.source.path().to_path_buf(), did.clone());
+    tokio::task::spawn_blocking(move || {
+        let whole = hash_of(&path).is_ok_and(|hash| hash == said);
+        let _ = did.send(Did::Checked { track, whole });
+    });
+}
+
+/// Takes what arrived of a track's file away: nothing reads it any more.
+fn drop_file(tracks: &mut HashMap<u32, Taking>, files: &Files, track: u32) {
+    files
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&track);
+    if let Some(taking) = tracks.remove(&track) {
+        taking.source.withdraw();
+        let _ = std::fs::remove_file(taking.source.path());
+    }
+}
+
+/// Takes the streams the host sends files on, each in a task of its own.
+async fn take_streams(connection: Connection, files: Files, did: UnboundedSender<Did>) {
+    while let Ok(stream) = connection.accept_uni().await {
+        tokio::spawn(take_file(stream, Arc::clone(&files), did.clone()));
+    }
+}
+
+/// Writes what a stream brings of a file where each record says it goes,
+/// until the stream ends or is cut short. A stream of no file that was
+/// offered, or with a record that lies outside its file, is taken no
+/// further.
+async fn take_file(mut stream: RecvStream, files: Files, did: UnboundedSender<Did>) {
+    let mut head = [0; wire::STREAM_HEAD];
+    if stream.read_exact(&mut head).await.is_err() {
+        return;
+    }
+    let (track, id) = wire::read_stream_head(head);
+    // A file's stream may be here before the frame that offers the file
+    // was read: it has a moment to be.
+    let offered = || {
+        let files = files.lock().unwrap_or_else(PoisonError::into_inner);
+        files.get(&track).cloned()
+    };
+    let mut source = offered();
+    let waited = Instant::now();
+    while source.is_none() && waited.elapsed() < OFFER_TIME {
+        tokio::time::sleep(OFFER_PAUSE).await;
+        source = offered();
+    }
+    let Some(source) = source else {
+        note(format_args!("a stream came for track {track}, which was not offered"));
+        let _ = stream.stop(VarInt::from_u32(UNWANTED));
+        return;
+    };
+    let mut buffer = vec![0; wire::MOST_RECORD];
+    loop {
+        let mut head = [0; wire::RECORD_HEAD];
+        if stream.read_exact(&mut head).await.is_err() {
+            break;
+        }
+        let Some((offset, length)) = wire::read_record(head, source.size()) else {
+            note(format_args!("track {track} came with bytes that lie outside it"));
+            let _ = stream.stop(VarInt::from_u32(UNWANTED));
+            break;
+        };
+        let bytes = &mut buffer[..length];
+        if stream.read_exact(bytes).await.is_err() {
+            break;
+        }
+        match tokio::task::block_in_place(|| source.write(offset, bytes)) {
+            Ok(()) => {}
+            // Whole already, or withdrawn.
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                let _ = stream.stop(VarInt::from_u32(UNWANTED));
+                break;
+            }
+            Err(error) => {
+                note(format_args!("track {track} could not be written: {error}"));
+                let _ = stream.stop(VarInt::from_u32(UNWANTED));
+                let _ = did.send(Did::Failed { track });
+                return;
+            }
+        }
+    }
+    let _ = did.send(Did::Ended { track, stream: id });
+}
+
 /// Connects to the host, shows the invite's secret and waits for the
 /// host's word, as long as its user takes: the connection, its stream and
-/// what the host is called, once let in.
+/// what the room is, once let in.
 async fn enter(
     endpoint: &Endpoint,
     asking: Asking,
-) -> Result<(Connection, SendStream, RecvStream, String), &'static str> {
+) -> Result<(Connection, SendStream, RecvStream, Entered), &'static str> {
     let Asking {
         host,
         secret,
         name,
         patience,
+        folder: _,
     } = asking;
     let reaching = async {
         loop {
@@ -612,16 +1573,32 @@ async fn enter(
         note(format_args!("no stream to the host opened: {error}"));
         LOST
     })?;
-    let ask = Frame::Ask { secret, name }.written();
+    let ask = Frame::Ask {
+        secret,
+        name,
+        sound: true,
+    }
+    .written();
     send.write_all(&ask).await.map_err(|error| {
         note(format_args!("the invite could not be shown: {error}"));
         LOST
     })?;
     let answer = read(&mut recv, wire::MOST_FRAME).await;
     match answer.as_deref().and_then(Frame::read) {
-        Some(Frame::Accepted { host }) => Ok((connection, send, recv, host)),
+        Some(Frame::Accepted {
+            host,
+            sound,
+            keeping,
+        }) => {
+            let entered = Entered {
+                host,
+                sound,
+                keeping,
+            };
+            Ok((connection, send, recv, entered))
+        }
         Some(Frame::Declined) => Err(DECLINED),
-        Some(Frame::Ask { .. } | Frame::Told(_) | Frame::Cover(_)) => Err(LOST),
+        Some(_) => Err(LOST),
         None => Err(match closed_for(&connection).await {
             Some(REFUSED) => WRONG,
             Some(FULL) => CROWDED,
@@ -698,7 +1675,7 @@ mod tests {
 
         async fn asked(&mut self, by: &str) -> u64 {
             match self.heard().await {
-                Heard::Asked { peer, name } if name == by => peer,
+                Heard::Asked { peer, name, .. } if name == by => peer,
                 other => panic!("{by} did not ask: {other:?}"),
             }
         }
@@ -717,12 +1694,21 @@ mod tests {
     }
 
     fn hosting(endpoint: Endpoint, invite: Invite) -> Side {
+        hosting_by(endpoint, invite, Clock::default())
+    }
+
+    /// As `hosting`, by a host whose engine tells `clock` what is heard.
+    fn hosting_by(endpoint: Endpoint, invite: Invite, clock: Clock) -> Side {
         let (commands, mut asked) = unbounded_channel();
         let (tell, events) = unbounded_channel();
         let left = tokio::spawn(async move {
             let mut emit = |event| tell.send(event).is_ok();
-            let name = "Studio".to_owned();
-            host(endpoint, 1, invite, name, &mut asked, &mut emit).await
+            let hosting = Hosting {
+                name: "Studio".to_owned(),
+                keeping: true,
+                clock,
+            };
+            host(endpoint, 1, invite, hosting, &mut asked, &mut emit).await
         });
         Side {
             commands,
@@ -732,6 +1718,16 @@ mod tests {
     }
 
     async fn visiting(host: &EndpointAddr, secret: [u8; SECRET_LENGTH], name: &str) -> Side {
+        visiting_with(host, secret, name, std::env::temp_dir()).await
+    }
+
+    /// As `visiting`, by a guest that puts the room's files in `folder`.
+    async fn visiting_with(
+        host: &EndpointAddr,
+        secret: [u8; SECRET_LENGTH],
+        name: &str,
+        folder: PathBuf,
+    ) -> Side {
         let endpoint = local(false).await;
         let (commands, mut asked) = unbounded_channel();
         let (tell, events) = unbounded_channel();
@@ -740,6 +1736,7 @@ mod tests {
             secret,
             name: name.to_owned(),
             patience: Duration::from_secs(2),
+            folder,
         };
         let left = tokio::spawn(async move {
             let mut emit = |event| tell.send(event).is_ok();
@@ -749,6 +1746,15 @@ mod tests {
             commands,
             events,
             left,
+        }
+    }
+
+    /// What a guest let into the test's room knows of it.
+    fn entered() -> Entered {
+        Entered {
+            host: "Studio".to_owned(),
+            sound: true,
+            keeping: true,
         }
     }
 
@@ -783,7 +1789,7 @@ mod tests {
             peer: ada_peer,
             accepted: true,
         });
-        assert_eq!(ada.heard().await, Heard::Joined(Ok("Studio".to_owned())));
+        assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
         assert_eq!(ada.heard().await, Heard::Told(programme("One")));
         host.send(Command::Tell(programme("Two")));
         assert_eq!(ada.heard().await, Heard::Told(programme("Two")));
@@ -808,7 +1814,7 @@ mod tests {
             peer: cy_peer,
             accepted: true,
         });
-        assert_eq!(cy.heard().await, Heard::Joined(Ok("Studio".to_owned())));
+        assert_eq!(cy.heard().await, Heard::Joined(Ok(entered())));
         assert_eq!(cy.heard().await, Heard::Told(programme("Two")));
         cy.send(Command::Leave);
         assert_eq!(cy.left.await.unwrap(), None);
@@ -822,7 +1828,7 @@ mod tests {
             peer: di_peer,
             accepted: true,
         });
-        assert_eq!(di.heard().await, Heard::Joined(Ok("Studio".to_owned())));
+        assert_eq!(di.heard().await, Heard::Joined(Ok(entered())));
         assert_eq!(di.heard().await, Heard::Told(programme("Two")));
         let mut ed = visiting(&address, SECRET, "Ed").await;
         host.asked("Ed").await;
@@ -866,7 +1872,7 @@ mod tests {
             peer,
             accepted: true,
         });
-        assert_eq!(ada.heard().await, Heard::Joined(Ok("Studio".to_owned())));
+        assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
         assert_eq!(ada.heard().await, Heard::Told(programme("One")));
         assert_eq!(ada.heard().await, Heard::Shown(Some(cover.clone())));
 
@@ -905,9 +1911,321 @@ mod tests {
         let next = Command::Open {
             session: 9,
             name: "Studio".to_owned(),
+            keeping: true,
         };
         host.send(next.clone());
         assert_eq!(host.left.await.unwrap(), Some(next));
+    }
+
+    /// A file of `length` bytes that are not all the same, in `folder`.
+    fn file(folder: &Path, name: &str, length: usize) -> (PathBuf, Vec<u8>) {
+        let salt = name.len();
+        let bytes: Vec<u8> = (0..length).map(|byte| ((byte + salt) % 251) as u8).collect();
+        let path = folder.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        (path, bytes)
+    }
+
+    /// Has `clock` say the file at `path` is heard, a minute in.
+    fn hears(clock: &Clock, path: &Path, playing: bool) {
+        clock.set(Some(crate::audio::Heard {
+            path: Some(path.into()),
+            timeline: Timeline {
+                position: Duration::from_secs(60),
+                at: Instant::now(),
+                playing,
+            },
+        }));
+    }
+
+    /// A room that carries nothing yet, and the guest Ada let into it,
+    /// who puts what it sends in `folder`.
+    async fn room_with_ada(clock: Clock, folder: PathBuf) -> (Side, Side) {
+        let endpoint = local(true).await;
+        let address = endpoint.addr();
+        let invite = Invite {
+            host: *endpoint.id().as_bytes(),
+            secret: SECRET,
+        };
+        let mut host = hosting_by(endpoint, invite.clone(), clock);
+        assert_eq!(host.heard().await, Heard::Opened(Ok(invite)));
+        let mut ada = visiting_with(&address, SECRET, "Ada", folder).await;
+        let peer = host.asked("Ada").await;
+        host.send(Command::Answer {
+            peer,
+            accepted: true,
+        });
+        assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
+        (host, ada)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_is_sent_the_file_of_what_plays_then_of_what_follows_and_told_where_it_is() {
+        let folder = tempfile::tempdir().unwrap();
+        let (one, one_bytes) = file(folder.path(), "one.flac", 700_001);
+        let (two, two_bytes) = file(folder.path(), "second.flac", 300_000);
+        let clock = Clock::default();
+        hears(&clock, &one, true);
+        let arrived = folder.path().join("arrived");
+        let (mut host, mut ada) = room_with_ada(clock.clone(), arrived.clone()).await;
+
+        host.send(Command::Carry {
+            playing: Some(one.clone()),
+            next: Some(two.clone()),
+        });
+        let carrying = Heard::Carrying {
+            size: 700_001,
+            sent: true,
+        };
+        assert_eq!(host.heard().await, carrying);
+
+        // Offered the two, told where the first is, and sent both whole:
+        // the second once the first is here.
+        let mut sources = HashMap::new();
+        let (mut timed, mut received) = (None, Vec::new());
+        while received.len() < 2 || timed.is_none() {
+            match ada.heard().await {
+                Heard::Offered { track, source, next } => {
+                    assert_eq!(next, track == 2);
+                    sources.insert(track, source);
+                }
+                Heard::Timed(Some(timing)) => timed = Some(timing),
+                Heard::Received { track, whole } => {
+                    assert!(whole);
+                    received.push(track);
+                }
+                other => panic!("not what a guest is told: {other:?}"),
+            }
+        }
+        assert_eq!(received, [1, 2]);
+        assert_eq!(std::fs::read(sources[&1].path()).unwrap(), one_bytes);
+        assert_eq!(std::fs::read(sources[&2].path()).unwrap(), two_bytes);
+        // Where the guest was told to put them, under no name of the host's.
+        assert_eq!(sources[&1].path(), arrived.join("1"));
+        assert_eq!(sources[&2].path(), arrived.join("2"));
+        let timing = timed.unwrap();
+        let position = timing.timeline.seconds_at(Instant::now());
+        assert_eq!(timing.track, 1);
+        assert!(timing.timeline.playing && (60.0..63.0).contains(&position), "{position}");
+
+        // What followed plays, paused: the same file under the same name,
+        // which is not offered again, and nothing follows it.
+        hears(&clock, &two, false);
+        host.send(Command::Carry {
+            playing: Some(two),
+            next: None,
+        });
+        let carrying = Heard::Carrying {
+            size: 300_000,
+            sent: true,
+        };
+        assert_eq!(host.heard().await, carrying);
+        loop {
+            match ada.heard().await {
+                Heard::Timed(Some(timing)) if timing.track == 2 => {
+                    assert!(!timing.timeline.playing);
+                    assert_eq!(timing.timeline.position, Duration::from_secs(60));
+                    break;
+                }
+                Heard::Timed(Some(timing)) => assert_eq!(timing.track, 1),
+                other => panic!("not what a guest is told: {other:?}"),
+            }
+        }
+        // The first is here whole, and stays: it played, and may be kept.
+        assert!(sources[&1].path().exists());
+
+        // Nothing plays any more.
+        host.send(Command::Carry {
+            playing: None,
+            next: None,
+        });
+        loop {
+            match ada.heard().await {
+                Heard::Timed(None) => break,
+                Heard::Timed(Some(_)) => {}
+                other => panic!("not what a guest is told: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_is_sent_the_bytes_its_player_lacks_and_then_the_rest() {
+        let folder = tempfile::tempdir().unwrap();
+        let (one, one_bytes) = file(folder.path(), "one.flac", 900_000);
+        let (two, _) = file(folder.path(), "second.flac", 300_000);
+        let arrived = folder.path().join("arrived");
+        let (host, mut ada) = room_with_ada(Clock::default(), arrived).await;
+
+        // What follows is not sent before it is asked for.
+        host.send(Command::Carry {
+            playing: None,
+            next: Some(one),
+        });
+        let Heard::Offered { track: 1, source, next: true } = ada.heard().await else {
+            panic!("not offered");
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(source.have(), 0);
+
+        // The player reads for a byte far into it: sent from there, then
+        // the rest, and it is whole.
+        source.lack(700_123);
+        loop {
+            match ada.heard().await {
+                Heard::Received { track: 1, whole } => {
+                    assert!(whole);
+                    break;
+                }
+                Heard::Timed(None) => {}
+                other => panic!("not what a guest is told: {other:?}"),
+            }
+        }
+        assert_eq!(std::fs::read(source.path()).unwrap(), one_bytes);
+
+        // A file the host moves on from before it was sent is gone here;
+        // the whole one stays.
+        host.send(Command::Carry {
+            playing: None,
+            next: Some(two.clone()),
+        });
+        let Heard::Offered { track: 2, source: second, next: true } = ada.heard().await else {
+            panic!("not offered");
+        };
+        host.send(Command::Carry {
+            playing: None,
+            next: None,
+        });
+        assert_eq!(ada.heard().await, Heard::Withdrawn(2));
+        assert!(second.is_gone() && !second.path().exists());
+        assert!(source.path().exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_longer_than_a_room_sends_is_offered_and_not_sent() {
+        let folder = tempfile::tempdir().unwrap();
+        let long = folder.path().join("long.flac");
+        File::create(&long).unwrap().set_len(MOST_TRACK + 1).unwrap();
+        let arrived = folder.path().join("arrived");
+        let (mut host, mut ada) = room_with_ada(Clock::default(), arrived.clone()).await;
+
+        host.send(Command::Carry {
+            playing: Some(long),
+            next: None,
+        });
+        let carrying = Heard::Carrying {
+            size: MOST_TRACK + 1,
+            sent: false,
+        };
+        assert_eq!(host.heard().await, carrying);
+        let refused = Heard::Refused {
+            track: 1,
+            size: MOST_TRACK + 1,
+        };
+        loop {
+            match ada.heard().await {
+                Heard::Timed(_) => {}
+                heard => {
+                    assert_eq!(heard, refused);
+                    break;
+                }
+            }
+        }
+        // Nothing of it was put anywhere.
+        assert!(!arrived.join("1").exists());
+    }
+
+    #[test]
+    fn a_host_says_where_a_track_is_when_that_is_news() {
+        let stand = |position: u64, at: u64, playing: bool| Stand {
+            track: 1,
+            playing,
+            position,
+            at,
+        };
+        let now = Instant::now();
+        let said = |stand: Stand| Some((Some(stand), now));
+        // Nothing was said yet, or something else was.
+        assert!(moved(None, &None));
+        assert!(moved(said(stand(0, 0, true)).as_ref(), &None));
+        assert!(!moved(Some(&(None, now)), &None));
+        // Playing on from where it was said to be is no news; a leap is,
+        // and so are a pause and another track.
+        let was = said(stand(1_000_000, 5_000_000, true));
+        assert!(!moved(was.as_ref(), &Some(stand(1_500_000, 5_500_000, true))));
+        assert!(!moved(was.as_ref(), &Some(stand(1_510_000, 5_500_000, true))));
+        assert!(moved(was.as_ref(), &Some(stand(1_530_000, 5_500_000, true))));
+        assert!(moved(was.as_ref(), &Some(stand(1_500_000, 5_500_000, false))));
+        let other = Stand {
+            track: 2,
+            ..stand(1_500_000, 5_500_000, true)
+        };
+        assert!(moved(was.as_ref(), &Some(other)));
+        // Paused, it is where it was however late it gets.
+        let paused = said(stand(1_000_000, 5_000_000, false));
+        assert!(!moved(paused.as_ref(), &Some(stand(1_000_000, 9_000_000, false))));
+        // And after a while the same is said again.
+        let long_ago = Some((Some(stand(0, 0, true)), now - STAND_AGAIN));
+        assert!(moved(long_ago.as_ref(), &Some(stand(2_000_000, 2_000_000, true))));
+    }
+
+    #[test]
+    fn a_guest_reads_the_hosts_clock_by_the_answer_that_took_least() {
+        let mut offsets = Offsets::default();
+        assert_eq!(offsets.ahead(), None);
+        // Sent at 1,000, answered at 1,040: read by the host at 5,020, its
+        // clock is 4,000 ahead.
+        offsets.add(1_000, 1_040, 5_020);
+        assert_eq!(offsets.ahead(), Some(4_000));
+        // An answer held up on its way back says less true a thing.
+        offsets.add(2_000, 2_300, 6_020);
+        assert_eq!(offsets.ahead(), Some(4_000));
+        // A host whose clock is behind is less than none ahead.
+        let mut behind = Offsets::default();
+        behind.add(9_000, 9_010, 5);
+        assert_eq!(behind.ahead(), Some(-9_000));
+        // Only the last few answers are reckoned with.
+        for sent in 0..PINGS_KEPT as u64 {
+            offsets.add(10_000 + sent, 10_100 + sent, 14_100 + sent);
+        }
+        assert_eq!(offsets.ahead(), Some(4_050));
+
+        // A track is where the host says by the guest's own clock, and
+        // nowhere when the host says what no track is.
+        let entered = Instant::now() - Duration::from_secs(10);
+        let stand = Stand {
+            track: 3,
+            playing: true,
+            position: 30_000_000,
+            at: 12_000_000,
+        };
+        let timed = timing(stand, 4_000_000, entered).unwrap();
+        assert_eq!(timed.track, 3);
+        assert_eq!(timed.timeline.at, entered + Duration::from_secs(8));
+        assert_eq!(timed.timeline.position, Duration::from_secs(30));
+        let early = timing(stand, 13_000_000, entered).unwrap();
+        assert_eq!(early.timeline.at, entered - Duration::from_secs(1));
+        let far = Stand {
+            at: 3_600_000_000,
+            ..stand
+        };
+        assert_eq!(timing(far, 0, entered), None);
+        let long = Stand {
+            position: MOST_POSITION + 1,
+            ..stand
+        };
+        assert_eq!(timing(long, 4_000_000, entered), None);
+    }
+
+    #[test]
+    fn a_file_is_sent_from_both_ends_first() {
+        let piece = wire::MOST_RECORD as u64;
+        assert_eq!(whole_of(10), [(0, 10)]);
+        assert_eq!(whole_of(2 * piece), [(0, 2 * piece)]);
+        let size = 10 * piece + 7;
+        assert_eq!(
+            whole_of(size),
+            [(0, piece), (size - piece, size), (piece, size - piece)]
+        );
     }
 
     #[test]

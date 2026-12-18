@@ -1,11 +1,14 @@
 //! Playback: decodes one file at a time and plays it on the system's
 //! default output. UI-free; the app drives it with [`Command`]s and learns
-//! what happened from [`Event`]s.
+//! what happened from [`Event`]s. The file is one of the user's own or,
+//! for a guest of a room, one its host sends, played as it arrives
+//! ([`Arriving`]) and kept where the host is in it ([`Timeline`]).
 //!
 //! The engine runs on a thread of its own: it decodes (Symphonia), converts
 //! to the output's layout and rate (Rubato) and feeds a ring that the
 //! output's callback (CPAL) drains, through the equalizer.
 
+pub(crate) mod arriving;
 mod convert;
 mod decoder;
 mod engine;
@@ -14,8 +17,10 @@ mod output;
 pub(crate) mod tap;
 
 use std::path::PathBuf;
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant};
+
+pub(crate) use arriving::Arriving;
 
 /// What the app asks of the engine. A `ticket` names the load, the queued
 /// file or the seek it comes with; every [`Event`] carries the latest one
@@ -51,6 +56,26 @@ pub(crate) enum Command {
         ticket: u64,
         position: Duration,
     },
+    /// Replaces what plays with a room's track, a file that is still
+    /// arriving: it is heard where `timeline` has it, as soon as enough of
+    /// it has arrived, and kept there as it plays.
+    Stream {
+        ticket: u64,
+        source: Arriving,
+        timeline: Timeline,
+    },
+    /// As [`Command::Queue`], behind a room's track: the one its host
+    /// plays next, which is arriving as well.
+    QueueStream {
+        ticket: u64,
+        source: Arriving,
+    },
+    /// Where the room's track loaded or queued with `ticket` is now, by
+    /// its host's word.
+    Follow {
+        ticket: u64,
+        timeline: Timeline,
+    },
     /// The volume, in percent.
     Volume(u8),
     /// What the equalizer plays from now on.
@@ -75,11 +100,79 @@ pub(crate) enum Event {
     Finished { ticket: u64 },
     /// The file cannot be played, or no output can be opened.
     Failed { ticket: u64, error: String },
+    /// A room's track is not heard for now, as what it takes has not
+    /// arrived; or is heard again.
+    Waiting { ticket: u64, waiting: bool },
+}
+
+/// Where a room's track is: `position` of it is heard at `at`, and what
+/// follows right behind while it is `playing`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Timeline {
+    pub(crate) position: Duration,
+    pub(crate) at: Instant,
+    pub(crate) playing: bool,
+}
+
+impl Timeline {
+    /// Where the track is at `when`, in seconds: before its start, less
+    /// than none.
+    pub(crate) fn seconds_at(&self, when: Instant) -> f64 {
+        let position = self.position.as_secs_f64();
+        if !self.playing {
+            position
+        } else if when >= self.at {
+            position + when.duration_since(self.at).as_secs_f64()
+        } else {
+            position - self.at.duration_since(when).as_secs_f64()
+        }
+    }
+
+    /// Where the track is at `when`.
+    pub(crate) fn position_at(&self, when: Instant) -> Duration {
+        Duration::try_from_secs_f64(self.seconds_at(when)).unwrap_or_default()
+    }
+
+    /// When `position` of the track is heard, while it plays.
+    pub(crate) fn instant_of(&self, position: Duration) -> Instant {
+        if position >= self.position {
+            self.at + (position - self.position)
+        } else {
+            self.at
+                .checked_sub(self.position - position)
+                .unwrap_or(self.at)
+        }
+    }
+}
+
+/// What is heard, as the engine last told it: for whoever tells others
+/// where this player is (a room's host).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Heard {
+    /// The file that is heard, when it is one of the user's own.
+    pub(crate) path: Option<Arc<std::path::Path>>,
+    pub(crate) timeline: Timeline,
+}
+
+/// Where the engine tells what is heard, and anyone may look.
+#[derive(Clone, Default)]
+pub(crate) struct Clock(Arc<Mutex<Option<Heard>>>);
+
+impl Clock {
+    /// What is heard now; none while nothing is loaded.
+    pub(crate) fn heard(&self) -> Option<Heard> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub(crate) fn set(&self, heard: Option<Heard>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = heard;
+    }
 }
 
 /// The handle of the engine's thread, which ends when this is dropped.
 pub(crate) struct Player {
     commands: mpsc::Sender<Command>,
+    clock: Clock,
 }
 
 impl Player {
@@ -87,13 +180,20 @@ impl Player {
     /// false (nobody listens any more).
     pub(crate) fn spawn(emit: impl FnMut(Event) -> bool + Send + 'static) -> Self {
         let (commands, receiver) = mpsc::channel();
+        let clock = Clock::default();
+        let told = clock.clone();
         if let Err(error) = std::thread::Builder::new()
             .name("playback".to_owned())
-            .spawn(move || engine::run(receiver, emit))
+            .spawn(move || engine::run(receiver, emit, told))
         {
             eprintln!("Playback thread failed to start: {error}");
         }
-        Self { commands }
+        Self { commands, clock }
+    }
+
+    /// Where the engine tells what is heard.
+    pub(crate) fn clock(&self) -> Clock {
+        self.clock.clone()
     }
 
     pub(crate) fn send(&self, command: Command) {
@@ -355,5 +455,33 @@ mod tests {
         });
         let failed = events.recv_timeout(PATIENCE).expect("the cue is answered");
         assert!(matches!(failed, Event::Failed { ticket: 3, .. }));
+    }
+
+    #[test]
+    fn a_timeline_tells_where_a_track_is_and_when_it_is_somewhere() {
+        let at = Instant::now();
+        let second = Duration::from_secs(1);
+        let timeline = Timeline {
+            position: Duration::from_secs(10),
+            at,
+            playing: true,
+        };
+        assert_eq!(timeline.position_at(at + second), Duration::from_secs(11));
+        assert_eq!(timeline.position_at(at - second), Duration::from_secs(9));
+        assert_eq!(timeline.instant_of(Duration::from_secs(12)), at + 2 * second);
+        assert_eq!(timeline.instant_of(Duration::from_secs(9)), at - second);
+        // Before its start it is at its start, and less than none in seconds.
+        let early = Timeline {
+            position: Duration::ZERO,
+            ..timeline
+        };
+        assert_eq!(early.position_at(at - second), Duration::ZERO);
+        assert!((early.seconds_at(at - second) + 1.0).abs() < 1e-9);
+        // Paused, it stays where it is.
+        let paused = Timeline {
+            playing: false,
+            ..timeline
+        };
+        assert_eq!(paused.position_at(at + second), Duration::from_secs(10));
     }
 }

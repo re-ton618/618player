@@ -1,8 +1,12 @@
 //! Brings decoded frames to the output's layout: its channels first, then
-//! its rate (Rubato's FFT resampler).
+//! its rate (Rubato's FFT resampler). A room's track, which is to be heard
+//! when its host hears it, goes through a resampler whose rate can be
+//! trimmed as it plays ([`Converter::trimmed`], Rubato's sinc resampler).
 
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Fft, FixedSync, Resampler as _, WindowFunction};
+use rubato::{
+    Adjustable as _, Async, Fft, FixedAsync, FixedSync, Resampler as _, SincInterpolationParameters, WindowFunction,
+};
 
 use super::Format;
 
@@ -13,6 +17,12 @@ use super::Format;
 const FILTER_FRAMES: usize = 1024;
 /// The filters the resampler overlaps in the chunk it takes at a time.
 const FILTERS_PER_CHUNK: usize = 2;
+/// The frames the trimmed resampler's filter spans, and those it takes at a
+/// time.
+const TRIMMED_FILTER_FRAMES: usize = 256;
+const TRIMMED_CHUNK_FRAMES: usize = 1024;
+/// How far from a file's own pace the trimmed resampler can be brought.
+const MOST_PACE: f64 = 1.05;
 /// A center or surround channel folded into a front one (-3 dB).
 const FOLD: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
@@ -21,6 +31,8 @@ pub(super) struct Converter {
     to: Format,
     remapped: Vec<f32>,
     resampler: Option<Resampler>,
+    /// In place of `resampler`, for frames whose pace is trimmed.
+    trimmed: Option<Trimmed>,
 }
 
 impl Converter {
@@ -33,7 +45,30 @@ impl Converter {
             to,
             remapped: Vec::new(),
             resampler,
+            trimmed: None,
         })
+    }
+
+    /// As [`Converter::new`], through a resampler whatever the rates: its
+    /// pace can be trimmed ([`Converter::set_pace`]).
+    pub(super) fn trimmed(from: Format, to: Format) -> Result<Self, String> {
+        Ok(Self {
+            from,
+            to,
+            remapped: Vec::new(),
+            resampler: None,
+            trimmed: Some(Trimmed::new(from.rate, to.rate, to.channels)?),
+        })
+    }
+
+    /// Has what is pushed from now on play `pace` times as fast as its own
+    /// rate has it: a little under or over one, which nobody hears as a
+    /// change of pitch. False when this converter trims no pace.
+    pub(super) fn set_pace(&mut self, pace: f64) -> bool {
+        match &mut self.trimmed {
+            Some(trimmed) => trimmed.set_pace(pace),
+            None => false,
+        }
     }
 
     /// The layout of the frames this takes.
@@ -56,20 +91,28 @@ impl Converter {
             );
             &self.remapped
         };
-        match &mut self.resampler {
-            Some(resampler) => resampler.push(samples, out),
-            None => out.extend_from_slice(samples),
+        match (&mut self.trimmed, &mut self.resampler) {
+            (Some(trimmed), _) => trimmed.push(samples, out),
+            (None, Some(resampler)) => resampler.push(samples, out),
+            (None, None) => out.extend_from_slice(samples),
         }
     }
 
     /// The frames still to come out for what was pushed.
     pub(super) fn pending(&self) -> u64 {
-        self.resampler.as_ref().map_or(0, Resampler::pending)
+        match (&self.trimmed, &self.resampler) {
+            (Some(trimmed), _) => trimmed.pending(),
+            (None, Some(resampler)) => resampler.pending(),
+            (None, None) => 0,
+        }
     }
 
     /// Appends what the resampler still holds: nothing follows what was
     /// pushed. What is pushed after this stands alone.
     pub(super) fn finish(&mut self, out: &mut Vec<f32>) {
+        if let Some(trimmed) = &mut self.trimmed {
+            trimmed.finish(out);
+        }
         if let Some(resampler) = &mut self.resampler {
             resampler.finish(out);
         }
@@ -78,9 +121,138 @@ impl Converter {
     /// Forgets what the resampler holds: the next frames are from elsewhere
     /// in the file.
     pub(super) fn reset(&mut self) {
+        if let Some(trimmed) = &mut self.trimmed {
+            trimmed.reset();
+        }
         if let Some(resampler) = &mut self.resampler {
             resampler.reset();
         }
+    }
+}
+
+/// A resampler whose pace is trimmed while it runs.
+struct Trimmed {
+    inner: Async<f32>,
+    channels: usize,
+    /// The output's frames for one of the file's, at the file's own pace.
+    ratio: f64,
+    pace: f64,
+    /// Frames taken but not yet resampled.
+    input: Vec<f32>,
+    /// One chunk's output.
+    chunk: Vec<f32>,
+    /// The frames the filter holds what it is given back by, and those of
+    /// them still to drop from its output.
+    lag: usize,
+    delay: usize,
+}
+
+impl Trimmed {
+    fn new(from_rate: u32, to_rate: u32, channels: usize) -> Result<Self, String> {
+        let ratio = f64::from(to_rate) / f64::from(from_rate.max(1));
+        let parameters =
+            SincInterpolationParameters::new(TRIMMED_FILTER_FRAMES, WindowFunction::BlackmanHarris2);
+        let inner = Async::<f32>::new_sinc(
+            ratio,
+            MOST_PACE,
+            &parameters,
+            TRIMMED_CHUNK_FRAMES,
+            channels,
+            FixedAsync::Input,
+        )
+        .map_err(|error| format!("resampler: {error}"))?;
+        // One of the file's frames less than the resampler tells: where a
+        // click comes out (the tests measure it).
+        let lag = (inner.output_delay() as f64 - ratio).round().max(0.0) as usize;
+        Ok(Self {
+            chunk: vec![0.0; inner.output_frames_max() * channels],
+            delay: lag,
+            lag,
+            inner,
+            channels,
+            ratio,
+            pace: 1.0,
+            input: Vec::new(),
+        })
+    }
+
+    fn set_pace(&mut self, pace: f64) -> bool {
+        let pace = pace.clamp(1.0 / MOST_PACE, MOST_PACE);
+        let set = self
+            .inner
+            .set_resample_ratio_relative(1.0 / pace, true)
+            .is_ok();
+        if set {
+            self.pace = pace;
+        }
+        set
+    }
+
+    fn push(&mut self, samples: &[f32], out: &mut Vec<f32>) {
+        self.input.extend_from_slice(samples);
+        let mut start = 0;
+        loop {
+            let needed = self.inner.input_frames_next() * self.channels;
+            if self.input.len() - start < needed {
+                break;
+            }
+            self.process(start, out);
+            start += needed;
+        }
+        self.input.drain(..start);
+    }
+
+    /// The frames still to come out for what was taken: of what waits to
+    /// fill a chunk, and of what the filter holds back.
+    fn pending(&self) -> u64 {
+        let waiting = (self.input.len() / self.channels) as f64 * self.ratio / self.pace;
+        waiting.round() as u64 + (self.lag - self.delay) as u64
+    }
+
+    fn finish(&mut self, out: &mut Vec<f32>) {
+        let owed = self.pending() as usize * self.channels;
+        let end = out.len() + owed;
+        // Silence pushes out what the filter holds back.
+        for _ in 0..16 {
+            if out.len() >= end {
+                break;
+            }
+            let needed = self.inner.input_frames_next() * self.channels;
+            self.input.resize(needed.max(self.input.len()), 0.0);
+            self.process(0, out);
+            self.input.clear();
+        }
+        out.truncate(end.min(out.len()));
+        // The silence is still in there.
+        self.reset();
+    }
+
+    /// Resamples one chunk of the input, from sample `start`.
+    fn process(&mut self, start: usize, out: &mut Vec<f32>) {
+        let channels = self.channels;
+        let frames = self.inner.input_frames_next();
+        let capacity = self.chunk.len() / channels;
+        let written = InterleavedSlice::new(&self.input[start..], channels, frames)
+            .ok()
+            .zip(InterleavedSlice::new_mut(&mut self.chunk, channels, capacity).ok())
+            .and_then(|(input, mut output)| {
+                self.inner
+                    .process_into_buffer(&input, &mut output, None)
+                    .ok()
+            })
+            .map_or(0, |(_, written)| written);
+
+        let dropped = self.delay.min(written);
+        self.delay -= dropped;
+        out.extend_from_slice(&self.chunk[dropped * channels..written * channels]);
+    }
+
+    /// Starts over, at the pace it was brought to.
+    fn reset(&mut self) {
+        self.inner.reset();
+        let _ = self.inner.set_resample_ratio_relative(1.0 / self.pace, false);
+        self.input.clear();
+        self.delay = self.lag;
     }
 }
 
@@ -399,5 +571,45 @@ mod tests {
             let level = tone_level(from, to, frequency);
             assert!(level < -120.0, "{from} to {to}, {frequency} Hz: {level} dB");
         }
+    }
+
+    #[test]
+    fn a_trimmed_resampler_keeps_a_click_where_it_is_and_shortens_what_it_hurries() {
+        let click = |from: u32, to: u32, pace: f64| {
+            let mut trimmed = Trimmed::new(from, to, 1).unwrap();
+            assert!(trimmed.set_pace(pace));
+            let mut input = vec![0.0_f32; 30_000];
+            input[5_000] = 1.0;
+            let mut out = Vec::new();
+            for chunk in input.chunks(700) {
+                trimmed.push(chunk, &mut out);
+            }
+            assert!(trimmed.pending() > 0);
+            trimmed.finish(&mut out);
+            assert_eq!(trimmed.pending(), 0);
+            let loudest = out
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                .map_or(0, |(frame, _)| frame);
+            (out.len(), loudest)
+        };
+        // At the file's own pace a click comes out where it went in, and
+        // as many frames as its rate makes of them, but for a few at the
+        // very end.
+        for (from, to) in [(44_100, 44_100), (44_100, 48_000), (96_000, 48_000)] {
+            let (frames, loudest) = click(from, to, 1.0);
+            let ratio = f64::from(to) / f64::from(from);
+            assert!((frames as f64 - 30_000.0 * ratio).abs() <= 4.0, "{from} to {to}: {frames}");
+            assert!((loudest as f64 - 5_000.0 * ratio).abs() <= 1.0, "{from} to {to}: {loudest}");
+        }
+        // Hurried by one in a hundred, it takes a hundredth fewer frames.
+        let (frames, loudest) = click(48_000, 48_000, 1.01);
+        assert!((frames as f64 - 30_000.0 / 1.01).abs() <= 4.0, "{frames}");
+        assert!((loudest as f64 - 5_000.0 / 1.01).abs() <= 6.0, "{loudest}");
+        // A converter that resamples at fixed rates trims no pace.
+        let format = |rate| Format { rate, channels: 1 };
+        assert!(!Converter::new(format(44_100), format(48_000)).unwrap().set_pace(1.01));
+        assert!(Converter::trimmed(format(48_000), format(48_000)).unwrap().set_pace(1.01));
     }
 }

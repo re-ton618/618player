@@ -540,6 +540,38 @@ enum Effect {
     /// Keeps what played in the rooms this player was in for the next
     /// launch.
     SaveRoomPlayed(Vec<crate::platform::room::Song>),
+    /// Keeps whether the guests of this player's rooms may keep what
+    /// plays for the next launch.
+    SaveRoomKeeping(bool),
+    /// Keeps how late this device's output is taken to be, in
+    /// milliseconds, for the next launch.
+    SaveRoomDelay(i32),
+    /// Asks the user whether to leave a room with this many tracks of it
+    /// not kept, which go with it; when they are sure it comes back as
+    /// [`room::Message::LeaveConfirmed`].
+    ConfirmRoomLeave { unkept: usize },
+    /// Removes the files a room sent, which are in this folder.
+    ClearRoomFiles(PathBuf),
+    /// Reads what the file of a room's track says of itself: its tags, its
+    /// kind and its cover. It comes back as [`room::Message::TrackRead`].
+    ReadRoomTrack {
+        session: u64,
+        track: u32,
+        path: PathBuf,
+    },
+    /// Copies the file of a room's track into `folder` as `name` and its
+    /// kind; what came of it comes back as [`room::Message::TrackKept`].
+    KeepRoomTrack {
+        session: u64,
+        track: u32,
+        from: PathBuf,
+        folder: PathBuf,
+        name: String,
+        extension: &'static str,
+    },
+    /// A room's track was kept: the library looks for it where its
+    /// folders are not watched.
+    RoomTrackKept,
     /// Keeps how the lists are drawn for the next launch.
     SaveListPreferences(lists::Preferences),
     /// Keeps how dates are written for the next launch.
@@ -582,7 +614,9 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     if matches!(message, Message::LibraryEvent(_)) {
         model.mornye.library_changed();
     }
+    let (held, tuned) = (model.room.holds_engine(), model.room.tuned());
     let mut effects = model.handle(message);
+    model.share_engine(held, tuned, &mut effects);
     // A room left as the app goes: its link is told first, and waited for
     // last, once the rest of what closing waits for is done.
     let leave = Effect::Room(crate::platform::room::Command::Leave);
@@ -752,6 +786,11 @@ impl Model {
                 };
             }
             Message::PlayPausePressed => {
+                // A guest's bar is its room's: it stops and starts
+                // listening.
+                if let Some(effects) = self.room.toggle() {
+                    return effects;
+                }
                 if let Some(command) = self.playback.toggle() {
                     return vec![Effect::Player(command)];
                 }
@@ -764,6 +803,9 @@ impl Model {
                 }
                 return self.play_from_current();
             }
+            // What plays in a room, and where it is, is its host's word.
+            Message::PreviousPressed | Message::NextPressed | Message::PositionChanged(_)
+                if self.room.tuned() => {}
             Message::PreviousPressed => {
                 let previous = self.queue.preceding(|id| self.can_play(id));
                 let stopped = self.playback.transport() == playback::Transport::Stopped;
@@ -795,6 +837,13 @@ impl Model {
                     .into_iter()
                     .collect();
             }
+            Message::Player(
+                event @ (audio::Event::Started { ticket, .. }
+                | audio::Event::Position { ticket, .. }
+                | audio::Event::Finished { ticket }
+                | audio::Event::Failed { ticket, .. }
+                | audio::Event::Waiting { ticket, .. }),
+            ) if room::State::owns(ticket) => return self.room.report(event),
             Message::Player(event) => match self.playback.report(event) {
                 playback::Report::Handled => {}
                 playback::Report::Advanced(key) => {
@@ -1507,6 +1556,50 @@ impl Model {
                     .map(|&position| &self.tracks[position])
             })
         })
+    }
+
+    /// The engine plays one thing: the user's own track or, for a guest
+    /// that listens to its room, the room's. A track of the user's that is
+    /// started takes the engine from the room, which is listened to no
+    /// more; a room that begins to be listened to (it was not `tuned`
+    /// before) pauses the user's own track where it is, whether what plays
+    /// there can be heard yet or not; and when the room gives the engine
+    /// up (it was `held` and no longer is), the user's own track is loaded
+    /// again where it was, paused.
+    fn share_engine(&mut self, held: bool, tuned: bool, effects: &mut Vec<Effect>) {
+        let loads = |wanted: fn(&audio::Command) -> bool| {
+            let wanted = |effect: &Effect| matches!(effect, Effect::Player(command) if wanted(command));
+            effects.iter().any(wanted)
+        };
+        let own = loads(|command| {
+            matches!(command, audio::Command::Load { .. } | audio::Command::Cue { .. })
+        });
+        let rooms = loads(|command| matches!(command, audio::Command::Stream { .. }));
+        let playing = self.playback.transport() == playback::Transport::Playing;
+        if own {
+            self.room.tune_out();
+        } else if rooms {
+            if playing {
+                // The engine drops it for the room's track.
+                let _ = self.playback.toggle();
+            }
+        } else if !tuned && self.room.tuned() {
+            if playing {
+                effects.extend(self.playback.toggle().map(Effect::Player));
+            }
+        } else if held && !self.room.holds_engine() {
+            let own = self
+                .current_position()
+                .filter(|_| self.playback.transport() != playback::Transport::Stopped);
+            let back = match own {
+                Some(position) => {
+                    let at = self.playback.position_ms();
+                    self.playback.cue(&self.tracks[position], at)
+                }
+                None => audio::Command::Stop,
+            };
+            effects.push(Effect::Player(back));
+        }
     }
 
     /// Has the player hold, behind the loaded track, the one the queue
@@ -3036,6 +3129,7 @@ mod tests {
         let opened = Command::Open {
             session: 1,
             name: "Someone".to_owned(),
+            keeping: true,
         };
         assert_eq!(
             update(&mut app, Message::Room(room::Message::CreatePressed)),
@@ -3071,6 +3165,7 @@ mod tests {
         let asked = Heard::Asked {
             peer: 1,
             name: "Ada".to_owned(),
+            sound: true,
         };
         assert!(update(&mut app, linked(asked)).is_empty());
         let effects = update(&mut app, Message::Room(room::Message::AcceptPressed(1)));
@@ -3096,8 +3191,8 @@ mod tests {
     }
 
     #[test]
-    fn a_guest_that_plays_nothing_has_the_bar_show_what_plays_in_the_room() {
-        use crate::platform::room::{test_invite, Event, Heard, Programme, Song};
+    fn a_guest_of_a_room_without_sound_has_the_bar_show_what_plays_while_it_plays_nothing() {
+        use crate::platform::room::{test_invite, Entered, Event, Heard, Programme, Song};
 
         let linked = |heard| Message::Room(room::Message::Linked(Event { session: 1, heard }));
         let song = Song {
@@ -3111,10 +3206,15 @@ mod tests {
             people: Vec::new(),
         });
 
+        // A host from before rooms had sound: it tells what plays.
         let mut app = app_with_tracks(2);
         let pasted = room::Message::JoinPressed(test_invite().to_string());
         let _ = update(&mut app, Message::Room(pasted));
-        let _ = update(&mut app, linked(Heard::Joined(Ok("Studio".to_owned()))));
+        let entered = Entered {
+            sound: false,
+            ..Entered::test("Studio")
+        };
+        let _ = update(&mut app, linked(Heard::Joined(Ok(entered))));
         assert_eq!(room::showing(&app), None);
         let _ = update(&mut app, linked(told));
         assert_eq!(room::showing(&app), Some(&song));
@@ -3126,6 +3226,116 @@ mod tests {
         let _ = update(&mut app, Message::PlayPausePressed);
         assert_eq!(room::showing(&app), Some(&song));
         let _ = update(&mut app, Message::Room(room::Message::LeavePressed));
+        assert_eq!(room::showing(&app), None);
+    }
+
+    #[test]
+    fn a_room_takes_a_guests_player_over_and_gives_it_back_where_it_was() {
+        use crate::audio::{Arriving, Timeline};
+        use crate::platform::room::{test_invite, Entered, Event, Heard, Programme, Song, Timing};
+
+        let linked = |heard| Message::Room(room::Message::Linked(Event { session: 1, heard }));
+        let song = Song {
+            title: "One".to_owned(),
+            artist: "Someone".to_owned(),
+            album: String::new(),
+            year: None,
+        };
+        let told = Heard::Told(Programme {
+            playing: Some(song.clone()),
+            people: Vec::new(),
+        });
+        let folder = tempfile::tempdir().unwrap();
+        let source = Arriving::create(folder.path().join("1"), 1_000).unwrap();
+        let offered = Heard::Offered {
+            track: 1,
+            source,
+            next: false,
+        };
+        let timed = || {
+            Heard::Timed(Some(Timing {
+                track: 1,
+                timeline: Timeline {
+                    position: std::time::Duration::from_secs(30),
+                    at: std::time::Instant::now(),
+                    playing: true,
+                },
+            }))
+        };
+
+        // A track of its own plays, forty seconds in, as it is let in.
+        let mut app = app_with_tracks(2);
+        let effects = update(&mut app, Message::TrackPressed(Listing::Library, 1));
+        let (ticket, own) = loaded(&effects);
+        let position = audio::Event::Position {
+            ticket,
+            position: std::time::Duration::from_secs(40),
+        };
+        let _ = update(&mut app, Message::Player(position));
+        let pasted = room::Message::JoinPressed(test_invite().to_string());
+        let _ = update(&mut app, Message::Room(pasted));
+        // Let in, the room takes the player over: its own track is paused
+        // where it is, before anything of the room is heard.
+        let effects = update(&mut app, linked(Heard::Joined(Ok(Entered::test("Studio")))));
+        assert_eq!(commands(&effects), [&audio::Command::Pause]);
+        assert_eq!(app.playback.transport(), playback::Transport::Paused);
+        let _ = update(&mut app, linked(told));
+        assert!(update(&mut app, linked(offered)).is_empty());
+
+        // The host says where the track is: the room's track is loaded.
+        let effects = update(&mut app, linked(timed()));
+        let [audio::Command::Stream { ticket: rooms, .. }] = commands(&effects)[..] else {
+            panic!("the room's track is not loaded: {effects:?}");
+        };
+        let rooms = *rooms;
+        assert_eq!(app.playback.transport(), playback::Transport::Paused);
+        assert_eq!(app.playback.position_ms(), 40_000);
+        assert_eq!(room::showing(&app), Some(&song));
+        assert!(app.room.listening());
+
+        // The bar is the room's: where the track is and what comes next
+        // are its host's, and play and pause listen and stop listening.
+        assert!(update(&mut app, Message::NextPressed).is_empty());
+        assert!(update(&mut app, Message::PreviousPressed).is_empty());
+        assert!(update(&mut app, Message::PositionChanged(5_000)).is_empty());
+        let effects = update(&mut app, Message::PlayPausePressed);
+        assert_eq!(commands(&effects), [&audio::Command::Pause]);
+        assert!(!app.room.listening());
+        let effects = update(&mut app, Message::PlayPausePressed);
+        assert_eq!(commands(&effects), [&audio::Command::Play]);
+        assert_eq!(app.playback.transport(), playback::Transport::Paused);
+        // What the engine tells of the room's track is the room's.
+        let position = audio::Event::Position {
+            ticket: rooms,
+            position: std::time::Duration::from_secs(31),
+        };
+        assert!(update(&mut app, Message::Player(position)).is_empty());
+        assert_eq!(app.room.position_ms(), 31_000);
+        assert_eq!(app.playback.position_ms(), 40_000);
+
+        // A track of its own that is started takes the player back, and
+        // the room is listened to again only when asked.
+        let effects = update(&mut app, Message::TrackPressed(Listing::Library, 2));
+        let (_, other) = loaded(&effects);
+        assert_ne!(other, own);
+        assert!(!app.room.tuned());
+        assert_eq!(room::showing(&app), None);
+        assert!(update(&mut app, linked(timed())).is_empty());
+        let effects = update(&mut app, Message::Room(room::Message::ListenPressed));
+        assert!(matches!(commands(&effects)[..], [audio::Command::Stream { .. }]));
+        assert_eq!(app.playback.transport(), playback::Transport::Paused);
+        assert_eq!(room::showing(&app), Some(&song));
+
+        // The room is left: its files go, and the guest's own track is
+        // loaded again, paused.
+        let effects = update(&mut app, Message::Room(room::Message::LeavePressed));
+        assert!(effects.contains(&Effect::Room(crate::platform::room::Command::Leave)));
+        assert!(effects.iter().any(|effect| matches!(effect, Effect::ClearRoomFiles(_))));
+        assert!(matches!(
+            commands(&effects)[..],
+            [audio::Command::Cue { path, .. }] if *path == other
+        ));
+        assert_eq!(app.playback.transport(), playback::Transport::Paused);
         assert_eq!(room::showing(&app), None);
     }
 
@@ -3620,6 +3830,9 @@ mod tests {
                     }
                     audio::Command::Play
                     | audio::Command::Pause
+                    | audio::Command::Stream { .. }
+                    | audio::Command::QueueStream { .. }
+                    | audio::Command::Follow { .. }
                     | audio::Command::Volume(_)
                     | audio::Command::Equalizer(_) => {}
                 }

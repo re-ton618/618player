@@ -54,7 +54,9 @@ pub(super) fn playback_bar() -> impl IntoElement {
         .border_r_1()
         .border_color(border)
     };
-    let playing = store.select(|model| model.playback.transport() == Transport::Playing);
+    // A guest that listens to its room has the room's track here: the cell
+    // stops and starts listening.
+    let playing = store.select(room::sounding);
     // The modes of the queue: accent while on, as the transport's cell is.
     let mode = move |icon, label, tone, message: Message| {
         chrome_button(icon, BAR_ICON_SIZE, label, tone, move || {
@@ -166,18 +168,25 @@ pub(super) fn playback_bar() -> impl IntoElement {
 
 /// The current track's position, a line the user drags to move it, and
 /// its length. The line takes presses `hit_height` around it; the times
-/// are `text_size`. Neither is told of what plays in a room: while the
-/// bar shows that ([`room::showing`]), the line is empty and takes nothing.
+/// are `text_size`. While the bar shows what plays in a room
+/// ([`room::showing`]), the line shows where that is and takes nothing:
+/// where a room's track is is its host's word.
 pub(in crate::app) fn progress(store: Store, hit_height: f32, text_size: f32) -> impl IntoElement {
     let own = |model: &crate::app::Model| room::showing(model).is_none();
     let position = store.select(move |model| {
         if own(model) {
             model.playback.position_ms()
         } else {
-            0
+            model.room.position_ms()
         }
     });
-    let duration = store.select(move |model| model.playback.duration_ms().filter(|_| own(model)));
+    let duration = store.select(move |model| {
+        if own(model) {
+            model.playback.duration_ms()
+        } else {
+            model.room.duration_ms()
+        }
+    });
     let loaded = store.select(move |model| {
         own(model)
             && model.playback.transport() != Transport::Stopped
@@ -196,7 +205,11 @@ pub(in crate::app) fn progress(store: Store, hit_height: f32, text_size: f32) ->
         .min(0.0)
         .max(move || duration.get().map_or(1.0, |end| end.max(1) as f64))
         .step(PROGRESS_STEP_MS)
-        .value(move || Some(SliderValue::Single(shown() as f64)))
+        // Of a track whose length is not known the line shows nothing.
+        .value(move || {
+            let shown = duration.get().map_or(0, |_| shown());
+            Some(SliderValue::Single(shown as f64))
+        })
         .disabled(move || !loaded.get())
         .on_change(move |value: &SliderValue| dragged.set(milliseconds(value)))
         .on_change_end(move |value: &SliderValue| {

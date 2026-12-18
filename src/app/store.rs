@@ -51,6 +51,8 @@ impl Store {
         // The theme the last run was in, before anything is drawn.
         crate::theme::apply(model.theme);
         let player = audio::Player::spawn(move |event| events.send(event).is_ok());
+        // A room this player hosts tells its guests where what is heard is.
+        let heard = player.clock();
         // The volume and the equalizer of the last run, before anything
         // sounds.
         player.send(audio::Command::Volume(model.playback.volume()));
@@ -66,7 +68,9 @@ impl Store {
                 library_events.send(event).is_ok()
             })),
             session: stored(session::Writer::spawn()),
-            room: stored(Link::spawn(move |event| room_events.send(event).is_ok())),
+            room: stored(Link::spawn(heard, move |event| {
+                room_events.send(event).is_ok()
+            })),
             thumbnails: Thumbnails::new(Limits::ROWS),
             album_covers: Thumbnails::new(Limits::TILES),
             owner: Owner::current(),
@@ -86,6 +90,10 @@ impl Store {
                 store.dispatch(Message::Room(RoomMessage::Linked(event)));
             }
         });
+        // What a run that was killed left of its rooms' files.
+        let _ = std::thread::Builder::new()
+            .name("room-files".to_owned())
+            .spawn(super::room::sweep_files);
         super::input::bind(move |message| store.dispatch(Message::Tabs(message)));
         super::media_session::bind(store, player_for_media);
         store.request_audio_access();
@@ -271,11 +279,68 @@ impl Store {
                     Message::MornyeWatched,
                 ),
                 Effect::OpenMornye => self.ask_mornye(false, mornye::open, Message::MornyeOpened),
-                Effect::Room(command) => self.room.with(|room| room.send(command)),
+                Effect::Room(command) => {
+                    // What a room sends goes in this run's folder, made
+                    // and held before the first file comes.
+                    if matches!(command, crate::platform::room::Command::Join { .. }) {
+                        super::room::hold_files();
+                    }
+                    self.room.with(|room| room.send(command));
+                }
                 Effect::LoadRoomCover { track, path } => self.load_room_cover(track, path),
                 Effect::AwaitRoomLeft => self.room.with(|room| room.wait_until_left()),
                 Effect::SaveRoomName(name) => super::room::save_name(&name),
                 Effect::SaveRoomPlayed(played) => super::room::save_played(&played),
+                Effect::SaveRoomKeeping(keeping) => super::room::save_keeping(keeping),
+                Effect::SaveRoomDelay(delay) => super::room::save_delay(delay),
+                Effect::ConfirmRoomLeave { unkept } => self.confirm_room_leave(unkept),
+                Effect::ClearRoomFiles(folder) => {
+                    // Off the UI thread: a file goes only once nothing
+                    // has it open, which the player still may.
+                    if let Err(error) = std::thread::Builder::new()
+                        .name("room-files".to_owned())
+                        .spawn(move || super::room::clear_files(&folder))
+                    {
+                        eprintln!("A room's files were not removed: {error}");
+                    }
+                }
+                Effect::ReadRoomTrack {
+                    session,
+                    track,
+                    path,
+                } => self.read_room_track(session, track, path),
+                Effect::KeepRoomTrack {
+                    session,
+                    track,
+                    from,
+                    folder,
+                    name,
+                    extension,
+                } => {
+                    let store = *self;
+                    spawn(async move {
+                        let kept = blocking(move || {
+                            super::room::kept::keep(&from, &folder, &name, extension)
+                        })
+                        .await
+                        .unwrap_or_else(|error| Err(error.to_string()));
+                        if let Err(error) = &kept {
+                            eprintln!("A room's track was not kept: {error}");
+                        }
+                        store.dispatch(Message::Room(RoomMessage::TrackKept {
+                            session,
+                            track,
+                            kept,
+                        }));
+                    });
+                }
+                // A phone's folders are not watched as a computer's are.
+                Effect::RoomTrackKept => {
+                    if cfg!(target_os = "android") {
+                        self.library
+                            .with(|library| library.send(library::LibraryCommand::Rescan));
+                    }
+                }
                 Effect::SaveListPreferences(preferences) => super::lists::save(&preferences),
                 Effect::SaveDates(format) => super::dates::save(format),
                 Effect::SaveDeletion(mode) => super::deletion::save(mode),
@@ -377,6 +442,51 @@ impl Store {
             .await
             .unwrap_or_else(|error| Err(error.to_string()));
             store.dispatch(done(result));
+        });
+    }
+
+    /// Asks the user whether to leave a room with `unkept` tracks of it
+    /// not kept, in the system's alert: they go with the room.
+    fn confirm_room_leave(&self, unkept: usize) {
+        let store = *self;
+        spawn(async move {
+            let tracks = if unkept == 1 { "track" } else { "tracks" };
+            let answer = alert_dialog()
+                .title("Leave the room?")
+                .description(format!(
+                    "{unkept} {tracks} you did not keep will be removed from this device."
+                ))
+                .cancel("cancel", "Stay")
+                .destructive("leave", "Leave")
+                .show();
+            let sure = answer
+                .await
+                .is_ok_and(|answer| answer.action.as_deref() == Some("leave"));
+            if sure {
+                store.dispatch(Message::Room(RoomMessage::LeaveConfirmed));
+            }
+        });
+    }
+
+    /// Reads what the file of a room's track says of itself off the UI
+    /// thread: its tags, its kind and its cover. One that cannot be read
+    /// tells nothing.
+    fn read_room_track(&self, session: u64, track: u32, path: std::path::PathBuf) {
+        use super::room::{COVER_SIDE, MOST_COVER};
+
+        let store = *self;
+        spawn(async move {
+            let read = blocking(move || library::received::read(&path, COVER_SIDE, MOST_COVER))
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+            let read = read
+                .inspect_err(|error| eprintln!("A room's track was not read: {error}"))
+                .ok();
+            store.dispatch(Message::Room(RoomMessage::TrackRead {
+                session,
+                track,
+                read,
+            }));
         });
     }
 

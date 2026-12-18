@@ -1,26 +1,43 @@
-//! Reads an audio file as interleaved `f32` frames (Symphonia).
+//! Reads an audio file as interleaved `f32` frames (Symphonia): one of the
+//! user's own, or one a room's host sends, as far as it has arrived
+//! ([`Arriving`]). That one is another player's word: its tags and pictures
+//! are passed over, its layout is bounded, and a reader or codec that
+//! gives up on it takes only the file with it.
 
 use std::fs::File;
 use std::io::ErrorKind;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
-use symphonia::core::common::Tier;
+use symphonia::core::common::{Limit, Tier};
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase, Timestamp};
 
 use super::Format;
+use super::arriving::{Arriving, Reader, Reading};
 
 /// Packets in a row that may fail to decode before the file is given up.
 const MAX_DECODE_ERRORS: u32 = 64;
+/// What an arriving file is to have ahead of where it is read before more
+/// of it is decoded: more than a packet of any codec and what is read
+/// ahead of it, so that no read stops halfway through one; and a second
+/// or two of a file that is not compressed away.
+const AHEAD: u64 = 256 * 1024;
+/// The layout of an arriving file's frames, at most.
+const MOST_CHANNELS: usize = 8;
+const MOST_RATE: u32 = 384_000;
+/// The bytes of an arriving file's tags that are read, and of its
+/// pictures: none.
+const MOST_TAG: usize = 16 * 1024;
 /// The rate Opus always decodes at.
 const OPUS_RATE: u32 = 48_000;
 
@@ -35,8 +52,26 @@ fn codecs() -> &'static CodecRegistry {
     })
 }
 
+/// Where a decoder's file is read from.
+#[derive(Clone)]
+enum From {
+    File(PathBuf),
+    Arriving(Arriving),
+}
+
+/// Why an arriving file is not read.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Lack {
+    /// What it takes has not arrived: it may once more has.
+    NotYet,
+    /// It cannot be played.
+    Failed(String),
+}
+
 pub(super) struct Decoder {
-    path: PathBuf,
+    from: From,
+    /// What an arriving file's reader tells.
+    reading: Option<Arc<Reading>>,
     reader: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
@@ -63,13 +98,42 @@ impl Decoder {
             hint.with_extension(extension);
         }
         let stream = MediaSourceStream::new(Box::new(file), Default::default());
+        Self::probe(
+            From::File(path.to_path_buf()),
+            None,
+            stream,
+            &hint,
+            MetadataOptions::default(),
+        )
+    }
+
+    /// Opens what has arrived of `source`, when that is enough to tell what
+    /// it is. Its kind is told from its bytes alone.
+    pub(super) fn open_arriving(source: &Arriving) -> Result<Self, Lack> {
+        let reader = source
+            .reader()
+            .map_err(|error| Lack::Failed(error.to_string()))?;
+        let reading = reader.reading();
+        let options = MetadataOptions::default()
+            .limit_tag_bytes(Limit::Maximum(MOST_TAG))
+            .limit_visual_bytes(Limit::Maximum(0));
+        let opened = guarded(|| {
+            let stream = MediaSourceStream::new(Box::new(reader), Default::default());
+            let from = From::Arriving(source.clone());
+            Self::probe(from, Some(Arc::clone(&reading)), stream, &Hint::new(), options)
+        });
+        lacking(&reading, opened)
+    }
+
+    fn probe(
+        from: From,
+        reading: Option<Arc<Reading>>,
+        stream: MediaSourceStream<'static>,
+        hint: &Hint,
+        options: MetadataOptions,
+    ) -> Result<Self, String> {
         let reader = symphonia::default::get_probe()
-            .probe(
-                &hint,
-                stream,
-                FormatOptions::default(),
-                MetadataOptions::default(),
-            )
+            .probe(hint, stream, FormatOptions::default(), options)
             .map_err(|error| format!("unsupported file: {error}"))?;
 
         let track = reader
@@ -114,7 +178,8 @@ impl Decoder {
             .map(|duration| duration.saturating_sub(lead_in));
 
         Ok(Self {
-            path: path.to_path_buf(),
+            from,
+            reading,
             ended: false,
             track_id: track.id,
             time_base,
@@ -128,6 +193,14 @@ impl Decoder {
         })
     }
 
+    /// Where the file is, when it is one of the user's own.
+    pub(super) fn path(&self) -> Option<&Path> {
+        match &self.from {
+            From::File(path) => Some(path),
+            From::Arriving(_) => None,
+        }
+    }
+
     /// The file's length, when its container tells it.
     pub(super) fn duration(&self) -> Option<Duration> {
         self.duration
@@ -136,6 +209,42 @@ impl Decoder {
     /// The next frames, interleaved, or `None` at the end. A packet that
     /// fails to decode is skipped.
     pub(super) fn next(&mut self) -> Result<Option<(Format, &[f32])>, String> {
+        let format = if self.reading.is_some() {
+            guarded(|| self.decode()).inspect_err(|_| self.ended = true)?
+        } else {
+            self.decode()?
+        };
+        Ok(format.map(|format| (format, self.samples.as_slice())))
+    }
+
+    /// Whether an arriving file has too little ahead of where it is read
+    /// for more of it to be decoded: it waits for more to arrive, which is
+    /// asked for when it is not coming by itself.
+    pub(super) fn starved(&self) -> bool {
+        let (From::Arriving(source), Some(reading)) = (&self.from, &self.reading) else {
+            return false;
+        };
+        let at = reading.at();
+        let wanted = AHEAD.min(source.size().saturating_sub(at));
+        let ahead = source.ahead(at);
+        if ahead < wanted {
+            source.lack(at + ahead);
+        }
+        ahead < wanted
+    }
+
+    /// Whether the reader of an arriving file was asked, since this was
+    /// last asked, for bytes that have not arrived: what failed then may
+    /// not once they have.
+    pub(super) fn lacked(&self) -> bool {
+        self.reading
+            .as_ref()
+            .is_some_and(|reading| reading.take_lacked())
+    }
+
+    /// Decodes the next frames into `samples`, and tells their layout;
+    /// `None` at the end.
+    fn decode(&mut self) -> Result<Option<Format>, String> {
         let mut errors = 0;
         loop {
             let packet = match self.reader.next_packet() {
@@ -180,6 +289,12 @@ impl Decoder {
             if buffer.frames() == 0 || format.rate == 0 || format.channels == 0 {
                 continue;
             }
+            if self.reading.is_some()
+                && (format.channels > MOST_CHANNELS || format.rate > MOST_RATE)
+            {
+                self.ended = true;
+                return Err("a layout no room's track has".to_owned());
+            }
             self.samples.clear();
             buffer.copy_to_vec_interleaved(&mut self.samples);
 
@@ -212,14 +327,36 @@ impl Decoder {
                     continue;
                 }
             }
-            return Ok(Some((format, &self.samples)));
+            return Ok(Some(format));
         }
     }
 
     /// Goes back to the first frame.
     pub(super) fn restart(&mut self) -> Result<(), String> {
-        *self = Self::open(&self.path)?;
+        *self = match &self.from {
+            From::File(path) => Self::open(path)?,
+            From::Arriving(source) => Self::open_arriving(source).map_err(|lack| match lack {
+                Lack::NotYet => "not arrived yet".to_owned(),
+                Lack::Failed(error) => error,
+            })?,
+        };
         Ok(())
+    }
+
+    /// As [`Decoder::seek`], in an arriving file: where what it takes to
+    /// find the position has not arrived, that is asked for.
+    pub(super) fn seek_arriving(&mut self, position: Duration) -> Result<Duration, Lack> {
+        let Some(reading) = self.reading.clone() else {
+            return self.seek(position).map_err(Lack::Failed);
+        };
+        let sought = guarded(|| self.seek(position));
+        lacking(&reading, sought)
+    }
+
+    /// Has as much dropped before the next frames, on top of what is
+    /// still to be.
+    pub(super) fn skip(&mut self, more: Duration) {
+        self.skip += more;
     }
 
     /// Moves to `position`, and tells where the next frames are from.
@@ -275,4 +412,37 @@ fn to_duration(time: Time) -> Option<Duration> {
     u64::try_from(time.as_nanos())
         .ok()
         .map(Duration::from_nanos)
+}
+
+/// An arriving file is read as one whose length is known: a reader looks
+/// anywhere in it, and what it finds missing is asked for.
+impl MediaSource for Reader {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.size())
+    }
+}
+
+/// What `doing` came to, when it reads a file another player sent: a
+/// reader or a codec that gave up on it (a panic) is a file that cannot be
+/// played, and takes nothing else with it.
+fn guarded<T>(doing: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(doing))
+        .unwrap_or_else(|_| Err("the file cannot be read".to_owned()))
+}
+
+/// What came of reading an arriving file: what failed for the lack of
+/// bytes that have not arrived may not fail once they have.
+fn lacking<T>(reading: &Reading, came: Result<T, String>) -> Result<T, Lack> {
+    let lacked = reading.take_lacked();
+    came.map_err(|error| {
+        if lacked {
+            Lack::NotYet
+        } else {
+            Lack::Failed(error)
+        }
+    })
 }

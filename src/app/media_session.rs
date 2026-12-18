@@ -24,7 +24,7 @@ const DRIFT_MS: u64 = 1_500;
 /// Shows what plays in the system's controls, and has them drive `store`.
 /// `player` is the engine's ([`audio::Player::sender`]).
 pub(super) fn bind(store: Store, player: std::sync::mpsc::Sender<audio::Command>) {
-    let transport = store.select(|model| model.playback.transport());
+    let playing = store.select(super::room::sounding);
     let (remotes, mut asked) = unbounded_channel();
     media::listen(move |remote| {
         if remote == Remote::Stop {
@@ -35,7 +35,7 @@ pub(super) fn bind(store: Store, player: std::sync::mpsc::Sender<audio::Command>
     });
     spawn(async move {
         while let Some(remote) = asked.recv().await {
-            if let Some(message) = message(remote, transport.get_untracked()) {
+            if let Some(message) = message(remote, playing.get_untracked()) {
                 store.dispatch(message);
             }
             if remote == Remote::Stop {
@@ -46,7 +46,13 @@ pub(super) fn bind(store: Store, player: std::sync::mpsc::Sender<audio::Command>
     });
 
     let shown = store.select(shown);
-    let position = store.select(|model| model.playback.position_ms());
+    let position = store.select(|model| {
+        if model.room.tuned() {
+            model.room.position_ms()
+        } else {
+            model.playback.position_ms()
+        }
+    });
     // What the system was told last, where it was then, and when.
     let told: Rc<RefCell<Option<(NowPlaying, u64, Instant)>>> = Rc::default();
     effect(move || {
@@ -81,6 +87,21 @@ pub(super) fn bind(store: Store, player: std::sync::mpsc::Sender<audio::Command>
 /// What the system shows of the model: the loaded track, its position
 /// left at zero (it changes too often to compare).
 fn shown(model: &Model) -> Option<NowPlaying> {
+    // A guest that listens to its room: the room's track, by what is
+    // known of it here. Its file is another player's, and not handed on.
+    if model.room.tuned() {
+        let song = model.room.playing()?;
+        let named = |value: &String| Some(value.clone()).filter(|name| !name.trim().is_empty());
+        return Some(NowPlaying {
+            title: song.title.clone(),
+            artist: named(&song.artist),
+            album: named(&song.album),
+            path: std::path::PathBuf::new(),
+            duration_ms: model.room.duration_ms(),
+            position_ms: 0,
+            playing: model.room.listening(),
+        });
+    }
     let transport = model.playback.transport();
     if transport == Transport::Stopped {
         return None;
@@ -98,9 +119,9 @@ fn shown(model: &Model) -> Option<NowPlaying> {
     })
 }
 
-/// The app's message for what the user asked, as playback is.
-fn message(remote: Remote, transport: Transport) -> Option<Message> {
-    let playing = transport == Transport::Playing;
+/// The app's message for what the user asked, while what plays sounds
+/// (`playing`) or does not.
+fn message(remote: Remote, playing: bool) -> Option<Message> {
     match remote {
         Remote::Toggle => Some(Message::PlayPausePressed),
         Remote::Play if !playing => Some(Message::PlayPausePressed),

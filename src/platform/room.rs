@@ -3,15 +3,25 @@
 //! link ([`Command`]) and what the link tells it ([`Event`]). The link
 //! ([`link`]) carries the room between players, and runs only while this
 //! player hosts a room, asks to be let into one or is in one.
+//!
+//! A room has sound: its host sends the file of what plays, and of what
+//! follows, to each guest ([`Command::Carry`]), which plays it as it
+//! arrives ([`Heard::Offered`]) where the host says the track is
+//! ([`Heard::Timed`]). A host tells its guest no name and no place for a
+//! file, only its length and its hash; where it is put is the guest's own
+//! word ([`Command::Join`]).
 
 mod link;
 mod wire;
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+
+use crate::audio::{Arriving, Clock, Timeline};
 
 /// What a written invite starts with: the room's mark, then the version of
 /// how one is written. An invite of another version is not read.
@@ -27,6 +37,14 @@ const LEAVE_PATIENCE: Duration = Duration::from_secs(2);
 /// [`wire::MOST_COVER_SIDE`] a side.
 pub(crate) const COVER_SIDE: u32 = 256;
 pub(crate) const MOST_COVER: usize = 64 * 1024;
+/// The bytes of a file's hash (SHA-256).
+const HASH_LENGTH: usize = 32;
+/// The bytes of a track's file a room sends, at most: a host offers no
+/// larger one's bytes, and a guest takes none of one that says it is.
+pub(crate) const MOST_TRACK: u64 = 256 * 1024 * 1024;
+/// The bytes a guest holds of all the files a room sent it, at most: for
+/// the next one, those that arrived first make way.
+pub(crate) const MOST_ARRIVED: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Tells the system's log what the link did or what kept it from it:
 /// stderr on a computer, the log on a phone, which drops stderr. What is
@@ -112,15 +130,23 @@ pub(crate) struct Programme {
 /// left behind is told apart from the next one's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
-    /// Opens a room of this player's, which its guests know as `name`. Its
-    /// invite comes back as [`Heard::Opened`].
-    Open { session: u64, name: String },
+    /// Opens a room of this player's, which its guests know as `name`, and
+    /// may keep what plays in when `keeping`. Its invite comes back as
+    /// [`Heard::Opened`].
+    Open {
+        session: u64,
+        name: String,
+        keeping: bool,
+    },
     /// Shows the invite to its host, as `name`, and waits to be let in:
-    /// what came of it comes back as [`Heard::Joined`].
+    /// what came of it comes back as [`Heard::Joined`]. The files the room
+    /// sends are put in `folder`, which is this player's to make and to
+    /// empty.
     Join {
         session: u64,
         invite: Invite,
         name: String,
+        folder: PathBuf,
     },
     /// The host's word on who asked: let in, or turned away.
     Answer { peer: u64, accepted: bool },
@@ -134,6 +160,16 @@ pub(crate) enum Command {
     /// has none: for its guests, those in it and those let in later. The
     /// cover of a track is shown once the track is told.
     Show(Option<Vec<u8>>),
+    /// The files of what plays in this player's room now and of what
+    /// follows it, for its guests to hear: sent to those in it and those
+    /// let in later, the one that plays first. Where the track is comes
+    /// from what the engine tells is heard.
+    Carry {
+        playing: Option<PathBuf>,
+        next: Option<PathBuf>,
+    },
+    /// Whether this player's guests may keep what plays, from now on.
+    Keeping(bool),
     /// Closes this player's room, or leaves the one it asks or is in.
     Leave,
 }
@@ -150,11 +186,14 @@ pub(crate) enum Heard {
     /// This player's room is open and can be reached: its invite. Or why
     /// it is not.
     Opened(Result<Invite, String>),
-    /// The host let this player in: what the host is called. Or why this
-    /// player is not in.
-    Joined(Result<String, String>),
-    /// To the host: `peer` showed the room's invite and asks to be let in.
-    Asked { peer: u64, name: String },
+    /// The host let this player in. Or why this player is not in.
+    Joined(Result<Entered, String>),
+    /// To the host: `peer` showed the room's invite and asks to be let in;
+    /// whether its player plays a room's sound.
+    Asked { peer: u64, name: String, sound: bool },
+    /// To the host: the file of what plays now is this long, and whether
+    /// its guests are sent it (one longer than [`MOST_TRACK`] is not).
+    Carrying { size: u64, sent: bool },
     /// To the host: someone asking, or a guest, is gone.
     Left(u64),
     /// To a guest: what plays in the room now, and who is in it.
@@ -162,8 +201,62 @@ pub(crate) enum Heard {
     /// To a guest: the cover of what plays in the room now, a JPEG no
     /// larger than a room takes one, or that what plays has none.
     Shown(Option<Vec<u8>>),
+    /// To a guest: the host has the file of a track for it, the one that
+    /// plays or, `next`, the one that follows, and here is what arrives
+    /// of it. `track` names it in what follows.
+    Offered {
+        track: u32,
+        source: Arriving,
+        next: bool,
+    },
+    /// To a guest: the file of a track is too long to be sent
+    /// ([`MOST_TRACK`]): its bytes.
+    Refused { track: u32, size: u64 },
+    /// To a guest: every byte of a track's file arrived, and whether they
+    /// are the ones the host said it has (their hash).
+    Received { track: u32, whole: bool },
+    /// To a guest: what arrived of a track's file is gone, as the host
+    /// moved on before it was whole, or to make way for another.
+    Withdrawn(u32),
+    /// To a guest: where what plays in the room is, by this player's own
+    /// clock; none when nothing plays.
+    Timed(Option<Timing>),
+    /// To a guest: the host lets what plays be kept, or no longer does.
+    Keeping(bool),
     /// To a guest: it is no longer in the room, and why.
     Ended(String),
+}
+
+/// What a guest that was let in knows of the room.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Entered {
+    /// What the host is called.
+    pub(crate) host: String,
+    /// The host's player sends the room's sound: one from before rooms had
+    /// it only tells what plays.
+    pub(crate) sound: bool,
+    /// The host lets what plays be kept.
+    pub(crate) keeping: bool,
+}
+
+#[cfg(test)]
+impl Entered {
+    /// Let into a room whose host is called `host`, has sound and lets
+    /// what plays be kept.
+    pub(crate) fn test(host: &str) -> Self {
+        Self {
+            host: host.to_owned(),
+            sound: true,
+            keeping: true,
+        }
+    }
+}
+
+/// Where a track of the room is, by this player's clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Timing {
+    pub(crate) track: u32,
+    pub(crate) timeline: Timeline,
 }
 
 /// Whether the link carries a room, and the word that it no longer does.
@@ -195,14 +288,15 @@ pub(crate) struct Link {
 impl Link {
     /// Starts the link, which reports through `emit` until it returns
     /// false (nobody listens any more). It waits, and reaches for no
-    /// network, until a room is opened or joined.
-    pub(crate) fn spawn(emit: impl FnMut(Event) -> bool + Send + 'static) -> Self {
+    /// network, until a room is opened or joined. A host tells its guests
+    /// where what plays is by what `clock` says is heard.
+    pub(crate) fn spawn(clock: Clock, emit: impl FnMut(Event) -> bool + Send + 'static) -> Self {
         let (commands, receiver) = unbounded_channel();
         let carrying = Arc::new(Carrying::default());
         let carried = Arc::clone(&carrying);
         if let Err(error) = std::thread::Builder::new()
             .name("room".to_owned())
-            .spawn(move || link::run(receiver, emit, &carried))
+            .spawn(move || link::run(receiver, emit, &carried, &clock))
         {
             note(format_args!("the link's thread did not start: {error}"));
         }
@@ -302,26 +396,46 @@ mod tests {
     }
 
     /// The whole way, as two players go it: each a link on a thread of its
-    /// own, the room found by what its invite writes and nothing else.
+    /// own, the room found by what its invite writes and nothing else, and
+    /// the file of what plays there sent from the one to the other.
     #[test]
     #[ignore = "needs the network: n0's lookup and its relays"]
     fn two_links_meet_over_the_network_by_an_invite_alone() {
         use std::sync::mpsc::{channel, Receiver};
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
-        fn link() -> (Link, Receiver<Event>) {
+        use crate::audio::Heard as Clocked;
+
+        fn link(clock: Clock) -> (Link, Receiver<Event>) {
             let (events, hears) = channel();
-            (Link::spawn(move |event| events.send(event).is_ok()), hears)
+            (Link::spawn(clock, move |event| events.send(event).is_ok()), hears)
         }
         let heard = |hears: &Receiver<Event>| {
             let event = hears.recv_timeout(Duration::from_secs(60));
             event.expect("told in time").heard
         };
 
-        let (host, host_hears) = link();
+        // What plays: a file of a megabyte and a half that is not all the
+        // same, forty seconds in by the host's engine.
+        let folder = tempfile::tempdir().unwrap();
+        let track = folder.path().join("one.flac");
+        let bytes: Vec<u8> = (0..1_500_000_u32).map(|byte| (byte % 251) as u8).collect();
+        std::fs::write(&track, &bytes).unwrap();
+        let clock = Clock::default();
+        clock.set(Some(Clocked {
+            path: Some(track.as_path().into()),
+            timeline: Timeline {
+                position: Duration::from_secs(40),
+                at: Instant::now(),
+                playing: true,
+            },
+        }));
+
+        let (host, host_hears) = link(clock);
         host.send(Command::Open {
             session: 1,
             name: "Studio".to_owned(),
+            keeping: true,
         });
         let invite = match heard(&host_hears) {
             Heard::Opened(Ok(invite)) => invite,
@@ -337,26 +451,70 @@ mod tests {
             people: vec!["Ada".to_owned()],
         };
         host.send(Command::Tell(programme.clone()));
+        host.send(Command::Carry {
+            playing: Some(track),
+            next: None,
+        });
+        let carrying = Heard::Carrying {
+            size: bytes.len() as u64,
+            sent: true,
+        };
+        assert_eq!(heard(&host_hears), carrying);
 
-        let (guest, guest_hears) = link();
+        let (guest, guest_hears) = link(Clock::default());
         guest.send(Command::Join {
             session: 5,
             invite: Invite::read(&invite.to_string()).unwrap(),
             name: "Ada".to_owned(),
+            folder: folder.path().join("arrived"),
         });
         let peer = match heard(&host_hears) {
-            Heard::Asked { peer, name } if name == "Ada" => peer,
+            Heard::Asked {
+                peer,
+                name,
+                sound: true,
+            } if name == "Ada" => peer,
             other => panic!("Ada did not ask: {other:?}"),
         };
         host.send(Command::Answer {
             peer,
             accepted: true,
         });
-        assert_eq!(heard(&guest_hears), Heard::Joined(Ok("Studio".to_owned())));
-        assert_eq!(heard(&guest_hears), Heard::Told(programme));
+        assert_eq!(heard(&guest_hears), Heard::Joined(Ok(Entered::test("Studio"))));
+
+        // Told what plays, offered its file, told where it is, and sent
+        // every byte of it: in whatever order the last three come.
+        let (mut told, mut source, mut timed, mut received) = (None, None, None, None);
+        while received.is_none() || timed.is_none() {
+            match heard(&guest_hears) {
+                Heard::Told(programme) => told = Some(programme),
+                Heard::Offered { track: 1, source: offered, next: false } => source = Some(offered),
+                Heard::Timed(Some(timing)) => timed = Some(timing),
+                Heard::Received { track: 1, whole } => received = Some(whole),
+                Heard::Keeping(true) => {}
+                other => panic!("not what a guest is told: {other:?}"),
+            }
+        }
+        assert_eq!(told, Some(programme));
+        assert_eq!(received, Some(true));
+        let source = source.expect("offered before it was received");
+        assert!(source.path().starts_with(folder.path().join("arrived")));
+        assert_eq!(std::fs::read(source.path()).unwrap(), bytes);
+        // The track is where the host's engine has it, by the guest's clock:
+        // within what the way between the two can be off by.
+        let timing = timed.unwrap();
+        assert_eq!(timing.track, 1);
+        let position = timing.timeline.seconds_at(Instant::now());
+        assert!(timing.timeline.playing && (40.0..50.0).contains(&position), "{position}");
 
         host.send(Command::Leave);
-        assert!(matches!(heard(&guest_hears), Heard::Ended(_)));
+        loop {
+            match heard(&guest_hears) {
+                Heard::Ended(_) => break,
+                Heard::Timed(_) => {}
+                other => panic!("the room did not end: {other:?}"),
+            }
+        }
     }
 
     #[test]

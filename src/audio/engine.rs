@@ -1,15 +1,24 @@
 //! The engine's thread: takes the app's commands, keeps the output's ring
 //! full of the loaded file's frames, and reports where playback is.
+//!
+//! A room's track ([`Command::Stream`]) is a file that is still arriving,
+//! heard where its host has it: the engine opens what has arrived of it at
+//! the place the room is in, learns from the output when its frames are
+//! heard, and from then on trims its pace so that it stays there. Nothing
+//! here waits for the file: what has not arrived is tried again once more
+//! has.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
+use super::arriving::Arriving;
 use super::convert::Converter;
-use super::decoder::Decoder;
+use super::decoder::{Decoder, Lack};
 use super::equalizer::Curve;
 use super::output::{Feed, Output};
-use super::{Command, Event, Format};
+use super::{Clock, Command, Event, Format, Heard, Timeline};
 
 /// How often the ring is topped up while it drains.
 const FILL_INTERVAL: Duration = Duration::from_millis(20);
@@ -20,17 +29,52 @@ const REST_DELAY: Duration = Duration::from_millis(250);
 /// An output that breaks again this soon after it was opened is given up.
 const REOPEN_INTERVAL: Duration = Duration::from_secs(1);
 
-pub(super) fn run(commands: Receiver<Command>, emit: impl FnMut(Event) -> bool) {
+/// How far ahead of now a room's track is opened: the time it takes to
+/// open it, and for the output to say when it hears it.
+const LEAD: Duration = Duration::from_millis(150);
+/// The silence a room's track starts with in its feed, and what is added
+/// to it while the output has not said when it takes the feed.
+const SILENCE: Duration = Duration::from_millis(40);
+/// How long the output has to say so before the track plays on as it is;
+/// and how long it is let run on silence first, as what an output says
+/// while it starts is not yet how late it plays.
+const ALIGN_PATIENCE: Duration = Duration::from_secs(1);
+const SETTLE: Duration = Duration::from_millis(80);
+/// What a room's track fades in over, once it is where the room is.
+const FADE: Duration = Duration::from_millis(10);
+/// How far from the room a track may be heard, in seconds, before it is
+/// opened again where the room is; and for how long, as one measure may
+/// be off.
+const MOST_OFF: f64 = 0.080;
+const OFF_PATIENCE: Duration = Duration::from_millis(400);
+/// How much of a measure of how far off the track is moves the one that
+/// is reckoned with.
+const OFF_SHARE: f64 = 0.1;
+/// How often the pace is trimmed, the seconds it is to take to bring the
+/// track back to where the room is, and how far from its own pace the
+/// track goes for it: a twentieth of a semitone, which nobody hears.
+const TRIM_INTERVAL: Duration = Duration::from_millis(500);
+const TRIM_SECONDS: f64 = 5.0;
+const MOST_TRIM: f64 = 0.003;
+/// How long a room's track may take to be heard before it is said to wait.
+const WAIT_SAID: Duration = Duration::from_millis(400);
+/// How far into the queued track the room may be for the loaded one to be
+/// let run out into it, rather than cut.
+const HAND_OVER: f64 = 3.0;
+
+pub(super) fn run(commands: Receiver<Command>, emit: impl FnMut(Event) -> bool, clock: Clock) {
     let mut engine = Engine {
         emit,
         listening: true,
         output: None,
         session: None,
+        stream: None,
         playing: false,
         gain: 1.0,
         curve: Curve::FLAT,
         rest_at: None,
         opened_at: None,
+        clock,
     };
 
     while engine.listening {
@@ -57,7 +101,10 @@ pub(super) fn run(commands: Receiver<Command>, emit: impl FnMut(Event) -> bool) 
         let last_move = pending.iter().rposition(|command| {
             matches!(
                 command,
-                Command::Seek { .. } | Command::Load { .. } | Command::Cue { .. }
+                Command::Seek { .. }
+                    | Command::Load { .. }
+                    | Command::Cue { .. }
+                    | Command::Stream { .. }
             )
         });
         for (index, command) in pending.into_iter().enumerate() {
@@ -79,6 +126,9 @@ struct Engine<E> {
     /// Opened with the first file, and again when it breaks.
     output: Option<Output>,
     session: Option<Session>,
+    /// The room's track that is followed, while one is: the session is
+    /// then of it.
+    stream: Option<Stream>,
     playing: bool,
     gain: f32,
     /// What the equalizer plays, on this output and the next one opened.
@@ -87,12 +137,97 @@ struct Engine<E> {
     rest_at: Option<Instant>,
     /// When the output was last opened.
     opened_at: Option<Instant>,
+    /// Where what is heard is told.
+    clock: Clock,
+}
+
+/// A room's track, and how far the engine is in following it.
+struct Stream {
+    ticket: u64,
+    source: Arriving,
+    /// Where the room is in it.
+    timeline: Timeline,
+    phase: Phase,
+    /// When it last began to be looked for.
+    since: Instant,
+    /// Its start was reported.
+    started: bool,
+    /// It was said to wait.
+    waiting: bool,
+    /// The track queued behind it, and the one queued behind that while
+    /// the room is in the queued one already and this player still runs
+    /// out into it.
+    next: Option<Queued>,
+    after: Option<Queued>,
+    /// Where the room is in the queued track, told while the loaded one
+    /// was still running out into it.
+    ahead: Option<(u64, Timeline)>,
+    /// How far from the room the track is heard, in seconds, evened out;
+    /// since when it is too far; and when its pace was last trimmed.
+    off: Option<f64>,
+    off_since: Option<Instant>,
+    trimmed_at: Instant,
+}
+
+/// A room's track queued behind the one that is heard.
+struct Queued {
+    ticket: u64,
+    source: Arriving,
+    /// How much of it had arrived when it was last tried to be opened.
+    tried: Option<u64>,
+}
+
+/// How far the engine is in following a room's track.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Phase {
+    /// No decoder reads where the room is yet: one is tried whenever more
+    /// of the file than at the last try has arrived.
+    Seeking { tried: Option<u64> },
+    /// A decoder waits at `landed`, and silence flows until the output has
+    /// said when it takes the feed.
+    Aligning { landed: Duration, since: Instant },
+    Playing,
+    /// The room is paused.
+    Held,
+    /// The room is past the track's end.
+    Over,
+}
+
+impl Stream {
+    fn new(ticket: u64, source: Arriving, timeline: Timeline) -> Self {
+        let now = Instant::now();
+        Self {
+            ticket,
+            source,
+            timeline,
+            phase: Phase::Seeking { tried: None },
+            since: now,
+            started: false,
+            waiting: false,
+            next: None,
+            after: None,
+            ahead: None,
+            off: None,
+            off_since: None,
+            trimmed_at: now,
+        }
+    }
+
+    /// Has the track looked for again, where the room is now.
+    fn seek(&mut self) {
+        self.phase = Phase::Seeking { tried: None };
+        self.since = Instant::now();
+        self.off = None;
+        self.off_since = None;
+    }
 }
 
 /// The file that is heard, and the feed its frames go out in. It stays
 /// loaded at its end, so that a seek back into it plays on.
 struct Session {
     ticket: u64,
+    /// The file, when it is one of the user's own.
+    path: Option<Arc<Path>>,
     decoder: Decoder,
     /// The decoder reached the end; the feed may still hold frames.
     decoded: bool,
@@ -114,6 +249,32 @@ struct Session {
     queued_from: usize,
     /// The frames converted for this feed so far.
     fed: u64,
+
+    /// A room's track: its pace is trimmed, by `pace` now and by what
+    /// `paces` tell before.
+    trimmed: bool,
+    pace: f64,
+    paces: Vec<Pace>,
+    /// Nothing is decoded for now: silence stands in the feed until the
+    /// output has said when it takes it.
+    holding: bool,
+    /// The frames the file still fades in over.
+    fade: usize,
+    /// Too little of an arriving file lies ahead for more to be decoded.
+    starving: bool,
+    /// The decoder was stopped by what has not arrived of its file.
+    lacked: bool,
+    /// Where the file before ended, in seconds, as this one took over.
+    handed: Option<f64>,
+}
+
+/// From the feed's frame `frame` on, which is from `at` seconds into the
+/// file, the file plays `pace` times as fast as its own rate has it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Pace {
+    frame: u64,
+    at: f64,
+    pace: f64,
 }
 
 /// A file queued behind the one that is heard.
@@ -143,7 +304,15 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                 .session
                 .as_ref()
                 .is_some_and(|session| !session.finished);
-        if draining { Some(FILL_INTERVAL) } else { rest }
+        let following = self.playing
+            && self.stream.as_ref().is_some_and(|stream| {
+                stream.timeline.playing && !matches!(stream.phase, Phase::Held | Phase::Over)
+            });
+        if draining || following {
+            Some(FILL_INTERVAL)
+        } else {
+            rest
+        }
     }
 
     fn handle(&mut self, command: Command) {
@@ -176,14 +345,62 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             },
             Command::Queue { ticket, path } => self.queue(ticket, &path),
             Command::Unqueue => self.unqueue(),
+            Command::Stream {
+                ticket,
+                source,
+                timeline,
+            } => {
+                self.session = None;
+                self.silence();
+                // The room takes the output over: heard once it arrives.
+                self.playing = true;
+                self.rest_at = None;
+                self.stream = Some(Stream::new(ticket, source, timeline));
+            }
+            Command::QueueStream { ticket, source } => {
+                let queued = Queued {
+                    ticket,
+                    source,
+                    tried: None,
+                };
+                // The room is in the queued track, into which this player
+                // still runs out: this one follows that, and nothing is
+                // taken back out of the feed.
+                let handing = self.stream.as_ref().is_some_and(|stream| {
+                    stream.ahead.is_some()
+                        && stream.next.as_ref().is_some_and(|next| next.ticket != ticket)
+                });
+                if handing {
+                    if let Some(stream) = &mut self.stream {
+                        stream.after = Some(queued);
+                    }
+                } else {
+                    self.unqueue();
+                    if let Some(stream) = &mut self.stream {
+                        stream.next = Some(queued);
+                    }
+                }
+            }
+            Command::Follow { ticket, timeline } => self.told(ticket, timeline),
             Command::Play => {
-                if self.session.is_some() {
+                if let Some(stream) = &mut self.stream {
+                    // Back where the room is by now, not where it was left.
+                    if !self.playing {
+                        stream.seek();
+                        self.session = None;
+                        self.playing = true;
+                        self.rest_at = None;
+                    }
+                } else if self.session.is_some() {
                     self.set_playing(true);
                 }
             }
             Command::Pause => self.set_playing(false),
             Command::Seek { ticket, position } => {
-                self.seek(ticket, position);
+                // A room's track is where its host has it.
+                if self.stream.is_none() {
+                    self.seek(ticket, position);
+                }
             }
             Command::Volume(percent) => {
                 // Squared: closer to how loud a setting sounds. Full volume
@@ -202,6 +419,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             }
             Command::Stop => {
                 self.session = None;
+                self.stream = None;
                 self.silence();
             }
         }
@@ -210,6 +428,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
     /// Replaces the loaded file, and tells the new one's length.
     fn load(&mut self, ticket: u64, path: &Path) -> Result<Option<Duration>, String> {
         self.session = None;
+        self.stream = None;
         let decoder = Decoder::open(path)?;
         let duration = decoder.duration();
         let feed = self.ensure_output()?.begin();
@@ -220,7 +439,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
     /// Has the file at `path` play on when the loaded one ends. One that
     /// does not open is left out: the loaded file then just ends.
     fn queue(&mut self, ticket: u64, path: &Path) {
-        if self.session.as_ref().is_none_or(|session| session.finished) {
+        if self.stream.is_some() || self.session.as_ref().is_none_or(|session| session.finished) {
             return;
         }
         self.unqueue();
@@ -244,6 +463,24 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
     /// Takes the queued file back: the loaded one ends with nothing
     /// behind it.
     fn unqueue(&mut self) {
+        if let Some(stream) = &mut self.stream {
+            stream.next = None;
+            stream.after = None;
+            stream.ahead = None;
+            // In the feed already, behind a room's track: the track is
+            // opened again without it.
+            if self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.next_start().is_some())
+            {
+                stream.seek();
+                self.session = None;
+            } else if let Some(session) = &mut self.session {
+                session.next = None;
+            }
+            return;
+        }
         if let (Some(session), Some(output)) = (&mut self.session, &self.output) {
             session.unqueue(output.format(), || output.begin());
         }
@@ -257,11 +494,79 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
         session.seek(ticket, position, || output.begin())
     }
 
+    /// The room's word on where the track loaded or queued with `ticket`
+    /// is.
+    fn told(&mut self, ticket: u64, timeline: Timeline) {
+        let now = Instant::now();
+        let Some(stream) = &mut self.stream else {
+            return;
+        };
+        if stream.ticket == ticket {
+            let was = std::mem::replace(&mut stream.timeline, timeline);
+            if !timeline.playing {
+                // The room paused: silent, and shown where it paused.
+                if stream.phase != Phase::Held {
+                    stream.phase = Phase::Held;
+                    self.session = None;
+                    self.rest_at = Some(now + REST_DELAY);
+                    if let Some(output) = &self.output {
+                        output.set_playing(false);
+                    }
+                    let position = timeline.position;
+                    self.emit(Event::Position { ticket, position });
+                }
+                return;
+            }
+            // A leap is the host's doing (a seek): followed at once. What
+            // is less is drift, and trimmed away.
+            let leapt = (timeline.seconds_at(now) - was.seconds_at(now)).abs() > MOST_OFF;
+            match stream.phase {
+                Phase::Held | Phase::Over => {
+                    stream.seek();
+                    self.session = None;
+                }
+                Phase::Playing | Phase::Aligning { .. } if leapt || !was.playing => {
+                    stream.seek();
+                    self.session = None;
+                }
+                Phase::Seeking { .. } if leapt => stream.phase = Phase::Seeking { tried: None },
+                _ => {}
+            }
+            return;
+        }
+        if stream.next.as_ref().is_none_or(|next| next.ticket != ticket) {
+            return;
+        }
+        // The room is in the queued track. When the loaded one is running
+        // out into it here as well, it is let: no gap is cut into that.
+        let handing = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.next_start().is_some())
+            && timeline.playing
+            && timeline.seconds_at(now) < HAND_OVER;
+        if handing {
+            stream.ahead = Some((ticket, timeline));
+        } else if let Some(next) = stream.next.take() {
+            *stream = Stream::new(next.ticket, next.source, timeline);
+            self.session = None;
+            if let Some(output) = &self.output {
+                drop(output.begin());
+            }
+        }
+    }
+
     /// Fills the ring, reports the position and the end, and looks after
     /// the output.
     fn advance(&mut self) {
         if self.output.as_ref().is_some_and(Output::failed) {
             self.reopen_output();
+        }
+
+        if let Some(mut stream) = self.stream.take()
+            && self.follow(&mut stream)
+        {
+            self.stream = Some(stream);
         }
 
         if let (Some(session), Some(output)) = (&mut self.session, &self.output) {
@@ -270,6 +575,8 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                 self.emit(event);
             }
         }
+        self.hand_over();
+        self.tell_clock();
 
         if let (Some(at), Some(output)) = (self.rest_at, &self.output)
             && at <= Instant::now()
@@ -277,6 +584,270 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             output.rest();
             self.rest_at = None;
         }
+    }
+
+    /// Keeps a room's track where the room is: opens it there once enough
+    /// of it has arrived, starts it when the output says it is heard, and
+    /// trims its pace from then on. False when the track is given up.
+    fn follow(&mut self, stream: &mut Stream) -> bool {
+        let now = Instant::now();
+        if !self.playing || !stream.timeline.playing {
+            return true;
+        }
+        match stream.phase {
+            Phase::Seeking { tried } => {
+                if stream.source.is_gone() {
+                    return self.give_up(stream, "the room took the track back".to_owned());
+                }
+                let version = stream.source.version();
+                if tried == Some(version) {
+                    self.say_waiting(stream, now);
+                    return true;
+                }
+                stream.phase = Phase::Seeking {
+                    tried: Some(version),
+                };
+                self.open(stream, now)
+            }
+            Phase::Aligning { landed, since } => {
+                let (Some(session), Some(output)) = (&mut self.session, &self.output) else {
+                    stream.seek();
+                    return true;
+                };
+                let format = output.format();
+                match session.feed.taken().filter(|_| since.elapsed() >= SETTLE) {
+                    Some(taken) => {
+                        // The feed's frame that is heard when the room is
+                        // where the decoder waits.
+                        let due = stream.timeline.instant_of(landed);
+                        let first = taken.frame as f64
+                            + seconds_between(taken.heard, due) * f64::from(format.rate);
+                        session.release(first, format);
+                    }
+                    None if since.elapsed() > ALIGN_PATIENCE => {
+                        session.release(session.fed as f64, format);
+                    }
+                    None => {
+                        session.keep_silent(format);
+                        return true;
+                    }
+                }
+                stream.phase = Phase::Playing;
+                stream.trimmed_at = now;
+                if std::mem::take(&mut stream.waiting) {
+                    let ticket = stream.ticket;
+                    self.emit(Event::Waiting {
+                        ticket,
+                        waiting: false,
+                    });
+                }
+                true
+            }
+            Phase::Playing => {
+                let (Some(session), Some(output)) = (&mut self.session, &self.output) else {
+                    stream.seek();
+                    return true;
+                };
+                let format = output.format();
+                // What it takes has not arrived: silent until it has, and
+                // then back where the room is by then.
+                if session.lacked || (session.starving && session.is_played_out()) {
+                    self.session = None;
+                    stream.seek();
+                    stream.since = now.checked_sub(WAIT_SAID).unwrap_or(now);
+                    self.say_waiting(stream, now);
+                    return true;
+                }
+                if let Some(next) = &mut stream.next
+                    && session.next.is_none()
+                    && !session.finished
+                    && next.tried != Some(next.source.version())
+                {
+                    next.tried = Some(next.source.version());
+                    match Decoder::open_arriving(&next.source) {
+                        Ok(decoder) => {
+                            session.next = Some(Next {
+                                ticket: next.ticket,
+                                decoder,
+                                start: None,
+                                decoded: false,
+                            });
+                        }
+                        Err(Lack::NotYet) => {}
+                        Err(Lack::Failed(error)) => {
+                            eprintln!("Queued track failed to open: {error}");
+                            stream.next = None;
+                        }
+                    }
+                }
+                let Some(heard) = session.heard_seconds(format, now) else {
+                    return true;
+                };
+                let off = heard - stream.timeline.seconds_at(now);
+                let evened = stream
+                    .off
+                    .map_or(off, |evened| evened + (off - evened) * OFF_SHARE);
+                stream.off = Some(evened);
+                if off.abs() > MOST_OFF {
+                    if stream.off_since.get_or_insert(now).elapsed() > OFF_PATIENCE {
+                        self.session = None;
+                        stream.seek();
+                    }
+                    return true;
+                }
+                stream.off_since = None;
+                if now.duration_since(stream.trimmed_at) >= TRIM_INTERVAL {
+                    stream.trimmed_at = now;
+                    // Ahead of the room it slows, behind it hurries.
+                    let trim = (evened / TRIM_SECONDS).clamp(-MOST_TRIM, MOST_TRIM);
+                    session.set_pace(1.0 - trim, format);
+                }
+                true
+            }
+            Phase::Held | Phase::Over => true,
+        }
+    }
+
+    /// Opens a room's track a little ahead of where the room is, in a feed
+    /// of its own that starts silent. False when the track cannot be
+    /// played.
+    fn open(&mut self, stream: &mut Stream, now: Instant) -> bool {
+        let target = stream.timeline.position_at(now + LEAD);
+        let mut decoder = match Decoder::open_arriving(&stream.source) {
+            Ok(decoder) => decoder,
+            Err(Lack::NotYet) => {
+                self.say_waiting(stream, now);
+                return true;
+            }
+            Err(Lack::Failed(error)) => return self.give_up(stream, error),
+        };
+        let duration = decoder.duration();
+        if !std::mem::replace(&mut stream.started, true) {
+            let ticket = stream.ticket;
+            self.emit(Event::Started { ticket, duration });
+        }
+        let over = duration.is_some_and(|end| target >= end);
+        let landed = if over || target.is_zero() {
+            Ok(Duration::ZERO)
+        } else {
+            decoder.seek_arriving(target)
+        };
+        let landed = match landed {
+            // Found, with too little behind it to play: not yet.
+            Ok(_) if !over && decoder.starved() => {
+                self.say_waiting(stream, now);
+                return true;
+            }
+            Ok(landed) if !over => landed,
+            Err(Lack::NotYet) => {
+                self.say_waiting(stream, now);
+                return true;
+            }
+            // The room is past the end of what there is of the track.
+            Ok(_) | Err(Lack::Failed(_)) => {
+                stream.phase = Phase::Over;
+                self.session = None;
+                return true;
+            }
+        };
+        let output = match self.ensure_output() {
+            Ok(output) => output,
+            Err(error) => return self.give_up(stream, error),
+        };
+        let format = output.format();
+        let mut session = Session::new(stream.ticket, decoder, output.begin());
+        session.hold(landed, format);
+        output.set_playing(true);
+        self.rest_at = None;
+        self.session = Some(session);
+        stream.phase = Phase::Aligning { landed, since: now };
+        true
+    }
+
+    /// A room's track cannot be played: said, and no longer followed.
+    fn give_up(&mut self, stream: &Stream, error: String) -> bool {
+        self.session = None;
+        self.silence();
+        let ticket = stream.ticket;
+        self.emit(Event::Failed { ticket, error });
+        false
+    }
+
+    /// Says a room's track waits for what has not arrived, once it has
+    /// for a moment.
+    fn say_waiting(&mut self, stream: &mut Stream, now: Instant) {
+        if !stream.waiting && now.duration_since(stream.since) >= WAIT_SAID {
+            stream.waiting = true;
+            let ticket = stream.ticket;
+            self.emit(Event::Waiting {
+                ticket,
+                waiting: true,
+            });
+        }
+    }
+
+    /// The room's queued track took over in the feed: it is the one
+    /// followed from here, where the room said it is or, before the room
+    /// said, where the track before it ended.
+    fn hand_over(&mut self) {
+        let (Some(stream), Some(session)) = (&mut self.stream, &mut self.session) else {
+            return;
+        };
+        if session.finished && stream.phase == Phase::Playing {
+            stream.phase = Phase::Over;
+        }
+        if session.ticket == stream.ticket {
+            return;
+        }
+        let Some(next) = stream.next.take().filter(|next| next.ticket == session.ticket) else {
+            return;
+        };
+        let ended = session.handed.take().unwrap_or_default();
+        let told = stream.ahead.take().filter(|(ticket, _)| *ticket == next.ticket);
+        let timeline = told.map_or_else(
+            || Timeline {
+                position: Duration::ZERO,
+                at: stream
+                    .timeline
+                    .instant_of(Duration::try_from_secs_f64(ended).unwrap_or_default()),
+                playing: true,
+            },
+            |(_, timeline)| timeline,
+        );
+        stream.ticket = next.ticket;
+        stream.source = next.source;
+        stream.timeline = timeline;
+        stream.next = stream.after.take();
+        stream.started = true;
+        stream.off = None;
+        stream.off_since = None;
+    }
+
+    /// Tells the clock what is heard now.
+    fn tell_clock(&mut self) {
+        let heard = match (&self.session, &self.output) {
+            (Some(session), Some(output)) => {
+                let (now, format) = (Instant::now(), output.format());
+                let playing = self.playing && !session.finished;
+                let seconds = session
+                    .heard_seconds(format, now)
+                    .filter(|_| playing && !session.holding)
+                    .unwrap_or_else(|| session.position(format).as_secs_f64());
+                // Before its first frame is heard, a file is at its start
+                // a moment from now.
+                let ahead = Duration::try_from_secs_f64(-seconds).unwrap_or_default();
+                Some(Heard {
+                    path: session.path.clone(),
+                    timeline: Timeline {
+                        position: Duration::try_from_secs_f64(seconds).unwrap_or_default(),
+                        at: now + ahead,
+                        playing,
+                    },
+                })
+            }
+            _ => None,
+        };
+        self.clock.set(heard);
     }
 
     /// The output, opened when there is none or it broke.
@@ -297,6 +868,24 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
     /// Opens the output again after it broke, and has the loaded file go
     /// on from where it was heard.
     fn reopen_output(&mut self) {
+        let unstable = self
+            .opened_at
+            .is_some_and(|at| at.elapsed() < REOPEN_INTERVAL);
+        // A room's track is opened again where the room is by then.
+        if let Some(stream) = &mut self.stream {
+            self.output = None;
+            self.session = None;
+            if unstable {
+                let ticket = stream.ticket;
+                self.stream = None;
+                self.set_playing(false);
+                let error = "audio output keeps failing".to_owned();
+                self.emit(Event::Failed { ticket, error });
+            } else {
+                stream.seek();
+            }
+            return;
+        }
         let position = self
             .session
             .as_ref()
@@ -310,9 +899,6 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
         session.converter = None;
         let ticket = session.ticket;
 
-        let unstable = self
-            .opened_at
-            .is_some_and(|at| at.elapsed() < REOPEN_INTERVAL);
         let reopened = if unstable {
             Err("audio output keeps failing".to_owned())
         } else {
@@ -357,10 +943,21 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
     }
 }
 
+/// The seconds from `from` to `to`: less than none when `to` is the
+/// earlier.
+fn seconds_between(from: Instant, to: Instant) -> f64 {
+    if to >= from {
+        to.duration_since(from).as_secs_f64()
+    } else {
+        -from.duration_since(to).as_secs_f64()
+    }
+}
+
 impl Session {
     fn new(ticket: u64, decoder: Decoder, feed: Feed) -> Self {
         Self {
             ticket,
+            path: decoder.path().map(Arc::from),
             decoder,
             decoded: false,
             base: Duration::ZERO,
@@ -373,6 +970,14 @@ impl Session {
             queued: Vec::new(),
             queued_from: 0,
             fed: 0,
+            trimmed: false,
+            pace: 1.0,
+            paces: Vec::new(),
+            holding: false,
+            fade: 0,
+            starving: false,
+            lacked: false,
+            handed: None,
         }
     }
 
@@ -383,11 +988,117 @@ impl Session {
 
     /// Where in the file the output is; `format` is the output's.
     fn position(&self, format: Format) -> Duration {
-        let played = self.feed.played_frames().saturating_sub(self.origin);
-        let position = self.base + Duration::from_secs_f64(played as f64 / f64::from(format.rate));
+        let played = self.feed.played_frames();
+        let position = if self.paces.is_empty() {
+            let played = played.saturating_sub(self.origin);
+            self.base + Duration::from_secs_f64(played as f64 / f64::from(format.rate))
+        } else {
+            let seconds = self.seconds_at(played.max(self.origin) as f64, format);
+            Duration::try_from_secs_f64(seconds).unwrap_or_default()
+        };
         self.decoder
             .duration()
             .map_or(position, |end| position.min(end))
+    }
+
+    /// Where in the file, in seconds, the feed's frame `frame` is from:
+    /// before the file's first frame in the feed, less than where that is.
+    fn seconds_at(&self, frame: f64, format: Format) -> f64 {
+        let mut from = (self.origin as f64, self.base.as_secs_f64(), 1.0);
+        for pace in &self.paces {
+            if pace.frame as f64 > frame {
+                break;
+            }
+            from = (pace.frame as f64, pace.at, pace.pace);
+        }
+        let (start, at, pace) = from;
+        at + (frame - start) * pace / f64::from(format.rate)
+    }
+
+    /// Where in the file, in seconds, what is heard at `when` is from:
+    /// while the output takes from the feed.
+    fn heard_seconds(&self, format: Format, when: Instant) -> Option<f64> {
+        let frame = self.feed.heard_at(when)?;
+        Some(self.seconds_at(frame, format))
+    }
+
+    /// Has the file play `pace` times as fast as its own rate has it from
+    /// what is converted next, when its pace is one that is trimmed.
+    fn set_pace(&mut self, pace: f64, format: Format) {
+        if !self.trimmed || (pace - self.pace).abs() < 1e-6 {
+            return;
+        }
+        let pending = match &mut self.converter {
+            Some(converter) => {
+                if !converter.set_pace(pace) {
+                    return;
+                }
+                converter.pending()
+            }
+            // Made with the first frames, at this pace.
+            None => 0,
+        };
+        let frame = self.fed + pending;
+        let at = self.seconds_at(frame as f64, format);
+        // What the output is past tells nothing any more.
+        let played = self.feed.played_frames();
+        while self.paces.get(1).is_some_and(|pace| pace.frame <= played) {
+            self.paces.remove(0);
+        }
+        self.paces.push(Pace { frame, at, pace });
+        self.pace = pace;
+    }
+
+    /// Makes this the session of a room's track, whose decoder waits at
+    /// `landed`: its feed starts with silence, and nothing of the file
+    /// goes in until the output has said when it takes the feed
+    /// ([`Session::release`]).
+    fn hold(&mut self, landed: Duration, format: Format) {
+        self.path = None;
+        self.trimmed = true;
+        self.holding = true;
+        self.base = landed;
+        self.pad(frames_of(SILENCE, format), format);
+        self.origin = self.fed;
+    }
+
+    /// Adds silence while the output has not said when it takes the feed,
+    /// so that it has something to take.
+    fn keep_silent(&mut self, format: Format) {
+        self.queued_from += self.feed.push(&self.queued[self.queued_from..]);
+        if self.feed.queued() + (self.queued.len() - self.queued_from)
+            < frames_of(SILENCE, format) as usize * format.channels
+        {
+            self.pad(frames_of(SILENCE, format) / 2, format);
+        }
+        self.origin = self.fed;
+    }
+
+    /// Lets the file into the feed so that where its decoder waits is the
+    /// feed's frame `first`: behind more silence when that is still to
+    /// come, and from further into the file when the feed is past it.
+    fn release(&mut self, first: f64, format: Format) {
+        let rate = f64::from(format.rate);
+        let fed = self.fed as f64;
+        if first >= fed {
+            let silent = (first - fed).round().min(rate * 2.0) as u64;
+            self.pad(silent, format);
+        } else {
+            let late = Duration::from_secs_f64((fed - first) / rate);
+            self.decoder.skip(late);
+            self.base += late;
+        }
+        self.origin = self.fed;
+        self.holding = false;
+        self.fade = frames_of(FADE, format) as usize;
+    }
+
+    /// Appends `frames` of silence to the feed.
+    fn pad(&mut self, frames: u64, format: Format) {
+        let samples = frames as usize * format.channels;
+        self.queued.resize(self.queued.len() + samples, 0.0);
+        self.fed += frames;
+        self.queued_from += self.feed.push(&self.queued[self.queued_from..]);
     }
 
     /// Moves within the file, in a feed of its own (`begin` makes it):
@@ -419,6 +1130,7 @@ impl Session {
         self.feed = begin();
         self.base = landed;
         self.origin = 0;
+        self.paces.clear();
         self.finished = false;
         self.reported = None;
 
@@ -451,7 +1163,7 @@ impl Session {
     fn advance(&mut self, format: Format) -> [Option<Event>; 3] {
         self.fill(format);
 
-        let started = self.hand_over().then(|| Event::Started {
+        let started = self.hand_over(format).then(|| Event::Started {
             ticket: self.ticket,
             duration: self.decoder.duration(),
         });
@@ -478,7 +1190,7 @@ impl Session {
 
     /// Makes the queued file the one that is heard, once the output has
     /// played up to its first frame.
-    fn hand_over(&mut self) -> bool {
+    fn hand_over(&mut self, format: Format) -> bool {
         let played = self.feed.played_frames();
         let Some(start) = self.next_start().filter(|&start| played >= start) else {
             return false;
@@ -486,11 +1198,22 @@ impl Session {
         let Some(next) = self.next.take() else {
             return false;
         };
+        self.handed = Some(self.seconds_at(start as f64, format));
         self.ticket = next.ticket;
+        self.path = next.decoder.path().map(Arc::from).filter(|_| !self.trimmed);
         self.decoder = next.decoder;
         self.decoded = next.decoded;
         self.base = Duration::ZERO;
         self.origin = start;
+        // The pace it was brought to stays as it is.
+        self.paces.clear();
+        if self.trimmed {
+            self.paces.push(Pace {
+                frame: start,
+                at: 0.0,
+                pace: self.pace,
+            });
+        }
         self.reported = None;
         true
     }
@@ -509,8 +1232,13 @@ impl Session {
                     // The ring is full.
                     return;
                 }
-                self.queued.clear();
-                self.queued_from = 0;
+            }
+            // All of it is in the ring, silence that was added as well:
+            // what is converted next is counted from nothing.
+            self.queued.clear();
+            self.queued_from = 0;
+            if self.holding {
+                return;
             }
 
             let (decoder, queued) = if !self.decoded {
@@ -540,6 +1268,11 @@ impl Session {
                 }
             };
 
+            // An arriving file waits for more of it to arrive.
+            self.starving = decoder.starved();
+            if self.starving {
+                return;
+            }
             let ended = match decoder.next() {
                 Ok(Some((from, samples))) => {
                     let mut converted = true;
@@ -553,18 +1286,43 @@ impl Session {
                         if let Some(converter) = &mut self.converter {
                             converter.finish(&mut self.queued);
                         }
-                        self.converter = Converter::new(from, format)
+                        let converter = if self.trimmed {
+                            Converter::trimmed(from, format).map(|mut converter| {
+                                converter.set_pace(self.pace);
+                                converter
+                            })
+                        } else {
+                            Converter::new(from, format)
+                        };
+                        self.converter = converter
                             .inspect_err(|error| eprintln!("Playback stopped: {error}"))
                             .ok();
                         converted = self.converter.is_some();
                     }
                     if let Some(converter) = &mut self.converter {
+                        let before = self.queued.len();
                         converter.push(samples, &mut self.queued);
+                        if self.fade > 0 {
+                            let whole = frames_of(FADE, format) as usize;
+                            for frame in self.queued[before..].chunks_mut(format.channels) {
+                                if self.fade == 0 {
+                                    break;
+                                }
+                                self.fade -= 1;
+                                let level = 1.0 - self.fade as f32 / whole.max(1) as f32;
+                                frame.iter_mut().for_each(|sample| *sample *= level);
+                            }
+                        }
                     }
                     !converted
                 }
                 Ok(None) => true,
                 Err(error) => {
+                    // Stopped by what has not arrived: not its end.
+                    if decoder.lacked() {
+                        self.lacked = true;
+                        return;
+                    }
                     eprintln!("Playback stopped: {error}");
                     true
                 }
@@ -586,6 +1344,11 @@ impl Session {
             self.fed += (self.queued.len() / format.channels) as u64;
         }
     }
+}
+
+/// The frames of `time` in `format`.
+fn frames_of(time: Duration, format: Format) -> u64 {
+    (time.as_secs_f64() * f64::from(format.rate)).round() as u64
 }
 
 #[cfg(test)]
@@ -914,5 +1677,233 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, Event::Started { .. }))
         );
+    }
+
+    /// A long tone as one file, and what has arrived of it somewhere else:
+    /// nothing yet.
+    fn arriving(seconds: usize) -> (tempfile::TempDir, Vec<u8>, Arriving, Vec<i16>, Asks) {
+        let folder = tempfile::tempdir().unwrap();
+        let whole = tone(RATE as usize * seconds, RATE);
+        let sent = folder.path().join("sent.wav");
+        wav(&sent, RATE, &whole);
+        let bytes = std::fs::read(&sent).unwrap();
+        let arriving = Arriving::create(folder.path().join("1"), bytes.len() as u64).unwrap();
+        let (asked, asks) = std::sync::mpsc::channel();
+        arriving.on_lack(move |offset| {
+            let _ = asked.send(offset);
+        });
+        (folder, bytes, arriving, whole, asks)
+    }
+
+    /// What an arriving file's readers lacked, as they asked for it.
+    type Asks = std::sync::mpsc::Receiver<u64>;
+
+    /// Opens what has arrived of the file as its host would have it
+    /// opened: whatever the reader lacks is sent, a piece at a time.
+    fn open_as_asked(arriving: &Arriving, bytes: &[u8], asks: &Asks) -> Decoder {
+        for _ in 0..64 {
+            match Decoder::open_arriving(arriving) {
+                Ok(decoder) => return decoder,
+                Err(Lack::NotYet) => {
+                    let from = usize::try_from(asks.try_recv().expect("it says what it lacks"))
+                        .unwrap();
+                    let to = (from + 65_536).min(bytes.len());
+                    arriving.write(from as u64, &bytes[from..to]).unwrap();
+                }
+                Err(Lack::Failed(error)) => panic!("{error}"),
+            }
+        }
+        panic!("it never opened");
+    }
+
+    /// As `assert_same`, of frames that went through the trimmed
+    /// resampler at their own pace: the same but for what its filter does.
+    fn assert_close(heard: &[f32], samples: &[i16]) {
+        assert_eq!(heard.len(), samples.len());
+        for (frame, (heard, sample)) in heard.iter().zip(samples).enumerate() {
+            let expected = f32::from(*sample) / 32_768.0;
+            assert!(
+                (heard - expected).abs() < 2e-3,
+                "frame {frame}: {heard} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_arriving_file_plays_what_arrived_and_waits_for_the_rest() {
+        let (_folder, bytes, arriving, whole, asks) = arriving(30);
+        let format = Format {
+            rate: RATE,
+            channels: 1,
+        };
+        // Nothing arrived: it cannot be told what the file is yet.
+        assert!(matches!(Decoder::open_arriving(&arriving), Err(Lack::NotYet)));
+        assert_eq!(asks.try_iter().count(), 1);
+
+        // With its first half it still cannot: a reader looks at a file's
+        // end for what may be written there, which is asked for.
+        let half = bytes.len() / 2;
+        arriving.write(0, &bytes[..half]).unwrap();
+        std::thread::sleep(Duration::from_millis(1_100));
+        let (feed, mut source) = Feed::new(format);
+        let decoder = open_as_asked(&arriving, &bytes, &asks);
+        let mut session = Session::new(1, decoder, feed);
+        assert!(session.path.is_none());
+
+        // It plays as far as it has arrived, short of what a decoder needs
+        // ahead of itself, and then waits: it does not end.
+        let mut heard = Vec::new();
+        for _ in 0..200 {
+            let events = session.advance(format);
+            assert!(!events.iter().flatten().any(|event| matches!(event, Event::Finished { .. })));
+            source.take(&mut heard, format.channels);
+        }
+        assert!(session.starving && session.is_played_out() && !session.lacked);
+        assert!(heard.len() > RATE as usize && heard.len() < whole.len() / 2);
+        assert_same(&heard, &whole[..heard.len()]);
+
+        // The rest arrives: it plays on from where it waited, to its end.
+        arriving.write(half as u64, &bytes[half..]).unwrap();
+        let (rest, events) = play_out(&mut session, &mut source, format);
+        heard.extend(rest);
+        assert_same(&heard, &whole);
+        assert_eq!(events.last(), Some(&Event::Finished { ticket: 1 }));
+    }
+
+    #[test]
+    fn an_arriving_file_is_sought_in_once_what_that_takes_has_arrived() {
+        let (_folder, bytes, arriving, whole, asks) = arriving(30);
+        let format = Format {
+            rate: RATE,
+            channels: 1,
+        };
+        arriving.write(0, &bytes[..4_096]).unwrap();
+        let mut decoder = open_as_asked(&arriving, &bytes, &asks);
+
+        // Twenty seconds in is two thirds into the file: the place is
+        // found, and nothing of it is there to play.
+        let target = Duration::from_secs(20);
+        assert_eq!(decoder.seek_arriving(target), Ok(target));
+        assert!(decoder.starved());
+        let lacked = asks.try_iter().last().expect("what it lacks is asked for");
+        assert!(lacked as usize > bytes.len() / 2);
+
+        // Sent from there on, it is found and played to the end.
+        let from = lacked as usize;
+        arriving.write(lacked, &bytes[from..]).unwrap();
+        let mut decoder = Decoder::open_arriving(&arriving).unwrap();
+        let landed = decoder.seek_arriving(target).unwrap();
+        assert_eq!(landed, target);
+        assert!(!decoder.starved());
+        let (feed, mut source) = Feed::new(format);
+        let mut session = Session::new(1, decoder, feed);
+        session.base = landed;
+        let (heard, _) = play_out(&mut session, &mut source, format);
+        assert_same(&heard, &whole[RATE as usize * 20..]);
+    }
+
+    #[test]
+    fn a_held_file_is_let_in_at_the_frame_it_is_due() {
+        let (_folder, first, _, whole) = two_halves();
+        let format = Format {
+            rate: RATE,
+            channels: 1,
+        };
+        let silence = frames_of(SILENCE, format) as usize;
+        let fade = frames_of(FADE, format) as usize;
+
+        // Due later than the silence the feed started with: more silence.
+        let (feed, mut source) = Feed::new(format);
+        let mut session = Session::new(1, Decoder::open(&first).unwrap(), feed);
+        session.hold(Duration::ZERO, format);
+        let _ = session.advance(format);
+        assert_eq!(session.fed as usize, silence);
+        session.release(3_000.0, format);
+        let (heard, _) = play_out(&mut session, &mut source, format);
+        // But for a few frames the resampler leaves out at the very end.
+        assert!(heard.len().abs_diff(3_000 + HALF) <= 4, "{}", heard.len());
+        let heard = &heard[..heard.len().min(3_000 + HALF) - 256];
+        assert!(heard[..3_000].iter().all(|&sample| sample == 0.0));
+        assert_close(&heard[3_000 + fade..], &whole[fade..heard.len() - 3_000]);
+        // It fades in from nothing.
+        assert!(heard[3_000].abs() < 1e-3);
+
+        // Due before the feed's silence ends: from further into the file.
+        let (feed, mut source) = Feed::new(format);
+        let mut session = Session::new(1, Decoder::open(&first).unwrap(), feed);
+        session.hold(Duration::ZERO, format);
+        session.release(1_000.0, format);
+        let late = silence - 1_000;
+        assert_eq!(session.origin as usize, silence);
+        assert!(session.base.abs_diff(Duration::from_secs_f64(late as f64 / f64::from(RATE))) < Duration::from_micros(1));
+        let (heard, _) = play_out(&mut session, &mut source, format);
+        assert!(heard.len().abs_diff(silence + HALF - late) <= 4, "{}", heard.len());
+        let heard = &heard[..heard.len().min(silence + HALF - late) - 256];
+        assert_close(&heard[silence + fade..], &whole[late + fade..heard.len() - silence + late]);
+    }
+
+    #[test]
+    fn a_file_queued_behind_a_held_one_takes_over_where_that_one_ends() {
+        let (_folder, first, second, whole) = two_halves();
+        let format = Format {
+            rate: RATE,
+            channels: 1,
+        };
+        let fade = frames_of(FADE, format) as usize;
+        let (feed, mut source) = Feed::new(format);
+        let mut session = Session::new(1, Decoder::open(&first).unwrap(), feed);
+        session.hold(Duration::ZERO, format);
+        let _ = session.advance(format);
+        session.release(3_000.0, format);
+        session.next = Some(Next {
+            ticket: 2,
+            decoder: Decoder::open(&second).unwrap(),
+            start: None,
+            decoded: false,
+        });
+
+        let (heard, events) = play_out(&mut session, &mut source, format);
+
+        // The silence the feed began with is counted once: the second
+        // file starts right behind the first one's last frame, and that
+        // is where it is taken to start.
+        assert!(session.origin.abs_diff(3_000 + HALF as u64) <= 2, "{}", session.origin);
+        assert!((session.handed.unwrap() - HALF as f64 / f64::from(RATE)).abs() < 1e-4);
+        assert!(heard.len().abs_diff(3_000 + 2 * HALF) <= 4, "{}", heard.len());
+        let heard = &heard[..heard.len().min(3_000 + 2 * HALF) - 256];
+        assert_close(&heard[3_000 + fade..], &whole[fade..heard.len() - 3_000]);
+        assert!(events.contains(&Event::Finished { ticket: 2 }));
+    }
+
+    #[test]
+    fn a_trimmed_pace_shortens_what_is_heard_and_not_where_the_file_is() {
+        let (_folder, first, _, _) = two_halves();
+        let format = Format {
+            rate: RATE,
+            channels: 1,
+        };
+        let (feed, mut source) = Feed::new(format);
+        let mut session = Session::new(1, Decoder::open(&first).unwrap(), feed);
+        session.hold(Duration::ZERO, format);
+        session.release(session.fed as f64, format);
+        session.set_pace(1.003, format);
+        assert_eq!(session.paces.len(), 1);
+
+        let (heard, events) = play_out(&mut session, &mut source, format);
+
+        // A file played faster takes fewer frames of the output.
+        let silence = frames_of(SILENCE, format) as usize;
+        let frames = (HALF as f64 / 1.003).round() as usize;
+        assert!((heard.len() - silence).abs_diff(frames) <= 4, "{}", heard.len());
+        // Its end is still its end.
+        let end = Duration::from_secs_f64(HALF as f64 / f64::from(RATE));
+        let last = events.iter().rev().find_map(|event| match event {
+            Event::Position { position, .. } => Some(*position),
+            _ => None,
+        });
+        assert!(last.unwrap().abs_diff(end) < Duration::from_micros(200), "{last:?}");
+        // And the frame a quarter of a second in is from a little further.
+        let at = session.seconds_at((silence + RATE as usize / 4) as f64, format);
+        assert!((at - 0.25 * 1.003).abs() < 1e-6, "{at}");
     }
 }
