@@ -80,7 +80,7 @@ pub(super) fn top_bar(split: Signal<Split>) -> impl IntoElement {
         .child(field);
 
     // In a room, the cell that says so, at the bar's end: its menu opens
-    // the Room tab above.
+    // the Listen Together tab above.
     let in_room = store.select(|model| model.room.in_a_room());
     let room = when(in_room, move || {
         view()

@@ -72,7 +72,7 @@ impl Kind {
             Self::Playlists => "Playlists",
             Self::Stats => "Stats",
             Self::Mornye => "Mornye",
-            Self::Room => "Room",
+            Self::Room => "Listen Together",
             Self::Settings => "Settings",
         }
     }

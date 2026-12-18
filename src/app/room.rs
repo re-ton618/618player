@@ -118,7 +118,7 @@ impl Programme {
     }
 }
 
-/// What the Room tab does, and what the room's link tells.
+/// What the Listen Together tab does, and what the room's link tells.
 #[derive(Debug, Clone)]
 pub(super) enum Message {
     /// What this player calls itself in a room, as typed.

@@ -119,7 +119,7 @@ pub(crate) struct Model {
     /// current.
     queue: queue::State,
     /// The room friends are let into, or the one of a friend's this player
-    /// is in (the Room tab).
+    /// is in (the Listen Together tab).
     room: room::State,
     /// Tracks in a row the player failed on.
     playback_failures: u8,
@@ -348,7 +348,7 @@ enum Message {
     /// A track Mornye fetched is to play, with the rest it fetched as the
     /// queue (the Mornye tab).
     MornyeTrackPressed(i64),
-    /// The Room tab was used, or what it asked for came back.
+    /// The Listen Together tab was used, or what it asked for came back.
     Room(room::Message),
     /// How much the rows of the lists show (the Settings tab).
     ListDensityChosen(lists::Density),

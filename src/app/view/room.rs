@@ -1,5 +1,5 @@
-//! The Room tab: floating pieces, as the Mornye tab's one. In no room,
-//! Listen Together: the cell that opens a room and the cell that joins
+//! The Listen Together tab: floating pieces, as the Mornye tab's one. In no
+//! room, Listen Together: the cell that opens a room and the cell that joins
 //! one, which gives way to the row a friend's join code is pasted in, over
 //! what this player is called in a room. Hosting, the room's join code
 //! beside the cell that copies it and the cell that closes the room, and in
@@ -60,9 +60,9 @@ enum Beside {
     Played,
 }
 
-/// The Room tab: the room's piece and, to a host or a guest, a second one
-/// beside it, across the top of the tab's middle; under it where the tab
-/// has no room for two. A host has its room's participants there; a guest,
+/// The Listen Together tab: the room's piece and, to a host or a guest, a
+/// second one beside it, across the top of the tab's middle; under it where
+/// the tab has no room for two. A host has its room's participants there; a guest,
 /// and who was one until it is cleared, what played. A host, who plays it,
 /// has no use for that.
 pub(super) fn room() -> impl IntoElement {

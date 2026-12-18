@@ -137,7 +137,7 @@ pub(super) fn top_bar() -> impl IntoElement {
 /// The cell that shows while this player is in a room, the one it hosts
 /// or the one it listens to: pressed, a menu of who is in the room, the
 /// host first, over how the room is heard here when that is not simply
-/// the room, and the row that opens the Room tab (`opened` is told),
+/// the room, and the row that opens the Listen Together tab (`opened` is told),
 /// where the rest of the room is. The room goes on whether that tab is
 /// open or not.
 pub(in crate::app) fn room_cell(opened: impl Fn() + 'static) -> nsh_base::MenuElement {
