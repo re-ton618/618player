@@ -43,9 +43,16 @@ fn run() -> PathBuf {
 }
 
 /// Makes `folder` and locks it: the lock is held while what this returns
-/// is.
+/// is. Where a folder says who may open it, this one is its user's alone:
+/// what a room sends is nobody else's to read, or to put there.
 fn make_run(folder: &Path) -> std::io::Result<File> {
     fs::create_dir_all(folder)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700))?;
+    }
     let lock = File::create(folder.join(LOCK))?;
     lock.try_lock().map_err(std::io::Error::other)?;
     Ok(lock)
@@ -120,6 +127,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (own, other) = (root.path().join("1-a"), root.path().join("2-b"));
         let _own_lock = make_run(&own).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let mode = fs::metadata(&own).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
         let other_lock = make_run(&other).unwrap();
         for folder in [&own, &other] {
             fs::create_dir_all(folder.join("3")).unwrap();

@@ -2,7 +2,8 @@
 //! user's own, or one a room's host sends, as far as it has arrived
 //! ([`Arriving`]). That one is another player's word: its tags and pictures
 //! are passed over, its layout is bounded, and a reader or codec that
-//! gives up on it takes only the file with it.
+//! gives up on it takes only the file with it. So does one that gives up on
+//! a file of the user's own, which may be one a room sent and the user kept.
 
 use std::fs::File;
 use std::io::ErrorKind;
@@ -40,6 +41,8 @@ const MOST_RATE: u32 = 384_000;
 const MOST_TAG: usize = 16 * 1024;
 /// The rate Opus always decodes at.
 const OPUS_RATE: u32 = 48_000;
+/// What is said of a file its reader or its codec gave up on.
+const UNREADABLE: &str = "the file cannot be read";
 
 /// Symphonia's own codecs, and Opus, which it does not decode yet.
 fn codecs() -> &'static CodecRegistry {
@@ -98,13 +101,15 @@ impl Decoder {
             hint.with_extension(extension);
         }
         let stream = MediaSourceStream::new(Box::new(file), Default::default());
-        Self::probe(
-            From::File(path.to_path_buf()),
-            None,
-            stream,
-            &hint,
-            MetadataOptions::default(),
-        )
+        guarded(|| {
+            Self::probe(
+                From::File(path.to_path_buf()),
+                None,
+                stream,
+                &hint,
+                MetadataOptions::default(),
+            )
+        })
     }
 
     /// Opens what has arrived of `source`, when that is enough to tell what
@@ -212,7 +217,13 @@ impl Decoder {
         let format = if self.reading.is_some() {
             guarded(|| self.decode()).inspect_err(|_| self.ended = true)?
         } else {
-            self.decode()?
+            match catch_unwind(AssertUnwindSafe(|| self.decode())) {
+                Ok(format) => format?,
+                Err(_) => {
+                    self.ended = true;
+                    return Err(UNREADABLE.to_owned());
+                }
+            }
         };
         Ok(format.map(|format| (format, self.samples.as_slice())))
     }
@@ -361,6 +372,10 @@ impl Decoder {
 
     /// Moves to `position`, and tells where the next frames are from.
     pub(super) fn seek(&mut self, position: Duration) -> Result<Duration, String> {
+        guarded(|| self.sought(position))
+    }
+
+    fn sought(&mut self, position: Duration) -> Result<Duration, String> {
         // Not every reader goes back once it has read its end.
         if self.ended {
             self.restart()?;
@@ -426,12 +441,11 @@ impl MediaSource for Reader {
     }
 }
 
-/// What `doing` came to, when it reads a file another player sent: a
-/// reader or a codec that gave up on it (a panic) is a file that cannot be
-/// played, and takes nothing else with it.
+/// What `doing` came to, when it reads a file: a reader or a codec that
+/// gave up on it (a panic) is a file that cannot be played, and takes
+/// nothing else with it.
 fn guarded<T>(doing: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    catch_unwind(AssertUnwindSafe(doing))
-        .unwrap_or_else(|_| Err("the file cannot be read".to_owned()))
+    catch_unwind(AssertUnwindSafe(doing)).unwrap_or_else(|_| Err(UNREADABLE.to_owned()))
 }
 
 /// What came of reading an arriving file: what failed for the lack of
@@ -445,4 +459,81 @@ fn lacking<T>(reading: &Reading, came: Result<T, String>) -> Result<T, Lack> {
             Lack::Failed(error)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Read, Seek, SeekFrom};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    /// A file whose reader gives up (a panic) once it is `broken`.
+    struct Breaking {
+        bytes: Cursor<Vec<u8>>,
+        broken: Arc<AtomicBool>,
+    }
+
+    impl Read for Breaking {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            assert!(!self.broken.load(Ordering::Relaxed), "a reader that gives up");
+            self.bytes.read(buffer)
+        }
+    }
+
+    impl Seek for Breaking {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.bytes.seek(to)
+        }
+    }
+
+    impl MediaSource for Breaking {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.bytes.get_ref().len() as u64)
+        }
+    }
+
+    /// A mono 16-bit WAV of `frames` frames of nothing.
+    fn wav(frames: u32) -> Vec<u8> {
+        let (rate, size) = (8_000_u32, frames * 2);
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend((36 + size).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16_u32.to_le_bytes());
+        bytes.extend(1_u16.to_le_bytes());
+        bytes.extend(1_u16.to_le_bytes());
+        bytes.extend(rate.to_le_bytes());
+        bytes.extend((rate * 2).to_le_bytes());
+        bytes.extend(2_u16.to_le_bytes());
+        bytes.extend(16_u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend(size.to_le_bytes());
+        bytes.resize(bytes.len() + size as usize, 0);
+        bytes
+    }
+
+    /// As a file of the user's own is read: not one that arrives.
+    #[test]
+    fn a_file_of_the_users_own_whose_reader_gives_up_takes_only_itself() {
+        let broken = Arc::new(AtomicBool::new(false));
+        let source = Breaking {
+            bytes: Cursor::new(wav(400_000)),
+            broken: Arc::clone(&broken),
+        };
+        let stream = MediaSourceStream::new(Box::new(source), Default::default());
+        let from = From::File(PathBuf::from("Kept Song.wav"));
+        let options = MetadataOptions::default();
+        let mut decoder = Decoder::probe(from, None, stream, &Hint::new(), options).unwrap();
+        assert!(matches!(decoder.next(), Ok(Some(_))));
+
+        // What was read ahead plays out; then the file is one that cannot
+        // be played, and whoever asked for its frames is told so.
+        broken.store(true, Ordering::Relaxed);
+        let failed = (0..10_000).find_map(|_| decoder.next().err());
+        assert_eq!(failed.as_deref(), Some(UNREADABLE));
+    }
 }

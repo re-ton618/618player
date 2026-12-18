@@ -18,9 +18,10 @@ const MOST_NAME: usize = 120;
 /// How many files of one name are kept apart by a number.
 const MOST_ALIKE: u32 = 99;
 /// What Windows takes for a device whatever follows the name.
-const DEVICES: [&str; 22] = [
+const DEVICES: [&str; 28] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "COM\u{b9}", "COM\u{b2}", "COM\u{b3}", "LPT\u{b9}", "LPT\u{b2}", "LPT\u{b3}",
 ];
 
 /// What a track by `artist` called `title` is kept as, before its kind:
@@ -53,12 +54,13 @@ pub(super) fn file_name(artist: &str, title: &str) -> String {
 }
 
 /// `part` on one line, without what parts a path or is no part of a name
-/// on some system, and without the words that are only dots: what is left
-/// of a path that climbs.
+/// on some system, without what turns the way a name is read (a kind
+/// written backwards before the real one), and without the words that are
+/// only dots: what is left of a path that climbs.
 fn clean(part: &str) -> String {
     let kept = part.chars().map(|c| match c {
         '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
-        c if c.is_control() => ' ',
+        c if c.is_control() || super::steers(c) => ' ',
         c => c,
     });
     let kept: String = kept.collect();
@@ -167,6 +169,9 @@ mod tests {
         assert_eq!(file_name("", "con"), "_con");
         assert_eq!(file_name("", "NUL.flac"), "_NUL.flac");
         assert_eq!(file_name("Lpt1", "Song"), "Lpt1 - Song");
+        assert_eq!(file_name("", "com\u{b2}"), "_com\u{b2}");
+        // Nor one that reads as a file of another kind than it is.
+        assert_eq!(file_name("", "Song\u{202e}cod.exe"), "Song cod.exe");
 
         // No longer than a name may be, cut between two characters.
         let long = file_name(&"\u{e9}".repeat(100), &"x".repeat(300));

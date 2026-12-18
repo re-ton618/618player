@@ -1,3 +1,4 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
 use lofty::config::ParseOptions;
@@ -17,8 +18,22 @@ pub(super) struct MetadataJob {
     pub(super) path: PathBuf,
 }
 
+/// What the file of `job` says of itself. One its reader gives up on (a
+/// panic) is a file that cannot be read, like any other: it may be one a
+/// room sent and the user kept, and takes the library's thread with it no
+/// more than one that does not read.
 pub(super) fn extract(job: &MetadataJob) -> TrackUpdate {
-    match read(&job.path) {
+    extract_with(job, read)
+}
+
+fn extract_with(
+    job: &MetadataJob,
+    read: impl FnOnce(&Path) -> lofty::error::Result<Metadata>,
+) -> TrackUpdate {
+    let read = || read(&job.path).map_err(|error| error.to_string());
+    let read = catch_unwind(AssertUnwindSafe(read))
+        .unwrap_or_else(|_| Err("its tags cannot be read".to_owned()));
+    match read {
         Ok(metadata) => TrackUpdate {
             id: job.id,
             metadata,
@@ -32,7 +47,7 @@ pub(super) fn extract(job: &MetadataJob) -> TrackUpdate {
                 ..Metadata::default()
             },
             metadata_state: MetadataState::Failed,
-            metadata_error: Some(error.to_string()),
+            metadata_error: Some(error),
         },
     }
 }
@@ -234,6 +249,18 @@ pub(super) mod tests {
                 album_peak: Some(1.0),
             }
         );
+    }
+
+    #[test]
+    fn a_file_whose_reader_gives_up_falls_back_to_its_name_too() {
+        let path = PathBuf::from("Listen Together/Kept Song.flac");
+        let update = extract_with(&MetadataJob { id: 3, path }, |_| {
+            panic!("a reader that gives up")
+        });
+
+        assert_eq!(update.metadata_state, MetadataState::Failed);
+        assert_eq!(update.metadata.title, "Kept Song");
+        assert!(update.metadata_error.is_some());
     }
 
     #[test]

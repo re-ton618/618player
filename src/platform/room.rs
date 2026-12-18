@@ -43,8 +43,12 @@ const HASH_LENGTH: usize = 32;
 /// larger one's bytes, and a guest takes none of one that says it is.
 pub(crate) const MOST_TRACK: u64 = 256 * 1024 * 1024;
 /// The bytes a guest holds of all the files a room sent it, at most: for
-/// the next one, those that arrived first make way.
+/// the next one, those that arrived first make way. Half as many on a
+/// phone, which has less room for them.
+#[cfg(not(target_os = "android"))]
 pub(crate) const MOST_ARRIVED: u64 = 4 * 1024 * 1024 * 1024;
+#[cfg(target_os = "android")]
+pub(crate) const MOST_ARRIVED: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Tells the system's log what the link did or what kept it from it:
 /// stderr on a computer, the log on a phone, which drops stderr. What is
@@ -198,8 +202,10 @@ pub(crate) enum Heard {
     Left(u64),
     /// To a guest: what plays in the room now, and who is in it.
     Told(Programme),
-    /// To a guest: the cover of what plays in the room now, a JPEG no
-    /// larger than a room takes one, or that what plays has none.
+    /// To a guest: the cover of what plays in the room now, or that what
+    /// plays has none: a JPEG as a room shows one ([`COVER_SIDE`],
+    /// [`MOST_COVER`]), written here from the pixels of the one the host
+    /// sent, none of whose own bytes are passed on.
     Shown(Option<Vec<u8>>),
     /// To a guest: the host has the file of a track for it, the one that
     /// plays or, `next`, the one that follows, and here is what arrives

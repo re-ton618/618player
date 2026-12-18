@@ -73,6 +73,16 @@ fn read_file(path: &Path, side: u32, most: usize) -> Result<Received, String> {
     })
 }
 
+/// The cover a room's host shows, as this player draws it: the picture in
+/// `bytes`, read here and written anew as a JPEG of a square `side` pixels
+/// a side, of no more than `most` bytes. None for what does not read as a
+/// picture, and for one its reader gave up on.
+pub(crate) fn shown(bytes: &[u8], side: u32, most: usize) -> Option<Vec<u8>> {
+    catch_unwind(AssertUnwindSafe(|| cover(bytes, side, most)))
+        .ok()
+        .flatten()
+}
+
 /// The picture in `bytes` as a cover; none for what is no picture, or
 /// one larger than a cover is.
 fn cover(bytes: &[u8], side: u32, most: usize) -> Option<Vec<u8>> {
@@ -188,5 +198,26 @@ mod tests {
         assert_eq!(cover(b"cover", 64, 65_536), None);
         // And one that does not fit the bytes it may be.
         assert_eq!(cover(&png(300, 200), 64, 16), None);
+    }
+
+    #[test]
+    fn a_cover_another_player_shows_is_drawn_from_its_pixels_written_anew() {
+        let sent = {
+            let picture = image::RgbImage::from_pixel(8, 8, image::Rgb([40, 90, 200]));
+            let mut written = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut written)
+                .encode_image(&picture)
+                .unwrap();
+            written
+        };
+        let drawn = shown(&sent, 64, 65_536).expect("a cover");
+        assert_ne!(drawn, sent);
+        let read = image::load_from_memory(&drawn).unwrap();
+        assert_eq!((read.width(), read.height()), (64, 64));
+        // What a host put behind the picture is not passed on with it.
+        let hiding = [sent.as_slice(), b"<svg onload=alert(1)>"].concat();
+        assert_eq!(shown(&hiding, 64, 65_536), Some(drawn));
+        // And what only starts as a picture is none.
+        assert_eq!(shown(b"\xff\xd8\xff\xe0 no picture", 64, 65_536), None);
     }
 }

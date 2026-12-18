@@ -22,8 +22,17 @@
 //!
 //! All a guest is sent is its host's word. A file's bytes go only where
 //! they lie within the length it was offered with, which is no more than a
-//! room sends; no name of the host's reaches the disk; and a file counts
-//! as received only when its hash is the one the host said.
+//! room sends; no name of the host's reaches the disk; a file counts as
+//! received only when its hash is the one the host said; and a cover is
+//! drawn from its pixels, read here, never from the bytes the host wrote
+//! ([`shown`]).
+//!
+//! Whoever connects is another player too, and one that has shown nothing
+//! yet. An endpoint takes of a connection only what a room's own end
+//! sends, and says so as the connection is made ([`host_transport`],
+//! [`guest_transport`]); frames are taken no faster than a room's come
+//! ([`Pace`]); and nothing is held here for an end that sends more than
+//! is taken, or takes nothing of what it is sent.
 //!
 //! The link's thread waits for a room to be opened or joined, and runs a
 //! runtime only while there is one.
@@ -36,19 +45,19 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use iroh::endpoint::{
-    presets, ApplicationClose, Connection, ConnectionError, Incoming, RecvStream, SendStream,
-    VarInt,
+    presets, ApplicationClose, Connection, ConnectionError, Incoming, QuicTransportConfig,
+    RecvStream, SendStream, VarInt,
 };
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use sha2::{Digest, Sha256};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{channel, unbounded_channel, Sender, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout, MissedTickBehavior};
 
 use super::wire::{self, Frame, Stand};
 use super::{
-    note, Carrying, Command, Entered, Event, Heard, Invite, Timing, HASH_LENGTH, KEY_LENGTH,
-    MOST_ARRIVED, MOST_TRACK, SECRET_LENGTH,
+    note, Carrying, Command, Entered, Event, Heard, Invite, Timing, COVER_SIDE, HASH_LENGTH,
+    KEY_LENGTH, MOST_ARRIVED, MOST_COVER, MOST_TRACK, SECRET_LENGTH,
 };
 use crate::audio::{Arriving, Clock, Timeline};
 
@@ -77,6 +86,24 @@ const MOST_ASK: usize = 4096;
 /// The streams a guest takes files on at once: one for what plays, one for
 /// what follows, and those being cut short as others take over.
 const MOST_STREAMS: u32 = 8;
+/// The bytes a host takes of what whoever connects to it sends and it has
+/// not read yet, on the one stream a guest speaks on: several of the frames
+/// a guest says ([`MOST_ASK`]) and no more, whoever connects and whatever
+/// it sends, before it has shown the invite as after it was let in.
+const HOST_WINDOW: u32 = 64 * 1024;
+/// The frames one end takes of the other's at once, and how many a second
+/// once it has: a room's own are far fewer, its tracks skipped through as
+/// fast as a hand goes, and those of an end that floods wait their turn
+/// where they are sent from. And the frames read that wait to be taken up.
+const MOST_FRAMES: u32 = 256;
+const FRAMES_A_SECOND: u32 = 32;
+const FRAMES_WAITING: usize = 64;
+/// The frames a guest has for a host that does not read them, at most: the
+/// ones after are not said.
+const MOST_UNSAID: usize = 256;
+/// The files a guest holds of a room at once, at most: as with their bytes
+/// ([`MOST_ARRIVED`]), those that arrived first make way.
+const MOST_FILES: usize = 256;
 /// How long a connection has to show the invite.
 const ASK_TIME: Duration = Duration::from_secs(10);
 /// How long a host is looked for, asked again every so often: a room just
@@ -132,6 +159,35 @@ const HOST_REMOVED: &str = "The host removed you from the room.";
 /// Whether the bytes are the key of a player.
 pub(super) fn is_key(bytes: &[u8; KEY_LENGTH]) -> bool {
     EndpointId::from_bytes(bytes).is_ok()
+}
+
+/// What a host's endpoint takes of whoever connects to it, from the first
+/// packet on: the one stream a guest speaks on and a few frames of it
+/// ([`HOST_WINDOW`]), no stream of files, and nothing sent beside streams.
+/// It is said as a connection is made, as what is said later takes nothing
+/// back of what a connection was let do when it began: a hundred streams
+/// of either kind, each of more than a megabyte nobody reads.
+fn host_transport() -> QuicTransportConfig {
+    let window = VarInt::from_u32(HOST_WINDOW);
+    QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(VarInt::from_u32(1))
+        .max_concurrent_uni_streams(VarInt::from_u32(0))
+        .stream_receive_window(window)
+        .receive_window(window)
+        .datagram_receive_buffer_size(None)
+        .build()
+}
+
+/// What a guest's endpoint takes of its host: the streams files come on,
+/// as many at once as a guest takes ([`MOST_STREAMS`]) and each as fast as
+/// any stream; none it would have to answer on, and nothing sent beside
+/// streams.
+fn guest_transport() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(VarInt::from_u32(0))
+        .max_concurrent_uni_streams(VarInt::from_u32(MOST_STREAMS))
+        .datagram_receive_buffer_size(None)
+        .build()
 }
 
 #[cfg(test)]
@@ -230,10 +286,14 @@ async fn room(
         } => {
             let bound = until_left(commands, async {
                 let host = EndpointId::from_bytes(&invite.host).map_err(|_| WRONG.to_owned())?;
-                let endpoint = Endpoint::bind(presets::N0).await.map_err(|error| {
-                    note(format_args!("the endpoint to join with did not start: {error}"));
-                    UNREACHED.to_owned()
-                })?;
+                let endpoint = Endpoint::builder(presets::N0)
+                    .transport_config(guest_transport())
+                    .bind()
+                    .await
+                    .map_err(|error| {
+                        note(format_args!("the endpoint to join with did not start: {error}"));
+                        UNREACHED.to_owned()
+                    })?;
                 Ok::<_, String>((endpoint, host))
             })
             .await;
@@ -305,6 +365,7 @@ async fn open() -> Result<(Endpoint, [u8; SECRET_LENGTH]), String> {
         .map_err(|error| format!("The system gave no randomness for an invite: {error}"))?;
     let endpoint = Endpoint::builder(presets::N0)
         .alpns(vec![ALPN.to_vec()])
+        .transport_config(host_transport())
         .bind()
         .await
         .map_err(|error| format!("The room could not be opened: {error}"))?;
@@ -654,7 +715,8 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
         let connection = incoming
             .await
             .map_err(|error| format!("its handshake failed: {error}"))?;
-        // A guest speaks on the one stream it opens, and sends no file.
+        // A guest speaks on the one stream it opens, and sends no file:
+        // the endpoint's own word already ([`host_transport`]).
         connection.set_max_concurrent_uni_streams(VarInt::from_u32(0));
         connection.set_max_concurrent_bi_streams(VarInt::from_u32(1));
         let (send, mut recv) = connection
@@ -764,7 +826,7 @@ async fn serve(
     (opened, kept): (Instant, bool),
 ) {
     let sound = recv.is_some();
-    let (asked, mut asks) = unbounded_channel();
+    let (asked, mut asks) = channel(FRAMES_WAITING);
     let reading = recv.map(|recv| tokio::spawn(read_frames(recv, MOST_ASK, asked)));
     let (summed, mut sums) = unbounded_channel();
     let mut has = Said::default();
@@ -979,11 +1041,59 @@ async fn send_file(
     }
 }
 
+/// How fast the other end's frames are taken: [`MOST_FRAMES`] at once,
+/// and [`FRAMES_A_SECOND`] from then on.
+struct Pace {
+    /// The frames that may be taken now.
+    left: u32,
+    /// Since when the next one is being earned.
+    since: Instant,
+}
+
+impl Pace {
+    fn new(now: Instant) -> Self {
+        Self {
+            left: MOST_FRAMES,
+            since: now,
+        }
+    }
+
+    /// Takes a frame at `now`; or how long the next one waits, when none
+    /// may be taken yet.
+    fn take(&mut self, now: Instant) -> Option<Duration> {
+        let each = Duration::from_secs(1) / FRAMES_A_SECOND;
+        let earned = now.saturating_duration_since(self.since).as_nanos() / each.as_nanos();
+        let earned = u32::try_from(earned).unwrap_or(u32::MAX);
+        if earned > 0 {
+            self.left = self.left.saturating_add(earned).min(MOST_FRAMES);
+            self.since = if self.left == MOST_FRAMES {
+                now
+            } else {
+                self.since + each * earned
+            };
+        }
+        match self.left.checked_sub(1) {
+            Some(left) => {
+                self.left = left;
+                None
+            }
+            None => Some((self.since + each).saturating_duration_since(now)),
+        }
+    }
+}
+
 /// Passes on the frames that come in on `recv`, none longer than `most`,
-/// until the stream ends or nobody takes them.
-async fn read_frames(mut recv: RecvStream, most: usize, frames: UnboundedSender<Vec<u8>>) {
+/// until the stream ends or nobody takes them: no faster than a room's
+/// frames come ([`Pace`]) and no further ahead of whoever takes them than
+/// `frames` holds, so that what an end sends beyond that waits at that
+/// end, and is held nowhere here.
+async fn read_frames(mut recv: RecvStream, most: usize, frames: Sender<Vec<u8>>) {
+    let mut pace = Pace::new(Instant::now());
     while let Some(frame) = read(&mut recv, most).await {
-        if frames.send(frame).is_err() {
+        while let Some(wait) = pace.take(Instant::now()) {
+            tokio::time::sleep(wait).await;
+        }
+        if frames.send(frame).await.is_err() {
             return;
         }
     }
@@ -1070,7 +1180,7 @@ async fn visit(endpoint: Endpoint, mut asking: Asking, heard: UnboundedSender<He
         while let Some(frame) = read(&mut recv, wire::MOST_FRAME).await {
             let told = match Frame::read(&frame) {
                 Some(Frame::Told(programme)) => Heard::Told(programme),
-                Some(Frame::Cover(cover)) => Heard::Shown(cover),
+                Some(Frame::Cover(cover)) => Heard::Shown(shown(cover)),
                 // A frame a later version tells is passed over.
                 _ => continue,
             };
@@ -1086,6 +1196,16 @@ async fn visit(endpoint: Endpoint, mut asking: Asking, heard: UnboundedSender<He
     };
     note(format_args!("the room ended: {why}"));
     let _ = heard.send(Heard::Ended(why.to_owned()));
+}
+
+/// The cover a host sent, as this player shows it: its pixels, read here
+/// by a reader that takes nothing with it when it gives up, and written
+/// anew. What draws a picture is the system's own reader on many a system,
+/// and nothing the host wrote reaches it. None for a cover whose pixels do
+/// not read.
+fn shown(cover: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let cover = cover?;
+    tokio::task::block_in_place(|| crate::library::received::shown(&cover, COVER_SIDE, MOST_COVER))
 }
 
 /// What happened to a file a guest is being sent.
@@ -1188,7 +1308,8 @@ async fn listen(
 ) {
     connection.set_max_concurrent_uni_streams(VarInt::from_u32(MOST_STREAMS));
     let entered = Instant::now();
-    let (say, mut says) = unbounded_channel::<Frame>();
+    // What a host that reads nothing is not told is not kept for it.
+    let (say, mut says) = channel::<Frame>(MOST_UNSAID);
     let saying = tokio::spawn(async move {
         while let Some(frame) = says.recv().await {
             if send.write_all(&frame.written()).await.is_err() {
@@ -1196,7 +1317,7 @@ async fn listen(
             }
         }
     });
-    let (told, mut frames) = unbounded_channel();
+    let (told, mut frames) = channel(FRAMES_WAITING);
     let reading = tokio::spawn(read_frames(recv, wire::MOST_FRAME, told));
     let (did, mut done) = unbounded_channel();
     let files = Files::default();
@@ -1228,7 +1349,7 @@ async fn listen(
         taking.stream += 1;
         taking.coming = true;
         taking.asked = Instant::now();
-        let _ = say.send(Frame::Want {
+        let _ = say.try_send(Frame::Want {
             track,
             stream: taking.stream,
             from,
@@ -1244,7 +1365,7 @@ async fn listen(
                 };
                 let told = match Frame::read(&frame) {
                     Some(Frame::Told(programme)) => Some(Heard::Told(programme)),
-                    Some(Frame::Cover(cover)) => Some(Heard::Shown(cover)),
+                    Some(Frame::Cover(cover)) => Some(Heard::Shown(shown(cover))),
                     Some(Frame::Keeping(keeping)) => Some(Heard::Keeping(keeping)),
                     Some(Frame::Offer { track, size, next }) => {
                         if next {
@@ -1256,12 +1377,16 @@ async fn listen(
                             note(format_args!("track {track} is not taken: {size} bytes"));
                             Some(Heard::Refused { track, size })
                         } else {
-                            // The files that arrived first make way.
+                            // The files that arrived first make way: for
+                            // its bytes, and for one file more than a
+                            // guest holds, however short each is.
                             let held = |tracks: &HashMap<u32, Taking>| -> u64 {
                                 tracks.values().map(|taking| taking.source.size()).sum()
                             };
                             let playing = stand.map(|stand| stand.track);
-                            while held(&tracks).saturating_add(size) > MOST_ARRIVED {
+                            while held(&tracks).saturating_add(size) > MOST_ARRIVED
+                                || tracks.len() >= MOST_FILES
+                            {
                                 let oldest = arrived
                                     .iter()
                                     .position(|&had| Some(had) != playing && Some(had) != following);
@@ -1372,7 +1497,7 @@ async fn listen(
                         continue;
                     };
                     taking.coming = false;
-                    let _ = say.send(Frame::Have { track, bytes: taking.source.have() });
+                    let _ = say.try_send(Frame::Have { track, bytes: taking.source.have() });
                     if taking.source.is_whole() {
                         check(taking, track, &did);
                     } else if !taking.source.is_gone() {
@@ -1403,7 +1528,7 @@ async fn listen(
                     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
                     ping.reset();
                 }
-                let _ = say.send(Frame::Ping { sent: micros(entered.elapsed()) });
+                let _ = say.try_send(Frame::Ping { sent: micros(entered.elapsed()) });
                 // What plays and stopped coming is asked for again.
                 if let Some(track) = stand.map(|stand| stand.track)
                     && tracks.get(&track).is_some_and(|taking| {
@@ -1685,10 +1810,11 @@ mod tests {
     /// relay, no lookup, nothing outside this computer.
     async fn local(hosts: bool) -> Endpoint {
         let builder = Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled);
+        // As a room's own endpoints: what each takes of the other.
         let builder = if hosts {
-            builder.alpns(vec![ALPN.to_vec()])
+            builder.alpns(vec![ALPN.to_vec()]).transport_config(host_transport())
         } else {
-            builder
+            builder.transport_config(guest_transport())
         };
         builder.bind().await.unwrap()
     }
@@ -1874,7 +2000,10 @@ mod tests {
         });
         assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
         assert_eq!(ada.heard().await, Heard::Told(programme("One")));
-        assert_eq!(ada.heard().await, Heard::Shown(Some(cover.clone())));
+        // Not the bytes the host wrote: their pixels, written here.
+        let drawn = crate::library::received::shown(&cover, COVER_SIDE, MOST_COVER);
+        assert!(drawn.as_ref().is_some_and(|drawn| *drawn != cover));
+        assert_eq!(ada.heard().await, Heard::Shown(drawn.clone()));
 
         // The next track is told, the last one's cover taken down, and its
         // own shown once the host has it.
@@ -1883,7 +2012,7 @@ mod tests {
         assert_eq!(ada.heard().await, Heard::Told(programme("Two")));
         assert_eq!(ada.heard().await, Heard::Shown(None));
         host.send(Command::Show(Some(cover.clone())));
-        assert_eq!(ada.heard().await, Heard::Shown(Some(cover)));
+        assert_eq!(ada.heard().await, Heard::Shown(drawn));
 
         // What is told anew shows no cover anew.
         host.send(Command::Tell(programme("Three")));
@@ -2226,6 +2355,101 @@ mod tests {
             whole_of(size),
             [(0, piece), (size - piece, size), (piece, size - piece)]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn whoever_connects_to_a_host_is_let_send_one_stream_of_frames_and_no_more() {
+        let endpoint = local(true).await;
+        let address = endpoint.addr();
+        let invite = Invite {
+            host: *endpoint.id().as_bytes(),
+            secret: SECRET,
+        };
+        let mut host = hosting(endpoint, invite.clone());
+        assert_eq!(host.heard().await, Heard::Opened(Ok(invite)));
+
+        // Having shown no invite, and wanting none: any player's endpoint,
+        // which lets its own peers do what one does when nothing is said.
+        let stranger = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let connection = stranger.connect(address, ALPN).await.unwrap();
+        let moment = Duration::from_millis(300);
+        // No stream of files, the one stream a guest speaks on, no second
+        // one, and nothing beside streams.
+        assert!(timeout(moment, connection.open_uni()).await.is_err());
+        let _speaking = connection.open_bi().await.unwrap();
+        assert!(timeout(moment, connection.open_bi()).await.is_err());
+        assert_eq!(connection.max_datagram_size(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_holds_no_more_files_than_a_room_has_however_many_its_host_offers() {
+        let endpoint = local(true).await;
+        let address = endpoint.addr();
+        let folder = tempfile::tempdir().unwrap();
+        let room = folder.path().join("room");
+        let mut ada = visiting_with(&address, SECRET, "Ada", room.clone()).await;
+
+        // A host that is no player: it lets Ada in, and offers file after
+        // file of a byte each, more than a room ever has at once.
+        let connection = endpoint.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+        let ask = read(&mut recv, MOST_ASK).await.unwrap();
+        assert!(matches!(Frame::read(&ask), Some(Frame::Ask { .. })));
+        let accepted = Frame::Accepted {
+            host: "Studio".to_owned(),
+            sound: true,
+            keeping: true,
+        };
+        send.write_all(&accepted.written()).await.unwrap();
+        assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
+        // No stream it would have to answer on, either.
+        assert!(timeout(Duration::from_millis(300), connection.open_bi()).await.is_err());
+
+        let (more, most) = (40, u32::try_from(MOST_FILES).unwrap());
+        for track in 1..=most + more {
+            let offer = Frame::Offer {
+                track,
+                size: 1,
+                next: false,
+            };
+            send.write_all(&offer.written()).await.unwrap();
+        }
+        // Each is taken, the first to arrive making way for the last.
+        let (mut taken, mut withdrawn) = (0, Vec::new());
+        while taken < most + more {
+            match ada.heard().await {
+                Heard::Offered { .. } => taken += 1,
+                Heard::Withdrawn(track) => withdrawn.push(track),
+                other => panic!("neither offered nor withdrawn: {other:?}"),
+            }
+        }
+        assert_eq!(withdrawn, (1..=more).collect::<Vec<_>>());
+        assert_eq!(std::fs::read_dir(&room).unwrap().count(), MOST_FILES);
+    }
+
+    #[test]
+    fn frames_are_taken_at_once_up_to_a_point_and_at_a_pace_from_there() {
+        let start = Instant::now();
+        let each = Duration::from_secs(1) / FRAMES_A_SECOND;
+        let mut pace = Pace::new(start);
+        assert!((0..MOST_FRAMES).all(|_| pace.take(start).is_none()));
+        assert_eq!(pace.take(start), Some(each));
+        // One more is earned every so often, and no sooner.
+        assert_eq!(pace.take(start + each / 2), Some(each / 2));
+        assert_eq!(pace.take(start + each), None);
+        assert_eq!(pace.take(start + each), Some(each));
+        let later = start + each + Duration::from_secs(1);
+        assert!((0..FRAMES_A_SECOND).all(|_| pace.take(later).is_none()));
+        assert!(pace.take(later).is_some());
+        // And an end that said nothing for long has earned no more than
+        // it may send at once.
+        let rested = later + Duration::from_secs(3600);
+        assert!((0..MOST_FRAMES).all(|_| pace.take(rested).is_none()));
+        assert!(pace.take(rested).is_some());
     }
 
     #[test]

@@ -473,6 +473,33 @@ mod tests {
         }
     }
 
+    /// As deep as a frame's bytes go: brackets in brackets, and layer in
+    /// layer of the text a reader built with raw values reads again
+    /// (RUSTSEC-2026-0650). Reading either goes no deeper than the reader
+    /// lets it, on a thread like the ones the link reads on.
+    #[test]
+    fn a_frame_that_goes_deep_is_none_and_takes_nothing_with_it() {
+        let open = "[".repeat(MOST_FRAME);
+        assert_eq!(Frame::read(open.as_bytes()), None);
+        let half = MOST_FRAME / 2;
+        let closed = format!("{}{}", "[".repeat(half), "]".repeat(half));
+        assert_eq!(Frame::read(closed.as_bytes()), None);
+
+        let mut layers = "1".to_owned();
+        loop {
+            let text = format!("{}{layers}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            let layer = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+            if layer.len() > MOST_FRAME {
+                break;
+            }
+            layers = layer;
+        }
+        assert!(layers.len() > half);
+        assert_eq!(Frame::read(layers.as_bytes()), None);
+    }
+
     /// A JPEG of a square `side` pixels a side.
     fn jpeg(side: u32) -> Vec<u8> {
         let picture = image::RgbImage::from_pixel(side, side, image::Rgb([40, 90, 200]));

@@ -53,6 +53,9 @@ const MOST_PEOPLE: usize = 16;
 const MOST_NAME: usize = 40;
 const MOST_TITLE: usize = 200;
 const MOST_SAID: usize = 200;
+/// The tracks a guest remembers its host said are too long to be sent: the
+/// last of them.
+const MOST_REFUSED: usize = 64;
 /// The tickets a room's tracks are loaded with start here: far from those
 /// of the user's own tracks, so that what the player reports is told
 /// apart.
@@ -939,6 +942,9 @@ impl State {
                 return self.drive();
             }
             (Heard::Refused { track, size }, Place::Guest { hearing, .. }) => {
+                if hearing.refused.len() >= MOST_REFUSED {
+                    hearing.refused.remove(0);
+                }
                 hearing.refused.push((track, size));
                 return self.drive();
             }
@@ -1480,14 +1486,21 @@ pub(super) fn clear_files(folder: &std::path::Path) {
     files::clear(folder);
 }
 
-/// What a player wrote, as this one shows it: on one line, and no longer
-/// than `most` characters.
+/// What a player wrote, as this one shows it: on one line, read the way it
+/// is written, and no longer than `most` characters.
 fn kept(written: &str, most: usize) -> String {
     written
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !steers(*c))
         .take(most)
         .collect()
+}
+
+/// Whether `c` is a mark that turns the way the text after it is read
+/// (those that embed, override or isolate a direction): a name with one
+/// reads as another than the one that was written.
+fn steers(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// What a player that calls itself `name` is called: [`NAMELESS`] when
@@ -1718,6 +1731,9 @@ mod tests {
         hear(&mut room, asked(2, " \n"));
         assert_eq!(room.asking()[0].name, "a".repeat(MOST_NAME));
         assert_eq!(room.asking()[1].name, NAMELESS);
+        // Nor does it read the other way round than it was written.
+        hear(&mut room, asked(3, "\u{202e}adA\u{202c} \u{2066}Eve\u{2069}"));
+        assert_eq!(room.asking()[2].name, "adA Eve");
     }
 
     #[test]
@@ -2150,6 +2166,20 @@ mod tests {
         assert_eq!(silent.toggle(), None);
         assert_eq!(silent.note().as_deref(), Some(NO_SOUND));
         assert_eq!(silent.keeps(), None);
+    }
+
+    #[test]
+    fn a_guest_remembers_only_the_last_tracks_its_host_said_are_too_long() {
+        let mut room = guest();
+        let said = MOST_REFUSED as u32 + 10;
+        for track in 1..=said {
+            let size = 300 * 1024 * 1024;
+            hear(&mut room, Heard::Refused { track, size });
+        }
+        let refused = &room.hearing().unwrap().refused;
+        assert_eq!(refused.len(), MOST_REFUSED);
+        assert_eq!(refused.first().map(|(track, _)| *track), Some(11));
+        assert_eq!(refused.last().map(|(track, _)| *track), Some(said));
     }
 
     #[test]
