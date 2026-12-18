@@ -38,11 +38,15 @@ nsh-core = "0.10.0"
 realfft = "3.5"
 rtrb = "0.4.1"
 rubato = "5.1"
-rusqlite = { version = "0.39", default-features = false, features = ["bundled"] }
+# No older: the SQLite the ones before bundle reads memory that is not the
+# database's from a crafted `-wal` beside one (CVE-2026-119375).
+rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
 # What the players of a room tell each other (`src/platform/room/wire.rs`),
 # and on a computer Discord's Rich Presence and Mornye's answers. Already
-# built for nsh, so it adds no crate.
-serde_json = "1"
+# built for nsh, so it adds no crate. No older: the ones before read some
+# text deeper than the stack goes (RUSTSEC-2026-0650), and nsh builds the app
+# in a workspace of its own (`.nsh/rust`), which Cargo.lock says nothing to.
+serde_json = "1.0.157"
 # The hash of a file a room sends, by which its guest knows it has all of it
 # (`src/platform/room/link.rs`), and on a computer the hashes of Mornye's
 # pairing. Already built for iroh on every platform, so it adds no crate.
