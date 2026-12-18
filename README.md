@@ -89,7 +89,7 @@ release for macOS yet, and it has no system media controls.
 
 ## Development
 
-You need **Rust 1.97+** and the **`nsh`** command, version 0.10.0
+You need **Rust 1.97+** and the **`nsh`** command, version 0.10.1
 ([nsh.dev](https://nsh.dev)). On Linux you also need GTK 4 and ALSA.
 
 ```sh

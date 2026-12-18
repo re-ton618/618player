@@ -1,9 +1,9 @@
 # Patched crates
 
-Two crates from crates.io, each with the lines marked `Patched (618 Player)`.
-Both are in `.cargo/config.toml`'s `[patch.crates-io]`. To see what a patch
+One crate from crates.io, with the lines marked `Patched (618 Player)`. It
+is in `.cargo/config.toml`'s `[patch.crates-io]`. To see what the patch
 changes, compare it with the crate in the registry:
-`git diff --no-index %USERPROFILE%\.cargo\registry\src\<index>\nsh-engine-0.10.0\src .patches\nsh-engine\src`.
+`git diff --no-index %USERPROFILE%\.cargo\registry\src\<index>\wgpu-hal-30.0.2\src .patches\wgpu-hal\src`.
 
 Never patch a crate the app's `Cargo.toml` names itself (`nsh-core`,
 `nsh-base`, `nsh-platform-*`, `nsh-updater`, `nsh-extra`): since 0.10 the
@@ -11,10 +11,9 @@ CLI reads such a crate patched to a path as nsh built from a checkout
 (`rust_app.rs` `nsh_dependencies`, `checkout_of`) and stops every
 `nsh build`, `run` and `package` with
 `… depends on nsh-platform-windows at …/.patches/nsh-platform-windows, which is in no nsh checkout`.
-Crates the app only reaches through nsh's (`nsh-engine`, `wgpu-hal`) are
-not checked.
+Crates the app only reaches through nsh's (`wgpu-hal`) are not checked.
 
-## Shaders on the window's GPU: nsh-engine 0.10.0
+## Dropped in 0.10.1: shaders on the window's GPU (nsh-engine)
 
 A desktop with a graphics card and the CPU's integrated GPU both enabled
 (here: an RTX 4090 the monitor is on, and a Ryzen 7800X3D's Radeon) drew
@@ -25,48 +24,37 @@ nsh-engine asked wgpu for `PowerPreference::LowPower` (`shader.rs`), the
 integrated GPU. The texture the two devices share cannot be opened across
 GPUs.
 
-- `src/shader.rs`, `Renderer::new_with_vulkan_guard`: on Windows, the
-  entry of `backend_order` that asks for Direct3D 12 alone takes
-  `shader_surfaces::window_adapter`, and the low-power adapter as before
-  where that is `None`. Other backends and platforms are as they were.
-- `src/shader_surfaces_windows.rs`, `window_adapter`: Direct3D 12's adapter
-  whose LUID is DXGI's default adapter's (`CreateDXGIFactory1`,
-  `EnumAdapters1(0)`), the one `D3D11CreateDevice(None, …)` makes the
-  window's device on. Windows' per-app graphics preference reorders that
-  enumeration, so the shaders follow the window.
+Until 0.10.0 a patch of nsh-engine's had the entry of `backend_order` that
+asks for Direct3D 12 alone take the adapter whose LUID is DXGI's default
+adapter's (`shader_surfaces::window_adapter`). nsh 0.10.1 does it itself:
+`shader.rs` `power_preference` asks wgpu for `PowerPreference::None` there,
+which leaves the adapters in the order DXGI lists them (wgpu-hal 30.0.2
+`auxil/dxgi/factory.rs` lists them with `EnumAdapters1`), so the first is
+the one `D3D11CreateDevice(None, …)` makes the window's device on. The two
+differ only where that adapter has no Direct3D 12: the patch then took the
+low-power one, nsh takes the next DXGI lists.
 
-Until 0.9 this was two patches: nsh-platform-windows read the LUID of its
-own Direct3D 11 device (`gfx::adapter`) and handed it to a
-`Renderer::open_on_adapter` of nsh-engine's. 0.10 refuses the
-nsh-platform-windows patch (above), so nsh-engine now finds the same
-adapter itself. It differs only where the window's device is not on DXGI's
-default adapter: WARP, when the hardware one failed to open.
+Not checked on that machine with 0.10.1. To check:
+`RUST_LOG=nsh_engine::shader=debug,nsh_platform_windows::shader=debug`
+names the adapter (`shaders: AdapterInfo { name: … }`), and
+`shader: cannot open a shared frame (…); reading frames back` must not be
+there. Windows' Settings > System > Display > Graphics moves the window's
+device (Power saving: the Radeon), and the shaders are to follow it.
 
-Checked on that machine (0.9's form of the patch) with
-`RUST_LOG=nsh_engine::shader=debug,nsh_platform_windows::shader=debug`: the
-log names the adapter (`shaders: AdapterInfo { name: … }`), and
-`shader: cannot open a shared frame (…); reading frames back` is gone.
-Windows' Settings > System > Display > Graphics moves the window's device
-(Power saving: the Radeon), and the shaders now follow it.
-
-`upstream-shader-adapter.md` is the text for nsh's issue tracker.
-
-## Dropped in 0.10: shader views in app windows (nsh-platform-windows)
+## Dropped in 0.10.1: shader views in app windows (nsh-platform-windows)
 
 Until 0.9, `crate::shader::reveal();` at the top of `render::window_frame`
-(`src/render.rs`), as `render::frame` has. 0.10.0 still lacks it, and the
-CLI no longer builds with nsh-platform-windows patched (above).
+(`src/render.rs`), as `render::frame` has; 0.10.0 lacked it, and its CLI no
+longer built with nsh-platform-windows patched (above). nsh 0.10.1 has the
+line.
 
-What it fixed: a shader view first draws on a texture shared between
+What it fixes: a shader view first draws on a texture shared between
 Direct3D 12 and Direct3D 11. Where that texture cannot be opened, the view
 is queued to go back to reading its frames back, and `reveal` does that
-before the next frame. Only `render::frame` calls it every frame; windows
+before the next frame. Only `render::frame` called it every frame; windows
 made with `desktop::window` (618 Player's main window) draw through
-`window_frame`, so the view stays queued, blank, until the window's
-visibility changes (`Surface::visibility_changed` calls `reveal`). With the adapter patch above, the texture opens on a machine whose
-window GPU has Direct3D 12; it still fails where that GPU has none, after
-a device loss that moves the window to another adapter, and with a driver
-without shared fences. Fix 2 of `upstream-shader-adapter.md` is the report.
+`window_frame`, so the view stayed queued, blank, until the window's
+visibility changed (`Surface::visibility_changed` calls `reveal`).
 
 ## Uniforms on OpenGL below GLSL 4.20: wgpu-hal 30.0.2
 
@@ -92,17 +80,16 @@ wgpu-hal cannot set after linking. Checked on an RTX 4090 (driver
 read `nsh.size.x`. Upstream (`gfx-rs/wgpu` trunk, and 30.0.2 that nsh 0.10
 uses) still has the old test.
 
-## Where the patches are applied
+## Where the patch is applied
 
 `.cargo/config.toml`'s `[patch.crates-io]`, not `Cargo.toml`'s: nsh builds
 in a generated workspace (`.nsh/rust`) that ignores the app's own `[patch]`
 tables, so with a patch in `Cargo.toml` only plain `cargo` builds had the
-fix, and `nsh package` (the releases) did not. Check that a build used them:
+fix, and `nsh package` (the releases) did not. Check that a build used it:
 `nsh package -v` prints
-`Compiling nsh-engine v0.10.0 (…\.patches\nsh-engine)` and
 `Compiling wgpu-hal v30.0.2 (…/.patches/wgpu-hal)`;
-without the path, the crates.io copy was built. Both are built for every target,
-Android's too.
+without the path, the crates.io copy was built. It is built for every
+target, Android's too.
 
 Remove an entry in `.cargo/config.toml` and its folder once a release
 (nsh's, or wgpu's that nsh moves to) has the fix.
