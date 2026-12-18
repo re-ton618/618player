@@ -56,11 +56,21 @@ const OFF_SHARE: f64 = 0.1;
 const TRIM_INTERVAL: Duration = Duration::from_millis(500);
 const TRIM_SECONDS: f64 = 5.0;
 const MOST_TRIM: f64 = 0.003;
+/// How long after a room's track was looked for the log is told how near
+/// the room it is held.
+const SETTLED: Duration = Duration::from_secs(20);
 /// How long a room's track may take to be heard before it is said to wait.
 const WAIT_SAID: Duration = Duration::from_millis(400);
 /// How far into the queued track the room may be for the loaded one to be
 /// let run out into it, rather than cut.
 const HAND_OVER: f64 = 3.0;
+
+/// Tells the system's log what became of a room's track: stderr on a
+/// computer, the log on a phone, which drops stderr. Said when the track is
+/// looked for again or given up, not as it plays.
+fn note(said: std::fmt::Arguments<'_>) {
+    crate::platform::report_error(&format!("Playback: {said}"));
+}
 
 pub(super) fn run(commands: Receiver<Command>, emit: impl FnMut(Event) -> bool, clock: Clock) {
     let mut engine = Engine {
@@ -154,6 +164,9 @@ struct Stream {
     started: bool,
     /// It was said to wait.
     waiting: bool,
+    /// How near the room it is held was told the log, since it was last
+    /// looked for.
+    settled: bool,
     /// The track queued behind it, and the one queued behind that while
     /// the room is in the queued one already and this player still runs
     /// out into it.
@@ -204,6 +217,7 @@ impl Stream {
             since: now,
             started: false,
             waiting: false,
+            settled: false,
             next: None,
             after: None,
             ahead: None,
@@ -217,6 +231,7 @@ impl Stream {
     fn seek(&mut self) {
         self.phase = Phase::Seeking { tried: None };
         self.since = Instant::now();
+        self.settled = false;
         self.off = None;
         self.off_since = None;
     }
@@ -519,7 +534,14 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             }
             // A leap is the host's doing (a seek): followed at once. What
             // is less is drift, and trimmed away.
-            let leapt = (timeline.seconds_at(now) - was.seconds_at(now)).abs() > MOST_OFF;
+            let leap = timeline.seconds_at(now) - was.seconds_at(now);
+            let leapt = leap.abs() > MOST_OFF;
+            if leapt && was.playing {
+                note(format_args!(
+                    "the room is {:+.0} ms from where it was: its track is opened there",
+                    leap * 1000.0
+                ));
+            }
             match stream.phase {
                 Phase::Held | Phase::Over => {
                     stream.seek();
@@ -652,6 +674,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                 // What it takes has not arrived: silent until it has, and
                 // then back where the room is by then.
                 if session.lacked || (session.starving && session.is_played_out()) {
+                    note(format_args!("a room's track waits for more of its file"));
                     self.session = None;
                     stream.seek();
                     stream.since = now.checked_sub(WAIT_SAID).unwrap_or(now);
@@ -690,12 +713,24 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                 stream.off = Some(evened);
                 if off.abs() > MOST_OFF {
                     if stream.off_since.get_or_insert(now).elapsed() > OFF_PATIENCE {
+                        note(format_args!(
+                            "a room's track is heard {:+.0} ms from the room: opened again",
+                            off * 1000.0
+                        ));
                         self.session = None;
                         stream.seek();
                     }
                     return true;
                 }
                 stream.off_since = None;
+                // Once it has settled, how near the room it is held.
+                if !stream.settled && now.duration_since(stream.since) >= SETTLED {
+                    stream.settled = true;
+                    note(format_args!(
+                        "a room's track is held {:+.1} ms from the room",
+                        evened * 1000.0
+                    ));
+                }
                 if now.duration_since(stream.trimmed_at) >= TRIM_INTERVAL {
                     stream.trimmed_at = now;
                     // Ahead of the room it slows, behind it hurries.
@@ -766,6 +801,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
 
     /// A room's track cannot be played: said, and no longer followed.
     fn give_up(&mut self, stream: &Stream, error: String) -> bool {
+        note(format_args!("a room's track is given up: {error}"));
         self.session = None;
         self.silence();
         let ticket = stream.ticket;
@@ -873,6 +909,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             .is_some_and(|at| at.elapsed() < REOPEN_INTERVAL);
         // A room's track is opened again where the room is by then.
         if let Some(stream) = &mut self.stream {
+            note(format_args!("the output failed under a room's track"));
             self.output = None;
             self.session = None;
             if unstable {

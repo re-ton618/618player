@@ -1,6 +1,7 @@
 //! The system's default output (CPAL): a stream whose callback drains the
 //! ring the engine feeds, through the equalizer, at the engine's volume.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,6 +31,9 @@ pub(super) struct Output {
     stream: cpal::Stream,
     shared: Arc<Shared>,
     format: Format,
+    /// The stream was started and not paused since: started again, some
+    /// systems (Android's) say it failed.
+    running: Cell<bool>,
 }
 
 /// What the engine and the callback both touch, without waiting.
@@ -274,6 +278,7 @@ impl Output {
             stream,
             shared,
             format,
+            running: Cell::new(false),
         })
     }
 
@@ -299,9 +304,15 @@ impl Output {
     /// lets it sleep once the fade out is over.
     pub(super) fn set_playing(&self, playing: bool) {
         self.shared.playing.store(playing, Ordering::Relaxed);
-        if playing && let Err(error) = self.stream.play() {
-            eprintln!("Audio output failed to start: {error}");
-            self.shared.failed.store(true, Ordering::Relaxed);
+        if !playing || self.running.get() {
+            return;
+        }
+        match self.stream.play() {
+            Ok(()) => self.running.set(true),
+            Err(error) => {
+                eprintln!("Audio output failed to start: {error}");
+                self.shared.failed.store(true, Ordering::Relaxed);
+            }
         }
     }
 
@@ -310,6 +321,7 @@ impl Output {
     pub(super) fn rest(&self) {
         if !self.shared.playing.load(Ordering::Relaxed) {
             let _ = self.stream.pause();
+            self.running.set(false);
         }
     }
 

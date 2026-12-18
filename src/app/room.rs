@@ -1237,7 +1237,7 @@ impl State {
                 hearing.waiting = waiting;
             }
             audio::Event::Failed { ticket, error } if loaded(hearing, ticket) => {
-                eprintln!("A room's track failed: {error}");
+                crate::platform::report_error(&format!("A room's track failed: {error}"));
                 let track = hearing.loaded.take().map(|loaded| loaded.track);
                 hearing.queued = None;
                 hearing.waiting = false;
