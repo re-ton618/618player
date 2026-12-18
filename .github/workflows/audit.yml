@@ -1,0 +1,45 @@
+# Checks the crates 618 Player is built from against the RustSec advisory
+# database (https://rustsec.org): when what it is built from changes, and
+# once a week, as an advisory may be written of a crate long after it was
+# taken. A crate with a known vulnerability fails the run; one that is only
+# unmaintained is listed and does not.
+#
+# Twice: the crates Cargo.lock names, which `cargo` builds and tests with,
+# and the newest that fit Cargo.toml, which is what a release is built from
+# (nsh builds the app in a workspace of its own, which Cargo.lock says
+# nothing to).
+
+name: Audit
+
+on:
+  push:
+    branches: [main]
+    paths: ["Cargo.toml", "Cargo.lock", ".github/workflows/audit.yml"]
+  pull_request:
+    paths: ["Cargo.toml", "Cargo.lock", ".github/workflows/audit.yml"]
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Audit what Cargo.lock names
+        run: cargo audit
+
+      - name: Audit the newest crates that fit Cargo.toml
+        run: |
+          cargo update
+          cargo audit
