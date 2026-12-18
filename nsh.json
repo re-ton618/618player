@@ -1,8 +1,8 @@
 {
   "name": "618player",
   "id": "com.player618.app",
-  "version": "0.1.12",
-  "build": 13,
+  "version": "0.1.13",
+  "build": 14,
   "icon": {
     "windows": "icon.png",
     "linux": "icon.png",
