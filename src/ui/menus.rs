@@ -17,6 +17,18 @@ const MENU_WIDTH: f32 = 180.0;
 /// Clears the line under a bar's trigger.
 const MENU_OFFSET: f32 = 1.0;
 
+/// The row that shows a file in the system's file manager, named as the
+/// system names it; a phone has none to show it in.
+pub(crate) const SHOW_IN_FOLDER: Option<&str> = if cfg!(target_os = "android") {
+    None
+} else if cfg!(target_os = "windows") {
+    Some("Show in Explorer")
+} else if cfg!(target_os = "macos") {
+    Some("Show in Finder")
+} else {
+    Some("Show in Folder")
+};
+
 /// A row of a menu, which closes it and runs `on_select`.
 pub(crate) fn menu_row(
     label: impl Into<SharedString>,

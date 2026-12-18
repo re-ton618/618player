@@ -14,7 +14,9 @@ use nsh_base::{theme, ButtonElement};
 use nsh_core::prelude::*;
 
 pub(crate) use icons::Icon;
-pub(crate) use menus::{bar_menu, menu_divider, menu_row, menu_submenu, subject_menu};
+pub(crate) use menus::{
+    bar_menu, menu_divider, menu_row, menu_submenu, subject_menu, SHOW_IN_FOLDER,
+};
 pub(crate) use rows::{
     button, choice, label_column_row, section_title, LABEL_COLUMN_WIDTH, ROW_HEIGHT,
 };

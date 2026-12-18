@@ -17,7 +17,9 @@ use crate::app::store::{store, Store};
 use crate::app::thumbnails::Source;
 use crate::app::Message;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
-use crate::ui::{caption, chrome_button, menu_divider, menu_row, strip, subject_menu, Icon, Tone};
+use crate::ui::{
+    caption, chrome_button, menu_divider, menu_row, strip, subject_menu, Icon, Tone, SHOW_IN_FOLDER,
+};
 
 /// The block under a tile's cover: the album's name over who is on it,
 /// inset 8.
@@ -127,7 +129,7 @@ pub(super) fn albums() -> impl IntoElement {
 /// `columns` only its bottom one: the album's cover, square, over its name
 /// and, in smaller muted text, who is on it, each cut to a line. The album
 /// that plays has its name in the accent. A press opens it; the secondary
-/// button opens the menu that plays or queues it.
+/// button opens the menu that plays or queues it, or shows its folder.
 fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl IntoElement {
     let shown = store.select(move |model| model.albums.tiles().get(at.index()).cloned());
     let playing = store.select(move |model| {
@@ -230,6 +232,11 @@ fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl
         .child(menu_row("Add to Queue", move || {
             ask(&|album| Message::AlbumQueuePressed { album, next: false })
         }))
+        .when_some(SHOW_IN_FOLDER, |menu, label| {
+            menu.child(menu_divider()).child(menu_row(label, move || {
+                ask(&Message::ShowAlbumInFolderPressed)
+            }))
+        })
 }
 
 /// The open album, while the model has one.

@@ -1,6 +1,7 @@
 mod albums;
 mod artists;
 mod dates;
+mod deletion;
 mod equalizer;
 mod input;
 mod layout;
@@ -104,6 +105,8 @@ pub(crate) struct Model {
     settings_list: lists::List,
     /// How dates are written (the Settings tab).
     dates: dates::Format,
+    /// Where a track's file the user deletes goes (the Settings tab).
+    deletion: deletion::Mode,
     playback: playback::State,
     /// What the Equalizer tab sets, and the presets it offers.
     equalizer: equalizer::State,
@@ -174,6 +177,7 @@ impl Default for Model {
             list_preferences: lists::Preferences::default(),
             settings_list: lists::List::default(),
             dates: dates::Format::default(),
+            deletion: deletion::Mode::default(),
             playback: playback::State::default(),
             equalizer: equalizer::State::default(),
             equalizer_notice: None,
@@ -364,6 +368,12 @@ enum Message {
     ListColumnsReset(lists::List),
     /// How dates are to be written (the Settings tab).
     DateFormatChosen(dates::Format),
+    /// Where a track's file the user deletes is to go (the Settings tab).
+    #[cfg_attr(
+        target_os = "android",
+        allow(dead_code, reason = "a phone deletes no files")
+    )]
+    DeletionChosen(deletion::Mode),
     /// The user asked for a newer version of the app (the Settings tab).
     CheckForUpdatesPressed,
     /// The Playlists tab is to show the playlist of this id.
@@ -443,6 +453,19 @@ enum Message {
     /// A track of the Stats tab's top tracks was pressed: it plays, with
     /// them as the queue.
     StatsTrackPressed(i64),
+    /// The track's file is to show in the system's file manager.
+    ShowTrackInFolderPressed(i64),
+    /// The folder of the album `identity` names is to show in the system's
+    /// file manager.
+    ShowAlbumInFolderPressed(SharedString),
+    /// The track's file is to be deleted, as the user chose in Settings.
+    #[cfg_attr(
+        target_os = "android",
+        allow(dead_code, reason = "a phone deletes no files")
+    )]
+    DeleteFilePressed(i64),
+    /// The file of the track of this id was deleted.
+    FileDeleted(i64),
     /// The window is about to close.
     Closing,
 }
@@ -521,6 +544,8 @@ enum Effect {
     SaveListPreferences(lists::Preferences),
     /// Keeps how dates are written for the next launch.
     SaveDates(dates::Format),
+    /// Keeps where deleted files go for the next launch.
+    SaveDeletion(deletion::Mode),
     /// Keeps how the Albums tab is shown for the next launch.
     SaveAlbumPreferences(albums::Preferences),
     /// Scrolls the Albums tab's grid to its top.
@@ -529,6 +554,18 @@ enum Effect {
     SaveArtistPreferences(artists::Preferences),
     /// Scrolls the Artists tab's grid to its top.
     ScrollArtistsToTop,
+    /// Shows the file or folder at the path selected in the system's file
+    /// manager.
+    ShowInFolder(PathBuf),
+    /// Deletes the track's file as `mode` says: to the trash at once, or
+    /// for good once the user is sure. Once it is gone it comes back as
+    /// [`Message::FileDeleted`]; what kept it is told the user.
+    DeleteFile {
+        track: i64,
+        path: PathBuf,
+        title: String,
+        mode: deletion::Mode,
+    },
     /// Asks for a newer version of the app and shows what came of it.
     CheckForUpdates,
     /// Waits a moment for the library to write what it was sent: the app
@@ -968,6 +1005,12 @@ impl Model {
                     return vec![Effect::SaveDates(format)];
                 }
             }
+            Message::DeletionChosen(mode) => {
+                if self.deletion != mode {
+                    self.deletion = mode;
+                    return vec![Effect::SaveDeletion(mode)];
+                }
+            }
             Message::CheckForUpdatesPressed => return vec![Effect::CheckForUpdates],
             Message::PlaylistChosen(id) => {
                 if self.playlists.choose(id) {
@@ -1144,6 +1187,28 @@ impl Model {
                 let path = directory.join(format!("618player-listening-history-{day}.csv"));
                 return vec![Effect::Library(LibraryCommand::ExportListens(path))];
             }
+            Message::ShowTrackInFolderPressed(track_id) => {
+                if let Some(&position) = self.track_positions.get(&track_id) {
+                    return vec![Effect::ShowInFolder(self.tracks[position].path.clone())];
+                }
+            }
+            Message::ShowAlbumInFolderPressed(album) => {
+                if let Some(folder) = self.album_folder(&album) {
+                    return vec![Effect::ShowInFolder(folder)];
+                }
+            }
+            Message::DeleteFilePressed(track_id) => {
+                if let Some(position) = self.playable(track_id) {
+                    let track = &self.tracks[position];
+                    return vec![Effect::DeleteFile {
+                        track: track_id,
+                        path: track.path.clone(),
+                        title: track.title.clone(),
+                        mode: self.deletion,
+                    }];
+                }
+            }
+            Message::FileDeleted(track_id) => return self.file_deleted(track_id),
             // The session is given out by `update`, which also waits for
             // the room to be left.
             Message::Closing => return self.room.close(),
@@ -1232,6 +1297,7 @@ impl Model {
             room: room::State::restored(),
             list_preferences: lists::saved(),
             dates: dates::saved(),
+            deletion: deletion::saved(),
             equalizer: equalizer::saved(),
             ..Self::default()
         };
@@ -1608,6 +1674,18 @@ impl Model {
         std::iter::once(stop).chain(self.show_current()).collect()
     }
 
+    /// The track's file was deleted: the track goes absent at once, out of
+    /// every list, before the library notices, and when it was playing the
+    /// next one plays, or playback stops after the last.
+    fn file_deleted(&mut self, track_id: i64) -> Vec<Effect> {
+        let Some(position) = self.playable(track_id) else {
+            return Vec::new();
+        };
+        self.tracks[position].present = false;
+        self.tracks_changed();
+        self.reconcile_current_track()
+    }
+
     /// The ids of the tracks of `listing`, as it is shown now. One that
     /// is behind is sorted first: a press reads it whether its tab shows
     /// or not.
@@ -1798,6 +1876,24 @@ impl Model {
             .into_iter()
             .map(|position| self.tracks[position].id)
             .collect()
+    }
+
+    /// The folder the album `identity` names is in: the one its tracks
+    /// share, which holds its disc folders when it has them. None when
+    /// the library has none of its tracks, or they share no folder.
+    fn album_folder(&self, identity: &str) -> Option<PathBuf> {
+        let mut folders = crate::library::album_track_indices(&self.tracks, identity)
+            .into_iter()
+            .filter_map(|position| self.tracks[position].path.parent());
+        let mut shared = folders.next()?.to_path_buf();
+        for folder in folders {
+            while !folder.starts_with(&shared) {
+                if !shared.pop() {
+                    return None;
+                }
+            }
+        }
+        Some(shared)
     }
 
     fn rebuild_listing(&mut self, listing: Listing) {
@@ -3834,6 +3930,76 @@ mod tests {
         assert!(update(&mut app, Message::DateFormatChosen(chosen)).is_empty());
     }
 
+    #[test]
+    fn choosing_where_deleted_files_go_keeps_it_once() {
+        let mut app = Model::default();
+        assert_eq!(app.deletion, deletion::Mode::Trash);
+        let permanent = deletion::Mode::Permanent;
+        let effects = update(&mut app, Message::DeletionChosen(permanent));
+        assert!(effects.contains(&Effect::SaveDeletion(permanent)));
+        assert_eq!(app.deletion, permanent);
+        assert!(update(&mut app, Message::DeletionChosen(permanent)).is_empty());
+    }
+
+    #[test]
+    fn a_file_is_deleted_as_the_user_chose_and_only_while_it_is_there() {
+        let deleted = |effects: Vec<Effect>| {
+            effects.into_iter().find_map(|effect| match effect {
+                Effect::DeleteFile {
+                    track, path, mode, ..
+                } => Some((track, path, mode)),
+                _ => None,
+            })
+        };
+        let mut app = app_with_three_tracks();
+        assert_eq!(
+            deleted(update(&mut app, Message::DeleteFilePressed(2))),
+            Some((2, track_path(2), deletion::Mode::Trash))
+        );
+        let _ = update(
+            &mut app,
+            Message::DeletionChosen(deletion::Mode::Permanent),
+        );
+        assert_eq!(
+            deleted(update(&mut app, Message::DeleteFilePressed(2))),
+            Some((2, track_path(2), deletion::Mode::Permanent))
+        );
+
+        assert_eq!(deleted(update(&mut app, Message::DeleteFilePressed(999))), None);
+        let gone = absent(&app, 3);
+        let _ = update(&mut app, gone);
+        assert_eq!(deleted(update(&mut app, Message::DeleteFilePressed(3))), None);
+    }
+
+    #[test]
+    fn a_deleted_file_leaves_the_lists_at_once_and_playback_moves_on() {
+        let listed = |app: &Model| -> Vec<i64> {
+            (0..app.rows(Listing::Library).len())
+                .filter_map(|row| {
+                    app.listed_track(Listing::Library, row)
+                        .map(|track| track.id)
+                })
+                .collect()
+        };
+        let mut app = app_with_three_tracks();
+        let _ = update(&mut app, Message::TrackPressed(Listing::Library, 2));
+
+        let effects = update(&mut app, Message::FileDeleted(2));
+        assert_eq!(loaded(&effects).1, track_path(3));
+        assert_eq!(current_id(&app), Some(3));
+        assert_eq!(listed(&app), [1, 3]);
+
+        // With nothing left to play, playback stops.
+        let effects = update(&mut app, Message::FileDeleted(3));
+        assert_eq!(commands(&effects), [&audio::Command::Stop]);
+        assert!(app.current_track().is_none());
+
+        // A track that is not playing only leaves the lists.
+        assert!(commands(&update(&mut app, Message::FileDeleted(1))).is_empty());
+        assert!(listed(&app).is_empty());
+        assert!(update(&mut app, Message::FileDeleted(1)).is_empty());
+    }
+
     fn playlist(id: i64, name: &str, tracks: &[i64]) -> crate::library::Playlist {
         crate::library::Playlist {
             id,
@@ -4136,6 +4302,40 @@ mod tests {
         // An album the library does not have queues nothing.
         let _ = update(&mut app, Message::AlbumPlayPressed("no such album".into()));
         assert_eq!(queued_ids(&app), [4, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_track_shows_its_file_and_an_album_the_folder_its_tracks_share() {
+        let shown = |effects: Vec<Effect>| {
+            effects.into_iter().find_map(|effect| match effect {
+                Effect::ShowInFolder(path) => Some(path),
+                _ => None,
+            })
+        };
+        let (mut app, album, other) = app_with_two_albums();
+        let effects = update(&mut app, Message::ShowTrackInFolderPressed(2));
+        assert_eq!(shown(effects), Some(track_path(2)));
+        let effects = update(&mut app, Message::ShowAlbumInFolderPressed(album));
+        assert_eq!(shown(effects), Some(PathBuf::from("/music/album")));
+        let effects = update(&mut app, Message::ShowAlbumInFolderPressed(other));
+        assert_eq!(shown(effects), Some(PathBuf::from("/music/other")));
+
+        // What the library does not have shows nothing.
+        let effects = update(&mut app, Message::ShowTrackInFolderPressed(999));
+        assert_eq!(shown(effects), None);
+        let effects = update(&mut app, Message::ShowAlbumInFolderPressed("no such album".into()));
+        assert_eq!(shown(effects), None);
+
+        // An album of a folder a disc shows the folder that holds them.
+        let discs = (1..=2).map(|disc| {
+            let path = PathBuf::from(format!("/music/set/cd{disc}/1.flac"));
+            test_track(disc, path, Some("set"))
+        });
+        let mut app = Model::default();
+        let _ = update(&mut app, Message::LibraryEvent(LibraryEvent::Loaded(discs.collect())));
+        let set = SharedString::from(app.tracks[0].album_identity().to_owned());
+        let effects = update(&mut app, Message::ShowAlbumInFolderPressed(set));
+        assert_eq!(shown(effects), Some(PathBuf::from("/music/set")));
     }
 
     #[test]

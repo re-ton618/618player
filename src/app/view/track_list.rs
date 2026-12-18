@@ -14,7 +14,9 @@ use crate::app::store::{store, Store};
 use crate::app::thumbnails::Source;
 use crate::app::Message;
 use crate::library::{SortDirection, Track};
-use crate::ui::{caption, menu_divider, menu_row, menu_submenu, subject_menu, Icon};
+use crate::ui::{
+    caption, menu_divider, menu_row, menu_submenu, subject_menu, Icon, SHOW_IN_FOLDER,
+};
 
 /// The column titles: 28 and their bottom line.
 pub(super) const HEADER_HEIGHT: f32 = 29.0;
@@ -147,8 +149,8 @@ fn header(store: Store, listing: Listing, layout: &Layout) -> View {
 /// A cell of the list: it shows whichever row it is given. A line with
 /// its bottom edge, a detailed one behind its track's cover; the current
 /// track is `card` with accent text. A press plays it; the secondary
-/// button opens the menu that queues it, puts it in a playlist, or takes
-/// it out of the one listed.
+/// button opens the menu that queues it, puts it in a playlist, takes it
+/// out of the one listed, or shows its file in its folder.
 fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> impl IntoElement {
     let Layout {
         density,
@@ -259,7 +261,7 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> im
             },
         ));
 
-    subject_menu(line)
+    let menu = subject_menu(line)
         .child(menu_row("Play Next", move || {
             ask(&Message::PlayNextPressed)
         }))
@@ -273,4 +275,22 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> im
                 ask(&Message::RemoveFromPlaylistPressed)
             }))
         })
+        .when_some(SHOW_IN_FOLDER, |menu, label| {
+            menu.child(menu_divider()).child(menu_row(label, move || {
+                ask(&Message::ShowTrackInFolderPressed)
+            }))
+        });
+    // Last, as it is the one that cannot be taken back; a phone deletes
+    // no files. Its label follows the choice in Settings.
+    #[cfg(not(target_os = "android"))]
+    let menu = {
+        let deletion = store.select(|model| model.deletion);
+        menu.child(dynamic(move || {
+            menu_row(deletion.get().action(), move || {
+                ask(&Message::DeleteFilePressed)
+            })
+            .into_element()
+        }))
+    };
+    menu
 }

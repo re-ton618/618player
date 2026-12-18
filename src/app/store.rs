@@ -1,6 +1,7 @@
 //! The app's store: the [`Model`] in one signal, the only writer of it, and
 //! the effects its updates ask for.
 
+use nsh_base::alert_dialog;
 use nsh_core::file_dialog::{FileFilter, OpenDialog};
 use nsh_core::prelude::*;
 use tokio::sync::mpsc::unbounded_channel;
@@ -8,7 +9,8 @@ use tokio::sync::mpsc::unbounded_channel;
 use super::room::Message as RoomMessage;
 use super::thumbnails::{self, Limits, Thumbnails};
 use super::{
-    Effect, Listing, Message, Model, albums, artists, lyrics, playback, playlists, session, update,
+    Effect, Listing, Message, Model, albums, artists, deletion, lyrics, playback, playlists,
+    session, update,
 };
 use crate::audio;
 use crate::library::{self, Library};
@@ -261,6 +263,7 @@ impl Store {
                 Effect::SaveRoomPlayed(played) => super::room::save_played(&played),
                 Effect::SaveListPreferences(preferences) => super::lists::save(&preferences),
                 Effect::SaveDates(format) => super::dates::save(format),
+                Effect::SaveDeletion(mode) => super::deletion::save(mode),
                 Effect::SaveAlbumPreferences(preferences) => albums::save(preferences),
                 Effect::ScrollAlbumsToTop => {
                     self.album_grid.scroll_to_offset(px(0.0), false);
@@ -269,12 +272,77 @@ impl Store {
                 Effect::ScrollArtistsToTop => {
                     self.artist_grid.scroll_to_offset(px(0.0), false);
                 }
+                Effect::ShowInFolder(path) => {
+                    let shown = reveal_path(path);
+                    spawn(async move {
+                        if let Err(error) = shown.await {
+                            crate::platform::report_error(&format!(
+                                "Showing the file in its folder failed: {error}"
+                            ));
+                        }
+                    });
+                }
+                Effect::DeleteFile {
+                    track,
+                    path,
+                    title,
+                    mode,
+                } => self.delete_file(track, path, title, mode),
                 Effect::CheckForUpdates => crate::platform::updates::check(false),
                 Effect::SyncLibrary => self
                     .library
                     .with(|library| library.sync(std::time::Duration::from_secs(1))),
             }
         }
+    }
+
+    /// Deletes the file of the track titled `title` as `mode` says: to the
+    /// trash at once, or for good, off the UI thread, once the user is sure
+    /// in the system's alert. Once it is gone the track goes; what kept it
+    /// is told the user in another alert.
+    fn delete_file(
+        &self,
+        track: i64,
+        path: std::path::PathBuf,
+        title: String,
+        mode: deletion::Mode,
+    ) {
+        let store = *self;
+        spawn(async move {
+            let deleted = match mode {
+                deletion::Mode::Trash => move_to_trash(path).await.map(|_| ()),
+                deletion::Mode::Permanent => {
+                    let answer = alert_dialog()
+                        .title(format!("Delete \u{201c}{title}\u{201d} from disk?"))
+                        .description("The file is deleted for good; it cannot be taken back.")
+                        .cancel("cancel", "Cancel")
+                        .destructive("delete", "Delete")
+                        .show();
+                    let sure = answer
+                        .await
+                        .is_ok_and(|answer| answer.action.as_deref() == Some("delete"));
+                    if !sure {
+                        return;
+                    }
+                    blocking(move || std::fs::remove_file(&path).map_err(|error| error.to_string()))
+                        .await
+                        .unwrap_or_else(|error| Err(error.to_string()))
+                }
+            };
+            match deleted {
+                Ok(()) => store.dispatch(Message::FileDeleted(track)),
+                Err(error) => {
+                    eprintln!("Deleting {title} failed: {error}");
+                    let _ = alert_dialog()
+                        .title(format!("\u{201c}{title}\u{201d} could not be deleted"))
+                        .description(error)
+                        .action("ok", "OK")
+                        .close_on_escape(true)
+                        .show()
+                        .await;
+                }
+            }
+        });
     }
 
     /// Reads the artwork embedded in the file at `path` off the UI thread,
