@@ -1,7 +1,10 @@
-Mornye support, a new Visualizer style, and new defaults.
+Rooms, a beta: let friends into a room to see what you play, as it plays.
 
-- Mornye: pair with the Mornye desktop app in Settings > Library and fetch music from the new Mornye tab
-- Visualizer: the new Bloom style colors Nebula's cloud with each hit in the music
-- Visualizer: Meadow is now the default style; Dots and Kaleidoscope are gone
-- Library: sorted by date added, newest first, at launch
-- Warning strips no longer show a stray left edge
+- Rooms: open a room from the new Room tab (+ > Room) and send its invite; whoever has it asks to be let in, and is in once you accept
+- Rooms: a guest sees who is in the room and what plays, and keeps a Played list to look back in, copy or clear; it stays from launch to launch
+- Rooms: the host can remove a guest or close the room; quitting the app leaves the room, and the others are told at once
+- Beta: there is no audio yet; a room shows what plays, a guest does not hear it
+- Beta: the people in a room can see each other's IP address, so open and join rooms only with people you trust
+- To try: open a room on one device and join it from another (Windows, Linux or Android), on the same network and across two; accept and decline a join, play a few tracks, remove a guest, leave, close the room, quit while in one, and paste a wrong or an old invite
+- If a room does not work: press Copy log in the Room tab and send what it copies to the developer
+- Known limits: a room needs the internet, even between two devices at home; it holds 16 people; its invite is of no use once it is closed; a paused track still shows as playing; when someone's app is killed or loses its network, the others find out after about half a minute; on Android, a room may drop when the network changes or the app is long in the background
