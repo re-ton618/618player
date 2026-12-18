@@ -3,6 +3,8 @@
 //! over the window: what it tells of itself, with the cell that closes it
 //! at its end, over its tracks, listed as the library's are.
 
+use std::ops::RangeInclusive;
+
 use nsh_base::{button, dialog, theme};
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
@@ -81,7 +83,8 @@ pub(super) fn side_in(width: f32, columns: u32) -> f32 {
 /// The Albums tab: the albums the search finds, in the order the user
 /// chose, as a grid that fills the tab's width with tiles of the size the
 /// user chose, each against the next with only their lines between them;
-/// a virtualized list, a row of tiles a row.
+/// a virtualized list, a row of tiles a row, that reads the covers of the
+/// tiles it comes near ahead of them.
 pub(super) fn albums() -> impl IntoElement {
     let store = store();
     let count = store.select(|model| model.albums.tiles().len());
@@ -119,6 +122,16 @@ pub(super) fn albums() -> impl IntoElement {
             )
             .columns(move || columns.get())
             .estimated_item_size(move || px(side.get() + TILE_EXTRA))
+            .on_prefetch(move |tiles: &RangeInclusive<usize>| {
+                store.prefetch_album_covers(|model| {
+                    let shown = model.albums.tiles();
+                    tiles
+                        .clone()
+                        .filter_map(|at| shown.get(at))
+                        .map(|album| album.cover.clone())
+                        .collect()
+                });
+            })
             .flex_1()
             .element_ref(&store.album_grid())
         }))

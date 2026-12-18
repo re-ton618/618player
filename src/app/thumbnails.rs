@@ -91,6 +91,8 @@ struct Entry {
     cover: Cover,
     /// When it was last shown, by the cache's clock.
     used: u64,
+    /// Read ahead, and asked for by no row yet.
+    ahead: bool,
 }
 
 struct Cache {
@@ -98,9 +100,16 @@ struct Cache {
     entries: HashMap<Key, Entry>,
     /// What is yet to be read, the last asked for last.
     waiting: Vec<Source>,
+    /// What is read ahead once nothing waits: the covers of the rows a list
+    /// comes near, in the order it gave them.
+    ahead: Vec<Source>,
     /// How many files are being read.
     reading: usize,
     clock: u64,
+    /// The clock when the last read ended. Every row that shows a cover asks
+    /// for it again then ([`Self::shown`]), so the covers stamped later are
+    /// the ones on screen.
+    ended: u64,
 }
 
 impl Cache {
@@ -109,27 +118,35 @@ impl Cache {
             limits,
             entries: HashMap::new(),
             waiting: Vec::new(),
+            ahead: Vec::new(),
             reading: 0,
             clock: 0,
+            ended: 0,
         }
     }
 
     /// Takes note that `source` is wanted; true when that is news, and it
     /// now waits to be read.
     fn want(&mut self, source: &Source) -> bool {
-        if self.entries.contains_key(&source.key) {
+        if let Some(entry) = self.entries.get_mut(&source.key) {
+            entry.ahead = false;
             return false;
         }
+        // Read ahead no more: a row waits for it now.
+        self.ahead.retain(|ahead| ahead.key != source.key);
         self.clock += 1;
         self.entries.insert(
             source.key.clone(),
             Entry {
                 cover: Cover::Pending,
                 used: self.clock,
+                ahead: false,
             },
         );
         self.waiting.push(source.clone());
-        if self.waiting.len() > self.limits.waiting {
+        // What is read ahead makes room first, the last given first.
+        if self.waiting.len() + self.ahead.len() > self.limits.waiting && self.ahead.pop().is_none()
+        {
             // Forgotten, so that it is read when it is asked for again.
             let dropped = self.waiting.remove(0);
             self.entries.remove(&dropped.key);
@@ -137,32 +154,78 @@ impl Cache {
         true
     }
 
+    /// Takes note that `sources` are the covers of the rows a list comes
+    /// near, in place of those it came near before: read once nothing asked
+    /// for waits, and only those neither kept nor waited for already, as
+    /// many as the covers waited for leave room for. True when one is.
+    fn prefetch(&mut self, sources: impl IntoIterator<Item = Source>) -> bool {
+        let room = self.limits.waiting.saturating_sub(self.waiting.len());
+        self.ahead.clear();
+        for source in sources {
+            if self.ahead.len() >= room {
+                break;
+            }
+            if !self.entries.contains_key(&source.key)
+                && !self.ahead.iter().any(|ahead| ahead.key == source.key)
+            {
+                self.ahead.push(source);
+            }
+        }
+        !self.ahead.is_empty()
+    }
+
     /// The next file to read, when another may be read now.
     fn next(&mut self) -> Option<Source> {
         if self.reading >= self.limits.reads {
             return None;
         }
-        let source = self.waiting.pop()?;
+        let source = match self.waiting.pop() {
+            Some(source) => source,
+            None if !self.ahead.is_empty() => {
+                let source = self.ahead.remove(0);
+                self.clock += 1;
+                self.entries.insert(
+                    source.key.clone(),
+                    Entry {
+                        cover: Cover::Pending,
+                        used: self.clock,
+                        ahead: true,
+                    },
+                );
+                source
+            }
+            None => return None,
+        };
         self.reading += 1;
         Some(source)
     }
 
-    /// The read of `key` ended with `cover` (none: the file has none).
+    /// The read of `key` ended with `cover` (none: the file has none). A
+    /// cover read ahead lets go of none on screen: of itself, when every
+    /// other one kept is.
     fn finish(&mut self, key: Key, cover: Option<ImageSrc>) {
         self.reading = self.reading.saturating_sub(1);
+        let mut ahead = false;
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.cover = cover.map_or(Cover::Missing, Cover::Ready);
+            ahead = entry.ahead;
         }
+        let ended = self.ended;
         while self.entries.len() > self.limits.kept {
             let oldest = self
                 .entries
                 .iter()
                 .filter(|(_, entry)| !matches!(entry.cover, Cover::Pending))
+                .filter(|(_, entry)| !ahead || entry.used <= ended)
                 .min_by_key(|(_, entry)| entry.used)
-                .map(|(key, _)| key.clone());
+                .map(|(key, _)| key.clone())
+                .or_else(|| ahead.then(|| key.clone()));
             let Some(oldest) = oldest else { break };
-            self.entries.remove(&oldest);
+            if self.entries.remove(&oldest).is_none() {
+                break;
+            }
         }
+        self.ended = self.clock;
     }
 
     /// The cover of `key` once it is read, which this shows again.
@@ -216,6 +279,15 @@ impl Thumbnails {
                 self.cache.with(|cache| cache.shown(key))
             })
         })
+    }
+
+    /// Reads ahead the covers of the rows a list comes near (`sources`),
+    /// once those its rows on screen ask for are read: in place of what it
+    /// came near before, which its rows ask for themselves if they show it.
+    pub(super) fn prefetch(self, sources: Vec<Source>) {
+        if self.cache.with(|cache| cache.prefetch(sources)) {
+            self.pump();
+        }
     }
 
     /// Starts as many of the waiting reads as may run now.
@@ -314,5 +386,115 @@ mod tests {
         assert_eq!(cache.entries.len(), KEPT);
         assert!(cache.shown(&Key::Track(0)).is_some());
         assert!(!cache.entries.contains_key(&Key::Track(1)));
+    }
+
+    /// A cache that keeps two covers, reads one at a time and waits for
+    /// four.
+    fn small() -> Cache {
+        Cache::new(Limits {
+            side: 1,
+            kept: 2,
+            reads: 1,
+            waiting: 4,
+        })
+    }
+
+    /// Reads `id`'s cover to its end, with nothing else being read.
+    fn read(cache: &mut Cache, id: i64) {
+        assert_eq!(cache.next(), Some(source(id)));
+        cache.finish(Key::Track(id), Some(image()));
+    }
+
+    #[test]
+    fn what_is_read_ahead_is_read_after_what_rows_ask_for() {
+        let mut cache = rows();
+        assert!(cache.want(&source(1)));
+        assert!(cache.prefetch([source(2), source(3), source(4)]));
+        assert!(cache.want(&source(5)));
+        // A row asks for one that was to be read ahead: it waits as any.
+        assert!(cache.want(&source(3)));
+
+        assert_eq!(cache.next(), Some(source(3)));
+        assert_eq!(cache.next(), Some(source(5)));
+        cache.finish(Key::Track(3), None);
+        cache.finish(Key::Track(5), None);
+        assert_eq!(cache.next(), Some(source(1)));
+        assert_eq!(cache.next(), Some(source(2)));
+        cache.finish(Key::Track(1), None);
+        assert_eq!(cache.next(), Some(source(4)));
+        assert_eq!(cache.next(), None);
+    }
+
+    #[test]
+    fn rows_come_near_replace_those_come_near_before() {
+        let mut cache = rows();
+        assert!(cache.prefetch([source(1), source(2)]));
+        assert!(cache.prefetch([source(3)]));
+        assert_eq!(cache.next(), Some(source(3)));
+        assert_eq!(cache.next(), None);
+        cache.finish(Key::Track(3), None);
+        assert_eq!(cache.next(), None);
+        // Forgotten, so that a row reads them when it shows them.
+        assert!(cache.want(&source(1)));
+    }
+
+    #[test]
+    fn what_is_read_ahead_never_crowds_out_what_is_asked_for() {
+        let mut cache = small();
+        for id in 1..=3 {
+            assert!(cache.want(&source(id)));
+        }
+        assert!(cache.prefetch([source(4), source(5), source(6)]));
+        assert_eq!(cache.ahead, [source(4)]);
+        assert!(cache.want(&source(7)));
+        assert!(cache.ahead.is_empty());
+        assert_eq!(cache.waiting.len(), 4);
+    }
+
+    #[test]
+    fn a_cover_kept_or_waited_for_is_not_read_ahead() {
+        let mut cache = rows();
+        cache.want(&source(1));
+        cache.want(&source(2));
+        assert_eq!(cache.next(), Some(source(2)));
+        cache.finish(Key::Track(2), None);
+        assert_eq!(cache.next(), Some(source(1)));
+
+        assert!(cache.prefetch([source(1), source(2), source(3), source(3)]));
+        assert_eq!(cache.ahead, [source(3)]);
+        assert!(!cache.prefetch([source(1), source(2)]));
+        // One being read ahead is read once, whoever asks for it again.
+        cache.finish(Key::Track(1), None);
+        assert!(cache.prefetch([source(4)]));
+        assert_eq!(cache.next(), Some(source(4)));
+        assert!(!cache.want(&source(4)));
+        assert!(!cache.prefetch([source(4)]));
+    }
+
+    #[test]
+    fn a_cover_read_ahead_lets_go_of_none_on_screen() {
+        let mut cache = small();
+        cache.want(&source(1));
+        read(&mut cache, 1);
+        cache.want(&source(2));
+        read(&mut cache, 2);
+        // The rows on screen ask again as a read ends: 1 shows, 2 no more.
+        cache.shown(&Key::Track(1));
+
+        cache.prefetch([source(3)]);
+        read(&mut cache, 3);
+        assert!(cache.entries.contains_key(&Key::Track(1)));
+        assert!(!cache.entries.contains_key(&Key::Track(2)));
+        assert!(cache.entries.contains_key(&Key::Track(3)));
+
+        // Both show now: the next one read ahead lets go of itself.
+        cache.shown(&Key::Track(1));
+        cache.shown(&Key::Track(3));
+        cache.prefetch([source(4)]);
+        read(&mut cache, 4);
+        assert!(cache.shown(&Key::Track(1)).is_some());
+        assert!(cache.shown(&Key::Track(3)).is_some());
+        assert!(!cache.entries.contains_key(&Key::Track(4)));
+        assert!(cache.want(&source(4)));
     }
 }

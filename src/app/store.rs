@@ -169,6 +169,21 @@ impl Store {
         self.album_covers.cover(source)
     }
 
+    /// Reads ahead the small covers `sources` names in the model: those of
+    /// the rows a list comes near, read once the rows on screen have theirs.
+    pub(super) fn prefetch_covers(&self, sources: impl FnOnce(&Model) -> Vec<thumbnails::Source>) {
+        self.thumbnails.prefetch(self.model.with_untracked(sources));
+    }
+
+    /// Reads ahead the covers of the Albums tab's tiles `sources` names in
+    /// the model, as [`Self::prefetch_covers`] does a list's.
+    pub(super) fn prefetch_album_covers(
+        &self,
+        sources: impl FnOnce(&Model) -> Vec<thumbnails::Source>,
+    ) {
+        self.album_covers.prefetch(self.model.with_untracked(sources));
+    }
+
     /// The window is about to close: the session is saved before it does.
     pub(crate) fn closing(&self) {
         self.dispatch(Message::Closing);

@@ -50,10 +50,15 @@ pub(super) const fn row_height(density: Density) -> f32 {
     }
 }
 
+/// Whether the rows of `density` start with their track's cover.
+pub(super) fn has_covers(density: Density) -> bool {
+    density == Density::Detailed
+}
+
 /// The room at the start of a row that its cover takes, which the column
 /// titles leave too: none where the rows have no cover.
 pub(super) fn cover_room(density: Density) -> Option<View> {
-    (density == Density::Detailed).then(|| view().w(px(COVER_SIZE)).h_full().flex_shrink_0())
+    has_covers(density).then(|| view().w(px(COVER_SIZE)).h_full().flex_shrink_0())
 }
 
 /// The cover a detailed row starts with: that of the track `source`

@@ -2,11 +2,13 @@
 //! a track. Which columns it has, and in what order, is the user's choice
 //! ([`Layout`]); its rows and their order are the model's.
 
+use std::ops::RangeInclusive;
+
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
 use super::columns;
-use super::track_rows::{cover, cover_room, row_height, Layout};
+use super::track_rows::{cover, cover_room, has_covers, row_height, Layout};
 use crate::app::dates;
 use crate::app::listing::Listing;
 use crate::app::lists::{Column, List};
@@ -48,7 +50,8 @@ impl Row {
 
 /// The column titles of `listing` over the virtualized list of its rows.
 /// Rows of another density, or with other columns, are other rows: the
-/// list is made again when the user chooses how it is laid out.
+/// list is made again when the user chooses how it is laid out. Rows with
+/// covers read those of the rows the list comes near ahead of them.
 pub(in crate::app) fn track_list(listing: Listing) -> impl IntoElement {
     let store = store();
     let count = store.select(move |model| model.rows(listing).len());
@@ -59,11 +62,22 @@ pub(in crate::app) fn track_list(listing: Listing) -> impl IntoElement {
         untracked(move || {
             let header = header(store, listing, &layout);
             let height = row_height(layout.density);
+            let covers = has_covers(layout.density);
             let list = list(
                 move || count.get(),
                 move |at| track_row(store, listing, layout.clone(), at),
             )
             .estimated_item_size(px(height))
+            .when(covers, |list| {
+                list.on_prefetch(move |rows: &RangeInclusive<usize>| {
+                    store.prefetch_covers(|model| {
+                        rows.clone()
+                            .filter_map(|row| model.listed_track(listing, row))
+                            .map(Source::of)
+                            .collect()
+                    });
+                })
+            })
             .flex_1()
             .element_ref(&store.list(listing));
 
