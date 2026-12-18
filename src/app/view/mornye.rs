@@ -402,7 +402,7 @@ fn found_row(store: Store, found: Found, busy: Memo<bool>) -> View {
 }
 
 /// A row of the piece after its first, `height` under its top line.
-fn row(height: f32) -> View {
+pub(super) fn row(height: f32) -> View {
     view()
         .w_full()
         .h(px(height + CHROME_BORDER_WIDTH))
@@ -434,7 +434,7 @@ fn cover_image(source: impl Fn() -> ImageSrc + 'static) -> impl IntoElement {
 
 /// A track's name, semibold, over who it is by, muted: each one line, told
 /// whole on hover.
-fn names(title: String, byline: String) -> View {
+pub(super) fn names(title: String, byline: String) -> View {
     let whole = if byline.is_empty() {
         title.clone()
     } else {
@@ -488,7 +488,11 @@ fn stage_cell(said: String, failed: bool) -> View {
 /// A text cell of the piece, which is on `card`: `background` on hover,
 /// `border` while pressed, a ring on keyboard focus; in the accent for the
 /// main thing a row does. The caller sets its size and its edge.
-fn action(says: &'static str, accent: bool, on_press: impl Fn() + 'static) -> ButtonElement {
+pub(super) fn action(
+    says: &'static str,
+    accent: bool,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
     button()
         .flex_row()
         .items_center()

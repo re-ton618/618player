@@ -10,6 +10,7 @@ mod playback;
 mod playlist_prompt;
 mod playlists;
 mod queue_list;
+mod room;
 mod settings;
 mod song_information;
 mod stats;

@@ -5,6 +5,7 @@ use nsh_core::file_dialog::{FileFilter, OpenDialog};
 use nsh_core::prelude::*;
 use tokio::sync::mpsc::unbounded_channel;
 
+use super::room::Message as RoomMessage;
 use super::thumbnails::{self, Limits, Thumbnails};
 use super::{
     Effect, Listing, Message, Model, albums, artists, lyrics, playback, playlists, session, update,
@@ -12,6 +13,7 @@ use super::{
 use crate::audio;
 use crate::library::{self, Library};
 use crate::platform::mornye;
+use crate::platform::room::Link;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Store {
@@ -25,6 +27,8 @@ pub(crate) struct Store {
     player: Stored<audio::Player>,
     library: Stored<Library>,
     session: Stored<session::Writer>,
+    /// What carries the room this player hosts or is in.
+    room: Stored<Link>,
     /// The covers the lists show beside their tracks.
     thumbnails: Thumbnails,
     /// The covers of the Albums tab's tiles.
@@ -40,6 +44,7 @@ impl Store {
     pub(crate) fn new() -> Self {
         let (events, mut reports) = unbounded_channel();
         let (library_events, mut library_reports) = unbounded_channel();
+        let (room_events, mut room_reports) = unbounded_channel();
         let model = Model::restored();
         // The theme the last run was in, before anything is drawn.
         crate::theme::apply(model.theme);
@@ -59,6 +64,7 @@ impl Store {
                 library_events.send(event).is_ok()
             })),
             session: stored(session::Writer::spawn()),
+            room: stored(Link::spawn(move |event| room_events.send(event).is_ok())),
             thumbnails: Thumbnails::new(Limits::ROWS),
             album_covers: Thumbnails::new(Limits::TILES),
             owner: Owner::current(),
@@ -71,6 +77,11 @@ impl Store {
         spawn(async move {
             while let Some(event) = library_reports.recv().await {
                 store.dispatch(Message::LibraryEvent(event));
+            }
+        });
+        spawn(async move {
+            while let Some(event) = room_reports.recv().await {
+                store.dispatch(Message::Room(RoomMessage::Linked(event)));
             }
         });
         super::input::bind(move |message| store.dispatch(Message::Tabs(message)));
@@ -243,6 +254,10 @@ impl Store {
                     Message::MornyeWatched,
                 ),
                 Effect::OpenMornye => self.ask_mornye(false, mornye::open, Message::MornyeOpened),
+                Effect::Room(command) => self.room.with(|room| room.send(command)),
+                Effect::AwaitRoomLeft => self.room.with(|room| room.wait_until_left()),
+                Effect::SaveRoomName(name) => super::room::save_name(&name),
+                Effect::SaveRoomPlayed(played) => super::room::save_played(&played),
                 Effect::SaveListPreferences(preferences) => super::lists::save(&preferences),
                 Effect::SaveDates(format) => super::dates::save(format),
                 Effect::SaveAlbumPreferences(preferences) => albums::save(preferences),

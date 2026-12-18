@@ -14,6 +14,7 @@ mod mornye;
 mod playback;
 mod playlists;
 mod queue;
+mod room;
 mod session;
 mod settings_tab;
 mod stats_tab;
@@ -114,6 +115,9 @@ pub(crate) struct Model {
     /// The tracks that play one after another, and which of them is
     /// current.
     queue: queue::State,
+    /// The room friends are let into, or the one of a friend's this player
+    /// is in (the Room tab).
+    room: room::State,
     /// Tracks in a row the player failed on.
     playback_failures: u8,
     /// Where in the current track the last run was, until the library has
@@ -174,6 +178,7 @@ impl Default for Model {
             equalizer: equalizer::State::default(),
             equalizer_notice: None,
             queue: queue::State::default(),
+            room: room::State::default(),
             playback_failures: 0,
             resume_at: None,
             saved: Saved::default(),
@@ -339,6 +344,8 @@ enum Message {
     /// A track Mornye fetched is to play, with the rest it fetched as the
     /// queue (the Mornye tab).
     MornyeTrackPressed(i64),
+    /// The Room tab was used, or what it asked for came back.
+    Room(room::Message),
     /// How much the rows of the lists show (the Settings tab).
     ListDensityChosen(lists::Density),
     /// The Settings tab is to show the columns of this list.
@@ -495,6 +502,18 @@ enum Effect {
     /// Opens the Mornye on this computer; what came of it comes back as
     /// [`Message::MornyeOpened`].
     OpenMornye,
+    /// Asks the link of the room this player opens, hosts, asks to be let
+    /// into or is in; what the link tells comes back as
+    /// [`room::Message::Linked`].
+    Room(crate::platform::room::Command),
+    /// Waits, a moment at most, until the link has left the room and those
+    /// in it were told: for when the app is about to go.
+    AwaitRoomLeft,
+    /// Keeps what this player calls itself in a room for the next launch.
+    SaveRoomName(String),
+    /// Keeps what played in the rooms this player was in for the next
+    /// launch.
+    SaveRoomPlayed(Vec<crate::platform::room::Song>),
     /// Keeps how the lists are drawn for the next launch.
     SaveListPreferences(lists::Preferences),
     /// Keeps how dates are written for the next launch.
@@ -524,6 +543,10 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
         model.mornye.library_changed();
     }
     let mut effects = model.handle(message);
+    // A room left as the app goes: its link is told first, and waited for
+    // last, once the rest of what closing waits for is done.
+    let leave = Effect::Room(crate::platform::room::Command::Leave);
+    let leaves_room = closing && effects.contains(&leave);
     if closing {
         model.playback.flush_listen();
     }
@@ -542,7 +565,11 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     effects.extend(model.sync_playlist_artwork());
     effects.extend(model.sync_lyrics());
     effects.extend(model.sync_mornye());
+    effects.extend(room::sync(model));
     effects.extend(model.save_session(closing));
+    if leaves_room {
+        effects.push(Effect::AwaitRoomLeft);
+    }
     effects
 }
 
@@ -901,6 +928,7 @@ impl Model {
             Message::MornyeOpenPressed => return self.mornye.open().into_iter().collect(),
             Message::MornyeOpened(result) => self.mornye.opened(result),
             Message::MornyeWatched(result) => self.mornye.watched(result),
+            Message::Room(message) => return self.room.update(message),
             Message::MornyeTrackPressed(track_id) => {
                 let fetched = self.mornye.fetched();
                 return self.play_listed(fetched, track_id);
@@ -1113,8 +1141,9 @@ impl Model {
                 let path = directory.join(format!("618player-listening-history-{day}.csv"));
                 return vec![Effect::Library(LibraryCommand::ExportListens(path))];
             }
-            // The session is given out by `update`.
-            Message::Closing => {}
+            // The session is given out by `update`, which also waits for
+            // the room to be left.
+            Message::Closing => return self.room.close(),
         }
 
         Vec::new()
@@ -1197,6 +1226,7 @@ impl Model {
             theme: crate::theme::saved(),
             discord_presence: crate::platform::presence::saved(),
             mornye: mornye::State::restored(),
+            room: room::State::restored(),
             list_preferences: lists::saved(),
             dates: dates::saved(),
             equalizer: equalizer::saved(),
@@ -2878,6 +2908,74 @@ mod tests {
             stats(update(&mut app, Message::StatsPeriodChosen(Period::Year))),
             [Period::Year]
         );
+    }
+
+    #[test]
+    fn a_room_is_opened_outside_the_update_and_told_what_plays_and_who_is_in() {
+        use crate::platform::room::{test_invite, Command, Event, Heard, Programme};
+
+        /// What `effects` have the room's link tell its guests: the name of
+        /// what plays, and who is in.
+        fn told(effects: &[Effect]) -> Option<(Option<&str>, &[String])> {
+            let told = effects.iter().find_map(|effect| match effect {
+                Effect::Room(Command::Tell(programme)) => Some(programme),
+                _ => None,
+            });
+            told.map(|Programme { playing, people }| {
+                let playing = playing.as_ref().map(|song| song.title.as_str());
+                (playing, people.as_slice())
+            })
+        }
+        let linked = |heard| Message::Room(room::Message::Linked(Event { session: 1, heard }));
+        let nobody: &[String] = &[];
+
+        let mut app = app_with_tracks(4);
+        // Nobody hosts: playing tells nobody.
+        let effects = update(&mut app, Message::TrackPressed(Listing::Library, 1));
+        assert_eq!(told(&effects), None);
+
+        let opened = Command::Open {
+            session: 1,
+            name: "Someone".to_owned(),
+        };
+        assert_eq!(
+            update(&mut app, Message::Room(room::Message::CreatePressed)),
+            [Effect::Room(opened)]
+        );
+        // Open, the room is told what plays, and again only when it changed.
+        let effects = update(&mut app, linked(Heard::Opened(Ok(test_invite()))));
+        assert_eq!(told(&effects), Some((Some("Track 001"), nobody)));
+        let effects = update(&mut app, Message::VolumeChanged(40));
+        assert_eq!(told(&effects), None);
+        let effects = update(&mut app, Message::TrackPressed(Listing::Library, 2));
+        assert_eq!(told(&effects), Some((Some("Track 002"), nobody)));
+
+        // Who asks is told of to nobody; let in, they are among who is in.
+        let asked = Heard::Asked {
+            peer: 1,
+            name: "Ada".to_owned(),
+        };
+        assert!(update(&mut app, linked(asked)).is_empty());
+        let effects = update(&mut app, Message::Room(room::Message::AcceptPressed(1)));
+        let accepted = Command::Answer {
+            peer: 1,
+            accepted: true,
+        };
+        assert_eq!(effects.first(), Some(&Effect::Room(accepted)));
+        let ada = ["Ada".to_owned()];
+        assert_eq!(told(&effects), Some((Some("Track 002"), ada.as_slice())));
+        let effects = update(&mut app, linked(Heard::Left(1)));
+        assert_eq!(told(&effects), Some((Some("Track 002"), nobody)));
+
+        // Closing leaves the room: its link is told first of all and
+        // waited for last, and an app in no room waits for none.
+        let effects = update(&mut app, Message::Closing);
+        assert_eq!(effects.first(), Some(&Effect::Room(Command::Leave)));
+        assert_eq!(effects.last(), Some(&Effect::AwaitRoomLeft));
+        assert_eq!(app.room.stage(), room::Stage::Outside);
+        let effects = update(&mut app, Message::Closing);
+        assert!(!effects.contains(&Effect::Room(Command::Leave)));
+        assert!(!effects.contains(&Effect::AwaitRoomLeft));
     }
 
     #[test]

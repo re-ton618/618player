@@ -40,6 +40,9 @@ pub(crate) mod presence {
 /// what a search found.
 pub(crate) mod mornye;
 
+/// The room friends are let into, and the invite to it.
+pub(crate) mod room;
+
 /// What came of asking for the device's music.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(

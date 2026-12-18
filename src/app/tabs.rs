@@ -32,12 +32,14 @@ pub(super) enum Kind {
     Stats,
     /// What the Mornye paired with is asked to fetch, and how far it is.
     Mornye,
+    /// The room friends are let into, to see what plays here.
+    Room,
     Settings,
 }
 
 impl Kind {
     /// Every tab, in the order the + menu offers them.
-    pub(super) const ALL: [Self; 14] = [
+    pub(super) const ALL: [Self; 15] = [
         Self::Library,
         Self::Albums,
         Self::Artists,
@@ -46,6 +48,7 @@ impl Kind {
         Self::Playlists,
         Self::Stats,
         Self::Mornye,
+        Self::Room,
         Self::NowPlaying,
         Self::Queue,
         Self::SongInformation,
@@ -69,6 +72,7 @@ impl Kind {
             Self::Playlists => "Playlists",
             Self::Stats => "Stats",
             Self::Mornye => "Mornye",
+            Self::Room => "Room",
             Self::Settings => "Settings",
         }
     }
@@ -88,6 +92,7 @@ impl Kind {
             Self::Playlists => "playlists",
             Self::Stats => "stats",
             Self::Mornye => "mornye",
+            Self::Room => "room",
             Self::Settings => "settings",
         }
     }
@@ -704,6 +709,7 @@ mod tests {
                 | Kind::Playlists
                 | Kind::Stats
                 | Kind::Mornye
+                | Kind::Room
                 | Kind::Visualizer
                 | Kind::Equalizer
                 | N
