@@ -2,13 +2,11 @@
 //! lets whoever has it ask to be let in; what the app asks of the room's
 //! link ([`Command`]) and what the link tells it ([`Event`]). The link
 //! ([`link`]) carries the room between players, and runs only while this
-//! player hosts a room, asks to be let into one or is in one. What it did
-//! and what kept it from it is in its log ([`log`]), for a tester to send.
+//! player hosts a room, asks to be let into one or is in one.
 
 mod link;
 mod wire;
 
-use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
@@ -22,53 +20,26 @@ const PREFIX: &str = "618room1-";
 const KEY_LENGTH: usize = 32;
 /// The bytes of an invite's secret: 256 bits, more than can be guessed.
 const SECRET_LENGTH: usize = 32;
-/// The lines kept of what the link noted: the last of them.
-const MOST_NOTES: usize = 200;
 /// How long the app waits, as it goes, for those in its room to be told.
 const LEAVE_PATIENCE: Duration = Duration::from_secs(2);
+/// A cover as a room shows it: a JPEG of a square this many pixels a side,
+/// and no more bytes of it than this. One that comes in is no larger than
+/// [`wire::MOST_COVER_SIDE`] a side.
+pub(crate) const COVER_SIDE: u32 = 256;
+pub(crate) const MOST_COVER: usize = 64 * 1024;
 
-/// What the link noted since the app started, the last [`MOST_NOTES`]
-/// lines of it: what kept a room from being opened, reached or stayed in.
-/// The Room tab copies it for a tester to send: a phone drops stderr, and a
-/// windowed app has none on Windows.
-static NOTES: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
-
-/// Keeps `said` in the log, under the time it is said (UTC), and tells the
-/// system's own log. What is said twice in a row is kept once. No invite's
-/// secret is ever said.
+/// Tells the system's log what the link did or what kept it from it:
+/// stderr on a computer, the log on a phone, which drops stderr. What is
+/// said twice in a row is said once. No invite's secret is ever said.
 fn note(said: impl fmt::Display) {
-    let said = said.to_string();
-    let mut notes = NOTES.lock().unwrap_or_else(PoisonError::into_inner);
-    let again = |last: &String| last.split_once(' ').is_some_and(|(_, last)| last == said);
-    if notes.back().is_some_and(again) {
-        return;
-    }
-    super::report_error(&format!("Room: {said}"));
-    if notes.len() == MOST_NOTES {
-        notes.pop_front();
-    }
-    let time = chrono::Utc::now().format("%H:%M:%S");
-    notes.push_back(format!("{time} {said}"));
-}
+    static LAST: Mutex<String> = Mutex::new(String::new());
 
-/// The link's log, as a tester sends it: what runs and where, then a line
-/// for each thing noted, the last one last.
-pub(crate) fn log() -> String {
-    let notes = NOTES.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut log = format!(
-        "618 Player {} on {} {}: the room's log, times in UTC\n",
-        env!("CARGO_PKG_VERSION"),
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-    );
-    if notes.is_empty() {
-        log.push_str("Nothing was noted.\n");
+    let said = said.to_string();
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if *last != said {
+        super::report_error(&format!("Room: {said}"));
+        *last = said;
     }
-    for line in notes.iter() {
-        log.push_str(line);
-        log.push('\n');
-    }
-    log
 }
 
 /// The invite to a room: the key of its host's player, and a secret of the
@@ -117,7 +88,7 @@ impl fmt::Debug for Invite {
 }
 
 /// A track as a room tells it: what it is called, and the tags that tell
-/// it from another. Its cover is not told.
+/// it from another. Its cover is shown apart ([`Command::Show`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Song {
     pub(crate) title: String,
@@ -158,6 +129,11 @@ pub(crate) enum Command {
     /// What plays in this player's room now and who is in it, for its
     /// guests: those in it and those let in later.
     Tell(Programme),
+    /// The cover of what plays in this player's room now, a JPEG no larger
+    /// than a room shows one ([`COVER_SIDE`], [`MOST_COVER`]), or that it
+    /// has none: for its guests, those in it and those let in later. The
+    /// cover of a track is shown once the track is told.
+    Show(Option<Vec<u8>>),
     /// Closes this player's room, or leaves the one it asks or is in.
     Leave,
 }
@@ -183,6 +159,9 @@ pub(crate) enum Heard {
     Left(u64),
     /// To a guest: what plays in the room now, and who is in it.
     Told(Programme),
+    /// To a guest: the cover of what plays in the room now, a JPEG no
+    /// larger than a room takes one, or that what plays has none.
+    Shown(Option<Vec<u8>>),
     /// To a guest: it is no longer in the room, and why.
     Ended(String),
 }
@@ -264,17 +243,21 @@ fn hex(bytes: &[u8]) -> String {
 
 /// The `N` bytes `digits` write, two digits a byte; none for anything else.
 fn unhex<const N: usize>(digits: &str) -> Option<[u8; N]> {
-    let digits = digits.as_bytes();
-    if digits.len() != 2 * N {
+    unhex_all(digits)?.try_into().ok()
+}
+
+/// The bytes `digits` write, two digits a byte; none for anything else.
+fn unhex_all(digits: &str) -> Option<Vec<u8>> {
+    let (pairs, rest) = digits.as_bytes().as_chunks::<2>();
+    if !rest.is_empty() {
         return None;
     }
-    let mut bytes = [0; N];
-    for (byte, [high, low]) in bytes.iter_mut().zip(digits.as_chunks::<2>().0) {
+    let byte = |[high, low]: &[u8; 2]| {
         let high = char::from(*high).to_digit(16)?;
         let low = char::from(*low).to_digit(16)?;
-        *byte = u8::try_from(high * 16 + low).ok()?;
-    }
-    Some(bytes)
+        u8::try_from(high * 16 + low).ok()
+    };
+    pairs.iter().map(byte).collect()
 }
 
 #[cfg(test)]
@@ -377,23 +360,6 @@ mod tests {
     }
 
     #[test]
-    fn the_log_tells_what_runs_and_keeps_the_last_of_what_was_noted() {
-        for number in 0..MOST_NOTES + 5 {
-            note(format_args!("a test's line {number}"));
-        }
-        note("a test's last line");
-        note("a test's last line");
-        let log = log();
-        let version = env!("CARGO_PKG_VERSION");
-        assert!(log.starts_with(&format!("618 Player {version} on ")));
-        assert!(log.lines().count() <= MOST_NOTES + 1);
-        // The links of the other tests note as this one does: theirs may
-        // come between these, never before the first of them is gone.
-        assert!(log.contains("a test's last line\n"));
-        assert!(!log.contains("a test's line 0\n"));
-    }
-
-    #[test]
     fn the_app_waits_for_a_room_to_be_left_only_while_there_is_one() {
         use std::time::Instant;
 
@@ -424,5 +390,11 @@ mod tests {
         assert_eq!(unhex::<4>("000FA5ff"), Some([0x00, 0x0f, 0xa5, 0xff]));
         assert_eq!(unhex::<4>("000fa5"), None);
         assert_eq!(unhex::<2>("00g0"), None);
+
+        let bytes: Vec<u8> = (0..=255).collect();
+        assert_eq!(unhex_all(&hex(&bytes)), Some(bytes));
+        assert_eq!(unhex_all(""), Some(Vec::new()));
+        assert_eq!(unhex_all("0"), None);
+        assert_eq!(unhex_all("0é"), None);
     }
 }

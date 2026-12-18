@@ -5,6 +5,7 @@ use nsh_core::prelude::*;
 use super::{volume_control, BAR_CELL_WIDTH, BAR_ICON_SIZE, PLAYBACK_BAR_HEIGHT};
 use crate::app::playback::Transport;
 use crate::app::queue::Repeat;
+use crate::app::room;
 use crate::app::store::{store, Store};
 use crate::app::Message;
 use crate::theme::CHROME_BORDER_WIDTH;
@@ -165,12 +166,22 @@ pub(super) fn playback_bar() -> impl IntoElement {
 
 /// The current track's position, a line the user drags to move it, and
 /// its length. The line takes presses `hit_height` around it; the times
-/// are `text_size`.
+/// are `text_size`. Neither is told of what plays in a room: while the
+/// bar shows that ([`room::showing`]), the line is empty and takes nothing.
 pub(in crate::app) fn progress(store: Store, hit_height: f32, text_size: f32) -> impl IntoElement {
-    let position = store.select(|model| model.playback.position_ms());
-    let duration = store.select(|model| model.playback.duration_ms());
-    let loaded = store.select(|model| {
-        model.playback.transport() != Transport::Stopped && model.playback.duration_ms().is_some()
+    let own = |model: &crate::app::Model| room::showing(model).is_none();
+    let position = store.select(move |model| {
+        if own(model) {
+            model.playback.position_ms()
+        } else {
+            0
+        }
+    });
+    let duration = store.select(move |model| model.playback.duration_ms().filter(|_| own(model)));
+    let loaded = store.select(move |model| {
+        own(model)
+            && model.playback.transport() != Transport::Stopped
+            && model.playback.duration_ms().is_some()
     });
     // Where a drag is, until it is let go: the player moves once, then.
     let dragged = signal(None::<u64>);
@@ -245,26 +256,25 @@ fn clock(milliseconds: u64) -> String {
 
 /// The current track's name over its artist, each in its half of the
 /// bar's height and cut to one line with the whole of it in a tooltip;
-/// empty with nothing playing. Its right edge is its own.
+/// empty with nothing playing. A guest of a room that plays nothing of
+/// its own is shown what plays there. Its right edge is its own.
 fn track_info() -> impl IntoElement {
     let store = store();
     let title = store.select(|model| {
-        model
-            .current_track()
-            .map(|track| SharedString::from(track.title.clone()))
-            .unwrap_or_default()
+        let title = match room::showing(model) {
+            Some(song) => Some(&song.title),
+            None => model.current_track().map(|track| &track.title),
+        };
+        title.cloned().map(SharedString::from).unwrap_or_default()
     });
     let artist = store.select(|model| {
-        model
-            .current_track()
-            .map(|track| {
-                SharedString::from(
-                    track
-                        .artist
-                        .clone()
-                        .unwrap_or_else(|| "Unknown artist".to_owned()),
-                )
-            })
+        let artist = match room::showing(model) {
+            Some(song) => Some(Some(&song.artist).filter(|artist| !artist.is_empty())),
+            None => model.current_track().map(|track| track.artist.as_ref()),
+        };
+        artist
+            .map(|artist| artist.map_or("Unknown artist", String::as_str))
+            .map(|artist| SharedString::from(artist.to_owned()))
             .unwrap_or_default()
     });
     let line = move |value: Memo<SharedString>,
@@ -308,15 +318,16 @@ fn track_info() -> impl IntoElement {
         ))
 }
 
-/// The current track's artwork, or an empty square, with its right edge.
+/// The current track's artwork, or an empty square, with its right edge:
+/// the cover a room's host shows, while the bar shows what plays there.
 fn artwork_cell() -> impl IntoElement {
     let store = store();
     let artwork = store.select(|model| {
-        model
-            .current_track()
-            .and(model.playback.artwork_image())
-            .cloned()
-            .unwrap_or_default()
+        let artwork = match room::showing(model) {
+            Some(_) => model.room.cover(),
+            None => model.current_track().and(model.playback.artwork_image()),
+        };
+        artwork.cloned().unwrap_or_default()
     });
     let shown = computed(move || artwork.with(|uri| !uri.is_empty()));
     view()

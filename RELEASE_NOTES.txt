@@ -1,10 +1,9 @@
-Rooms, a beta: let friends into a room to see what you play, as it plays.
+Listen Together: open a room, and the friends you let in see what you play, as it plays.
 
-- Rooms: open a room from the new Room tab (+ > Room) and send its invite; whoever has it asks to be let in, and is in once you accept
-- Rooms: a guest sees who is in the room and what plays, and keeps a Played list to look back in, copy or clear; it stays from launch to launch
-- Rooms: the host can remove a guest or close the room; quitting the app leaves the room, and the others are told at once
-- Beta: there is no audio yet; a room shows what plays, a guest does not hear it
-- Beta: the people in a room can see each other's IP address, so open and join rooms only with people you trust
-- To try: open a room on one device and join it from another (Windows, Linux or Android), on the same network and across two; accept and decline a join, play a few tracks, remove a guest, leave, close the room, quit while in one, and paste a wrong or an old invite
-- If a room does not work: press Copy log in the Room tab and send what it copies to the developer
-- Known limits: a room needs the internet, even between two devices at home; it holds 16 people; its invite is of no use once it is closed; a paused track still shows as playing; when someone's app is killed or loses its network, the others find out after about half a minute; on Android, a room may drop when the network changes or the app is long in the background
+- Listen Together: open a room from the new Room tab (+ > Room) and send its join code; whoever has it asks to be let in, and is in once you accept
+- Listen Together: a guest sees the room's participants and what plays, under its cover, in the bar at the bottom while playing nothing of their own, and in a Played list to look back in, copy or clear; the list stays from launch to launch
+- Listen Together: the host can remove a guest or close the room; quitting the app leaves the room, and the others are told at once
+- There is no sound yet: a room shows what plays, a guest does not hear it
+- The people in a room can see each other's IP address, so open and join rooms only with people you trust
+- To try: open a room on one device and join it from another (Windows, Linux or Android), on the same network and across two; accept and decline a join, play a few tracks, remove a guest, leave, close the room, quit while in one, and paste a wrong or an old join code
+- Known limits: a room needs the internet, even between two devices at home; it holds 16 people; its join code is of no use once it is closed; a paused track still shows as playing; when someone's app is killed or loses its network, the others find out after about half a minute; on Android, a room may drop when the network changes or the app is long in the background

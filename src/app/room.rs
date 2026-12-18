@@ -2,7 +2,9 @@
 //! and what plays there, which stays with them as what was played: a
 //! history to look back in, kept from launch to launch. The host opens the
 //! room and sends its invite; whoever has the invite asks to be let in, and
-//! is in once the host accepts. Hearing what plays comes later.
+//! is in once the host accepts. A guest that plays nothing of its own has
+//! its playback bar show what plays in the room, under the cover the host
+//! shows of it. Hearing what plays comes later.
 //!
 //! The room's link ([`crate::platform::room`]) carries it between players,
 //! off the UI thread: an update asks it ([`Command`]) and what it tells
@@ -12,6 +14,9 @@
 mod name;
 mod played;
 
+use nsh_core::prelude::SharedString;
+
+use super::playback::Transport;
 use super::{Effect, Model};
 use crate::library::Track;
 use crate::platform::room::{Command, Event, Heard, Invite, Programme, Song};
@@ -26,7 +31,7 @@ const MOST_NAME: usize = 40;
 const MOST_TITLE: usize = 200;
 const MOST_SAID: usize = 200;
 
-const NOT_AN_INVITE: &str = "That is not an invite to a room.";
+const NOT_AN_INVITE: &str = "That is not a join code.";
 /// What a player that gave no name is called.
 const NAMELESS: &str = "Someone";
 
@@ -87,6 +92,9 @@ pub(super) enum Message {
     LeavePressed,
     /// What was played in the rooms this player was in is to be forgotten.
     ClearPlayedPressed,
+    /// The cover of the track of this id was read for the guests of this
+    /// player's room: a JPEG as a room shows one, or none.
+    CoverRead { track: i64, cover: Option<Vec<u8>> },
     Linked(Event),
 }
 
@@ -116,12 +124,17 @@ enum Place {
         guests: Vec<Person>,
         /// What the link was last given to tell the guests.
         told: Option<Programme>,
+        /// The track whose cover the guests are shown, or will be once
+        /// it is read; none while nothing plays.
+        covered: Option<i64>,
     },
     Asking,
     Guest {
         /// What the host is called.
         host: String,
         told: Programme,
+        /// The cover the host shows of what plays, as a `data:` URI.
+        cover: Option<SharedString>,
     },
 }
 
@@ -224,6 +237,15 @@ impl State {
         }
     }
 
+    /// The cover of what plays in the room this player is a guest of, as a
+    /// `data:` URI: none until the host shows it, and for a track without.
+    pub(super) fn cover(&self) -> Option<&SharedString> {
+        match &self.place {
+            Place::Guest { cover, .. } => cover.as_ref(),
+            _ => None,
+        }
+    }
+
     /// What played in the rooms this player was a guest of, the last first.
     pub(super) fn played(&self) -> &[Song] {
         &self.played
@@ -294,6 +316,13 @@ impl State {
                 self.played_changed = self.played != left;
                 self.played = left;
             }
+            (Message::CoverRead { track, cover }, Place::Hosting { covered, .. }) => {
+                // Read for a track that plays no more, it is nobody's; and
+                // a track without one has had its last one taken down.
+                if *covered == Some(track) && cover.is_some() {
+                    return vec![Effect::Room(Command::Show(cover))];
+                }
+            }
             (Message::Linked(Event { session, heard }), _) if session == self.session => {
                 self.hear(heard);
             }
@@ -328,12 +357,14 @@ impl State {
                     asking: Vec::new(),
                     guests: Vec::new(),
                     told: None,
+                    covered: None,
                 };
             }
             (Heard::Joined(Ok(host)), Place::Asking) => {
                 self.place = Place::Guest {
                     host: called(&kept(&host, MOST_NAME)),
                     told: Programme::default(),
+                    cover: None,
                 };
             }
             (Heard::Opened(Err(why)), Place::Opening)
@@ -354,8 +385,18 @@ impl State {
                 asking.retain(|person| person.id != peer);
                 guests.retain(|person| person.id != peer);
             }
-            (Heard::Told(programme), Place::Guest { told, .. }) => {
-                *told = programme.kept();
+            (Heard::Shown(shown), Place::Guest { cover, .. }) => {
+                let uri = |jpeg: Vec<u8>| crate::library::jpeg_data_uri(&jpeg).into();
+                *cover = shown.map(uri);
+            }
+            (Heard::Told(programme), Place::Guest { told, cover, .. }) => {
+                let programme = programme.kept();
+                // The cover was the last track's: the next one's is shown
+                // once this one is told.
+                if programme.playing != told.playing {
+                    *cover = None;
+                }
+                *told = programme;
                 // What plays joins what was played as it starts.
                 if let Some(song) = &told.playing
                     && self.played.first() != Some(song)
@@ -392,20 +433,54 @@ impl State {
         *told = Some(now.clone());
         Some(Effect::Room(Command::Tell(now)))
     }
+
+    /// Takes `track` to be the one whose cover the guests are shown, when
+    /// this player hosts: whether it was another, or none, until now.
+    fn show(&mut self, track: Option<i64>) -> bool {
+        match &mut self.place {
+            Place::Hosting { covered, .. } if *covered != track => {
+                *covered = track;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Has the room this player hosts told what plays now and who is in it,
 /// when either changed: the link tells who is in, and who is let in later.
-pub(super) fn sync(model: &mut Model) -> Option<Effect> {
+/// When what plays is another track, the cover of the last one is taken
+/// down at once and its own read for the guests ([`Message::CoverRead`]).
+pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
     if model.room.stage() != Stage::Hosting {
-        return None;
+        return Vec::new();
     }
     let guests = model.room.guests().iter();
     let now = Programme {
         playing: model.current_track().map(Song::of),
         people: guests.map(|guest| guest.name.clone()).collect(),
     };
-    model.room.tell(now)
+    // What plays is told before its cover is shown.
+    let mut effects: Vec<Effect> = model.room.tell(now).into_iter().collect();
+    let track = model.current_track().map(|track| track.id);
+    if model.room.show(track) {
+        effects.push(Effect::Room(Command::Show(None)));
+        effects.extend(model.current_track().map(|track| Effect::LoadRoomCover {
+            track: track.id,
+            path: track.path.clone(),
+        }));
+    }
+    effects
+}
+
+/// What plays in the room this player is a guest of, when its playback bar
+/// is to show it in place of a track of its own: while this player plays
+/// nothing itself. Its cover is [`State::cover`].
+pub(super) fn showing(model: &Model) -> Option<&Song> {
+    if model.playback.transport() == Transport::Playing {
+        return None;
+    }
+    model.room.playing()
 }
 
 /// Keeps what this player calls itself for the next launch.
@@ -826,6 +901,60 @@ mod tests {
         let _ = room.update(Message::JoinPressed(invite().to_string()));
         assert_eq!(room.close(), left);
         assert_eq!(room.close(), []);
+    }
+
+    #[test]
+    fn a_host_shows_the_cover_of_what_plays_and_of_nothing_else() {
+        let read = |track, cover| Message::CoverRead { track, cover };
+        let shown = |cover: &[u8]| [Effect::Room(Command::Show(Some(cover.to_vec())))];
+
+        let mut room = hosting();
+        assert!(!room.show(None));
+        assert!(room.show(Some(7)));
+        assert!(!room.show(Some(7)));
+        assert_eq!(room.update(read(7, Some(vec![1, 2]))), shown(&[1, 2]));
+        // A track without a cover; and a cover read for a track that plays
+        // no more.
+        assert_eq!(room.update(read(7, None)), []);
+        assert!(room.show(Some(8)));
+        assert_eq!(room.update(read(7, Some(vec![1, 2]))), []);
+        assert!(room.show(None));
+        assert_eq!(room.update(read(8, Some(vec![3]))), []);
+
+        // Nobody hosts: nobody is shown anything.
+        assert!(!State::default().show(Some(7)));
+        assert!(!guest().show(Some(7)));
+        assert_eq!(guest().update(read(7, Some(vec![1]))), []);
+    }
+
+    #[test]
+    fn a_guest_sees_the_cover_the_host_shows_until_another_track_plays() {
+        let jpeg = || Some(vec![0xff, 0xd8]);
+        let mut room = guest();
+        assert_eq!(room.cover(), None);
+        hear(&mut room, Heard::Told(programme("One", &["Ada"])));
+        hear(&mut room, Heard::Shown(jpeg()));
+        let cover = room.cover().cloned().expect("a cover is shown");
+        assert!(cover.starts_with("data:image/jpeg;base64,"));
+
+        // Someone came in: the same track, under the same cover.
+        hear(&mut room, Heard::Told(programme("One", &["Ada", "Bo"])));
+        assert_eq!(room.cover(), Some(&cover));
+        // Another track has none until the host shows it; nor one that
+        // the host says is without.
+        hear(&mut room, Heard::Told(programme("Two", &["Ada", "Bo"])));
+        assert_eq!(room.cover(), None);
+        hear(&mut room, Heard::Shown(jpeg()));
+        assert_eq!(room.cover(), Some(&cover));
+        hear(&mut room, Heard::Shown(None));
+        assert_eq!(room.cover(), None);
+
+        // Outside, nothing is shown.
+        hear(&mut room, Heard::Shown(jpeg()));
+        hear(&mut room, Heard::Ended("The host closed the room.".to_owned()));
+        assert_eq!(room.cover(), None);
+        hear(&mut room, Heard::Shown(jpeg()));
+        assert_eq!(room.cover(), None);
     }
 
     #[test]

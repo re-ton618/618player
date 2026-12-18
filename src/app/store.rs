@@ -255,6 +255,7 @@ impl Store {
                 ),
                 Effect::OpenMornye => self.ask_mornye(false, mornye::open, Message::MornyeOpened),
                 Effect::Room(command) => self.room.with(|room| room.send(command)),
+                Effect::LoadRoomCover { track, path } => self.load_room_cover(track, path),
                 Effect::AwaitRoomLeft => self.room.with(|room| room.wait_until_left()),
                 Effect::SaveRoomName(name) => super::room::save_name(&name),
                 Effect::SaveRoomPlayed(played) => super::room::save_played(&played),
@@ -293,6 +294,24 @@ impl Store {
             .await
             .unwrap_or_else(|error| Err(error.to_string()));
             store.dispatch(done(result));
+        });
+    }
+
+    /// Reads the cover of the track `track` at `path` off the UI thread, as
+    /// a room shows one to its guests; one that cannot be read is none.
+    fn load_room_cover(&self, track: i64, path: std::path::PathBuf) {
+        use crate::platform::room::{COVER_SIDE, MOST_COVER};
+
+        let store = *self;
+        spawn(async move {
+            let read = blocking(move || library::load_embedded_jpeg(&path, COVER_SIDE, MOST_COVER))
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+            let cover = read.unwrap_or_else(|error| {
+                eprintln!("Room cover failed: {error}");
+                None
+            });
+            store.dispatch(Message::Room(RoomMessage::CoverRead { track, cover }));
         });
     }
 

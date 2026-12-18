@@ -39,6 +39,47 @@ pub(crate) fn load_embedded_thumbnail(path: &Path, side: u32) -> Result<Option<T
     thumbnail(picture.data(), side).map(Some)
 }
 
+/// The embedded cover of `path` as it is sent to another player: a JPEG of
+/// a square of `side` pixels, written smaller until it is no more than
+/// `most` bytes. None for a track without a cover, and for one whose cover
+/// is more bytes than that however it is written.
+pub(crate) fn load_embedded_jpeg(
+    path: &Path,
+    side: u32,
+    most: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(Thumbnail { side, rgba }) = load_embedded_thumbnail(path, side)? else {
+        return Ok(None);
+    };
+    jpeg(side, rgba, most)
+}
+
+/// The square of `side` pixels `rgba` holds, as a JPEG of no more than
+/// `most` bytes; none when it is more however it is written.
+fn jpeg(side: u32, rgba: Vec<u8>, most: usize) -> Result<Option<Vec<u8>>, String> {
+    /// How well a cover is written, the first that fits.
+    const QUALITIES: [u8; 3] = [82, 60, 40];
+
+    let picture = image::RgbaImage::from_raw(side, side, rgba).ok_or("a cover cut short")?;
+    // A JPEG has no see-through pixels.
+    let picture = image::DynamicImage::ImageRgba8(picture).into_rgb8();
+    for quality in QUALITIES {
+        let mut written = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut written, quality)
+            .encode_image(&picture)
+            .map_err(|error| error.to_string())?;
+        if written.len() <= most {
+            return Ok(Some(written));
+        }
+    }
+    Ok(None)
+}
+
+/// A JPEG as a `data:` URI an image view can show.
+pub(crate) fn jpeg_data_uri(jpeg: &[u8]) -> String {
+    data_uri("image/jpeg", jpeg)
+}
+
 /// The picture in `bytes`, its short side scaled to `side` and its long
 /// one cut to its middle.
 fn thumbnail(bytes: &[u8], side: u32) -> Result<Thumbnail, String> {
@@ -180,6 +221,21 @@ mod tests {
         // A smaller picture is scaled up to it.
         assert_eq!(thumbnail(&png, 16).unwrap().rgba.len(), 16 * 16 * 4);
         assert!(thumbnail(b"not a picture", 2).is_err());
+    }
+
+    #[test]
+    fn a_cover_is_written_as_a_jpeg_of_no_more_bytes_than_it_may_be() {
+        let side = 32;
+        // Half see-through, as a JPEG cannot be.
+        let rgba = [90, 140, 200, 128].repeat((side * side) as usize);
+        let written = jpeg(side, rgba.clone(), 64 * 1024).unwrap().unwrap();
+        let read = image::load_from_memory_with_format(&written, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!((read.width(), read.height()), (side, side));
+        assert!(jpeg_data_uri(&written).starts_with("data:image/jpeg;base64,/9j/"));
+
+        // One that fits in no way is none, and one cut short an error.
+        assert_eq!(jpeg(side, rgba, 16), Ok(None));
+        assert!(jpeg(side, vec![0; 7], 64 * 1024).is_err());
     }
 
     #[test]

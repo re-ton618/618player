@@ -506,6 +506,9 @@ enum Effect {
     /// into or is in; what the link tells comes back as
     /// [`room::Message::Linked`].
     Room(crate::platform::room::Command),
+    /// Reads the cover of the track at `path` as a room shows one to its
+    /// guests; what came of it comes back as [`room::Message::CoverRead`].
+    LoadRoomCover { track: i64, path: PathBuf },
     /// Waits, a moment at most, until the link has left the room and those
     /// in it were told: for when the app is about to go.
     AwaitRoomLeft,
@@ -2942,13 +2945,31 @@ mod tests {
             update(&mut app, Message::Room(room::Message::CreatePressed)),
             [Effect::Room(opened)]
         );
-        // Open, the room is told what plays, and again only when it changed.
+        // Open, the room is told what plays, and again only when it changed;
+        // the cover of what plays is read for its guests.
+        let read = |track| Effect::LoadRoomCover {
+            track,
+            path: track_path(track),
+        };
         let effects = update(&mut app, linked(Heard::Opened(Ok(test_invite()))));
         assert_eq!(told(&effects), Some((Some("Track 001"), nobody)));
+        assert!(effects.contains(&read(1)));
         let effects = update(&mut app, Message::VolumeChanged(40));
         assert_eq!(told(&effects), None);
+        assert!(!effects.contains(&read(1)));
         let effects = update(&mut app, Message::TrackPressed(Listing::Library, 2));
         assert_eq!(told(&effects), Some((Some("Track 002"), nobody)));
+        // The cover of the track before is taken down at once; read late,
+        // it is shown to nobody, and this track's to the guests.
+        assert!(effects.contains(&Effect::Room(Command::Show(None))));
+        assert!(effects.contains(&read(2)));
+        let cover = |track| {
+            let cover = Some(vec![0xff, 0xd8]);
+            Message::Room(room::Message::CoverRead { track, cover })
+        };
+        assert!(update(&mut app, cover(1)).is_empty());
+        let shown = Command::Show(Some(vec![0xff, 0xd8]));
+        assert_eq!(update(&mut app, cover(2)), [Effect::Room(shown)]);
 
         // Who asks is told of to nobody; let in, they are among who is in.
         let asked = Heard::Asked {
@@ -2976,6 +2997,40 @@ mod tests {
         let effects = update(&mut app, Message::Closing);
         assert!(!effects.contains(&Effect::Room(Command::Leave)));
         assert!(!effects.contains(&Effect::AwaitRoomLeft));
+    }
+
+    #[test]
+    fn a_guest_that_plays_nothing_has_the_bar_show_what_plays_in_the_room() {
+        use crate::platform::room::{test_invite, Event, Heard, Programme, Song};
+
+        let linked = |heard| Message::Room(room::Message::Linked(Event { session: 1, heard }));
+        let song = Song {
+            title: "One".to_owned(),
+            artist: "Someone".to_owned(),
+            album: String::new(),
+            year: None,
+        };
+        let told = Heard::Told(Programme {
+            playing: Some(song.clone()),
+            people: Vec::new(),
+        });
+
+        let mut app = app_with_tracks(2);
+        let pasted = room::Message::JoinPressed(test_invite().to_string());
+        let _ = update(&mut app, Message::Room(pasted));
+        let _ = update(&mut app, linked(Heard::Joined(Ok("Studio".to_owned()))));
+        assert_eq!(room::showing(&app), None);
+        let _ = update(&mut app, linked(told));
+        assert_eq!(room::showing(&app), Some(&song));
+
+        // A track of its own that plays is what the bar shows; paused, the
+        // room's again, until the room is left.
+        let _ = update(&mut app, Message::TrackPressed(Listing::Library, 1));
+        assert_eq!(room::showing(&app), None);
+        let _ = update(&mut app, Message::PlayPausePressed);
+        assert_eq!(room::showing(&app), Some(&song));
+        let _ = update(&mut app, Message::Room(room::Message::LeavePressed));
+        assert_eq!(room::showing(&app), None);
     }
 
     #[test]

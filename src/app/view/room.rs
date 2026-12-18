@@ -1,13 +1,17 @@
-//! The Room tab: floating pieces, as the Mornye tab's one. Outside a room,
-//! that rooms are a beta and what one gives away, what one is, what this
-//! player is called in one, the field that takes a
-//! friend's invite and the cell that opens a room of one's own. Hosting,
-//! the room's controls and no more: the invite beside the cell that copies
-//! it, who asks to be let in and who is in, each beside what the host may
-//! do with them. A guest has two pieces side by side, one under the other
-//! where the tab is narrow: the room, with who is in it, and what played
-//! there, the last first, which stays to look back in once the room is
-//! left.
+//! The Room tab: floating pieces, as the Mornye tab's one. In no room,
+//! Listen Together: the cell that opens a room and the cell that joins
+//! one, which gives way to the row a friend's join code is pasted in, over
+//! what this player is called in a room. Hosting, the room's join code
+//! beside the cell that copies it and the cell that closes the room, and in
+//! a second piece the room's participants: who asks to be let in and who
+//! is in, each beside what the host may do with them. A guest has the
+//! participants over the cell that leaves, and in a second piece what
+//! played in the room, the last first, which stays to look back in once
+//! the room is left.
+//!
+//! Two pieces are side by side, one under the other where the tab is
+//! narrow, and no taller than the tab leaves them room for: a list that is
+//! longer scrolls in its piece.
 
 use nsh_base::{input, theme};
 use nsh_core::prelude::*;
@@ -26,105 +30,208 @@ const PIECE_MAX_WIDTH: f32 = 520.0;
 const PIECE_MIN_WIDTH: f32 = 280.0;
 const PIECE_MARGIN: f32 = 16.0;
 const PIECE_GAP: f32 = 16.0;
+/// The rows of a guest's participants that show over what played, where
+/// the two are one under the other: the rest scroll, and the half row says
+/// so.
+const PEOPLE_OVER: f32 = 4.5;
 /// A trailing cell (`Join`, `Copy`, `Accept`).
 const ACTION_WIDTH: f32 = 60.0;
 const CELL_PADDING: f32 = 10.0;
 const TEXT_SIZE: f32 = 11.0;
 /// A track's row under its top line, as the Mornye tab's.
 const SONG_HEIGHT: f32 = 44.0;
-/// A heading's row under its top line, and its tag: as a section's title.
-const HEADING_HEIGHT: f32 = 28.0;
-const HEADING_TEXT_SIZE: f32 = 10.0;
-const HEADING_LETTER_SPACING: f32 = 0.8;
-/// What the fields take: an invite and what a message put around it, and
+/// A piece's title row, and its tag: as a section's title.
+const TITLE_HEIGHT: f32 = 28.0;
+const TITLE_TEXT_SIZE: f32 = 10.0;
+const TITLE_LETTER_SPACING: f32 = 0.8;
+/// What the fields take: a join code and what a message put around it, and
 /// a name as long as one is shown.
-const INVITE_LENGTH: u32 = 256;
+const CODE_LENGTH: u32 = 256;
 const NAME_LENGTH: u32 = 40;
 
-/// What a room is not yet, and what it gives away: said before one is
-/// opened or joined.
-const BETA: &str = "Rooms are a beta. There is no audio yet: a room shows what plays, you do not \
-                    hear it. And the people in a room can see each other's IP address.";
-/// What to do with a room that does not work.
-const REPORT: &str = "A room that does not work? Send its log to the developer.";
+/// What the second piece shows, beside the room's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Beside {
+    /// A host's: who asks and who is in.
+    Participants,
+    /// A guest's, and who was one until it is cleared: what played.
+    Played,
+}
 
-/// The Room tab: its pieces, across the top of the tab's middle; the tab
-/// scrolls when they have more rows than room. What played shows beside the
-/// room to a guest, and to who was one until it is cleared; a host, who
-/// plays it, has no use for it.
+/// The Room tab: the room's piece and, to a host or a guest, a second one
+/// beside it, across the top of the tab's middle; under it where the tab
+/// has no room for two. A host has its room's participants there; a guest,
+/// and who was one until it is cleared, what played. A host, who plays it,
+/// has no use for that.
 pub(super) fn room() -> impl IntoElement {
     let store = store();
     let stage = store.select(|model| model.room.stage());
-    let looks_back = store.select(|model| match model.room.stage() {
-        Stage::Guest => true,
-        Stage::Outside | Stage::Asking => !model.room.played().is_empty(),
-        Stage::Opening | Stage::Hosting => false,
+    let second = store.select(|model| match model.room.stage() {
+        Stage::Hosting => Some(Beside::Participants),
+        Stage::Guest => Some(Beside::Played),
+        Stage::Outside | Stage::Asking => {
+            (!model.room.played().is_empty()).then_some(Beside::Played)
+        }
+        Stage::Opening => None,
     });
-    // What was pasted stays while its host is asked: an invite that reached
-    // nobody is there to try again.
+    // What was pasted stays while its host is asked, and the row it was
+    // pasted in open: a code that reached nobody is there to try again.
     let pasted = signal(String::new());
-    let controls = move || {
-        piece()
-            .child(dynamic(move || match stage.get() {
-                Stage::Outside => outside(store, pasted).into_element(),
-                Stage::Opening => waiting(store, "Opening a room\u{2026}").into_element(),
-                Stage::Hosting => hosting(store).into_element(),
-                Stage::Asking => waiting(
-                    store,
-                    "Looking for the room and asking its host to let you in. That is up to \
-                     them: it takes as long as they do\u{2026}",
-                )
-                .into_element(),
-                Stage::Guest => guest(store).into_element(),
-            }))
-            .child(report())
-    };
+    let joining = signal(false);
+    let width = signal(0.0_f32);
+    let wide = computed(move || {
+        width.get() >= 2.0 * PIECE_MIN_WIDTH + PIECE_GAP + 2.0 * PIECE_MARGIN
+    });
 
-    scroll()
+    view()
         .flex_1()
         .min_h(px(0.0))
-        .child(dynamic(move || {
-            let pieces = view()
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .justify_center()
-                .items_start()
-                .gap(px(PIECE_GAP))
-                .p(px(PIECE_MARGIN))
-                .child(controls());
-            if looks_back.get() {
-                pieces.child(piece().child(played(store))).into_element()
-            } else {
-                pieces.into_element()
+        .overflow_hidden()
+        .on_layout(move |frame: &Bounds<Points>| {
+            let now = frame.size.width.0;
+            if width.get_untracked() != now {
+                width.set(now);
             }
+        })
+        .child(dynamic(move || {
+            let (stage, second) = (stage.get(), second.get());
+            let beside = second.is_some() && wide.get();
+            let pieces = view()
+                .size_full()
+                .p(px(PIECE_MARGIN))
+                .gap(px(PIECE_GAP));
+            let pieces = if beside {
+                pieces.flex_row().justify_center().items_start()
+            } else {
+                pieces.items_center()
+            };
+            let own = match stage {
+                Stage::Outside => outside(store, pasted, joining),
+                Stage::Opening => waiting(store, "Opening a room\u{2026}"),
+                Stage::Hosting => hosting(store),
+                Stage::Asking => waiting(
+                    store,
+                    "Looking for the room and asking its host to let you in\u{2026}",
+                ),
+                Stage::Guest => guest(store, joining, beside),
+            };
+            let pieces = pieces.child(piece(beside, false).child(own));
+            match second {
+                Some(Beside::Participants) => {
+                    pieces.child(piece(beside, true).child(participants(store)))
+                }
+                Some(Beside::Played) => pieces.child(piece(beside, true).child(played(store))),
+                None => pieces,
+            }
+            .into_element()
         }))
 }
 
-/// A floating piece: it takes the room there is up to its most, and goes
-/// under the one before it where two do not fit side by side. Alone on its
-/// line it is as narrow as the tab is: a piece wider than its tab would
-/// have its two ends cut off.
-fn piece() -> View {
-    view()
-        .flex_grow(1.0)
-        .flex_shrink(1.0)
-        .basis(px(PIECE_MIN_WIDTH))
-        .min_w(px(0.0))
+/// A floating piece. `beside` another, it has an equal share of the tab's
+/// width and is no taller than the tab leaves room for. One under the
+/// other, each is as wide as the tab: the upper one keeps its rows, and
+/// the lower one, which `yields`, has what height the tab has left. A
+/// list that is longer than its piece scrolls in it ([`listing`]).
+fn piece(beside: bool, yields: bool) -> View {
+    let piece = view()
         .max_w(px(PIECE_MAX_WIDTH))
         .bg(move || theme().card)
         .border_1()
-        .border_color(move || theme().border)
+        .border_color(move || theme().border);
+    if beside {
+        piece
+            .flex_1()
+            .min_w(px(0.0))
+            .max_h(relative(1.0))
+            .overflow_hidden()
+    } else if yields {
+        piece
+            .w_full()
+            .flex_shrink(1.0)
+            .min_h(px(0.0))
+            .overflow_hidden()
+    } else {
+        piece.w_full().flex_shrink_0()
+    }
 }
 
-/// In no room: what one is, what this player is called in one, the field
-/// for a friend's invite beside the cell that joins its room, the cell
-/// that opens a room of one's own, and why the last room was not opened or
-/// joined, or ended.
-fn outside(store: Store, pasted: Signal<String>) -> View {
+/// What a piece with a list is made of, its rows one under another: the
+/// piece's height is its own, so that its list ([`list`]) scrolls in it.
+fn listing() -> View {
+    view().w_full().flex_shrink(1.0).min_h(px(0.0))
+}
+
+/// The rows of a piece, which scroll in it when they are more than it has
+/// room for, or than `most` of the height of a person's row when that is
+/// given.
+fn list(rows: impl IntoElement, most: Option<f32>) -> impl IntoElement {
+    let list = scroll().w_full().flex_shrink(1.0).min_h(px(0.0));
+    let list = match most {
+        Some(most) => list.max_h(px(most * (ui::ROW_HEIGHT + 1.0))),
+        None => list,
+    };
+    list.child(rows)
+}
+
+/// In no room: Listen Together, the cells that open a room and that join
+/// one, or the row a join code is pasted in once that one is pressed; what
+/// this player is called in a room; and why the last room was not opened
+/// or joined, or ended.
+fn outside(store: Store, pasted: Signal<String>, joining: Signal<bool>) -> View {
     let border = move || theme().border;
     let name = store.select(|model| model.room.name().to_owned());
     let name = signal(name.get_untracked());
+
+    let choices = move || {
+        row(ui::ROW_HEIGHT)
+            .child(
+                action("Open a room", true, move || {
+                    store.dispatch(Message::Room(RoomMessage::CreatePressed));
+                })
+                .flex_1()
+                .h_full(),
+            )
+            .child(
+                action("Join a room", true, move || joining.set(true))
+                    .flex_1()
+                    .h_full()
+                    .border_l_1()
+                    .border_color(border),
+            )
+    };
+    let named = row(ui::ROW_HEIGHT)
+        .child(label("Your name"))
+        .child(field(
+            name,
+            "What friends see you as",
+            NAME_LENGTH,
+            move |typed| store.dispatch(Message::Room(RoomMessage::Named(typed.to_owned()))),
+            || {},
+        ));
+
+    let said = store.select(|model| model.room.said().map(str::to_owned));
+    let wrong = computed(move || said.with(Option::is_some));
+    let why = move || SharedString::from(said.get().unwrap_or_default());
+
+    view()
+        .w_full()
+        .child(title("Listen Together"))
+        .child(dynamic(move || {
+            if joining.get() {
+                entry(store, pasted, joining).into_element()
+            } else {
+                choices().into_element()
+            }
+        }))
+        .child(named)
+        .child(when(wrong, move || {
+            ui::warning_strip(why).border_t_1().border_color(border)
+        }))
+}
+
+/// The row a friend's join code is pasted in, beside the cell that joins
+/// its room, over the cell that goes back to the two choices.
+fn entry(store: Store, pasted: Signal<String>, joining: Signal<bool>) -> View {
     let unready = computed(move || pasted.with(|pasted| pasted.trim().is_empty()));
     let join = move || {
         if !unready.get_untracked() {
@@ -134,76 +241,53 @@ fn outside(store: Store, pasted: Signal<String>) -> View {
         }
     };
 
-    let named = row(ui::ROW_HEIGHT)
-        .child(
-            view()
-                .w(px(ui::LABEL_COLUMN_WIDTH))
-                .h_full()
-                .flex_shrink_0()
-                .px(px(CELL_PADDING))
-                .justify_center()
-                .border_r_1()
-                .border_color(border)
-                .child(
-                    text("Your name")
-                        .text_size(px(TEXT_SIZE))
-                        .number_of_lines(1)
-                        .text_color(move || theme().muted_foreground),
-                ),
-        )
-        .child(field(
-            name,
-            "What friends see you as",
-            NAME_LENGTH,
-            move |typed| store.dispatch(Message::Room(RoomMessage::Named(typed.to_owned()))),
-            || {},
-        ));
-    let entry = row(ui::ROW_HEIGHT)
-        .child(field(
-            pasted,
-            "Paste a friend's invite",
-            INVITE_LENGTH,
-            |_| {},
-            join,
-        ))
-        .child(
-            action("Join", true, join)
-                .w(px(ACTION_WIDTH))
-                .h_full()
-                .border_l_1()
-                .border_color(border)
-                .disabled(unready),
-        );
-    let create = row(ui::ROW_HEIGHT).child(
-        action("Open a room", true, move || {
-            store.dispatch(Message::Room(RoomMessage::CreatePressed));
-        })
-        .flex_1()
-        .h_full(),
-    );
-
-    let said = store.select(|model| model.room.said().map(str::to_owned));
-    let wrong = computed(move || said.with(Option::is_some));
-    let why = move || SharedString::from(said.get().unwrap_or_default());
-
     view()
         .w_full()
-        .child(ui::warning_strip(BETA))
         .child(
-            ui::strip(
-                "A room shows the friends you let in who is there and what plays, as it plays; \
-                 what played stays with them to look back in. Open one and send its invite, or \
-                 paste the invite a friend sent you.",
-            )
-            .border_t_1()
-            .border_color(border),
+            row(ui::ROW_HEIGHT)
+                .child(label("Join code"))
+                .child(field(
+                    pasted,
+                    "Paste a friend's join code",
+                    CODE_LENGTH,
+                    |_| {},
+                    join,
+                ))
+                .child(
+                    action("Join", true, join)
+                        .w(px(ACTION_WIDTH))
+                        .h_full()
+                        .border_l_1()
+                        .border_color(move || theme().border)
+                        .disabled(unready),
+                ),
         )
-        .child(named)
-        .child(entry)
-        .child(create)
-        .child(when(wrong, move || {
-            ui::warning_strip(why).border_t_1().border_color(border)
-        }))
+        .child(
+            row(ui::ROW_HEIGHT).child(
+                action("Back", false, move || joining.set(false))
+                    .flex_1()
+                    .h_full(),
+            ),
+        )
+}
+
+/// The cell that names what the rest of its row holds, as wide as a
+/// setting's label, with its right edge.
+fn label(says: &'static str) -> View {
+    view()
+        .w(px(ui::LABEL_COLUMN_WIDTH))
+        .h_full()
+        .flex_shrink_0()
+        .px(px(CELL_PADDING))
+        .justify_center()
+        .border_r_1()
+        .border_color(move || theme().border)
+        .child(
+            text(says)
+                .text_size(px(TEXT_SIZE))
+                .number_of_lines(1)
+                .text_color(move || theme().muted_foreground),
+        )
 }
 
 /// A field cell of a row: it fills what the row has left, on `background`
@@ -259,55 +343,9 @@ fn waiting(store: Store, said: &'static str) -> View {
     )
 }
 
-/// The last row of the room's piece, wherever this player is: what to do
-/// with a room that does not work, beside the cell that copies the link's
-/// log ([`crate::platform::room::log`]). A tester has no console to read
-/// it in.
-fn report() -> View {
-    let border = move || theme().border;
-    let copied = signal(false);
-    let copy = row(ui::ROW_HEIGHT)
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .h_full()
-                .px(px(CELL_PADDING))
-                .justify_center()
-                .tooltip(hint(REPORT))
-                .child(
-                    text(REPORT)
-                        .text_size(px(TEXT_SIZE))
-                        .number_of_lines(1)
-                        .text_color(move || theme().muted_foreground),
-                ),
-        )
-        .child(
-            action("Copy log", false, move || {
-                let written = set_clipboard_text(crate::platform::room::log());
-                spawn(async move {
-                    if !matches!(written.await, nsh_core::element::ClipboardWrite::Failed) {
-                        copied.set(true);
-                    }
-                });
-            })
-            .h_full()
-            .border_l_1()
-            .border_color(border),
-        );
-
-    view().w_full().child(copy).child(when(copied, move || {
-        ui::strip("The log is on the clipboard: paste it into a message to the developer.")
-            .border_t_1()
-            .border_color(border)
-    }))
-}
-
-/// Hosting: what to do with the invite, the invite (whole on hover) beside
-/// the cell that copies it, who asks and who is in, and the cell that
-/// closes the room.
+/// Hosting: that the room is open, its join code (whole on hover) beside
+/// the cell that copies it, and the cell that closes the room.
 fn hosting(store: Store) -> View {
-    let border = move || theme().border;
     let invite = store.select(|model| {
         let invite = model.room.invite();
         invite.map(ToString::to_string).unwrap_or_default()
@@ -315,7 +353,8 @@ fn hosting(store: Store) -> View {
     let written = move || SharedString::from(invite.get());
     let copied = signal(false);
 
-    let shown = row(ui::ROW_HEIGHT)
+    let code = row(ui::ROW_HEIGHT)
+        .child(label("Join code"))
         .child(
             view()
                 .flex_1()
@@ -331,20 +370,7 @@ fn hosting(store: Store) -> View {
                         .text_color(move || theme().foreground),
                 ),
         )
-        .child(
-            action("Copy", true, move || {
-                let written = set_clipboard_text(invite.get_untracked());
-                spawn(async move {
-                    if !matches!(written.await, nsh_core::element::ClipboardWrite::Failed) {
-                        copied.set(true);
-                    }
-                });
-            })
-            .w(px(ACTION_WIDTH))
-            .h_full()
-            .border_l_1()
-            .border_color(border),
-        );
+        .child(copy(move || invite.get_untracked(), copied, || false));
     let close = row(ui::ROW_HEIGHT).child(
         action("Close the room", false, move || {
             store.dispatch(Message::Room(RoomMessage::LeavePressed));
@@ -355,35 +381,53 @@ fn hosting(store: Store) -> View {
 
     view()
         .w_full()
-        .child(ui::strip(
-            "Your room is open. Send its invite to a friend: whoever has it may ask to be let \
-             in, and is in once you accept. Keep it between you; it is of no use once the room \
-             is closed.",
-        ))
-        .child(shown)
-        .child(when(copied, move || {
-            ui::strip("The invite is on the clipboard.")
-                .border_t_1()
-                .border_color(border)
-        }))
-        .child(people(store))
+        .child(title("Room open for other listeners"))
+        .child(code)
         .child(close)
 }
 
-/// Who asks to be let in, each beside the cells that accept and decline,
-/// then who is in, each beside the cell that removes; one line that says
-/// so while there is nobody.
-fn people(store: Store) -> impl IntoElement {
-    let people = store.select(|model| (model.room.asking().to_vec(), model.room.guests().to_vec()));
+/// The cell that puts what `written` gives on the clipboard, and says so
+/// once it is there (`copied`); it takes no press while `unready`.
+fn copy(
+    written: impl Fn() -> String + Copy + 'static,
+    copied: Signal<bool>,
+    unready: impl Fn() -> bool + Copy + 'static,
+) -> impl IntoElement {
+    let press = move || {
+        let wrote = set_clipboard_text(written());
+        spawn(async move {
+            if !matches!(wrote.await, nsh_core::element::ClipboardWrite::Failed) {
+                copied.set(true);
+            }
+        });
+    };
     dynamic(move || {
+        let (says, accent) = if copied.get() {
+            ("Copied", false)
+        } else {
+            ("Copy", true)
+        };
+        action(says, accent, press)
+            .w(px(ACTION_WIDTH))
+            .h_full()
+            .border_l_1()
+            .border_color(move || theme().border)
+            .disabled(unready)
+            .into_element()
+    })
+}
+
+/// A host's room participants: who asks to be let in, each beside the
+/// cells that accept and decline, then who is in, each beside the cell
+/// that removes; one line that says so while there is nobody.
+fn participants(store: Store) -> View {
+    let people = store.select(|model| (model.room.asking().to_vec(), model.room.guests().to_vec()));
+    let rows = dynamic(move || {
         let (asking, guests) = people.get();
-        let list = view().w_full().child(heading("People"));
         if asking.is_empty() && guests.is_empty() {
-            return list
-                .child(nothing("Nobody is in the room yet."))
-                .into_element();
+            return nothing("Nobody is in the room yet.").into_element();
         }
-        let list = asking.into_iter().fold(list, |list, person| {
+        let list = asking.into_iter().fold(view().w_full(), |list, person| {
             let Person { id, name } = person;
             list.child(
                 person_row(format!("{name} asks to be let in"))
@@ -402,7 +446,11 @@ fn people(store: Store) -> impl IntoElement {
             })))
         });
         list.into_element()
-    })
+    });
+
+    listing()
+        .child(title("Room participants"))
+        .child(list(rows, None))
 }
 
 /// A person's row: what is said of them, on one line and whole on hover;
@@ -450,96 +498,72 @@ fn label_cell(says: &'static str) -> View {
         )
 }
 
-/// In a friend's room: whose it is, who is in it, and the cell that
-/// leaves.
-fn guest(store: Store) -> View {
-    let host = store.select(|model| model.room.host().unwrap_or_default().to_owned());
-    let whose = move || SharedString::from(format!("You are in the room of {}.", host.get()));
+/// In a friend's room: its participants, the host first and then everyone
+/// the host let in, this player among them, over the cell that leaves.
+/// Leaving is back to the two choices, not to the join code's row. `beside`
+/// what played the piece has the tab's height for its participants; over
+/// it, [`PEOPLE_OVER`] rows of them.
+fn guest(store: Store, joining: Signal<bool>, beside: bool) -> View {
+    let people = store.select(|model| {
+        let host = model.room.host().unwrap_or_default().to_owned();
+        (host, model.room.listeners().to_vec())
+    });
+    let rows = dynamic(move || {
+        let (host, listeners) = people.get();
+        let list = view()
+            .w_full()
+            .child(person_row(host).child(label_cell("Host")));
+        listeners
+            .into_iter()
+            .fold(list, |list, name| list.child(person_row(name)))
+            .into_element()
+    });
     let leave = row(ui::ROW_HEIGHT).child(
         action("Leave the room", false, move || {
+            joining.set(false);
             store.dispatch(Message::Room(RoomMessage::LeavePressed));
         })
         .flex_1()
         .h_full(),
     );
 
-    view()
-        .w_full()
-        .child(ui::strip(whose))
-        .child(listeners(store))
+    listing()
+        .child(title("Room participants"))
+        .child(list(rows, (!beside).then_some(PEOPLE_OVER)))
         .child(leave)
-}
-
-/// Who is in the room this player is a guest of: its host, then everyone
-/// the host let in, this player among them.
-fn listeners(store: Store) -> impl IntoElement {
-    let people = store.select(|model| {
-        let host = model.room.host().unwrap_or_default().to_owned();
-        (host, model.room.listeners().to_vec())
-    });
-    dynamic(move || {
-        let (host, listeners) = people.get();
-        let list = view()
-            .w_full()
-            .child(heading("People"))
-            .child(person_row(host).child(label_cell("Host")));
-        listeners
-            .into_iter()
-            .fold(list, |list, name| list.child(person_row(name)))
-            .into_element()
-    })
 }
 
 /// What played in the rooms this player was a guest of, the last first: a
 /// row a track, its name over its tags, the one that plays now marked.
 /// Its title has the cells that copy the list and clear it.
 fn played(store: Store) -> View {
-    let border = move || theme().border;
     let songs = store.select(|model| (model.room.played().to_vec(), model.room.playing().cloned()));
-    let empty = computed(move || songs.with(|(played, _)| played.is_empty()));
+    let empty = move || songs.with(|(played, _)| played.is_empty());
+    // What is on the clipboard is the list as it was: no longer, once it
+    // changed.
     let copied = signal(false);
+    effect(move || {
+        songs.with(|_| ());
+        copied.set(false);
+    });
 
-    // The piece's first row: under the piece's own edge, it has no line.
-    let title = view()
-        .w_full()
-        .h(px(HEADING_HEIGHT))
-        .flex_shrink_0()
-        .flex_row()
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .h_full()
-                .px(px(CELL_PADDING))
-                .justify_center()
-                .child(tag("Played")),
-        )
-        .child(
-            action("Copy", true, move || {
-                let (played, _) = songs.get_untracked();
-                let written = set_clipboard_text(written(&played));
-                spawn(async move {
-                    if !matches!(written.await, nsh_core::element::ClipboardWrite::Failed) {
-                        copied.set(true);
-                    }
-                });
-            })
-            .h_full()
-            .border_l_1()
-            .border_color(border)
-            .disabled(empty),
-        )
+    let heading = title("Played")
+        .child(copy(
+            move || songs.with_untracked(|(played, _)| written(played)),
+            copied,
+            empty,
+        ))
         .child(
             action("Clear", false, move || {
-                copied.set(false);
                 store.dispatch(Message::Room(RoomMessage::ClearPlayedPressed));
             })
+            .w(px(ACTION_WIDTH))
             .h_full()
             .border_l_1()
-            .border_color(border)
+            .border_color(move || theme().border)
             .disabled(empty),
         );
-    let list = dynamic(move || {
+    let rows = dynamic(move || {
         let (played, playing) = songs.get();
         if played.is_empty() {
             return nothing("Nothing has played yet.").into_element();
@@ -557,15 +581,7 @@ fn played(store: Store) -> View {
         .into_element()
     });
 
-    view()
-        .w_full()
-        .child(title)
-        .child(when(copied, move || {
-            ui::strip("What played is on the clipboard.")
-                .border_t_1()
-                .border_color(border)
-        }))
-        .child(list)
+    listing().child(heading).child(list(rows, None))
 }
 
 /// A track's tags under its name: who it is by, its album and its year,
@@ -601,20 +617,26 @@ fn written(played: &[Song]) -> String {
     played.iter().map(line).collect::<Vec<_>>().join("\n")
 }
 
-/// The tag over a part of the piece: a row of its own, in a section
-/// title's letters.
-fn heading(says: &'static str) -> View {
-    row(HEADING_HEIGHT)
-        .items_center()
-        .px(px(CELL_PADDING))
-        .child(tag(says))
-}
-
-/// A section title's letters.
-fn tag(says: &'static str) -> Text {
-    ui::caption(says.to_uppercase(), HEADING_TEXT_SIZE)
-        .letter_spacing(AbsoluteLength::from(px(HEADING_LETTER_SPACING)))
-        .text_color(move || theme().muted_foreground)
+/// A piece's title: its first row, which has no line under the piece's
+/// own edge, in a section title's letters. The caller adds its cells.
+fn title(says: &'static str) -> View {
+    let tag = ui::caption(says.to_uppercase(), TITLE_TEXT_SIZE)
+        .letter_spacing(AbsoluteLength::from(px(TITLE_LETTER_SPACING)))
+        .text_color(move || theme().muted_foreground);
+    view()
+        .w_full()
+        .h(px(TITLE_HEIGHT))
+        .flex_shrink_0()
+        .flex_row()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .px(px(CELL_PADDING))
+                .justify_center()
+                .child(tag),
+        )
 }
 
 /// The line that says a part of the piece has nothing in it.
@@ -628,9 +650,9 @@ fn nothing(said: &'static str) -> View {
 mod tests {
     use super::*;
 
-    fn song(artist: &str, album: &str, year: Option<u32>) -> Song {
+    fn song(title: &str, artist: &str, album: &str, year: Option<u32>) -> Song {
         Song {
-            title: "One".to_owned(),
+            title: title.to_owned(),
             artist: artist.to_owned(),
             album: album.to_owned(),
             year,
@@ -639,18 +661,17 @@ mod tests {
 
     #[test]
     fn a_track_is_shown_and_copied_with_the_tags_it_has() {
-        let whole = song("Someone", "Songs", Some(1997));
-        let bare = song("", "", None);
-        let some = song("", "Songs", Some(1997));
+        let whole = song("One", "Someone", "Songs", Some(1997));
+        let bare = song("Two", "", "", None);
+        let some = song("Three", "", "Songs", Some(2001));
 
         assert_eq!(byline(&whole), "Someone \u{b7} Songs \u{b7} 1997");
         assert_eq!(byline(&bare), "");
-        assert_eq!(byline(&some), "Songs \u{b7} 1997");
-
-        assert_eq!(written(&[]), "");
+        assert_eq!(byline(&some), "Songs \u{b7} 2001");
         assert_eq!(
             written(&[whole, bare, some]),
-            "One \u{2014} Someone \u{2014} Songs (1997)\nOne\nOne \u{2014} Songs (1997)"
+            "One \u{2014} Someone \u{2014} Songs (1997)\nTwo\nThree \u{2014} Songs (2001)"
         );
+        assert_eq!(written(&[]), "");
     }
 }

@@ -14,6 +14,7 @@ use nsh_core::prelude::*;
 
 use super::ROW_HEIGHT;
 use crate::app::lyrics::Shown;
+use crate::app::room;
 use crate::app::store::{store, Store};
 use crate::app::view::{current_details, Details};
 use crate::app::Message;
@@ -123,12 +124,29 @@ fn artwork(store: Store) -> Memo<SharedString> {
 
 /// The shut sheet: the artwork, the track's name and who made it, its
 /// format's badges, and the add to playlist cell. A tap on the rest of it opens the sheet; `drag`
-/// makes it the handle that drags the sheet open.
+/// makes it the handle that drags the sheet open. A guest of a room that
+/// plays nothing of its own is shown what plays there, under the cover
+/// its host shows.
 pub(super) fn bar(drag: impl Fn(View) -> View, open: impl Fn() + 'static) -> impl IntoElement {
     let store = store();
-    let details = store.select(current_details);
+    // What plays in the room, by name and by who made it.
+    let heard = store.select(|model| {
+        room::showing(model).map(|song| {
+            let artist = Some(&song.artist).filter(|artist| !artist.is_empty());
+            let artist = artist.map(|artist| SharedString::from(artist.clone()));
+            (SharedString::from(song.title.clone()), artist)
+        })
+    });
+    let details =
+        store.select(|model| current_details(model).filter(|_| room::showing(model).is_none()));
     let track = store.select(|model| model.current_track().map(|track| track.id));
-    let artwork = artwork(store);
+    let artwork = store.select(|model| {
+        let artwork = match room::showing(model) {
+            Some(_) => model.room.cover(),
+            None => model.current_track().and(model.playback.artwork_image()),
+        };
+        artwork.cloned().unwrap_or_default()
+    });
     let has_artwork = computed(move || artwork.with(|uri| !uri.is_empty()));
     let border = move || theme().border;
 
@@ -153,32 +171,35 @@ pub(super) fn bar(drag: impl Fn(View) -> View, open: impl Fn() + 'static) -> imp
         .justify_center()
         .gap(px(BAR_GAP))
         .px(px(BAR_PADDING))
-        .child(dynamic(move || match details.get() {
-            Some(details) => {
-                let artist = details
-                    .artist
-                    .clone()
-                    .unwrap_or_else(|| SharedString::from("Unknown artist"));
-                view()
-                    .child(
-                        text(details.title.clone())
-                            .text_size(px(BAR_TITLE_TEXT_SIZE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .number_of_lines(1)
-                            .text_color(move || theme().foreground),
-                    )
-                    .child(
-                        text(artist)
-                            .text_size(px(BAR_ARTIST_TEXT_SIZE))
-                            .number_of_lines(1)
-                            .text_color(move || theme().muted_foreground),
-                    )
-                    .into_element()
+        .child(dynamic(move || {
+            let names = heard.get().or_else(|| {
+                let details = details.get()?;
+                Some((details.title.clone(), details.artist.clone()))
+            });
+            match names {
+                Some((title, artist)) => {
+                    let artist = artist.unwrap_or_else(|| SharedString::from("Unknown artist"));
+                    view()
+                        .child(
+                            text(title)
+                                .text_size(px(BAR_TITLE_TEXT_SIZE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .number_of_lines(1)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            text(artist)
+                                .text_size(px(BAR_ARTIST_TEXT_SIZE))
+                                .number_of_lines(1)
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .into_element()
+                }
+                None => text("Nothing is playing.")
+                    .text_size(px(BAR_ARTIST_TEXT_SIZE))
+                    .text_color(move || theme().muted_foreground)
+                    .into_element(),
             }
-            None => text("Nothing is playing.")
-                .text_size(px(BAR_ARTIST_TEXT_SIZE))
-                .text_color(move || theme().muted_foreground)
-                .into_element(),
         }));
 
     let opener = drag(

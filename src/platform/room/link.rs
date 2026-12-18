@@ -26,9 +26,7 @@ use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
 use super::wire::{self, Frame};
-use super::{
-    note, Carrying, Command, Event, Heard, Invite, Programme, KEY_LENGTH, SECRET_LENGTH,
-};
+use super::{note, Carrying, Command, Event, Heard, Invite, KEY_LENGTH, SECRET_LENGTH};
 
 /// What the two ends of a room's connection agree to speak.
 const ALPN: &[u8] = b"618player/room/1";
@@ -65,7 +63,7 @@ const UNREACHED: &str = "The room could not be reached. Its host may have closed
                          offline.";
 const LOST: &str = "The connection to the room was lost.";
 const DECLINED: &str = "The host declined.";
-const WRONG: &str = "That invite is not to the room its host has open.";
+const WRONG: &str = "That join code is not for the room its host has open.";
 const CROWDED: &str = "The room is full.";
 const HOST_CLOSED: &str = "The host closed the room.";
 const HOST_REMOVED: &str = "The host removed you from the room.";
@@ -186,7 +184,11 @@ async fn room(
                 }
             }
         }
-        Command::Answer { .. } | Command::Remove(_) | Command::Tell(_) | Command::Leave => None,
+        Command::Answer { .. }
+        | Command::Remove(_)
+        | Command::Tell(_)
+        | Command::Show(_)
+        | Command::Leave => None,
     }
 }
 
@@ -206,7 +208,12 @@ async fn until_left<T>(
                     return Err(Some(next));
                 }
                 // Asked of a room that is not there yet.
-                Some(Command::Answer { .. } | Command::Remove(_) | Command::Tell(_)) => {}
+                Some(
+                    Command::Answer { .. }
+                    | Command::Remove(_)
+                    | Command::Tell(_)
+                    | Command::Show(_),
+                ) => {}
             },
         }
     }
@@ -251,6 +258,14 @@ enum Met {
     Gone(u64),
 }
 
+/// What the host has its guests told, as it is sent: the frame that tells
+/// what plays now and the frame of its cover, each once the host gave it.
+#[derive(Clone, Default)]
+struct Said {
+    told: Option<Arc<[u8]>>,
+    cover: Option<Arc<[u8]>>,
+}
+
 /// What every connection's task has of its room.
 #[derive(Clone)]
 struct Door {
@@ -258,8 +273,7 @@ struct Door {
     /// What the host is called.
     name: Arc<str>,
     met: UnboundedSender<Met>,
-    /// The frame that tells what plays now, once the host told.
-    told: watch::Receiver<Option<Arc<[u8]>>>,
+    said: watch::Receiver<Said>,
 }
 
 /// Hosts the room of `invite` on `endpoint` until it is closed: what it
@@ -274,12 +288,12 @@ async fn host(
 ) -> Option<Command> {
     let mut emit = |heard| emit(Event { session, heard });
     let (met, mut meets) = unbounded_channel();
-    let (tell, told) = watch::channel(None);
+    let (say, said) = watch::channel(Said::default());
     let door = Door {
         secret: invite.secret,
         name: name.into(),
         met,
-        told,
+        said,
     };
     let admitting = Arc::new(Semaphore::new(MOST_ADMITTING));
     let mut peers: HashMap<u64, Peer> = HashMap::new();
@@ -310,7 +324,12 @@ async fn host(
                     }
                 }
                 Some(Command::Tell(programme)) => {
-                    tell.send_replace(Some(told_frame(programme)));
+                    let told = Frame::Told(programme).written().into();
+                    say.send_modify(|said| said.told = Some(told));
+                }
+                Some(Command::Show(cover)) => {
+                    let cover = Frame::Cover(cover).written().into();
+                    say.send_modify(|said| said.cover = Some(cover));
                 }
             },
             incoming = endpoint.accept() => {
@@ -356,13 +375,9 @@ async fn host(
     next
 }
 
-fn told_frame(programme: Programme) -> Arc<[u8]> {
-    Frame::Told(programme).written().into()
-}
-
 /// One connection to the host, from its handshake to its end: it has
 /// [`ASK_TIME`] to show the invite, then waits for the host's word, and
-/// once let in is told what plays whenever that changes.
+/// once let in is told what plays and shown its cover whenever they change.
 async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphorePermit) {
     let asked = timeout(ASK_TIME, async {
         let connection = incoming
@@ -433,31 +448,50 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
 
     note(format_args!("connection {peer} is let in: guest {peer}"));
     let host = door.name.to_string();
-    let mut told = door.told;
     match send.write_all(&Frame::Accepted { host }.written()).await {
-        Ok(()) => loop {
-            let latest = told.borrow_and_update().clone();
-            if let Some(frame) = latest
-                && let Err(error) = send.write_all(&frame).await
-            {
-                note(format_args!("guest {peer} could not be told: {error}"));
-                break;
-            }
-            tokio::select! {
-                changed = told.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                }
-                why = connection.closed() => {
-                    note(format_args!("guest {peer} is gone: {why}"));
-                    break;
-                }
-            }
-        },
+        Ok(()) => keep_told(peer, &mut send, door.said, &connection).await,
         Err(error) => note(format_args!("connection {peer} could not be let in: {error}")),
     }
     let _ = door.met.send(Met::Gone(peer));
+}
+
+/// Has a guest told what plays and shown its cover, as the host said them
+/// last and whenever it says either anew, until the guest's connection
+/// ends or the room does.
+async fn keep_told(
+    peer: u64,
+    send: &mut SendStream,
+    mut said: watch::Receiver<Said>,
+    connection: &Connection,
+) {
+    let mut has = Said::default();
+    loop {
+        let latest = said.borrow_and_update().clone();
+        // What plays before its cover: a guest takes a cover to be of
+        // what it was last told plays.
+        for (frame, had) in [(latest.told, &mut has.told), (latest.cover, &mut has.cover)] {
+            let Some(frame) = frame else { continue };
+            if had.as_ref().is_some_and(|had| Arc::ptr_eq(had, &frame)) {
+                continue;
+            }
+            if let Err(error) = send.write_all(&frame).await {
+                note(format_args!("guest {peer} could not be told: {error}"));
+                return;
+            }
+            *had = Some(frame);
+        }
+        tokio::select! {
+            changed = said.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            why = connection.closed() => {
+                note(format_args!("guest {peer} is gone: {why}"));
+                return;
+            }
+        }
+    }
 }
 
 /// What a guest asks with.
@@ -487,7 +521,12 @@ async fn guest(
                 None | Some(Command::Leave) => break None,
                 Some(next @ (Command::Open { .. } | Command::Join { .. })) => break Some(next),
                 // A host's to be asked.
-                Some(Command::Answer { .. } | Command::Remove(_) | Command::Tell(_)) => {}
+                Some(
+                    Command::Answer { .. }
+                    | Command::Remove(_)
+                    | Command::Tell(_)
+                    | Command::Show(_),
+                ) => {}
             },
             heard = hears.recv() => match heard {
                 Some(heard) => {
@@ -521,10 +560,13 @@ async fn visit(endpoint: Endpoint, asking: Asking, heard: UnboundedSender<Heard>
         return;
     }
     while let Some(frame) = read(&mut recv, wire::MOST_FRAME).await {
-        // A frame a later version tells is passed over.
-        if let Some(Frame::Told(programme)) = Frame::read(&frame)
-            && heard.send(Heard::Told(programme)).is_err()
-        {
+        let told = match Frame::read(&frame) {
+            Some(Frame::Told(programme)) => Heard::Told(programme),
+            Some(Frame::Cover(cover)) => Heard::Shown(cover),
+            // A frame a later version tells is passed over.
+            _ => continue,
+        };
+        if heard.send(told).is_err() {
             return;
         }
     }
@@ -579,7 +621,7 @@ async fn enter(
     match answer.as_deref().and_then(Frame::read) {
         Some(Frame::Accepted { host }) => Ok((connection, send, recv, host)),
         Some(Frame::Declined) => Err(DECLINED),
-        Some(Frame::Ask { .. } | Frame::Told(_)) => Err(LOST),
+        Some(Frame::Ask { .. } | Frame::Told(_) | Frame::Cover(_)) => Err(LOST),
         None => Err(match closed_for(&connection).await {
             Some(REFUSED) => WRONG,
             Some(FULL) => CROWDED,
@@ -632,7 +674,7 @@ mod tests {
     use iroh::RelayMode;
     use tokio::task::JoinHandle;
 
-    use super::super::Song;
+    use super::super::{Programme, Song};
     use super::*;
 
     const SECRET: [u8; SECRET_LENGTH] = [0x5e; SECRET_LENGTH];
@@ -794,6 +836,54 @@ mod tests {
             ed.heard().await,
             Heard::Joined(Err(HOST_CLOSED.to_owned()))
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_is_shown_the_cover_of_what_plays_once_it_is_told() {
+        let cover = {
+            let picture = image::RgbImage::from_pixel(8, 8, image::Rgb([40, 90, 200]));
+            let mut written = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut written)
+                .encode_image(&picture)
+                .unwrap();
+            written
+        };
+        let endpoint = local(true).await;
+        let address = endpoint.addr();
+        let invite = Invite {
+            host: *endpoint.id().as_bytes(),
+            secret: SECRET,
+        };
+        let mut host = hosting(endpoint, invite.clone());
+        assert_eq!(host.heard().await, Heard::Opened(Ok(invite)));
+        host.send(Command::Tell(programme("One")));
+        host.send(Command::Show(Some(cover.clone())));
+
+        // Let in later, a guest is told what plays, then shown its cover.
+        let mut ada = visiting(&address, SECRET, "Ada").await;
+        let peer = host.asked("Ada").await;
+        host.send(Command::Answer {
+            peer,
+            accepted: true,
+        });
+        assert_eq!(ada.heard().await, Heard::Joined(Ok("Studio".to_owned())));
+        assert_eq!(ada.heard().await, Heard::Told(programme("One")));
+        assert_eq!(ada.heard().await, Heard::Shown(Some(cover.clone())));
+
+        // The next track is told, the last one's cover taken down, and its
+        // own shown once the host has it.
+        host.send(Command::Tell(programme("Two")));
+        host.send(Command::Show(None));
+        assert_eq!(ada.heard().await, Heard::Told(programme("Two")));
+        assert_eq!(ada.heard().await, Heard::Shown(None));
+        host.send(Command::Show(Some(cover.clone())));
+        assert_eq!(ada.heard().await, Heard::Shown(Some(cover)));
+
+        // What is told anew shows no cover anew.
+        host.send(Command::Tell(programme("Three")));
+        assert_eq!(ada.heard().await, Heard::Told(programme("Three")));
+        host.send(Command::Show(None));
+        assert_eq!(ada.heard().await, Heard::Shown(None));
     }
 
     #[tokio::test(flavor = "multi_thread")]
