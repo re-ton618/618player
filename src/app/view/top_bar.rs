@@ -28,8 +28,8 @@ const SEARCH_TEXT_SIZE: f32 = 11.0;
 const ROOM_WIDTH: f32 = 56.0;
 
 /// The window's title bar: quick access on the left, the search centered,
-/// the window buttons on the right (macOS: the system's traffic lights, on
-/// the left). Its background drags the window.
+/// Settings and the window buttons on the right (macOS: the system's
+/// traffic lights, on the left). Its background drags the window.
 /// Leading cells own their right edge, the search both, and trailing cells
 /// their left, so every seam is one line. While this player is in a room,
 /// a cell beside the search says so ([`room_cell`]).
@@ -46,19 +46,18 @@ pub(super) fn top_bar() -> impl IntoElement {
                 .child(menu_row("Add Folder to Library…", move || {
                     store.dispatch(Message::AddFolderPressed)
                 })),
-        )
-        .child(
-            chrome_button(
-                Icon::Settings,
-                BAR_ICON_SIZE,
-                "Settings",
-                Tone::Quiet,
-                move || store.dispatch(Message::Tabs(TabMessage::Open(Kind::Settings))),
-            )
-            .w(px(BAR_CELL_WIDTH))
-            .border_r_1()
-            .border_color(border),
         );
+
+    let settings = chrome_button(
+        Icon::Settings,
+        BAR_ICON_SIZE,
+        "Settings",
+        Tone::Quiet,
+        move || store.dispatch(Message::Tabs(TabMessage::Open(Kind::Settings))),
+    )
+    .w(px(BAR_CELL_WIDTH))
+    .border_l_1()
+    .border_color(border);
 
     let query = store.select(|model| model.search_query.clone());
     let search = input()
@@ -86,9 +85,7 @@ pub(super) fn top_bar() -> impl IntoElement {
         .justify_center()
         .pointer_events(PointerEvents::BoxNone)
         .child(when(in_room, || {
-            view()
-                .w(px(ROOM_WIDTH))
-                .pointer_events(PointerEvents::None)
+            view().w(px(ROOM_WIDTH)).pointer_events(PointerEvents::None)
         }))
         .child(
             view()
@@ -130,6 +127,7 @@ pub(super) fn top_bar() -> impl IntoElement {
         .window_drag(true)
         .child(quick_access)
         .child(view().flex_1())
+        .child(settings)
         .child(window_controls())
         .child(centered_search)
 }
