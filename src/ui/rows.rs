@@ -93,9 +93,10 @@ pub(crate) fn choice(
         )
 }
 
-/// A form row, 36 and its bottom line: its name in a fixed column, muted,
-/// then the cells the caller adds, each with its left edge, filling the
-/// rest. Rows of a scrolling page each own the line under them.
+/// A form row, 36 and its bottom line: its name in a column at least
+/// [`LABEL_COLUMN_WIDTH`] wide, wider when the name needs it, muted; then
+/// the cells the caller adds, each with its left edge, filling the rest.
+/// Rows of a scrolling page each own the line under them.
 pub(crate) fn label_column_row(name: &'static str) -> View {
     view()
         .w_full()
@@ -106,7 +107,7 @@ pub(crate) fn label_column_row(name: &'static str) -> View {
         .border_color(move || theme().border)
         .child(
             view()
-                .w(px(LABEL_COLUMN_WIDTH))
+                .min_w(px(LABEL_COLUMN_WIDTH))
                 .h_full()
                 .flex_shrink_0()
                 .px(px(CELL_PADDING))
