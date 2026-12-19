@@ -178,11 +178,6 @@ impl Id {
     pub(crate) fn from_slug(slug: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|id| id.slug() == slug)
     }
-
-    /// The theme's colors, to preview it without drawing the app in it.
-    pub(crate) fn preview(self) -> Option<nsh_base::Theme> {
-        nsh_base::Theme::from_json(self.json()).ok()
-    }
 }
 
 /// Draws the app in `id`, however it was started (`cargo run` reads no
@@ -282,7 +277,6 @@ mod tests {
             for token in ["text-faint", "warning", "success"] {
                 assert!(theme.color(token).is_some(), "{} {token}", id.slug());
             }
-            assert!(id.preview().is_some());
         }
     }
 

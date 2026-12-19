@@ -134,7 +134,7 @@ pub(super) fn playback_bar() -> impl IntoElement {
             };
             mode(icon, label, tone, Message::RepeatPressed).into_element()
         }))
-        .child(volume_control::volume_control(BAR_CELL_WIDTH));
+        .child(volume_control::volume_control());
 
     view()
         .h(px(PLAYBACK_BAR_HEIGHT))

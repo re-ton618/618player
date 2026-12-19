@@ -17,7 +17,8 @@ pub(super) enum Category {
     /// How the Artists tab, who it credits, and the artist it opens are
     /// shown.
     Artists,
-    /// The theme the app is drawn in.
+    /// The theme the app is drawn in, and (a computer's) how the playback
+    /// bar shows the volume.
     Appearance,
     /// The app's version, and its updates.
     About,
@@ -58,7 +59,8 @@ impl Category {
             Self::Artists => {
                 "Cover size and order of the artists, how credits split, and the open artist."
             }
-            Self::Appearance => "The theme the app is drawn in.",
+            Self::Appearance if cfg!(target_os = "android") => "The theme the app is drawn in.",
+            Self::Appearance => "The theme, and how the playback bar shows the volume.",
             Self::About => "The version that runs, and updates.",
         }
     }

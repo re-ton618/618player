@@ -29,6 +29,12 @@ pub(crate) enum Icon {
     Open,
     /// The menu of what a page shows (a phone's).
     More,
+    /// A speaker, loud: the volume's (a computer's playback bar).
+    Volume,
+    /// A speaker, quiet.
+    VolumeLow,
+    /// A speaker, silent.
+    VolumeMuted,
 }
 
 impl Icon {
@@ -61,6 +67,13 @@ impl Icon {
             Self::Open => r#"<path d="m9 18 6-6-6-6"/>"#,
             Self::More => {
                 r#"<rect x="4" y="11" width="2" height="2"/><rect x="11" y="11" width="2" height="2"/><rect x="18" y="11" width="2" height="2"/>"#
+            }
+            Self::Volume => {
+                r#"<path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15 9a4 4 0 0 1 0 6"/><path d="M18 6a8 8 0 0 1 0 12"/>"#
+            }
+            Self::VolumeLow => r#"<path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15 9a4 4 0 0 1 0 6"/>"#,
+            Self::VolumeMuted => {
+                r#"<path d="M11 5 6 9H3v6h3l5 4z"/><path d="m16 10 5 5M21 10l-5 5"/>"#
             }
         }
     }

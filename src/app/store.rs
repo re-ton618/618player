@@ -344,6 +344,7 @@ impl Store {
                 Effect::SaveListPreferences(preferences) => super::lists::save(&preferences),
                 Effect::SaveDates(format) => super::dates::save(format),
                 Effect::SaveDeletion(mode) => super::deletion::save(mode),
+                Effect::SaveVolumeStyle(style) => super::volume_style::save(style),
                 Effect::SaveAlbumPreferences(preferences) => albums::save(preferences),
                 Effect::ScrollAlbumsToTop => {
                     self.album_grid.scroll_to_offset(px(0.0), false);

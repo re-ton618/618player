@@ -25,6 +25,7 @@ mod tabs;
 mod thumbnails;
 mod view;
 mod visualizer;
+mod volume_style;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -107,6 +108,8 @@ pub(crate) struct Model {
     dates: dates::Format,
     /// Where a track's file the user deletes goes (the Settings tab).
     deletion: deletion::Mode,
+    /// How the playback bar shows the volume (the Settings tab).
+    volume_style: volume_style::Style,
     playback: playback::State,
     /// What the Equalizer tab sets, and the presets it offers.
     equalizer: equalizer::State,
@@ -178,6 +181,7 @@ impl Default for Model {
             settings_list: lists::List::default(),
             dates: dates::Format::default(),
             deletion: deletion::Mode::default(),
+            volume_style: volume_style::Style::default(),
             playback: playback::State::default(),
             equalizer: equalizer::State::default(),
             equalizer_notice: None,
@@ -374,6 +378,12 @@ enum Message {
         allow(dead_code, reason = "a phone deletes no files")
     )]
     DeletionChosen(deletion::Mode),
+    /// How the playback bar is to show the volume (the Settings tab).
+    #[cfg_attr(
+        target_os = "android",
+        allow(dead_code, reason = "a phone's bar has no volume")
+    )]
+    VolumeStyleChosen(volume_style::Style),
     /// The user asked for a newer version of the app (the Settings tab).
     CheckForUpdatesPressed,
     /// The Playlists tab is to show the playlist of this id.
@@ -578,6 +588,8 @@ enum Effect {
     SaveDates(dates::Format),
     /// Keeps where deleted files go for the next launch.
     SaveDeletion(deletion::Mode),
+    /// Keeps how the volume is shown for the next launch.
+    SaveVolumeStyle(volume_style::Style),
     /// Keeps how the Albums tab is shown for the next launch.
     SaveAlbumPreferences(albums::Preferences),
     /// Scrolls the Albums tab's grid to its top.
@@ -1060,6 +1072,12 @@ impl Model {
                     return vec![Effect::SaveDeletion(mode)];
                 }
             }
+            Message::VolumeStyleChosen(style) => {
+                if self.volume_style != style {
+                    self.volume_style = style;
+                    return vec![Effect::SaveVolumeStyle(style)];
+                }
+            }
             Message::CheckForUpdatesPressed => return vec![Effect::CheckForUpdates],
             Message::PlaylistChosen(id) => {
                 if self.playlists.choose(id) {
@@ -1347,6 +1365,7 @@ impl Model {
             list_preferences: lists::saved(),
             dates: dates::saved(),
             deletion: deletion::saved(),
+            volume_style: volume_style::saved(),
             equalizer: equalizer::saved(),
             ..Self::default()
         };
@@ -4281,6 +4300,17 @@ mod tests {
         assert!(effects.contains(&Effect::SaveDeletion(permanent)));
         assert_eq!(app.deletion, permanent);
         assert!(update(&mut app, Message::DeletionChosen(permanent)).is_empty());
+    }
+
+    #[test]
+    fn choosing_how_the_volume_shows_keeps_it_once() {
+        let mut app = Model::default();
+        assert_eq!(app.volume_style, volume_style::Style::Traditional);
+        let radial = volume_style::Style::Radial;
+        let effects = update(&mut app, Message::VolumeStyleChosen(radial));
+        assert!(effects.contains(&Effect::SaveVolumeStyle(radial)));
+        assert_eq!(app.volume_style, radial);
+        assert!(update(&mut app, Message::VolumeStyleChosen(radial)).is_empty());
     }
 
     #[test]

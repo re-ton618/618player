@@ -1,119 +1,187 @@
-//! Appearance: the theme the app is drawn in.
+//! Appearance: the theme the app is drawn in, and how the playback bar
+//! shows the volume.
 
-use nsh_base::{button, theme, ButtonElement};
+use nsh_base::{select, theme, SelectEntry, SelectItem};
 use nsh_core::prelude::*;
 
-use super::{CELL_PADDING, CHOSEN_TINT, TAG_LETTER_SPACING, TAG_TEXT_SIZE};
+use super::{CELL_PADDING, CHOSEN_TINT};
 use crate::app::store::Store;
 use crate::app::Message;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
-use crate::ui::{self, caption, section_title};
+use crate::ui::{self, label_column_row, section_title};
 
-/// A theme line, a form row and its bottom line.
-const THEME_ROW_HEIGHT: f32 = ui::ROW_HEIGHT + CHROME_BORDER_WIDTH;
-/// A theme's preview: its background, surface, text and accent, each a
-/// square with a line around it.
-const SWATCH_SIZE: f32 = 14.0;
-const SWATCH_GAP: f32 = 4.0;
+/// A ‹ or › cell: square to its row.
+const STEPPER_WIDTH: f32 = ui::ROW_HEIGHT + CHROME_BORDER_WIDTH;
+/// The list's trigger between them: fixed, wide enough for the longest
+/// name, so the steps stay put as the themes change.
+const PICKER_WIDTH: f32 = 180.0;
 const THEME_TEXT_SIZE: f32 = 11.0;
+/// The list of themes: its rows, its inset above and below them, and the
+/// most of it shown before it scrolls.
+const LIST_ROW_HEIGHT: f32 = 30.0;
+const LIST_PADDING: f32 = 4.0;
+const LIST_MAX_HEIGHT: f32 = 360.0;
+/// Clears the row's line under the trigger.
+const LIST_OFFSET: f32 = 1.0;
 
-/// Appearance: every theme, each with a preview of its colors; the chosen
-/// one in the accent on a tint of it. Pressing one redraws the app in it.
+/// Appearance: the theme, and (a computer's) how the playback bar shows
+/// the volume.
 pub(super) fn page(store: Store) -> View {
-    view().w_full().child(section_title("Theme")).children(
-        tokens::Id::ALL
-            .into_iter()
-            .map(|choice| theme_row(store, choice)),
-    )
+    let page = view()
+        .w_full()
+        .child(section_title("Theme"))
+        .child(theme_row(store));
+    #[cfg(not(target_os = "android"))]
+    let page = page
+        .child(section_title("Playback bar"))
+        .child(volume_styles(store));
+    page
 }
 
-/// A theme: its preview, its name, and whether it is light or dark.
-fn theme_row(store: Store, choice: tokens::Id) -> ButtonElement {
-    let chosen = store.select(move |model| model.theme == choice);
+/// "Theme", then at the right end, fixed in size: the previous theme, the
+/// list of every theme showing the chosen one's name, and the next theme.
+/// The steps go round at either end of the list.
+fn theme_row(store: Store) -> View {
     let border = move || theme().border;
-    let swatches = choice.preview().map_or_else(Vec::new, |preview| {
-        vec![
-            preview.background,
-            preview.card,
-            preview.foreground,
-            preview.primary,
-        ]
-    });
+    let chosen = store.select(|model| model.theme);
+    let step = move |glyph: &'static str, label: &'static str, by: isize| {
+        ui::button(glyph, move || {
+            let at = tokens::Id::ALL
+                .iter()
+                .position(|id| *id == chosen.get_untracked())
+                .unwrap_or(0);
+            let next = stepped(at, by, tokens::Id::ALL.len());
+            store.dispatch(Message::ThemeChosen(tokens::Id::ALL[next]));
+        })
+        .accessibility_label(label)
+        .w(px(STEPPER_WIDTH))
+        .justify_center()
+        .border_l_1()
+        .border_color(border)
+    };
 
-    button()
-        .group()
-        .w_full()
-        .h(px(THEME_ROW_HEIGHT))
-        .flex_shrink_0()
+    let trigger = view()
+        .size_full()
         .flex_row()
         .items_center()
-        .border_b_1()
-        .border_color(border)
+        .justify_center()
+        .px(px(CELL_PADDING))
         .transition_colors()
+        .hover(|s| s.bg(move || theme().card))
+        .active(|s| s.bg(move || theme().border))
+        .child(
+            text(move || SharedString::from(chosen.get().label()))
+                .min_w(px(0.0))
+                .text_size(px(THEME_TEXT_SIZE))
+                .number_of_lines(1)
+                .text_color(move || theme().foreground),
+        );
+    let items: Vec<SelectItem> = tokens::Id::ALL
+        .into_iter()
+        .map(|id| SelectItem::new(id.slug(), id.label()))
+        .collect();
+    let list = select()
+        .items(items)
+        .value(move || SharedString::from(chosen.get().slug()))
+        .on_change(move |slug: &Option<SharedString>| {
+            if let Some(id) = slug.as_deref().and_then(tokens::Id::from_slug) {
+                store.dispatch(Message::ThemeChosen(id));
+            }
+        })
+        .accessibility_label("Theme")
+        .trigger(trigger)
+        .offset(px(LIST_OFFSET))
+        .popup_style(|s| {
+            s.py(px(LIST_PADDING))
+                .max_h(px(LIST_MAX_HEIGHT))
+                .bg(move || theme().popover)
+                .border_1()
+                .border_color(move || theme().border)
+        })
+        .item_style(|s| s.h(px(LIST_ROW_HEIGHT)).flex_row().items_center())
+        .item_class("focus:bg-card")
+        .render_item(move |entry: &SelectEntry| {
+            let id = tokens::Id::ALL[entry.index as usize];
+            let current = store.select(move |model| model.theme == id);
+            list_row(id, move || current.get())
+        })
+        .w(px(PICKER_WIDTH))
+        .flex_shrink_0()
+        .h_full()
+        .border_l_1()
+        .border_color(border);
+
+    label_column_row("Theme")
+        .child(view().flex_1().min_w(px(0.0)))
+        .child(step("\u{2039}", "Previous theme", -1))
+        .child(list)
+        .child(step("\u{203a}", "Next theme", 1))
+}
+
+/// `at` moved `by` along a list of `count`, going round at its ends.
+fn stepped(at: usize, by: isize, count: usize) -> usize {
+    (at as isize + by).rem_euclid(count as isize) as usize
+}
+
+/// A theme in the list: its name; the `chosen` one's in the accent on a
+/// tint of it.
+fn list_row(id: tokens::Id, chosen: impl Fn() -> bool + Copy + 'static) -> View {
+    view()
+        .size_full()
+        .flex_row()
+        .items_center()
+        .px(px(CELL_PADDING))
         .style_when(chosen, |s| {
             s.bg(move || theme().primary.opacity(CHOSEN_TINT))
         })
-        .hover(|s| s.bg(move || theme().card))
-        .active(|s| s.bg(move || theme().border))
-        .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
-        .selected(chosen)
-        .accessibility_label(choice.label())
-        .on_press(move || store.dispatch(Message::ThemeChosen(choice)))
         .child(
-            view()
-                .h_full()
-                .flex_shrink_0()
-                .flex_row()
-                .items_center()
-                .gap(px(SWATCH_GAP))
-                .px(px(CELL_PADDING))
-                .children(swatches.into_iter().map(move |swatch| {
-                    view()
-                        .w(px(SWATCH_SIZE))
-                        .h(px(SWATCH_SIZE))
-                        .flex_shrink_0()
-                        .bg(move || swatch)
-                        .border_1()
-                        .border_color(border)
-                })),
+            text(id.label())
+                .text_size(px(THEME_TEXT_SIZE))
+                .number_of_lines(1)
+                .text_color(move || {
+                    if chosen() {
+                        theme().primary
+                    } else {
+                        theme().popover_foreground
+                    }
+                }),
         )
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .h_full()
-                .px(px(CELL_PADDING))
-                .justify_center()
-                .border_l_1()
-                .border_color(border)
-                .child(
-                    text(choice.label())
-                        .text_size(px(THEME_TEXT_SIZE))
-                        .number_of_lines(1)
-                        .text_color(move || {
-                            if chosen.get() {
-                                theme().primary
-                            } else {
-                                theme().foreground
-                            }
-                        }),
-                ),
+}
+
+/// How the playback bar shows the volume: a speaker and a slider, a cell
+/// that opens one, a ring, or a slider alone. A computer's: a phone's bar
+/// has no volume.
+#[cfg(not(target_os = "android"))]
+fn volume_styles(store: Store) -> View {
+    use crate::app::volume_style::Style;
+
+    let border = move || theme().border;
+    let chosen = store.select(|model| model.volume_style);
+    let style = move |choice: Style| {
+        ui::choice(
+            choice.label(),
+            move || chosen.get() == choice,
+            move || store.dispatch(Message::VolumeStyleChosen(choice)),
         )
-        .child(
-            view()
-                .h_full()
-                .flex_shrink_0()
-                .px(px(CELL_PADDING))
-                .justify_center()
-                .border_l_1()
-                .border_color(border)
-                .child(
-                    caption(
-                        if choice.is_light() { "LIGHT" } else { "DARK" },
-                        TAG_TEXT_SIZE,
-                    )
-                    .letter_spacing(AbsoluteLength::from(px(TAG_LETTER_SPACING)))
-                    .text_color(move || theme().muted_foreground),
-                ),
-        )
+        .border_l_1()
+        .border_color(border)
+    };
+    Style::ALL
+        .into_iter()
+        .fold(label_column_row("Volume control"), |row, choice| {
+            row.child(style(choice))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_steps_go_round_at_either_end() {
+        assert_eq!(stepped(0, -1, 5), 4);
+        assert_eq!(stepped(4, 1, 5), 0);
+        assert_eq!(stepped(2, 1, 5), 3);
+        assert_eq!(stepped(2, -1, 5), 1);
+    }
 }
