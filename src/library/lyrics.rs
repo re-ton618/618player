@@ -7,7 +7,7 @@ use std::path::Path;
 use lofty::config::ParseOptions;
 use lofty::file::TaggedFileExt;
 use lofty::probe::Probe;
-use lofty::tag::ItemKey;
+use lofty::tag::{ItemKey, Tag};
 
 /// The words of a track, a line each.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +42,7 @@ pub(crate) fn load(path: &Path) -> Result<Option<Lyrics>, String> {
     if let Some(lyrics) = sidecar(path) {
         return Ok(Some(lyrics));
     }
-    let tagged = Probe::open(path)
+    let file = Probe::open(path)
         .and_then(|probe| {
             probe
                 .options(
@@ -53,16 +53,21 @@ pub(crate) fn load(path: &Path) -> Result<Option<Lyrics>, String> {
                 .read()
         })
         .map_err(|error| error.to_string())?;
+    Ok(tagged(file.tags(), usize::MAX))
+}
+
+/// The lyrics `tags` hold: the first of them that reads as any, of those
+/// no longer than `most` bytes.
+pub(super) fn tagged(tags: &[Tag], most: usize) -> Option<Lyrics> {
     let keys = [
         ItemKey::Lyrics,
         ItemKey::Unknown("UNSYNCEDLYRICS".to_owned()),
         ItemKey::Unknown("UNSYNCED LYRICS".to_owned()),
     ];
-    Ok(tagged
-        .tags()
-        .iter()
+    tags.iter()
         .flat_map(|tag| keys.iter().filter_map(|key| tag.get_string(key)))
-        .find_map(parse))
+        .filter(|written| written.len() <= most)
+        .find_map(parse)
 }
 
 /// An `.lrc` beside the file, its name the file's own.
@@ -179,7 +184,9 @@ fn strip_word_times(text: &str) -> String {
     let mut kept = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find('<') {
-        let Some(end) = rest[start..].find('>') else { break };
+        let Some(end) = rest[start..].find('>') else {
+            break;
+        };
         kept.push_str(&rest[..start]);
         let inner = &rest[start + 1..start + end];
         if time(inner).is_none() {

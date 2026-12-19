@@ -481,7 +481,8 @@ impl Store {
                 .unwrap_or_else(|error| Err(error.to_string()));
             let read = read
                 .inspect_err(|error| eprintln!("A room's track was not read: {error}"))
-                .ok();
+                .ok()
+                .map(Box::new);
             store.dispatch(Message::Room(RoomMessage::TrackRead {
                 session,
                 track,

@@ -3340,6 +3340,135 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_is_shown_what_the_rooms_track_says_of_itself_where_its_own_was() {
+        use crate::audio::{Arriving, Timeline};
+        use crate::library::received::{About, Received};
+        use crate::platform::room::{test_invite, Entered, Event, Heard, Programme, Song, Timing};
+
+        let linked = |heard| Message::Room(room::Message::Linked(Event { session: 1, heard }));
+        let told = Heard::Told(Programme {
+            playing: Some(Song {
+                title: "One".to_owned(),
+                artist: "Someone".to_owned(),
+                album: "Songs".to_owned(),
+                year: Some(1997),
+            }),
+            people: Vec::new(),
+        });
+        let folder = tempfile::tempdir().unwrap();
+        let source = Arriving::create(folder.path().join("1"), 1_000).unwrap();
+        let offered = Heard::Offered {
+            track: 1,
+            source,
+            next: false,
+        };
+        let timed = Heard::Timed(Some(Timing {
+            track: 1,
+            timeline: Timeline {
+                position: std::time::Duration::from_secs(30),
+                at: std::time::Instant::now(),
+                playing: true,
+            },
+        }));
+        let details = |app: &Model| view::current_details(app).expect("something plays");
+
+        // Let in while a track of its own plays: that one is shown until
+        // the host says what plays in the room.
+        let mut app = app_with_tracks(2);
+        let _ = update(&mut app, Message::TrackPressed(Listing::Library, 1));
+        let own = details(&app);
+        let pasted = room::Message::JoinPressed(test_invite().to_string());
+        let _ = update(&mut app, Message::Room(pasted));
+        let _ = update(&mut app, linked(Heard::Joined(Ok(Entered::test("Studio")))));
+        assert_eq!(details(&app), own);
+
+        // Told, the room's track is shown as its host tells it.
+        let _ = update(&mut app, linked(told));
+        let shown = details(&app);
+        assert_eq!(&*shown.title, "One");
+        assert_eq!(shown.album.as_deref(), Some("Songs \u{b7} 1997"));
+        assert_eq!(shown.field("ROOM", "Host"), Some("Studio"));
+        assert_eq!(shown.field("ROOM", "File"), None);
+        assert!(shown.tags.is_empty());
+        assert_eq!(lyrics::current_lyrics(&app), lyrics::Shown::Reading);
+
+        // Its file arrives, and is here.
+        let _ = update(&mut app, linked(offered));
+        let effects = update(&mut app, linked(timed));
+        let [audio::Command::Stream { ticket, .. }] = commands(&effects)[..] else {
+            panic!("the room's track is not loaded: {effects:?}");
+        };
+        let ticket = *ticket;
+        assert_eq!(details(&app).field("ROOM", "File"), Some("Arriving"));
+        let received = Heard::Received {
+            track: 1,
+            whole: true,
+        };
+        let _ = update(&mut app, linked(received));
+        assert_eq!(details(&app).field("ROOM", "File"), Some("Received"));
+        assert_eq!(lyrics::current_lyrics(&app), lyrics::Shown::Reading);
+
+        // Read, it tells the rest of itself, as another player's word.
+        let read = Received {
+            title: Some("One".to_owned()),
+            artist: Some("Someone".to_owned()),
+            album: Some("Songs".to_owned()),
+            year: Some(1997),
+            about: About {
+                genre: Some("Quiet\u{202e}".to_owned()),
+                track_number: Some(3),
+                track_total: Some(12),
+                duration_ms: Some(185_000),
+                sample_rate: Some(44_100),
+                bit_depth: Some(16),
+                channels: Some(2),
+                codec: Some("FLAC"),
+                bitrate_kbps: Some(900),
+                size: 2_048,
+                ..About::default()
+            },
+            lyrics: crate::library::parse_lyrics("[00:10.00]First\n[00:40.00]Second\u{202e}"),
+            ..Received::default()
+        };
+        let read = room::Message::TrackRead {
+            session: 1,
+            track: 1,
+            read: Some(Box::new(read)),
+        };
+        let _ = update(&mut app, Message::Room(read));
+        let shown = details(&app);
+        assert_eq!(
+            &*shown.format,
+            "FLAC \u{b7} 44.1 KHZ \u{b7} 16-BIT \u{b7} STEREO"
+        );
+        assert_eq!(shown.field("TRACK", "Genre"), Some("Quiet"));
+        assert_eq!(shown.field("TRACK", "Track"), Some("3 of 12"));
+        assert_eq!(shown.field("TRACK", "Length"), Some("3:05"));
+        assert_eq!(shown.field("AUDIO", "Bitrate"), Some("900 kbps"));
+        assert_eq!(shown.field("ROOM", "Size"), Some("2.0 KB"));
+        assert_eq!(shown.field("FILE", "Name"), None);
+        let lyrics::Shown::Ready(words) = lyrics::current_lyrics(&app) else {
+            panic!("its lyrics are not shown");
+        };
+        assert!(words.synced);
+        assert_eq!(words.lines[1].text, "Second");
+        // They follow where the room's track is, not its own.
+        let position = audio::Event::Position {
+            ticket,
+            position: std::time::Duration::from_secs(41),
+        };
+        let _ = update(&mut app, Message::Player(position));
+        assert_eq!(lyrics::current_line(&app), Some(1));
+
+        // A track of its own that is started is what is shown again.
+        let _ = update(&mut app, Message::TrackPressed(Listing::Library, 2));
+        let shown = details(&app);
+        assert_ne!(&*shown.title, "One");
+        assert_eq!(shown.field("ROOM", "Host"), None);
+        assert_eq!(lyrics::current_line(&app), None);
+    }
+
+    #[test]
     fn play_next_and_add_to_end_queue_behind_the_current_track_and_the_last() {
         let mut app = app_with_tracks(5);
         let _ = update(&mut app, Message::TrackPressed(Listing::Library, 2));

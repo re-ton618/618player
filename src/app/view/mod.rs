@@ -31,7 +31,7 @@ pub(super) use playback::progress;
 pub(super) use playlist_prompt::playlist_prompt;
 pub(super) use playlists::{confirm_delete, track_count, year_span};
 pub(super) use settings::category_page;
-pub(super) use song_information::{current_details, Details};
+pub(super) use song_information::{current_artwork, current_details, Details};
 pub(super) use top_bar::room_cell;
 pub(super) use track_list::track_list;
 pub(super) use workspace::content;

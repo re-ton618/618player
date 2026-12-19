@@ -4,10 +4,11 @@ use nsh_base::theme;
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
-use super::format::{file_size, timestamp};
+use super::format::{file_size, length, timestamp};
 use crate::app::store::store;
-use crate::app::{dates, Model};
+use crate::app::{dates, room, Model};
 use crate::library::{MetadataState, Track};
+use crate::platform::room::Song;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{caption, hint, strip, warning_strip};
 
@@ -75,12 +76,38 @@ struct Field {
     long: bool,
 }
 
-/// What the tab shows of the current track, with its dates as the user
-/// has them written.
+/// What leads the card: what a track is called, and what its stream is.
+struct Lead {
+    title: String,
+    artist: Option<String>,
+    album: Option<String>,
+    year: Option<u32>,
+    codec: Option<String>,
+    sample_rate: Option<u32>,
+    bit_depth: Option<u8>,
+    channels: Option<u8>,
+}
+
+/// What the tab shows of what plays, with its dates as the user has them
+/// written: the current track, or the room's while the playback bar is the
+/// room's ([`room::showing`]).
 pub(in crate::app) fn current_details(model: &Model) -> Option<Details> {
+    if let Some(song) = room::showing(model) {
+        return Some(Details::of_room(song, &model.room));
+    }
     model
         .current_track()
         .map(|track| Details::of(track, model.dates))
+}
+
+/// Its artwork, empty without one: the current track's, or the cover of
+/// what plays in the room while the playback bar is the room's.
+pub(in crate::app) fn current_artwork(model: &Model) -> SharedString {
+    let artwork = match room::showing(model) {
+        Some(_) => model.room.cover(),
+        None => model.current_track().and(model.playback.artwork_image()),
+    };
+    artwork.cloned().unwrap_or_default()
 }
 
 impl Details {
@@ -92,41 +119,17 @@ impl Details {
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
         };
-        let artist = named(&track.artist).or_else(|| named(&track.album_artist));
         let album = named(&track.album);
-        let album_line = match (&album, track.year) {
-            (Some(album), Some(year)) => Some(format!("{album} \u{b7} {year}")),
-            (Some(album), None) => Some(album.clone()),
-            (None, Some(year)) => Some(year.to_string()),
-            (None, None) => None,
+        let lead = Lead {
+            title: track.title.clone(),
+            artist: named(&track.artist).or_else(|| named(&track.album_artist)),
+            album: album.clone(),
+            year: track.year,
+            codec: track.codec.clone(),
+            sample_rate: track.sample_rate,
+            bit_depth: track.bit_depth,
+            channels: track.channels,
         };
-        let album_parts = [album.clone(), track.year.map(|year| year.to_string())]
-            .into_iter()
-            .flatten()
-            .map(SharedString::from)
-            .collect();
-        let channels = track.channels.map(channels);
-        let tag = |value: String| SharedString::from(value.to_uppercase());
-        let codec = track.codec.clone().map(tag);
-        let quality: Vec<SharedString> = [
-            track.sample_rate.map(sample_rate),
-            track.bit_depth.map(|bits| format!("{bits}-bit")),
-        ]
-        .into_iter()
-        .flatten()
-        .map(tag)
-        .collect();
-        let format_tags: Vec<SharedString> = codec
-            .iter()
-            .chain(&quality)
-            .cloned()
-            .chain(channels.clone().map(tag))
-            .collect();
-        let format = format_tags
-            .iter()
-            .map(SharedString::as_ref)
-            .collect::<Vec<&str>>()
-            .join(" \u{b7} ");
         let gain = |db: Option<f64>| db.map(|db| format!("{db:+.2} dB"));
         let peak = |peak: Option<f64>| peak.map(|peak| format!("{peak:.6}"));
         let gains = &track.replay_gain;
@@ -157,24 +160,7 @@ impl Details {
                     ("Release ID", named(&track.release_id), true),
                 ],
             ),
-            Section::of(
-                "AUDIO",
-                [
-                    ("Codec", track.codec.clone(), false),
-                    ("Sample rate", track.sample_rate.map(sample_rate), false),
-                    (
-                        "Bit depth",
-                        track.bit_depth.map(|bits| format!("{bits}-bit")),
-                        false,
-                    ),
-                    ("Channels", channels, false),
-                    (
-                        "Bitrate",
-                        track.bitrate_kbps.map(|kbps| format!("{kbps} kbps")),
-                        false,
-                    ),
-                ],
-            ),
+            Section::audio(&lead, track.bitrate_kbps),
             Section::of(
                 "REPLAYGAIN",
                 [
@@ -201,23 +187,126 @@ impl Details {
                     ("Tags", Some(tags(track.metadata_state).to_owned()), false),
                 ],
             ),
+        ];
+        Self::led(lead, notice(track), sections)
+    }
+
+    /// What is known of the track a room plays: `song` as the room tells
+    /// it, and what its file says of itself once that is here and read.
+    fn of_room(song: &Song, room: &room::State) -> Self {
+        let named = |value: &str| {
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        };
+        let about = room.about().cloned().unwrap_or_default();
+        let lead = Lead {
+            title: song.title.clone(),
+            artist: named(&song.artist).or_else(|| about.album_artist.clone()),
+            album: named(&song.album),
+            year: song.year,
+            codec: about.codec.map(str::to_owned),
+            sample_rate: about.sample_rate,
+            bit_depth: about.bit_depth,
+            channels: about.channels,
+        };
+        // As long as its file says, or as the engine found it.
+        let long = about.duration_ms.or(room.duration_ms());
+        let size = Some(about.size).filter(|&size| size > 0);
+        let sections = [
+            Section::of(
+                "TRACK",
+                [
+                    ("Title", Some(song.title.clone()), true),
+                    ("Artist", named(&song.artist), true),
+                    ("Album", lead.album.clone(), true),
+                    ("Album artist", about.album_artist.clone(), true),
+                    ("Composer", about.composer.clone(), true),
+                    ("Genre", about.genre.clone(), true),
+                    ("Year", song.year.map(|year| year.to_string()), false),
+                    (
+                        "Track",
+                        of_total(about.track_number, about.track_total),
+                        false,
+                    ),
+                    ("Disc", of_total(about.disc_number, about.disc_total), false),
+                    ("Length", long.map(length), false),
+                ],
+            ),
+            Section::audio(&lead, about.bitrate_kbps),
+            Section::of(
+                "ROOM",
+                [
+                    ("Host", room.host().map(str::to_owned), true),
+                    ("File", room.file().map(str::to_owned), false),
+                    ("Size", size.map(file_size), false),
+                ],
+            ),
+        ];
+        Self::led(lead, None, sections)
+    }
+
+    /// The details `lead` leads, over those of `sections` that have a
+    /// field.
+    fn led<const N: usize>(lead: Lead, notice: Option<String>, sections: [Section; N]) -> Self {
+        let album_line = match (&lead.album, lead.year) {
+            (Some(album), Some(year)) => Some(format!("{album} \u{b7} {year}")),
+            (Some(album), None) => Some(album.clone()),
+            (None, Some(year)) => Some(year.to_string()),
+            (None, None) => None,
+        };
+        let album_parts = [lead.album, lead.year.map(|year| year.to_string())]
+            .into_iter()
+            .flatten()
+            .map(SharedString::from)
+            .collect();
+        let tag = |value: String| SharedString::from(value.to_uppercase());
+        let codec = lead.codec.map(tag);
+        let quality: Vec<SharedString> = [
+            lead.sample_rate.map(sample_rate),
+            lead.bit_depth.map(|bits| format!("{bits}-bit")),
         ]
         .into_iter()
-        .filter(|section| !section.fields.is_empty())
+        .flatten()
+        .map(tag)
         .collect();
+        let tags: Vec<SharedString> = codec
+            .iter()
+            .chain(&quality)
+            .cloned()
+            .chain(lead.channels.map(channels).map(tag))
+            .collect();
+        let format = tags
+            .iter()
+            .map(SharedString::as_ref)
+            .collect::<Vec<&str>>()
+            .join(" \u{b7} ");
 
         Self {
-            title: track.title.clone().into(),
-            artist: artist.map(SharedString::from),
+            title: lead.title.into(),
+            artist: lead.artist.map(SharedString::from),
             album: album_line.map(SharedString::from),
             format: format.into(),
             album_parts,
             codec,
             quality,
-            tags: format_tags,
-            notice: notice(track).map(SharedString::from),
-            sections,
+            tags,
+            notice: notice.map(SharedString::from),
+            sections: sections
+                .into_iter()
+                .filter(|section| !section.fields.is_empty())
+                .collect(),
         }
+    }
+
+    /// What the field `name` of the section `title` says.
+    #[cfg(test)]
+    pub(in crate::app) fn field(&self, title: &str, name: &str) -> Option<&str> {
+        let section = self
+            .sections
+            .iter()
+            .find(|section| section.title == title)?;
+        let field = section.fields.iter().find(|field| field.name == name)?;
+        Some(field.value.as_ref())
     }
 }
 
@@ -239,6 +328,28 @@ impl Section {
             })
             .collect();
         Self { title, fields }
+    }
+
+    /// What the stream of the track `lead` leads is.
+    fn audio(lead: &Lead, bitrate_kbps: Option<u32>) -> Self {
+        Self::of(
+            "AUDIO",
+            [
+                ("Codec", lead.codec.clone(), false),
+                ("Sample rate", lead.sample_rate.map(sample_rate), false),
+                (
+                    "Bit depth",
+                    lead.bit_depth.map(|bits| format!("{bits}-bit")),
+                    false,
+                ),
+                ("Channels", lead.channels.map(channels), false),
+                (
+                    "Bitrate",
+                    bitrate_kbps.map(|kbps| format!("{kbps} kbps")),
+                    false,
+                ),
+            ],
+        )
     }
 }
 
@@ -293,17 +404,12 @@ fn notice(track: &Track) -> Option<String> {
 
 /// The Song Information tab: a card of the current track's artwork over
 /// its name on the left; beside it what its tags, its stream and its file
-/// say of it, a section each.
+/// say of it, a section each. A guest whose playback bar is its room's is
+/// shown the room's track: as its host tells it, then by its own file.
 pub(super) fn song_information() -> impl IntoElement {
     let store = store();
     let details = store.select(current_details);
-    let artwork = store.select(|model| {
-        model
-            .current_track()
-            .and(model.playback.artwork_image())
-            .cloned()
-            .unwrap_or_default()
-    });
+    let artwork = store.select(current_artwork);
 
     view()
         .flex_1()
@@ -352,13 +458,7 @@ fn body(details: Details, artwork: Memo<SharedString>) -> View {
 pub(super) fn now_playing_panel() -> impl IntoElement {
     let store = store();
     let details = store.select(current_details);
-    let artwork = store.select(|model| {
-        model
-            .current_track()
-            .and(model.playback.artwork_image())
-            .cloned()
-            .unwrap_or_default()
-    });
+    let artwork = store.select(current_artwork);
     let border = move || theme().border;
 
     view()

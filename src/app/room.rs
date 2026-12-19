@@ -31,15 +31,17 @@ mod name;
 mod played;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use nsh_core::prelude::SharedString;
 
+use super::lyrics::Shown;
 use super::playback::Transport;
 use super::{Effect, Model};
 use crate::audio::{self, Arriving};
-use crate::library::received::Received;
-use crate::library::Track;
+use crate::library::received::{About, Received};
+use crate::library::{Lyrics, Track};
 use crate::platform::room::{
     Command, Entered, Event, Heard, Invite, Programme, Song, Timing, MOST_TRACK,
 };
@@ -53,6 +55,9 @@ const MOST_PEOPLE: usize = 16;
 const MOST_NAME: usize = 40;
 const MOST_TITLE: usize = 200;
 const MOST_SAID: usize = 200;
+/// The lines kept of a track's lyrics, and the characters of each.
+const MOST_LINES: usize = 2_000;
+const MOST_LINE: usize = 400;
 /// The tracks a guest remembers its host said are too long to be sent: the
 /// last of them.
 const MOST_REFUSED: usize = 64;
@@ -80,6 +85,12 @@ const PAUSED_HERE: &str = "Paused here: the room plays on.";
 const HOST_PAUSED: &str = "The host has paused.";
 const WAITING: &str = "Waiting for the room's track to arrive.";
 const NOWHERE_TO_KEEP: &str = "Add a folder to your library to keep tracks in.";
+/// How far the file of what plays is here, as Song Information says it.
+const FILE_ARRIVING: &str = "Arriving";
+const FILE_HERE: &str = "Received";
+const FILE_WRONG: &str = "Not the file the host said";
+const FILE_UNPLAYABLE: &str = "Cannot be played here";
+const FILE_REFUSED: &str = "Too large to send";
 
 /// A player in a room that is not this one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,7 +176,7 @@ pub(super) enum Message {
     TrackRead {
         session: u64,
         track: u32,
-        read: Option<Received>,
+        read: Option<Box<Received>>,
     },
     /// The room's track of this number was copied into the library, or
     /// why it was not.
@@ -279,6 +290,11 @@ struct Copy {
     /// URI: once it is here whole and was read.
     read: Option<(Song, Option<&'static str>)>,
     cover: Option<SharedString>,
+    /// What else its tags and its stream say of it, once the read of it
+    /// came back: nothing, of a file that tells nothing.
+    about: Option<About>,
+    /// The lyrics in its tags.
+    lyrics: Option<Arc<Lyrics>>,
     keep: Keep,
 }
 
@@ -516,6 +532,58 @@ impl State {
         };
         let read = hearing.playing().and_then(|copy| copy.cover.as_ref());
         read.or(cover.as_ref())
+    }
+
+    /// What the file of what plays in the room this player is a guest of
+    /// says of itself beyond what it is called: once it is here and read.
+    pub(super) fn about(&self) -> Option<&About> {
+        self.hearing()?.playing()?.about.as_ref()
+    }
+
+    /// How far the file of what plays in the room is here, in a word; none
+    /// in a room without sound, and until the host says what plays.
+    pub(super) fn file(&self) -> Option<&'static str> {
+        let hearing = self.hearing().filter(|hearing| hearing.sound)?;
+        let track = hearing.timing?.track;
+        if hearing.refused.iter().any(|(refused, _)| *refused == track) {
+            return Some(FILE_REFUSED);
+        }
+        Some(match hearing.copy(track)?.arrived {
+            Arrived::Arriving => FILE_ARRIVING,
+            Arrived::Whole => FILE_HERE,
+            Arrived::Wrong => FILE_WRONG,
+            Arrived::Unplayable => FILE_UNPLAYABLE,
+        })
+    }
+
+    /// The lyrics of what plays in the room this player is a guest of:
+    /// those in its file, once that is here and read. A room without
+    /// sound sends no file, and one too long is not sent.
+    pub(super) fn lyrics(&self) -> Shown {
+        let (Some(hearing), Some(_)) = (self.hearing(), self.playing()) else {
+            return Shown::Nothing;
+        };
+        let Some(copy) = hearing.playing() else {
+            let refused = hearing.timing.is_some_and(|timing| {
+                hearing.refused.iter().any(|(track, _)| *track == timing.track)
+            });
+            return if hearing.sound && !refused {
+                Shown::Reading
+            } else {
+                Shown::Unsent
+            };
+        };
+        match (&copy.lyrics, &copy.about, copy.arrived) {
+            (Some(lyrics), _, _) => Shown::Ready(Arc::clone(lyrics)),
+            (None, None, Arrived::Arriving | Arrived::Whole) => Shown::Reading,
+            _ => Shown::Unsent,
+        }
+    }
+
+    /// The line of them sung where the room's track is.
+    pub(super) fn lyrics_line(&self) -> Option<usize> {
+        let copy = self.hearing()?.playing()?;
+        copy.lyrics.as_ref()?.line_at(self.position_ms())
     }
 
     /// What played in the rooms this player was a guest of, the last first.
@@ -790,7 +858,7 @@ impl State {
                     read,
                 },
                 Place::Guest { .. },
-            ) if session == self.session => return self.read(track, read),
+            ) if session == self.session => return self.read(track, read.map(|read| *read)),
             (
                 Message::TrackKept {
                     session,
@@ -936,6 +1004,8 @@ impl State {
                         told: None,
                         read: None,
                         cover: None,
+                        about: None,
+                        lyrics: None,
                         keep: Keep::No,
                     });
                 }
@@ -1001,6 +1071,7 @@ impl State {
             return Vec::new();
         };
         let Some(read) = read else {
+            copy.about = Some(About::default());
             // A file that tells nothing of itself is not kept.
             if copy.keep == Keep::Wanted {
                 copy.keep = Keep::Failed(NOT_PLAYABLE.to_owned());
@@ -1024,6 +1095,24 @@ impl State {
             .cover
             .map(|jpeg| crate::library::jpeg_data_uri(&jpeg).into());
         copy.read = Some((song.clone(), read.extension));
+        // The rest is another player's word as much as its names are.
+        let more = |tag: Option<String>| {
+            let tag = kept(tag.as_deref().unwrap_or_default(), MOST_TITLE);
+            Some(tag).filter(|tag| !tag.is_empty())
+        };
+        copy.about = Some(About {
+            album_artist: more(read.about.album_artist),
+            genre: more(read.about.genre),
+            composer: more(read.about.composer),
+            ..read.about
+        });
+        copy.lyrics = read.lyrics.map(|mut lyrics| {
+            lyrics.lines.truncate(MOST_LINES);
+            for line in &mut lyrics.lines {
+                line.text = kept(&line.text, MOST_LINE);
+            }
+            Arc::new(lyrics)
+        });
         let wanted = copy.keep == Keep::Wanted;
         // Its rows of what played show what the file says.
         if let Some(told) = told.filter(|told| *told != song) {
@@ -2015,15 +2104,16 @@ mod tests {
         room.update(linked(session, heard))
     }
 
-    fn read(title: &str, extension: Option<&'static str>) -> Option<Received> {
-        Some(Received {
+    fn read(title: &str, extension: Option<&'static str>) -> Option<Box<Received>> {
+        Some(Box::new(Received {
             title: Some(title.to_owned()),
             artist: Some("Someone".to_owned()),
             album: Some("Songs".to_owned()),
             year: Some(1997),
             extension,
             cover: Some(vec![0xff, 0xd8]),
-        })
+            ..Received::default()
+        }))
     }
 
     #[test]

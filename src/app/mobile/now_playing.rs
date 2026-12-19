@@ -13,10 +13,10 @@ use nsh_core::geometry::Percentage;
 use nsh_core::prelude::*;
 
 use super::ROW_HEIGHT;
-use crate::app::lyrics::Shown;
+use crate::app::lyrics::{current_line, current_lyrics, Shown};
 use crate::app::room;
 use crate::app::store::{store, Store};
-use crate::app::view::{current_details, Details};
+use crate::app::view::{current_artwork, current_details, Details};
 use crate::app::Message;
 use crate::library::Lyrics;
 use crate::theme as tokens;
@@ -111,42 +111,22 @@ impl Fit {
     }
 }
 
-/// The current track's artwork, empty without one.
-fn artwork(store: Store) -> Memo<SharedString> {
-    store.select(|model| {
-        model
-            .current_track()
-            .and(model.playback.artwork_image())
-            .cloned()
-            .unwrap_or_default()
-    })
-}
-
 /// The shut sheet: the artwork, the track's name and who made it, its
 /// format's badges, and the add to playlist cell. A tap on the rest of it opens the sheet; `drag`
-/// makes it the handle that drags the sheet open. A guest of a room that
-/// plays nothing of its own is shown what plays there, under the cover
-/// its host shows.
+/// makes it the handle that drags the sheet open. A guest whose playback
+/// bar is its room's is shown what plays there, under its cover and, once
+/// its file is here, with its format: a track that is not this player's to
+/// put in a playlist.
 pub(super) fn bar(drag: impl Fn(View) -> View, open: impl Fn() + 'static) -> impl IntoElement {
     let store = store();
-    // What plays in the room, by name and by who made it.
-    let heard = store.select(|model| {
-        room::showing(model).map(|song| {
-            let artist = Some(&song.artist).filter(|artist| !artist.is_empty());
-            let artist = artist.map(|artist| SharedString::from(artist.clone()));
-            (SharedString::from(song.title.clone()), artist)
-        })
+    let details = store.select(current_details);
+    let track = store.select(|model| {
+        let own = model
+            .current_track()
+            .filter(|_| room::showing(model).is_none());
+        own.map(|track| track.id)
     });
-    let details =
-        store.select(|model| current_details(model).filter(|_| room::showing(model).is_none()));
-    let track = store.select(|model| model.current_track().map(|track| track.id));
-    let artwork = store.select(|model| {
-        let artwork = match room::showing(model) {
-            Some(_) => model.room.cover(),
-            None => model.current_track().and(model.playback.artwork_image()),
-        };
-        artwork.cloned().unwrap_or_default()
-    });
+    let artwork = store.select(current_artwork);
     let has_artwork = computed(move || artwork.with(|uri| !uri.is_empty()));
     let border = move || theme().border;
 
@@ -172,10 +152,9 @@ pub(super) fn bar(drag: impl Fn(View) -> View, open: impl Fn() + 'static) -> imp
         .gap(px(BAR_GAP))
         .px(px(BAR_PADDING))
         .child(dynamic(move || {
-            let names = heard.get().or_else(|| {
-                let details = details.get()?;
-                Some((details.title.clone(), details.artist.clone()))
-            });
+            let names = details
+                .get()
+                .map(|details| (details.title.clone(), details.artist.clone()));
             match names {
                 Some((title, artist)) => {
                     let artist = artist.unwrap_or_else(|| SharedString::from("Unknown artist"));
@@ -326,11 +305,12 @@ fn add_to_playlist(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
 /// the name; short (the phone on its side), the artwork beside the name.
 /// `drag` makes its top edge and the name the handles that swipe the sheet
 /// shut; a tap on the edge is one on the artwork under it. With nothing
-/// playing, the empty artwork and a strip that says so.
+/// playing, the empty artwork and a strip that says so. A guest whose
+/// playback bar is its room's is shown the room's track.
 pub(super) fn now_playing(drag: impl Fn(View) -> View + Copy + 'static) -> impl IntoElement {
     let store = store();
     let details = store.select(current_details);
-    let artwork = artwork(store);
+    let artwork = store.select(current_artwork);
     let room = signal((0.0_f32, 0.0_f32));
     let fit = computed(move || {
         let (width, height) = room.get();
@@ -478,7 +458,7 @@ fn picture(artwork: Memo<SharedString>) -> impl IntoElement {
 /// The lyrics over the blurred artwork, veiled so they read: timed ones
 /// follow the track, the line being sung lit and kept in view.
 fn lyrics_over(store: Store, tapped: impl Fn() + Copy + 'static) -> impl IntoElement {
-    let shown = store.select(|model| model.lyrics.shown());
+    let shown = store.select(current_lyrics);
     let notice = |said: &'static str| {
         view()
             .flex_1()
@@ -503,6 +483,7 @@ fn lyrics_over(store: Store, tapped: impl Fn() + Copy + 'static) -> impl IntoEle
             Shown::Nothing => notice("Nothing is playing."),
             Shown::Reading => notice("Reading lyrics\u{2026}"),
             Shown::Missing => notice("No lyrics for this track."),
+            Shown::Unsent => notice("No lyrics came with this track."),
             Shown::Ready(lyrics) => lines(store, lyrics, tapped).into_element(),
         }))
 }
@@ -515,7 +496,7 @@ fn lines(
     tapped: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let list_ref = element_ref();
-    let current = store.select(|model| model.lyrics.line_at(model.playback.position_ms()));
+    let current = store.select(current_line);
     let synced = lyrics.synced;
     if synced {
         effect(move || {

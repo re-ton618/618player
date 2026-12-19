@@ -5,9 +5,9 @@ use nsh_core::geometry::Percentage;
 use nsh_core::prelude::*;
 
 use super::song_information::now_playing_panel;
-use crate::app::lyrics::Shown;
+use crate::app::lyrics::{current_line, current_lyrics, Shown};
 use crate::app::store::{store, Store};
-use crate::app::Message;
+use crate::app::{room, Message};
 use crate::library::Lyrics;
 use crate::theme as tokens;
 use crate::ui::{caption, strip};
@@ -34,7 +34,9 @@ const PAUSE: &str = "\u{266a}";
 /// The Now Playing tab: on the left what is playing, its artwork, name
 /// and details as Song Information shows them; on the right its lyrics.
 /// Timed lyrics follow the track, the line being sung lit and kept in
-/// view; a press on a line goes there.
+/// view; a press on a line goes there. A guest whose playback bar is its
+/// room's is shown the room's track and the lyrics its file came with:
+/// where that track is is its host's, and a press on a line takes nothing.
 pub(super) fn now_playing() -> impl IntoElement {
     view()
         .flex_1()
@@ -47,7 +49,9 @@ pub(super) fn now_playing() -> impl IntoElement {
 /// The lyrics' title, then what is known of them.
 fn lyrics() -> impl IntoElement {
     let store = store();
-    let shown = store.select(|model| model.lyrics.shown());
+    let shown = store.select(current_lyrics);
+    // Where a room's track is is its host's.
+    let seeks = store.select(|model| room::showing(model).is_none());
     let synced = computed(move || {
         shown.with(|shown| matches!(shown, Shown::Ready(lyrics) if lyrics.synced))
     });
@@ -85,7 +89,8 @@ fn lyrics() -> impl IntoElement {
         Shown::Missing => notice(
             "No lyrics for this track. Add them to its tags, or put an .lrc file of the same name beside it.",
         ),
-        Shown::Ready(lyrics) => lines(store, lyrics).into_element(),
+        Shown::Unsent => notice("No lyrics came with this track."),
+        Shown::Ready(lyrics) => lines(store, lyrics, seeks.get()).into_element(),
     }
     });
 
@@ -97,10 +102,11 @@ fn lyrics() -> impl IntoElement {
         .child(body)
 }
 
-/// The lines in a list; timed ones follow the position.
-fn lines(store: Store, lyrics: Arc<Lyrics>) -> impl IntoElement {
+/// The lines in a list; timed ones follow the position, and go to theirs
+/// at a press when `seeks`.
+fn lines(store: Store, lyrics: Arc<Lyrics>, seeks: bool) -> impl IntoElement {
     let list_ref = element_ref();
-    let current = store.select(|model| model.lyrics.line_at(model.playback.position_ms()));
+    let current = store.select(current_line);
     if lyrics.synced {
         effect(move || {
             if let Some(index) = current.get() {
@@ -112,7 +118,7 @@ fn lines(store: Store, lyrics: Arc<Lyrics>) -> impl IntoElement {
     let count = lyrics.lines.len();
     list(
         move || count,
-        move |at| line(store, Arc::clone(&lyrics), current, at),
+        move |at| line(store, Arc::clone(&lyrics), current, at, seeks),
     )
     .estimated_item_size(px(LINE_HEIGHT))
     .py(px(LIST_PADDING_Y))
@@ -127,6 +133,7 @@ fn line(
     lyrics: Arc<Lyrics>,
     current: Memo<Option<usize>>,
     at: Position,
+    seeks: bool,
 ) -> impl IntoElement {
     let synced = lyrics.synced;
     let words = {
@@ -155,7 +162,7 @@ fn line(
             }
         });
 
-    if !synced {
+    if !synced || !seeks {
         return view()
             .w_full()
             .min_h(px(LINE_HEIGHT))

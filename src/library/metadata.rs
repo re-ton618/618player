@@ -1,4 +1,4 @@
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
 use lofty::config::ParseOptions;
@@ -91,7 +91,7 @@ fn read(path: &Path) -> lofty::error::Result<Metadata> {
 
 /// What the stream is coded as, as a listener names it. MP4 holds either
 /// AAC or ALAC, and only the lossless one tells a bit depth.
-fn codec(file_type: FileType, bit_depth: Option<u8>) -> Option<&'static str> {
+pub(super) fn codec(file_type: FileType, bit_depth: Option<u8>) -> Option<&'static str> {
     Some(match file_type {
         FileType::Flac => "FLAC",
         FileType::Mpeg => "MP3",

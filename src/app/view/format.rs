@@ -19,6 +19,12 @@ pub(super) fn file_size(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
+/// How long a track is, as a clock counts it: "3:05".
+pub(super) fn length(milliseconds: u64) -> String {
+    let seconds = milliseconds / 1_000;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
 /// A length of time as people say it, to the minute past one: "2 hr 13
 /// min", "48 min", "35 sec".
 pub(in crate::app) fn total_duration(milliseconds: u64) -> String {
@@ -55,6 +61,7 @@ mod tests {
         // The middle of November is the same year on every clock.
         let written = timestamp(1_700_000_000 * 1_000_000_000, dates::Format::default());
         assert!(written.is_some_and(|date| date.ends_with(", 2023")));
+        assert_eq!(length(185_999), "3:05");
         assert_eq!(total_duration(35_999), "35 sec");
         assert_eq!(total_duration(48 * 60_000 + 59_000), "48 min");
         assert_eq!(total_duration(7_200_000), "2 hr");

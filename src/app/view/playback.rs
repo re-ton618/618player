@@ -335,13 +335,7 @@ fn track_info() -> impl IntoElement {
 /// the cover a room's host shows, while the bar shows what plays there.
 fn artwork_cell() -> impl IntoElement {
     let store = store();
-    let artwork = store.select(|model| {
-        let artwork = match room::showing(model) {
-            Some(_) => model.room.cover(),
-            None => model.current_track().and(model.playback.artwork_image()),
-        };
-        artwork.cloned().unwrap_or_default()
-    });
+    let artwork = store.select(super::current_artwork);
     let shown = computed(move || artwork.with(|uri| !uri.is_empty()));
     view()
         .w(px(ARTWORK_SIZE + CHROME_BORDER_WIDTH))

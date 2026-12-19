@@ -1,26 +1,29 @@
 //! A track's file as a room's host sent it, read for what it says of
-//! itself: its tags, what kind of file it is, and its cover. All of it is
-//! another player's word. The kind is told from the file's bytes, never
-//! from a name; a picture that says it is larger than any cover is not
+//! itself: its tags, its stream, what kind of file it is, its lyrics and
+//! its cover. All of it is another player's word. The kind is told from
+//! the file's bytes, never from a name; a picture that says it is larger than any cover is not
 //! decoded; and a reader that gives up on the file takes nothing with it.
 
 use std::io::Cursor;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 
 use image::{ImageReader, Limits};
 use lofty::config::ParseOptions;
-use lofty::file::{FileType, TaggedFileExt};
+use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::probe::Probe;
-use lofty::tag::Accessor;
+use lofty::tag::{Accessor, ItemKey};
 
-use super::artwork;
+use super::lyrics::{self, Lyrics};
+use super::{artwork, metadata};
 
 /// The bytes of a picture that is decoded, at most; the pixels a side it
 /// may say it has; and the bytes decoding it may take.
 const MOST_PICTURE: usize = 16 * 1024 * 1024;
 const MOST_SIDE: u32 = 8192;
 const MOST_DECODED: u64 = 256 * 1024 * 1024;
+/// The bytes of lyrics that are read, at most.
+const MOST_LYRICS: usize = 256 * 1024;
 
 /// What a received file says of itself.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -34,6 +37,31 @@ pub(crate) struct Received {
     pub(crate) extension: Option<&'static str>,
     /// Its cover, a JPEG of a square.
     pub(crate) cover: Option<Vec<u8>>,
+    pub(crate) about: About,
+    /// The lyrics in its tags.
+    pub(crate) lyrics: Option<Lyrics>,
+}
+
+/// What a received file's tags and its stream say of it, beyond what it
+/// is called.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct About {
+    pub(crate) album_artist: Option<String>,
+    pub(crate) genre: Option<String>,
+    pub(crate) composer: Option<String>,
+    pub(crate) track_number: Option<u32>,
+    pub(crate) track_total: Option<u32>,
+    pub(crate) disc_number: Option<u32>,
+    pub(crate) disc_total: Option<u32>,
+    pub(crate) duration_ms: Option<u64>,
+    pub(crate) sample_rate: Option<u32>,
+    pub(crate) bit_depth: Option<u8>,
+    pub(crate) channels: Option<u8>,
+    /// What the stream is coded as, as a listener names it.
+    pub(crate) codec: Option<&'static str>,
+    pub(crate) bitrate_kbps: Option<u32>,
+    /// The bytes of the file; none where they were not counted.
+    pub(crate) size: u64,
 }
 
 /// Reads the file at `path`: its cover as a JPEG of a square `side` pixels
@@ -50,14 +78,35 @@ fn read_file(path: &Path, side: u32, most: usize) -> Result<Received, String> {
         .guess_file_type()
         .map_err(|error| error.to_string())?;
     let extension = probe.file_type().and_then(extension);
-    let options = ParseOptions::new()
-        .read_cover_art(true)
-        .read_properties(false);
+    let options = ParseOptions::new().read_cover_art(true);
     let tagged = probe.options(options).read().map_err(said)?;
     let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
+    let properties = tagged.properties();
     let text = |text: Option<std::borrow::Cow<'_, str>>| {
         let text = text?.trim().to_owned();
         (!text.is_empty()).then_some(text)
+    };
+    let item = |key: ItemKey| {
+        let written = tag.and_then(|tag| tag.get_string(&key));
+        text(written.map(std::borrow::Cow::Borrowed))
+    };
+    let about = About {
+        album_artist: item(ItemKey::AlbumArtist),
+        genre: item(ItemKey::Genre),
+        composer: item(ItemKey::Composer),
+        track_number: tag.and_then(Accessor::track),
+        track_total: tag.and_then(Accessor::track_total),
+        disc_number: tag.and_then(Accessor::disk),
+        disc_total: tag.and_then(Accessor::disk_total),
+        duration_ms: u64::try_from(properties.duration().as_millis())
+            .ok()
+            .filter(|&milliseconds| milliseconds > 0),
+        sample_rate: properties.sample_rate(),
+        bit_depth: properties.bit_depth(),
+        channels: properties.channels(),
+        codec: metadata::codec(tagged.file_type(), properties.bit_depth()),
+        bitrate_kbps: properties.audio_bitrate(),
+        size: std::fs::metadata(path).map_or(0, |file| file.len()),
     };
     let cover = artwork::preferred_picture(tagged.tags())
         .map(|picture| picture.data())
@@ -70,6 +119,8 @@ fn read_file(path: &Path, side: u32, most: usize) -> Result<Received, String> {
         year: tag.and_then(Accessor::year),
         extension,
         cover,
+        about,
+        lyrics: lyrics::tagged(tagged.tags(), MOST_LYRICS),
     })
 }
 
@@ -127,9 +178,30 @@ mod tests {
             frame.extend(text.as_bytes());
             frame
         };
-        let frames = [frame(b"TIT2", title), frame(b"TPE1", artist), frame(b"TDRC", "1997")].concat();
+        // The words: in UTF-8, of no description.
+        let words = |text: &str| {
+            let mut frame = b"USLT".to_vec();
+            frame.extend((text.len() as u32 + 5).to_be_bytes());
+            frame.extend([0, 0, 3, b'e', b'n', b'g', 0]);
+            frame.extend(text.as_bytes());
+            frame
+        };
+        let frames = [
+            frame(b"TIT2", title),
+            frame(b"TPE1", artist),
+            frame(b"TDRC", "1997"),
+            frame(b"TCON", "Quiet"),
+            frame(b"TRCK", "3/12"),
+            words("[00:01.00]Hello"),
+        ]
+        .concat();
         let size = frames.len() as u32;
-        let syncsafe = [(size >> 21) as u8 & 0x7f, (size >> 14) as u8 & 0x7f, (size >> 7) as u8 & 0x7f, size as u8 & 0x7f];
+        let syncsafe = [
+            (size >> 21) as u8 & 0x7f,
+            (size >> 14) as u8 & 0x7f,
+            (size >> 7) as u8 & 0x7f,
+            size as u8 & 0x7f,
+        ];
         let mut tag = b"ID3\x04\x00\x00".to_vec();
         tag.extend(syncsafe);
         tag.extend(frames);
@@ -162,7 +234,8 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         // As a guest has it: named by a number, with nothing after it.
         let path = folder.path().join("7");
-        std::fs::write(&path, wav("  One  ", "Someone")).unwrap();
+        let bytes = wav("  One  ", "Someone");
+        std::fs::write(&path, &bytes).unwrap();
         let read = read(&path, 64, 65_536).unwrap();
         assert_eq!(read.extension, Some("wav"));
         assert_eq!(read.title.as_deref(), Some("One"));
@@ -170,6 +243,18 @@ mod tests {
         assert_eq!(read.album, None);
         assert_eq!(read.year, Some(1997));
         assert_eq!(read.cover, None);
+        // And its stream, the rest of its tags and its words.
+        let about = &read.about;
+        assert_eq!(about.codec, Some("PCM"));
+        assert_eq!(about.sample_rate, Some(8_000));
+        assert_eq!((about.bit_depth, about.channels), (Some(16), Some(1)));
+        assert_eq!(about.duration_ms, Some(500));
+        assert_eq!(about.genre.as_deref(), Some("Quiet"));
+        assert_eq!((about.track_number, about.track_total), (Some(3), Some(12)));
+        assert_eq!(about.size, bytes.len() as u64);
+        let lyrics = read.lyrics.expect("its lyrics");
+        assert!(lyrics.synced);
+        assert_eq!(lyrics.lines[0].text, "Hello");
     }
 
     #[test]

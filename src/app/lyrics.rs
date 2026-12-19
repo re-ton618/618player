@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::{room, Model};
 use crate::library::Lyrics;
 
 /// A read of the lyrics of a file.
@@ -21,7 +22,26 @@ pub(crate) enum Shown {
     Reading,
     /// The track has none, or they could not be read.
     Missing,
+    /// A room's track came with none, or its file is not here to have any.
+    Unsent,
     Ready(Arc<Lyrics>),
+}
+
+/// The lyrics the Now Playing tab shows: of the room's track while the
+/// playback bar is the room's ([`room::showing`]), else of the user's own.
+pub(super) fn current_lyrics(model: &Model) -> Shown {
+    match room::showing(model) {
+        Some(_) => model.room.lyrics(),
+        None => model.lyrics.shown(),
+    }
+}
+
+/// The line of them sung where what plays is.
+pub(super) fn current_line(model: &Model) -> Option<usize> {
+    match room::showing(model) {
+        Some(_) => model.room.lyrics_line(),
+        None => model.lyrics.line_at(model.playback.position_ms()),
+    }
 }
 
 #[derive(Debug, Clone, Default)]
