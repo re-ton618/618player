@@ -19,16 +19,21 @@ pub(super) enum Listing {
     /// Every song of the artist open over the window, in the order the
     /// user chose for them.
     Artist,
+    /// What a room's guest picks a track from to ask its host to queue it,
+    /// open over the window: the library as it is sorted, under a search
+    /// of its own. A press on a row of it picks, and plays nothing.
+    Request,
 }
 
 impl Listing {
-    pub(super) const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 7] = [
         Self::Library,
         Self::RecentlyAdded,
         Self::MostPlayed,
         Self::Playlist,
         Self::Album,
         Self::Artist,
+        Self::Request,
     ];
     pub(super) const COUNT: usize = Self::ALL.len();
 

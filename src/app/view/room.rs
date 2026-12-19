@@ -4,27 +4,36 @@
 //! what this player is called in a room. Hosting, the room's join code
 //! beside the cell that copies it and the cell that closes the room, and in
 //! a second piece the room's participants: who asks to be let in and who
-//! is in, each beside what the host may do with them. A guest has the
+//! is in, each beside what the host may do with them, and what it lets
+//! them do about the queue. What the guests it lets ask to have queued is
+//! a piece of its own under the room's: a row a request, beside the cells
+//! that turn it down and take it. A guest has the
 //! participants over how the room is heard here, when that is not simply
 //! the room, and the cell that leaves; and in a second piece what played
 //! in the room, the last first, which stays to look back in once the room
 //! is left. A track of the room the guest is in has the cell that keeps
-//! its file there: what is not kept goes with the room.
+//! its file there: what is not kept goes with the room. A guest its host
+//! lets has, over what played, the cells that ask for a track of its own
+//! or a playlist to be queued, and a row for each thing it asked for,
+//! which says what became of it and goes a moment after the host's last
+//! word.
 //!
 //! Two pieces are side by side, one under the other where the tab is
 //! narrow, and no taller than the tab leaves them room for: a list that is
 //! longer scrolls in its piece.
 
-use nsh_base::{input, theme};
+use nsh_base::{button, input, theme};
 use nsh_core::prelude::*;
 
 use super::mornye::{action, names, row};
-use crate::app::room::{Cell, Message as RoomMessage, Person, Stage};
+use crate::app::room::{
+    Answer, Cell, Message as RoomMessage, Own, Person, Picking, Queueing, Request, Stage, Standing,
+};
 use crate::app::store::{store, Store};
 use crate::app::Message;
 use crate::platform::room::Song;
 use crate::theme as tokens;
-use crate::ui::{self, hint};
+use crate::ui::{self, hint, Icon, Tone};
 
 /// A piece: at most this wide and, beside another, at least this wide;
 /// with this much around the pieces and between two.
@@ -46,6 +55,13 @@ const SONG_HEIGHT: f32 = 44.0;
 const TITLE_HEIGHT: f32 = 28.0;
 const TITLE_TEXT_SIZE: f32 = 10.0;
 const TITLE_LETTER_SPACING: f32 = 0.8;
+/// The glyph of a request's cell, and the mark that says a guest's cell
+/// opens a menu, with the room between it and what the cell says.
+const REQUEST_ICON_SIZE: f32 = 12.0;
+const MENU_MARK_SIZE: f32 = 8.0;
+const MENU_MARK_GAP: f32 = 4.0;
+/// The tint of a row whose request failed: 12% of the destructive color.
+const FAILED_TINT: f32 = 0.12;
 /// What the fields take: a join code and what a message put around it, and
 /// a name as long as one is shown.
 const CODE_LENGTH: u32 = 256;
@@ -64,7 +80,8 @@ enum Beside {
 /// second one beside it, across the top of the tab's middle; under it where
 /// the tab has no room for two. A host has its room's participants there; a guest,
 /// and who was one until it is cleared, what played. A host, who plays it,
-/// has no use for that.
+/// has no use for that. What a host's guests asked to have queued is a
+/// piece under the room's own, while there is any of it.
 pub(super) fn room() -> impl IntoElement {
     let store = store();
     let stage = store.select(|model| model.room.stage());
@@ -76,6 +93,7 @@ pub(super) fn room() -> impl IntoElement {
         }
         Stage::Opening => None,
     });
+    let asked = store.select(|model| model.room.has_requests());
     // What was pasted stays while its host is asked, and the row it was
     // pasted in open: a code that reached nobody is there to try again.
     let pasted = signal(String::new());
@@ -117,7 +135,23 @@ pub(super) fn room() -> impl IntoElement {
                 ),
                 Stage::Guest => guest(store, joining, beside),
             };
-            let pieces = pieces.child(piece(beside, false).child(own));
+            // The room's piece and the requests under it take one piece's
+            // place: the room's keeps its rows, the requests scroll.
+            let first = if asked.get() {
+                let both = view()
+                    .max_w(px(PIECE_MAX_WIDTH))
+                    .gap(px(PIECE_GAP))
+                    .child(piece(false, false).child(own))
+                    .child(piece(false, true).child(requests(store)));
+                if beside {
+                    both.flex_1().min_w(px(0.0)).max_h(relative(1.0))
+                } else {
+                    both.w_full().flex_shrink(1.0).min_h(px(0.0))
+                }
+            } else {
+                piece(beside, false).child(own)
+            };
+            let pieces = pieces.child(first);
             match second {
                 Some(Beside::Participants) => {
                     pieces.child(piece(beside, true).child(participants(store)))
@@ -385,6 +419,11 @@ fn hosting(store: Store) -> View {
     let note = store.select(|model| model.room.host_note());
     let noted = computed(move || note.with(Option::is_some));
     let said = move || SharedString::from(note.get().unwrap_or_default());
+    // What kept the last request that failed from being queued, while its
+    // row is there.
+    let unqueued = store.select(|model| model.room.unqueued());
+    let failed = computed(move || unqueued.with(Option::is_some));
+    let why = move || SharedString::from(unqueued.get().unwrap_or_default());
 
     view()
         .w_full()
@@ -393,6 +432,11 @@ fn hosting(store: Store) -> View {
         .child(close)
         .child(when(noted, move || {
             ui::warning_strip(said)
+                .border_t_1()
+                .border_color(move || theme().border)
+        }))
+        .child(when(failed, move || {
+            ui::warning_strip(why)
                 .border_t_1()
                 .border_color(move || theme().border)
         }))
@@ -431,7 +475,8 @@ fn copy(
 
 /// A host's room participants: who asks to be let in, each beside the
 /// cells that accept and decline, then who is in, each beside the cell
-/// that removes; one line that says so while there is nobody.
+/// that says what they are let do about the queue and the cell that
+/// removes; one line that says so while there is nobody.
 fn participants(store: Store) -> View {
     let people = store.select(|model| (model.room.asking().to_vec(), model.room.guests().to_vec()));
     let rows = dynamic(move || {
@@ -452,11 +497,17 @@ fn participants(store: Store) -> View {
             )
         });
         let list = guests.into_iter().fold(list, |list, person| {
-            let Person { id, name, sound } = person;
+            let Person {
+                id,
+                name,
+                sound,
+                queueing,
+            } = person;
             let shown = person_row(name);
-            // A player from before rooms had sound sees what plays.
+            // A player from before rooms had sound sees what plays, and
+            // asks for nothing.
             let shown = if sound {
-                shown
+                shown.child(queueing_cell(store, id, queueing))
             } else {
                 shown.child(label_cell("No sound: older version"))
             };
@@ -501,9 +552,150 @@ fn cell(says: &'static str, accent: bool, on_press: impl Fn() + 'static) -> impl
         .border_color(move || theme().border)
 }
 
-/// What is said of someone at the end of their row: muted, as wide as it
-/// is.
-fn label_cell(says: &'static str) -> View {
+/// The cell of a guest's row that says what the host lets the guest do
+/// about the queue, in the accent while that is anything: pressed, the
+/// menu that chooses it.
+fn queueing_cell(store: Store, id: u64, queueing: Queueing) -> impl IntoElement {
+    let lets = queueing != Queueing::No;
+    let trigger = view()
+        .h_full()
+        .flex_row()
+        .items_center()
+        .gap(px(MENU_MARK_GAP))
+        .px(px(CELL_PADDING))
+        .border_l_1()
+        .border_color(move || theme().border)
+        .transition_colors()
+        .hover(|s| s.bg(move || theme().background))
+        .active(|s| s.bg(move || theme().border))
+        .role(AccessibilityRole::Button)
+        .label("What this guest may queue")
+        .child(
+            text(queueing.label())
+                .text_size(px(TEXT_SIZE))
+                .number_of_lines(1)
+                .text_color(move || {
+                    if lets {
+                        theme().primary
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+        .child(
+            Icon::SortDescending
+                .view(MENU_MARK_SIZE)
+                .text_color(move || theme().muted_foreground),
+        );
+    let menu = Queueing::ALL
+        .into_iter()
+        .fold(ui::bar_menu(trigger), |menu, choice| {
+            menu.child(ui::menu_row(choice.label(), move || {
+                store.dispatch(Message::Room(RoomMessage::QueueingChosen(id, choice)));
+            }))
+        });
+    view().h_full().flex_shrink_0().child(menu)
+}
+
+/// What the guests of this player's room asked to have queued, the first
+/// first: a row a request, a track's name over who it is by and who asked
+/// for it, or a playlist's over what it holds, which a press opens into
+/// its tracks. At the row's end, the cells that turn the request down and
+/// take it; once it is taken, how far it is, beside the cell that gives it
+/// up. One that was not queued is tinted and stays, saying why on hover,
+/// until its cell is pressed.
+fn requests(store: Store) -> View {
+    let asked = store.select(|model| model.room.requests());
+    // The playlists whose tracks show.
+    let open = signal(Vec::<u64>::new());
+    let rows = dynamic(move || {
+        let (asked, shown) = (asked.get(), open.get());
+        asked
+            .into_iter()
+            .fold(view().w_full(), |list, request| {
+                let Request {
+                    key,
+                    title,
+                    byline,
+                    tracks,
+                    standing,
+                } = request;
+                let dismiss = move || {
+                    store.dispatch(Message::Room(RoomMessage::RequestDismissed(key)));
+                };
+                let accept = move || {
+                    store.dispatch(Message::Room(RoomMessage::RequestAccepted(key)));
+                };
+                let toggle = move || {
+                    open.update(|open| match open.iter().position(|&shown| shown == key) {
+                        Some(index) => drop(open.remove(index)),
+                        None => open.push(key),
+                    });
+                };
+                let line = row(SONG_HEIGHT);
+                let line = if tracks.is_empty() {
+                    line.child(names(title, byline))
+                } else {
+                    line.child(
+                        button()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .flex_row()
+                            .transition_colors()
+                            .hover(|s| s.bg(move || theme().background))
+                            .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
+                            .accessibility_label("Show or hide the playlist's tracks")
+                            .on_press(toggle)
+                            .child(names(title, byline)),
+                    )
+                };
+                let line = match standing {
+                    Standing::Asked => line
+                        .child(icon_cell(Icon::Close, "Deny", Tone::Danger, dismiss))
+                        .child(icon_cell(Icon::Check, "Accept", Tone::Accent, accept)),
+                    Standing::Coming(said) => line
+                        .child(label_cell(said))
+                        .child(icon_cell(Icon::Close, "Cancel", Tone::Danger, dismiss)),
+                    Standing::Failed(why) => line
+                        .bg(move || theme().destructive.opacity(FAILED_TINT))
+                        .child(label_cell("Not queued").tooltip(hint(why)))
+                        .child(icon_cell(Icon::Close, "Dismiss", Tone::Danger, dismiss)),
+                };
+                let list = list.child(line);
+                if !shown.contains(&key) {
+                    return list;
+                }
+                tracks.into_iter().fold(list, |list, track| {
+                    list.child(person_row(track).bg(move || theme().background))
+                })
+            })
+            .into_element()
+    });
+
+    listing()
+        .child(title("Requests"))
+        .child(list(rows, None))
+}
+
+/// A trailing cell of a request's row that shows `icon`: as wide as the
+/// row is tall.
+fn icon_cell(
+    icon: Icon,
+    label: &'static str,
+    tone: Tone,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    ui::chrome_button(icon, REQUEST_ICON_SIZE, label, tone, on_press)
+        .w(px(SONG_HEIGHT))
+        .border_l_1()
+        .border_color(move || theme().border)
+}
+
+/// What is said of someone, or of a track, at the end of their row: muted,
+/// as wide as it is.
+fn label_cell(says: impl Into<SharedString>) -> View {
+    let says: SharedString = says.into();
     view()
         .h_full()
         .flex_shrink_0()
@@ -623,13 +815,18 @@ fn guest(store: Store, joining: Signal<bool>, beside: bool) -> View {
 /// What played in the rooms this player was a guest of, the last first: a
 /// row a track, its name over its tags, the one that plays now marked.
 /// A track of the room this player is in has, at the end of its row, the
-/// cell that keeps its file, or what became of it; a line under the title
-/// says that what is not kept goes with the room. The title has the cells
-/// that keep every track, copy the list and clear it.
+/// cell that keeps its file, or what became of it. Under the title, a
+/// guest its host lets has the cells that ask for a track of its own, or a
+/// playlist, to be queued; and over what played, a row for each thing it
+/// asked for, with what became of it. A line says so where the host lets
+/// nothing be kept. The title has the cells that keep every track, copy
+/// the list and clear it.
 fn played(store: Store) -> View {
     let songs = store.select(|model| (model.room.played().to_vec(), model.room.playing().cloned()));
     let cells = store.select(|model| model.room.cells());
     let keeps = store.select(|model| model.room.keeps());
+    let may_ask = store.select(|model| model.room.may_ask());
+    let own = store.select(|model| model.room.asked_for().to_vec());
     let keepable = computed(move || {
         cells.with(|cells| cells.iter().any(|cell| matches!(cell, Cell::Keep(_))))
     });
@@ -669,12 +866,15 @@ fn played(store: Store) -> View {
         );
     let rows = dynamic(move || {
         let (played, playing) = songs.get();
-        if played.is_empty() {
+        let own = own.get();
+        if played.is_empty() && own.is_empty() {
             return nothing("Nothing has played yet.").into_element();
         }
+        // What this player asked for, over what played.
+        let asked = own.into_iter().fold(view().w_full(), |list, own| list.child(own_row(own)));
         let cells = cells.get();
         let rows = played.into_iter().enumerate();
-        rows.fold(view().w_full(), |list, (index, song)| {
+        rows.fold(asked, |list, (index, song)| {
             let now = index == 0 && playing.as_ref() == Some(&song);
             let shown = row(SONG_HEIGHT).child(names(song.title.clone(), byline(&song)));
             let shown = if now {
@@ -702,14 +902,53 @@ fn played(store: Store) -> View {
         })
         .into_element()
     });
-    // What becomes of the room's tracks, to who is in a room with sound.
-    let fate = dynamic(move || match keeps.get() {
-        Some(true) => nothing("Tracks you do not keep are removed when you leave.").into_element(),
-        Some(false) => nothing("The host does not let this room's tracks be kept.").into_element(),
-        None => view().into_element(),
-    });
+    // What a guest its host lets asks for: a track of its own, or a
+    // playlist, each picked over the window.
+    let pick = move |picking: Picking| {
+        move || store.dispatch(Message::Room(RoomMessage::PickPressed(picking)))
+    };
+    let asking = move || {
+        row(SONG_HEIGHT)
+            .child(
+                action("Queue a song", true, pick(Picking::Song))
+                    .flex_1()
+                    .h_full(),
+            )
+            .child(
+                action("Share a playlist", true, pick(Picking::Playlist))
+                    .flex_1()
+                    .h_full()
+                    .border_l_1()
+                    .border_color(move || theme().border),
+            )
+    };
+    // That nothing of the room is kept, where its host lets nothing be.
+    let unkept = computed(move || keeps.get() == Some(false));
 
-    listing().child(heading).child(fate).child(list(rows, None))
+    listing()
+        .child(heading)
+        .child(when(may_ask, asking))
+        .child(when(unkept, || {
+            nothing("The host does not let this room's tracks be kept.")
+        }))
+        .child(list(rows, None))
+}
+
+/// What this player asked its host to queue: its name over who it is by,
+/// or what it holds, and at the end of its row what became of it. One
+/// that failed is tinted, and says why under its name. A row goes a
+/// moment after the host's last word on it.
+fn own_row(own: Own) -> View {
+    let says = own.says();
+    match own.answer {
+        Answer::Failed(why) => row(SONG_HEIGHT)
+            .bg(move || theme().destructive.opacity(FAILED_TINT))
+            .child(names(own.title, why))
+            .child(label_cell(says)),
+        _ => row(SONG_HEIGHT)
+            .child(names(own.title, own.byline))
+            .child(label_cell(says)),
+    }
 }
 
 /// A track's tags under its name: who it is by, its album and its year,

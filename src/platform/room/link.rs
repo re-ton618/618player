@@ -27,6 +27,13 @@
 //! drawn from its pixels, read here, never from the bytes the host wrote
 //! ([`shown`]).
 //!
+//! A guest sends its host a file only when the host fetches it: one of a
+//! request the host let it make and then took ([`Frame::Request`],
+//! [`Frame::Fetch`]). It comes as an offered file goes, on streams the
+//! host takes only while it fetches, into a file as long as the guest said
+//! it is and no longer than a room sends, and counts once its hash is the
+//! one the guest said.
+//!
 //! Whoever connects is another player too, and one that has shown nothing
 //! yet. An endpoint takes of a connection only what a room's own end
 //! sends, and says so as the connection is made ([`host_transport`],
@@ -56,8 +63,9 @@ use tokio::time::{timeout, MissedTickBehavior};
 
 use super::wire::{self, Frame, Stand};
 use super::{
-    note, Carrying, Command, Entered, Event, Heard, Invite, Timing, COVER_SIDE, HASH_LENGTH,
-    KEY_LENGTH, MOST_ARRIVED, MOST_COVER, MOST_TRACK, SECRET_LENGTH,
+    note, Carrying, Command, Entered, Event, Heard, Invite, Reply, Requested, Timing, COVER_SIDE,
+    HASH_LENGTH, KEY_LENGTH, MOST_ARRIVED, MOST_COVER, MOST_LISTED, MOST_REQUESTS, MOST_TRACK,
+    SECRET_LENGTH,
 };
 use crate::audio::{Arriving, Clock, Timeline};
 
@@ -104,6 +112,15 @@ const MOST_UNSAID: usize = 256;
 /// The files a guest holds of a room at once, at most: as with their bytes
 /// ([`MOST_ARRIVED`]), those that arrived first make way.
 const MOST_FILES: usize = 256;
+/// The streams a host takes a fetched file on at once, a part of the file
+/// each: one stream is sent no faster than its window lets it be
+/// ([`HOST_WINDOW`]). And the least a part is, unless the file is less.
+const FETCH_STREAMS: u32 = 8;
+const LEAST_PART: u64 = 1024 * 1024;
+/// How long a fetched file may go without a byte, or be whole without its
+/// hash, before its host gives it up; and how often that is looked at.
+const FETCH_PATIENCE: Duration = Duration::from_secs(30);
+const FETCH_WATCH: Duration = Duration::from_secs(1);
 /// How long a connection has to show the invite.
 const ASK_TIME: Duration = Duration::from_secs(10);
 /// How long a host is looked for, asked again every so often: a room just
@@ -155,6 +172,12 @@ const WRONG: &str = "That join code is not for the room its host has open.";
 const CROWDED: &str = "The room is full.";
 const HOST_CLOSED: &str = "The host closed the room.";
 const HOST_REMOVED: &str = "The host removed you from the room.";
+const FETCH_UNASKED: &str = "The track is of no request that was taken.";
+const FETCH_BUSY: &str = "Another track is still being fetched.";
+const FETCH_GONE: &str = "Its owner no longer has the file as it was.";
+const FETCH_LOST: &str = "The track stopped arriving.";
+const FETCH_UNWRITTEN: &str = "The track could not be written.";
+const FETCH_WRONG: &str = "The file that arrived is not the one that was sent.";
 
 /// Whether the bytes are the key of a player.
 pub(super) fn is_key(bytes: &[u8; KEY_LENGTH]) -> bool {
@@ -324,6 +347,10 @@ async fn room(
         | Command::Show(_)
         | Command::Carry { .. }
         | Command::Keeping(_)
+        | Command::Let { .. }
+        | Command::Request { .. }
+        | Command::Reply { .. }
+        | Command::Fetch { .. }
         | Command::Leave => None,
     }
 }
@@ -350,7 +377,11 @@ async fn until_left<T>(
                     | Command::Tell(_)
                     | Command::Show(_)
                     | Command::Carry { .. }
-                    | Command::Keeping(_),
+                    | Command::Keeping(_)
+                    | Command::Let { .. }
+                    | Command::Request { .. }
+                    | Command::Reply { .. }
+                    | Command::Fetch { .. },
                 ) => {}
             },
         }
@@ -394,6 +425,8 @@ struct Peer {
     connection: Connection,
     /// The host's word, until it is given.
     decide: Option<oneshot::Sender<bool>>,
+    /// What the host asks of its task once it is let in.
+    orders: UnboundedSender<Order>,
 }
 
 /// What a connection's task tells the host's loop.
@@ -404,8 +437,86 @@ enum Met {
         sound: bool,
         connection: Connection,
         decide: oneshot::Sender<bool>,
+        orders: UnboundedSender<Order>,
+    },
+    /// The guest asks for tracks of its own to be queued: all of them.
+    Requested {
+        peer: u64,
+        request: u32,
+        list: Option<String>,
+        tracks: Vec<Requested>,
+    },
+    /// What came of fetching a file from the guest.
+    Fetched {
+        peer: u64,
+        request: u32,
+        index: u32,
+        fetched: Result<(), String>,
     },
     Gone(u64),
+}
+
+/// What the host's loop asks of a guest's task.
+enum Order {
+    /// The guest may ask for tracks of its own to be queued, or no longer.
+    Let(bool),
+    /// The host's word on a request of the guest's.
+    Reply { request: u32, reply: Reply },
+    /// The file of a track of a request the host took is fetched into `to`.
+    Fetch { request: u32, index: u32, to: PathBuf },
+}
+
+/// What a guest asked its host to queue, as the guest's task keeps it
+/// until the host is done with it.
+struct Wish {
+    list: Option<String>,
+    /// How many tracks it has, and those told so far.
+    of: usize,
+    tracks: Vec<Requested>,
+    /// The host took it: its files are fetched.
+    taken: bool,
+}
+
+impl Wish {
+    /// Takes in more of its tracks: not more than it was said to have, nor
+    /// one whose file is of no length a room sends.
+    fn add(&mut self, tracks: Vec<Requested>) -> bool {
+        let fit = self.tracks.len() + tracks.len() <= self.of
+            && tracks.iter().all(|track| (1..=MOST_TRACK).contains(&track.size));
+        if fit {
+            self.tracks.extend(tracks);
+        }
+        fit
+    }
+
+    /// Every track of it was told.
+    fn is_whole(&self) -> bool {
+        self.tracks.len() == self.of
+    }
+}
+
+/// The file of a request's track, as its host fetches it from its guest.
+struct Fetching {
+    request: u32,
+    index: u32,
+    /// What names the file on the way.
+    track: u32,
+    taking: Taking,
+}
+
+/// Ends the fetch of a file: its guest is taken no more streams of, and
+/// what arrived of a file that is not `kept` goes.
+fn end_fetch(fetch: Fetching, files: &Files, connection: &Connection, kept: bool) {
+    files
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&fetch.track);
+    if !kept {
+        fetch.taking.source.withdraw();
+        let _ = std::fs::remove_file(fetch.taking.source.path());
+    }
+    connection.set_max_concurrent_uni_streams(VarInt::from_u32(0));
+    connection.set_receive_window(VarInt::from_u32(HOST_WINDOW));
 }
 
 /// A file the host has for its guests, which `track` names to them.
@@ -604,6 +715,24 @@ async fn host(
                     });
                 }
                 Some(Command::Keeping(keeping)) => say.send_modify(|said| said.keeping = keeping),
+                // Who is gone is asked nothing: the app is told it left.
+                Some(Command::Let { peer, requests }) => {
+                    if let Some(peer) = peers.get(&peer) {
+                        let _ = peer.orders.send(Order::Let(requests));
+                    }
+                }
+                Some(Command::Reply { peer, request, reply }) => {
+                    if let Some(peer) = peers.get(&peer) {
+                        let _ = peer.orders.send(Order::Reply { request, reply });
+                    }
+                }
+                Some(Command::Fetch { peer, request, index, to }) => {
+                    if let Some(peer) = peers.get(&peer) {
+                        let _ = peer.orders.send(Order::Fetch { request, index, to });
+                    }
+                }
+                // A guest's to ask.
+                Some(Command::Request { .. }) => {}
             },
             _ = looking.tick() => {
                 let playing = say.borrow().playing.clone();
@@ -635,14 +764,25 @@ async fn host(
                 }
             }
             Some(met) = meets.recv() => match met {
-                Met::Asked { peer, name, sound, connection, decide } => {
+                Met::Asked { peer, name, sound, connection, decide, orders } => {
                     if peers.len() < MOST_PEOPLE {
                         let decide = Some(decide);
-                        peers.insert(peer, Peer { connection, decide });
+                        peers.insert(peer, Peer { connection, decide, orders });
                         listening = emit(Heard::Asked { peer, name, sound });
                     } else {
                         note(format_args!("connection {peer} was turned away: the room is full"));
                         connection.close(VarInt::from_u32(FULL), b"full");
+                    }
+                }
+                // Not of who was removed meanwhile.
+                Met::Requested { peer, request, list, tracks } => {
+                    if peers.contains_key(&peer) {
+                        listening = emit(Heard::Requested { peer, request, list, tracks });
+                    }
+                }
+                Met::Fetched { peer, request, index, fetched } => {
+                    if peers.contains_key(&peer) {
+                        listening = emit(Heard::Fetched { peer, request, index, fetched });
                     }
                 }
                 Met::Gone(peer) => {
@@ -757,12 +897,14 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
     };
 
     let (decide, decided) = oneshot::channel();
+    let (order, orders) = unbounded_channel();
     let asked = Met::Asked {
         peer,
         name,
         sound,
         connection: connection.clone(),
         decide,
+        orders: order,
     };
     if door.met.send(asked).is_err() {
         return;
@@ -802,7 +944,9 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
             let Frame::Accepted { keeping, .. } = accepted else {
                 return;
             };
-            serve(peer, &mut send, recv, door.said, &connection, (door.opened, keeping)).await;
+            let room = (door.opened, keeping);
+            let host = (orders, door.met.clone());
+            serve(peer, &mut send, recv, door.said, &connection, room, host).await;
         }
         Err(error) => note(format_args!("connection {peer} could not be let in: {error}")),
     }
@@ -816,7 +960,10 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
 /// bytes of them it wants, and told where what plays is, what the host's
 /// clock reads (it started when the room `opened`), and whether what
 /// plays may be kept when that is no longer as it was let in with
-/// (`kept`).
+/// (`kept`). One the host lets (`orders`, what the host asks of this task)
+/// is taken requests of, which the host's loop is told (`met`) once they
+/// are whole, and sends the files the host fetches of those it took: one
+/// at a time, on streams taken only meanwhile.
 async fn serve(
     peer: u64,
     send: &mut SendStream,
@@ -824,6 +971,7 @@ async fn serve(
     mut said: watch::Receiver<Said>,
     connection: &Connection,
     (opened, kept): (Instant, bool),
+    (mut orders, met): (UnboundedReceiver<Order>, UnboundedSender<Met>),
 ) {
     let sound = recv.is_some();
     let (asked, mut asks) = channel(FRAMES_WAITING);
@@ -836,6 +984,30 @@ async fn serve(
     let mut offered: Vec<Arc<Sent>> = Vec::new();
     let mut keeping = kept;
     let mut sending: HashMap<u32, oneshot::Sender<()>> = HashMap::new();
+    // Whether it may ask for tracks of its own to be queued, what it asked
+    // for and the host is not done with, and the file being fetched of
+    // that, which the last fetch's number names on the way.
+    let mut lets = false;
+    let mut requests: HashMap<u32, Wish> = HashMap::new();
+    let mut fetching: Option<Fetching> = None;
+    let mut last_fetch = 0;
+    let files = Files::default();
+    let (did, mut done) = unbounded_channel();
+    let taking = tokio::spawn(take_streams(connection.clone(), Arc::clone(&files), did.clone()));
+    let mut watching = tokio::time::interval(FETCH_WATCH);
+    watching.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // Gives a fetch up, and tells the host's loop why.
+    let give_up = |fetch: Fetching, why: &str| {
+        let (request, index) = (fetch.request, fetch.index);
+        note(format_args!("guest {peer}'s request {request} lost track {index}: {why}"));
+        end_fetch(fetch, &files, connection, false);
+        let _ = met.send(Met::Fetched {
+            peer,
+            request,
+            index,
+            fetched: Err(why.to_owned()),
+        });
+    };
     'served: loop {
         let latest = said.borrow_and_update().clone();
         let mut frames: Vec<Arc<[u8]>> = Vec::new();
@@ -933,6 +1105,75 @@ async fn serve(
                         }
                         None
                     }
+                    // Asked twice under one number, it is asked once.
+                    Some(Frame::Request { request, .. }) if requests.contains_key(&request) => None,
+                    Some(Frame::Request { request, list, of, tracks }) => {
+                        let mut wish = Wish {
+                            list,
+                            of: usize::try_from(of).unwrap_or(usize::MAX),
+                            tracks: Vec::new(),
+                            taken: false,
+                        };
+                        let fits = lets
+                            && (1..=MOST_LISTED).contains(&wish.of)
+                            && (wish.list.is_some() || wish.of == 1)
+                            && requests.len() < MOST_REQUESTS
+                            && wish.add(tracks);
+                        if fits {
+                            if wish.is_whole() {
+                                let _ = met.send(Met::Requested {
+                                    peer,
+                                    request,
+                                    list: wish.list.clone(),
+                                    tracks: wish.tracks.clone(),
+                                });
+                            }
+                            requests.insert(request, wish);
+                            None
+                        } else {
+                            note(format_args!(
+                                "guest {peer} asks for what it may not: request {request}"
+                            ));
+                            Some(Frame::Reply { request, reply: Reply::Denied })
+                        }
+                    }
+                    Some(Frame::More { request, tracks }) => {
+                        let wish = requests.get_mut(&request).filter(|wish| !wish.is_whole());
+                        match wish.map(|wish| (wish.add(tracks), wish)) {
+                            Some((true, wish)) => {
+                                if wish.is_whole() {
+                                    let _ = met.send(Met::Requested {
+                                        peer,
+                                        request,
+                                        list: wish.list.clone(),
+                                        tracks: wish.tracks.clone(),
+                                    });
+                                }
+                                None
+                            }
+                            // More than it said it has.
+                            Some((false, _)) => {
+                                requests.remove(&request);
+                                Some(Frame::Reply { request, reply: Reply::Denied })
+                            }
+                            None => None,
+                        }
+                    }
+                    // The hash of the file being fetched, or that its guest
+                    // has it no more.
+                    Some(Frame::Sum { track, hash }) => {
+                        if let Some(fetch) = fetching.as_mut().filter(|fetch| fetch.track == track) {
+                            fetch.taking.hash = Some(hash);
+                            check(&mut fetch.taking, track, &did);
+                        }
+                        None
+                    }
+                    Some(Frame::Gone { track }) => {
+                        if let Some(fetch) = fetching.take_if(|fetch| fetch.track == track) {
+                            give_up(fetch, FETCH_GONE);
+                        }
+                        None
+                    }
                     _ => None,
                 };
                 if let Some(answer) = answer
@@ -949,11 +1190,160 @@ async fn serve(
                     break;
                 }
             }
+            Some(order) = orders.recv() => {
+                let frame = match order {
+                    Order::Let(now) => {
+                        let news = lets != now;
+                        lets = now;
+                        news.then_some(Frame::Lets(now))
+                    }
+                    Order::Reply { request, reply } => {
+                        let known = match reply {
+                            Reply::Accepted => requests
+                                .get_mut(&request)
+                                .map(|wish| wish.taken = true)
+                                .is_some(),
+                            Reply::Denied | Reply::Queued | Reply::Failed => {
+                                requests.remove(&request).is_some()
+                            }
+                        };
+                        // Done with, nothing more of it is fetched.
+                        if reply != Reply::Accepted
+                            && let Some(fetch) = fetching.take_if(|fetch| fetch.request == request)
+                        {
+                            end_fetch(fetch, &files, connection, false);
+                        }
+                        known.then_some(Frame::Reply { request, reply })
+                    }
+                    Order::Fetch { request, index, to } => {
+                        let size = requests
+                            .get(&request)
+                            .filter(|wish| wish.taken)
+                            .and_then(|wish| wish.tracks.get(usize::try_from(index).ok()?))
+                            .map(|track| track.size);
+                        let made = match (size, &fetching) {
+                            (None, _) => Err(FETCH_UNASKED.to_owned()),
+                            (_, Some(_)) => Err(FETCH_BUSY.to_owned()),
+                            (Some(size), None) => tokio::task::block_in_place(|| {
+                                if let Some(folder) = to.parent() {
+                                    std::fs::create_dir_all(folder)?;
+                                }
+                                Arriving::create(to, size)
+                            })
+                            .map_err(|error| error.to_string()),
+                        };
+                        match made {
+                            Ok(source) => {
+                                last_fetch += 1;
+                                files
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .insert(last_fetch, source.clone());
+                                fetching = Some(Fetching {
+                                    request,
+                                    index,
+                                    track: last_fetch,
+                                    taking: Taking {
+                                        source,
+                                        stream: 0,
+                                        coming: true,
+                                        asked: Instant::now(),
+                                        hash: None,
+                                        checking: false,
+                                    },
+                                });
+                                // The streams the file comes on, and what
+                                // of them is here and not read yet: taken
+                                // only while a file is fetched.
+                                let streams = VarInt::from_u32(FETCH_STREAMS);
+                                let window = VarInt::from_u32(HOST_WINDOW * (FETCH_STREAMS + 1));
+                                connection.set_max_concurrent_uni_streams(streams);
+                                connection.set_receive_window(window);
+                                Some(Frame::Fetch { request, index, track: last_fetch })
+                            }
+                            Err(why) => {
+                                note(format_args!(
+                                    "guest {peer}'s request {request} has track {index} not \
+                                     fetched: {why}"
+                                ));
+                                let _ = met.send(Met::Fetched {
+                                    peer,
+                                    request,
+                                    index,
+                                    fetched: Err(why),
+                                });
+                                None
+                            }
+                        }
+                    }
+                };
+                if let Some(frame) = frame
+                    && send.write_all(&frame.written()).await.is_err()
+                {
+                    break;
+                }
+            }
+            Some(happened) = done.recv() => match happened {
+                // A stream of the file ended: whole, its hash is reckoned.
+                Did::Ended { track, .. } => {
+                    if let Some(fetch) = fetching.as_mut().filter(|fetch| fetch.track == track)
+                        && fetch.taking.source.is_whole()
+                    {
+                        check(&mut fetch.taking, track, &did);
+                    }
+                }
+                Did::Failed { track } => {
+                    if let Some(fetch) = fetching.take_if(|fetch| fetch.track == track) {
+                        give_up(fetch, FETCH_UNWRITTEN);
+                    }
+                }
+                Did::Checked { track, whole } => {
+                    if let Some(fetch) = fetching.take_if(|fetch| fetch.track == track) {
+                        if whole {
+                            let (request, index) = (fetch.request, fetch.index);
+                            end_fetch(fetch, &files, connection, true);
+                            let _ = met.send(Met::Fetched {
+                                peer,
+                                request,
+                                index,
+                                fetched: Ok(()),
+                            });
+                        } else {
+                            give_up(fetch, FETCH_WRONG);
+                        }
+                    }
+                }
+                Did::Lacked { .. } => {}
+            },
+            _ = watching.tick() => {
+                let stalled = |fetch: &mut Fetching| {
+                    !fetch.taking.checking && fetch.taking.source.idle() >= FETCH_PATIENCE
+                };
+                if let Some(fetch) = fetching.take_if(stalled) {
+                    give_up(fetch, FETCH_LOST);
+                }
+            }
         }
     }
     if let Some(reading) = reading {
         reading.abort();
     }
+    taking.abort();
+    if let Some(fetch) = fetching {
+        end_fetch(fetch, &files, connection, false);
+    }
+}
+
+/// The parts a file of `size` bytes is sent its host in, a stream each: as
+/// many as a host takes streams of, none shorter than [`LEAST_PART`]
+/// unless the file is.
+fn parts_of(size: u64) -> Vec<(u64, u64)> {
+    let parts = (size / LEAST_PART).clamp(1, u64::from(FETCH_STREAMS));
+    let each = size.div_ceil(parts);
+    (0..parts)
+        .map(|part| (part * each, ((part + 1) * each).min(size)))
+        .filter(|(from, to)| from < to)
+        .collect()
 }
 
 /// The spans of a file of `size` bytes in the order its guest is sent
@@ -1121,12 +1511,17 @@ async fn guest(
     emit: &mut impl FnMut(Event) -> bool,
 ) -> Option<Command> {
     let (heard, mut hears) = unbounded_channel();
-    let visiting = tokio::spawn(visit(endpoint.clone(), asking, heard));
+    let (ask, asks) = unbounded_channel();
+    let visiting = tokio::spawn(visit(endpoint.clone(), asking, heard, asks));
     let next = loop {
         tokio::select! {
             command = commands.recv() => match command {
                 None | Some(Command::Leave) => break None,
                 Some(next @ (Command::Open { .. } | Command::Join { .. })) => break Some(next),
+                // Passed on to the visit, while it lasts.
+                Some(Command::Request { request, list, tracks }) => {
+                    let _ = ask.send((request, list, tracks));
+                }
                 // A host's to be asked.
                 Some(
                     Command::Answer { .. }
@@ -1134,7 +1529,10 @@ async fn guest(
                     | Command::Tell(_)
                     | Command::Show(_)
                     | Command::Carry { .. }
-                    | Command::Keeping(_),
+                    | Command::Keeping(_)
+                    | Command::Let { .. }
+                    | Command::Reply { .. }
+                    | Command::Fetch { .. },
                 ) => {}
             },
             heard = hears.recv() => match heard {
@@ -1153,9 +1551,20 @@ async fn guest(
     next
 }
 
+/// What a guest asks its host to queue, as its link is given it: the
+/// request's number, the playlist it is when it is one, and its tracks,
+/// each with where its file is.
+type Asks = (u32, Option<String>, Vec<(Requested, PathBuf)>);
+
 /// A guest's side of its connection: what came of asking, then what the
-/// host tells, then why it ended.
-async fn visit(endpoint: Endpoint, mut asking: Asking, heard: UnboundedSender<Heard>) {
+/// host tells, then why it ended. What the guest asks its host to queue
+/// meanwhile comes in on `asks`.
+async fn visit(
+    endpoint: Endpoint,
+    mut asking: Asking,
+    heard: UnboundedSender<Heard>,
+    asks: UnboundedReceiver<Asks>,
+) {
     let folder = std::mem::take(&mut asking.folder);
     let (connection, send, mut recv, entered) = match enter(&endpoint, asking).await {
         Ok(entered) => entered,
@@ -1174,7 +1583,7 @@ async fn visit(endpoint: Endpoint, mut asking: Asking, heard: UnboundedSender<He
         return;
     }
     if sound {
-        listen(&connection, send, recv, folder, &heard).await;
+        listen(&connection, send, recv, folder, &heard, asks).await;
     } else {
         // A host from before rooms had sound tells what plays, no more.
         while let Some(frame) = read(&mut recv, wire::MOST_FRAME).await {
@@ -1298,13 +1707,16 @@ fn timing(stand: Stand, ahead: i64, entered: Instant) -> Option<Timing> {
 /// A guest in a room with sound: tells what the host tells, takes the
 /// files it is offered into `folder`, asks for the bytes its player
 /// lacks and for the rest of what a stream left out, and keeps its clock
-/// read against the host's; until the host's stream ends.
+/// read against the host's; until the host's stream ends. Let by its host,
+/// it asks for tracks of its own to be queued (`asks`), and sends the file
+/// of one when the host fetches it: none it did not ask to have queued.
 async fn listen(
     connection: &Connection,
     mut send: SendStream,
     recv: RecvStream,
     folder: PathBuf,
     heard: &UnboundedSender<Heard>,
+    mut asks: UnboundedReceiver<Asks>,
 ) {
     connection.set_max_concurrent_uni_streams(VarInt::from_u32(MOST_STREAMS));
     let entered = Instant::now();
@@ -1334,6 +1746,13 @@ async fn listen(
     let mut pings = 0;
     let mut ping = tokio::time::interval(FIRST_PING_TIME);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // Whether the host lets this player ask for tracks of its own to be
+    // queued; the files of what it asked for, each with its length, by the
+    // request's number; and the streams one of them is being sent on, for
+    // which request: cut short when dropped.
+    let mut lets = false;
+    let mut requested: HashMap<u32, Vec<(u64, PathBuf)>> = HashMap::new();
+    let mut sending: Option<(u32, Vec<oneshot::Sender<()>>)> = None;
 
     // Asks for the first bytes missing of a track's file at or after
     // `from`, or before it when none are after: on a stream of their
@@ -1367,6 +1786,61 @@ async fn listen(
                     Some(Frame::Told(programme)) => Some(Heard::Told(programme)),
                     Some(Frame::Cover(cover)) => Some(Heard::Shown(shown(cover))),
                     Some(Frame::Keeping(keeping)) => Some(Heard::Keeping(keeping)),
+                    Some(Frame::Lets(now)) => {
+                        lets = now;
+                        Some(Heard::Lets(now))
+                    }
+                    Some(Frame::Reply { request, reply }) => {
+                        let known = requested.contains_key(&request);
+                        // Done with, its files are the host's to ask for
+                        // no more.
+                        if known && reply != Reply::Accepted {
+                            requested.remove(&request);
+                            sending.take_if(|(of, _)| *of == request);
+                        }
+                        known.then_some(Heard::Replied { request, reply })
+                    }
+                    Some(Frame::Fetch { request, index, track }) => {
+                        // One file at a time: what was being sent is cut
+                        // short.
+                        sending = None;
+                        let file = requested
+                            .get(&request)
+                            .and_then(|files| files.get(usize::try_from(index).ok()?))
+                            .cloned();
+                        // The file as it was told, or none.
+                        let sent = file.and_then(|(size, path)| {
+                            let sent = tokio::task::block_in_place(|| Sent::open(track, path)).ok()?;
+                            (sent.size == size && sent.is_sent()).then_some(sent)
+                        });
+                        match sent {
+                            Some(sent) => {
+                                let (mut hash, summed) = (sent.hash.clone(), say.clone());
+                                tokio::spawn(async move {
+                                    let hash = hash.wait_for(Option::is_some).await;
+                                    let frame = match hash.ok().and_then(|hash| *hash) {
+                                        Some(hash) => Frame::Sum { track, hash },
+                                        None => Frame::Gone { track },
+                                    };
+                                    let _ = summed.send(frame).await;
+                                });
+                                let streams = parts_of(sent.size)
+                                    .into_iter()
+                                    .zip(0..)
+                                    .map(|(part, stream)| start(connection, &sent, stream, vec![part]))
+                                    .collect();
+                                sending = Some((request, streams));
+                                Some(Heard::Fetching { request, index })
+                            }
+                            None => {
+                                note(format_args!(
+                                    "the host fetches what there is not of request {request}"
+                                ));
+                                let _ = say.try_send(Frame::Gone { track });
+                                None
+                            }
+                        }
+                    }
                     Some(Frame::Offer { track, size, next }) => {
                         if next {
                             following = Some(track);
@@ -1521,6 +1995,43 @@ async fn listen(
                     }
                 }
             },
+            Some((request, list, tracks)) = asks.recv() => {
+                let (told, files): (Vec<Requested>, Vec<(u64, PathBuf)>) = tracks
+                    .into_iter()
+                    .map(|(track, path)| {
+                        let size = track.size;
+                        (track, (size, path))
+                    })
+                    .unzip();
+                let may = lets
+                    && told.len() <= MOST_LISTED
+                    && requested.len() < MOST_REQUESTS
+                    && !requested.contains_key(&request);
+                let frames = wire::requests(request, list.as_deref(), &told, MOST_ASK);
+                match frames.filter(|_| may) {
+                    Some(frames) => {
+                        requested.insert(request, files);
+                        // A long playlist's frames wait their turn where
+                        // they hold nothing else up.
+                        let say = say.clone();
+                        tokio::spawn(async move {
+                            for frame in frames {
+                                if say.send(frame).await.is_err() {
+                                    return;
+                                }
+                            }
+                        });
+                    }
+                    // Not asked: the host does not let it be, or takes no
+                    // more.
+                    None => {
+                        let denied = Heard::Replied { request, reply: Reply::Denied };
+                        if heard.send(denied).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
             _ = ping.tick() => {
                 pings += 1;
                 if pings == FIRST_PINGS {
@@ -2450,6 +2961,162 @@ mod tests {
         let rested = later + Duration::from_secs(3600);
         assert!((0..MOST_FRAMES).all(|_| pace.take(rested).is_none()));
         assert!(pace.take(rested).is_some());
+    }
+
+    #[test]
+    fn a_fetched_file_is_sent_in_parts_that_make_it_up() {
+        assert_eq!(parts_of(10), [(0, 10)]);
+        assert_eq!(parts_of(2 * LEAST_PART - 1), [(0, 2 * LEAST_PART - 1)]);
+        assert_eq!(
+            parts_of(2 * LEAST_PART + 1),
+            [(0, LEAST_PART + 1), (LEAST_PART + 1, 2 * LEAST_PART + 1)]
+        );
+        // No more parts than a host takes streams of, each after the last.
+        let size = 100 * LEAST_PART + 3;
+        let parts = parts_of(size);
+        assert_eq!(parts.len(), FETCH_STREAMS as usize);
+        assert_eq!(parts.first().map(|part| part.0), Some(0));
+        assert_eq!(parts.last().map(|part| part.1), Some(size));
+        assert!(parts.windows(2).all(|pair| pair[0].1 == pair[1].0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_its_host_lets_asks_for_tracks_and_sends_the_files_the_host_fetches() {
+        let folder = tempfile::tempdir().unwrap();
+        // Longer than a part is: it comes on several streams.
+        let (one, one_bytes) = file(folder.path(), "one.flac", 3 * 1024 * 1024 + 17);
+        let (two, two_bytes) = file(folder.path(), "second.flac", 70_000);
+        let asked = |path: &Path, title: &str, size: usize| {
+            let song = Song {
+                title: title.to_owned(),
+                artist: "Someone".to_owned(),
+                album: "Songs".to_owned(),
+                year: Some(1997),
+            };
+            let size = size as u64;
+            (Requested { song, size }, path.to_path_buf())
+        };
+        let told = |asked: &[(Requested, PathBuf)]| -> Vec<Requested> {
+            asked.iter().map(|(track, _)| track.clone()).collect()
+        };
+        let replied = |request, reply| Heard::Replied { request, reply };
+
+        let endpoint = local(true).await;
+        let address = endpoint.addr();
+        let invite = Invite {
+            host: *endpoint.id().as_bytes(),
+            secret: SECRET,
+        };
+        let mut host = hosting(endpoint, invite.clone());
+        assert_eq!(host.heard().await, Heard::Opened(Ok(invite)));
+        let mut ada = visiting(&address, SECRET, "Ada").await;
+        let peer = host.asked("Ada").await;
+        host.send(Command::Answer {
+            peer,
+            accepted: true,
+        });
+        assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
+        let fetched = |request, index, fetched| Heard::Fetched {
+            peer,
+            request,
+            index,
+            fetched,
+        };
+        let fetch = |request, index, to: &Path| Command::Fetch {
+            peer,
+            request,
+            index,
+            to: to.to_path_buf(),
+        };
+        let reply = |request, reply| Command::Reply {
+            peer,
+            request,
+            reply,
+        };
+
+        // A guest its host does not let asks for nothing: its own link
+        // says so.
+        let single = vec![asked(&one, "One", one_bytes.len())];
+        let request = |request, list: Option<&str>, tracks: &[(Requested, PathBuf)]| Command::Request {
+            request,
+            list: list.map(str::to_owned),
+            tracks: tracks.to_vec(),
+        };
+        ada.send(request(1, None, &single));
+        assert_eq!(ada.heard().await, replied(1, Reply::Denied));
+
+        host.send(Command::Let {
+            peer,
+            requests: true,
+        });
+        assert_eq!(ada.heard().await, Heard::Lets(true));
+        ada.send(request(2, None, &single));
+        let requested = Heard::Requested {
+            peer,
+            request: 2,
+            list: None,
+            tracks: told(&single),
+        };
+        assert_eq!(host.heard().await, requested);
+
+        // Nothing is fetched of what the host did not take.
+        let to = folder.path().join("fetched/one");
+        host.send(fetch(2, 0, &to));
+        assert_eq!(host.heard().await, fetched(2, 0, Err(FETCH_UNASKED.to_owned())));
+        assert!(!to.exists());
+
+        // Taken, its file is fetched: every byte of it, where the host
+        // said it goes.
+        host.send(reply(2, Reply::Accepted));
+        assert_eq!(ada.heard().await, replied(2, Reply::Accepted));
+        host.send(fetch(2, 0, &to));
+        assert_eq!(ada.heard().await, Heard::Fetching { request: 2, index: 0 });
+        assert_eq!(host.heard().await, fetched(2, 0, Ok(())));
+        assert_eq!(std::fs::read(&to).unwrap(), one_bytes);
+        host.send(reply(2, Reply::Queued));
+        assert_eq!(ada.heard().await, replied(2, Reply::Queued));
+
+        // A playlist is asked for whole and fetched a file at a time. One
+        // that is no longer the file it was told as is not sent.
+        let list = vec![
+            asked(&one, "One", one_bytes.len()),
+            asked(&two, "Two", two_bytes.len()),
+        ];
+        ada.send(request(3, Some("Mix"), &list));
+        let requested = Heard::Requested {
+            peer,
+            request: 3,
+            list: Some("Mix".to_owned()),
+            tracks: told(&list),
+        };
+        assert_eq!(host.heard().await, requested);
+        host.send(reply(3, Reply::Accepted));
+        assert_eq!(ada.heard().await, replied(3, Reply::Accepted));
+        std::fs::write(&one, b"another file").unwrap();
+        let gone = folder.path().join("fetched/gone");
+        host.send(fetch(3, 0, &gone));
+        assert_eq!(host.heard().await, fetched(3, 0, Err(FETCH_GONE.to_owned())));
+        assert!(!gone.exists());
+        let second = folder.path().join("fetched/second");
+        host.send(fetch(3, 1, &second));
+        assert_eq!(ada.heard().await, Heard::Fetching { request: 3, index: 1 });
+        assert_eq!(host.heard().await, fetched(3, 1, Ok(())));
+        assert_eq!(std::fs::read(&second).unwrap(), two_bytes);
+
+        // Done with, a request has no more files to fetch.
+        host.send(reply(3, Reply::Failed));
+        assert_eq!(ada.heard().await, replied(3, Reply::Failed));
+        host.send(fetch(3, 1, &folder.path().join("fetched/late")));
+        assert_eq!(host.heard().await, fetched(3, 1, Err(FETCH_UNASKED.to_owned())));
+
+        // No longer let, a guest asks for nothing more.
+        host.send(Command::Let {
+            peer,
+            requests: false,
+        });
+        assert_eq!(ada.heard().await, Heard::Lets(false));
+        ada.send(request(4, None, &single));
+        assert_eq!(ada.heard().await, replied(4, Reply::Denied));
     }
 
     #[test]

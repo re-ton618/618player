@@ -10,6 +10,13 @@
 //! ([`Heard::Timed`]). A host tells its guest no name and no place for a
 //! file, only its length and its hash; where it is put is the guest's own
 //! word ([`Command::Join`]).
+//!
+//! A guest its host lets ([`Command::Let`]) asks for tracks of its own to
+//! be queued in the room ([`Command::Request`]): a track, or a playlist.
+//! It tells what they are called and how long their files are; a file is
+//! sent only once the host took the request ([`Command::Reply`]) and
+//! fetches it ([`Command::Fetch`]), one file at a time, and where it is put
+//! is the host's own word.
 
 mod link;
 mod wire;
@@ -49,6 +56,10 @@ pub(crate) const MOST_TRACK: u64 = 256 * 1024 * 1024;
 pub(crate) const MOST_ARRIVED: u64 = 4 * 1024 * 1024 * 1024;
 #[cfg(target_os = "android")]
 pub(crate) const MOST_ARRIVED: u64 = 2 * 1024 * 1024 * 1024;
+/// The tracks of a playlist a guest asks its host to queue, at most; and
+/// the requests a guest has with its host at once.
+pub(crate) const MOST_LISTED: usize = 500;
+pub(crate) const MOST_REQUESTS: usize = 8;
 
 /// Tells the system's log what the link did or what kept it from it:
 /// stderr on a computer, the log on a phone, which drops stderr. What is
@@ -129,6 +140,27 @@ pub(crate) struct Programme {
     pub(crate) people: Vec<String>,
 }
 
+/// A track of its own a guest asks its host to queue: what it is called,
+/// and the bytes of its file, which is sent only once the host fetches it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Requested {
+    pub(crate) song: Song,
+    pub(crate) size: u64,
+}
+
+/// A host's word on what a guest asked it to queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reply {
+    /// Turned down, or given up: nothing more of it is fetched.
+    Denied,
+    /// Taken: its files are fetched, one after another.
+    Accepted,
+    /// All of it is in the host's queue.
+    Queued,
+    /// Not all of it could be queued.
+    Failed,
+}
+
 /// What the app asks of the link. `session` names the room opened or
 /// joined: every [`Event`] of it carries the same, so that what a room
 /// left behind is told apart from the next one's.
@@ -174,6 +206,32 @@ pub(crate) enum Command {
     },
     /// Whether this player's guests may keep what plays, from now on.
     Keeping(bool),
+    /// Whether the guest `peer` of this player's room may ask for tracks of
+    /// its own to be queued, from now on.
+    Let { peer: u64, requests: bool },
+    /// Asks the host of the room this player is in to queue tracks of its
+    /// own: one, or `list`, the playlist they make up, each with where its
+    /// file is. `request` names it in what follows: the host's word comes
+    /// back as [`Heard::Replied`]. A file is sent once the host fetches it.
+    Request {
+        request: u32,
+        list: Option<String>,
+        tracks: Vec<(Requested, PathBuf)>,
+    },
+    /// The host's word on what its guest `peer` asked for as `request`.
+    /// But for [`Reply::Accepted`] it is the last word: the request is
+    /// done with, and what was being fetched of it is fetched no more.
+    Reply { peer: u64, request: u32, reply: Reply },
+    /// Fetches the file of track `index` of a request this player took
+    /// from its guest into `to`, where no file is yet: what came of it
+    /// comes back as [`Heard::Fetched`]. A guest is asked for one file at
+    /// a time.
+    Fetch {
+        peer: u64,
+        request: u32,
+        index: u32,
+        to: PathBuf,
+    },
     /// Closes this player's room, or leaves the one it asks or is in.
     Leave,
 }
@@ -229,6 +287,33 @@ pub(crate) enum Heard {
     Timed(Option<Timing>),
     /// To a guest: the host lets what plays be kept, or no longer does.
     Keeping(bool),
+    /// To a guest: the host lets it ask for tracks of its own to be queued,
+    /// or no longer does.
+    Lets(bool),
+    /// To the host: its guest `peer` asks for tracks of its own to be
+    /// queued: one, or the playlist `list` names. `request` is the guest's
+    /// name for it. No track is longer than a room sends
+    /// ([`MOST_TRACK`]), and there are no more than [`MOST_LISTED`].
+    Requested {
+        peer: u64,
+        request: u32,
+        list: Option<String>,
+        tracks: Vec<Requested>,
+    },
+    /// To the host: the file of track `index` of a request is where it was
+    /// to go, every byte of it and the ones its guest said it has; or why
+    /// it is not.
+    Fetched {
+        peer: u64,
+        request: u32,
+        index: u32,
+        fetched: Result<(), String>,
+    },
+    /// To a guest: the host's word on what it asked for as `request`.
+    Replied { request: u32, reply: Reply },
+    /// To a guest: the host fetches the file of track `index` of its
+    /// request.
+    Fetching { request: u32, index: u32 },
     /// To a guest: it is no longer in the room, and why.
     Ended(String),
 }

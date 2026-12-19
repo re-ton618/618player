@@ -579,9 +579,29 @@ enum Effect {
         name: String,
         extension: &'static str,
     },
-    /// A room's track was kept: the library looks for it where its
-    /// folders are not watched.
+    /// A room's track was kept, or a guest's put in the library: the
+    /// library looks for it where its folders are not watched.
     RoomTrackKept,
+    /// Tells, after this long, that what became of what this player asked
+    /// its room's host to queue as `request` was shown long enough; it
+    /// comes back as [`room::Message::AnswerSeen`].
+    ForgetRoomAnswer {
+        session: u64,
+        request: u32,
+        after: std::time::Duration,
+    },
+    /// Puts the file a guest of this player's room sent for a track it
+    /// called `title`, which is at `from`, in the library's `folder`,
+    /// under a name made of the file's own tags; what came of it comes
+    /// back as [`room::Message::RequestFiled`].
+    FileRoomRequest {
+        session: u64,
+        key: u64,
+        index: u32,
+        from: PathBuf,
+        folder: PathBuf,
+        title: String,
+    },
     /// Keeps how the lists are drawn for the next launch.
     SaveListPreferences(lists::Preferences),
     /// Keeps how dates are written for the next launch.
@@ -663,8 +683,18 @@ impl Model {
     fn handle(&mut self, message: Message) -> Vec<Effect> {
         match message {
             Message::LibraryEvent(event) => match event {
-                LibraryEvent::Loaded(tracks) => return self.set_tracks(tracks),
-                LibraryEvent::Changed(tracks) => return self.merge_tracks(tracks),
+                // What a room's guests sent is queued once its files are
+                // tracks of the library.
+                LibraryEvent::Loaded(tracks) => {
+                    let mut effects = self.set_tracks(tracks);
+                    effects.extend(room::take_in(self));
+                    return effects;
+                }
+                LibraryEvent::Changed(tracks) => {
+                    let mut effects = self.merge_tracks(tracks);
+                    effects.extend(room::take_in(self));
+                    return effects;
+                }
                 LibraryEvent::Folders(folders) => self.folders = folders,
                 LibraryEvent::MetadataBatch(updates) => {
                     let current = self.queue.current().map(|entry| entry.track_id);
@@ -732,6 +762,12 @@ impl Model {
                 // Only the library is in the order the user chose.
                 self.mark_stale(Listing::Library);
                 return vec![Effect::ScrollToTop(Listing::Library)];
+            }
+            // Picked for the room's host to queue: nothing plays here.
+            Message::TrackPressed(Listing::Request, track_id) => {
+                let effects = room::request_track(self, track_id);
+                self.mark_stale(Listing::Request);
+                return effects;
             }
             Message::TrackPressed(listing, track_id) => {
                 let listed = self.listed_tracks(listing);
@@ -1029,7 +1065,23 @@ impl Model {
             Message::MornyeOpenPressed => return self.mornye.open().into_iter().collect(),
             Message::MornyeOpened(result) => self.mornye.opened(result),
             Message::MornyeWatched(result) => self.mornye.watched(result),
-            Message::Room(message) => return self.room.update(message),
+            Message::Room(message) => {
+                let picked = (self.room.picking(), self.room.pick_query().to_owned());
+                let mut effects = match message {
+                    room::Message::PlaylistPicked(playlist) => {
+                        room::request_playlist(self, playlist)
+                    }
+                    message => self.room.update(message),
+                };
+                // What a guest picks a track from is listed anew when it
+                // opens, closes or is searched.
+                if picked.0 != self.room.picking() || picked.1 != self.room.pick_query() {
+                    self.mark_stale(Listing::Request);
+                    effects.push(Effect::ScrollToTop(Listing::Request));
+                }
+                effects.extend(room::take_in(self));
+                return effects;
+            }
             Message::MornyeTrackPressed(track_id) => {
                 let fetched = self.mornye.fetched();
                 return self.play_listed(fetched, track_id);
@@ -1859,7 +1911,7 @@ impl Model {
     /// playlist is in its own (none).
     fn sort_of(&self, listing: Listing) -> Option<(SortColumn, SortDirection)> {
         match listing {
-            Listing::Library => Some((self.sort_column, self.sort_direction)),
+            Listing::Library | Listing::Request => Some((self.sort_column, self.sort_direction)),
             Listing::RecentlyAdded => Some((SortColumn::Added, SortDirection::Descending)),
             Listing::MostPlayed => Some((SortColumn::Plays, SortDirection::Descending)),
             Listing::Playlist | Listing::Album | Listing::Artist => None,
@@ -1912,6 +1964,7 @@ impl Model {
             Listing::Playlist => self.tabs.shows(tabs::Kind::Playlists),
             Listing::Album => self.albums.opened().is_some(),
             Listing::Artist => self.artists.opened().is_some(),
+            Listing::Request => self.room.picking() == Some(room::Picking::Song),
         }
     }
 
@@ -2026,6 +2079,16 @@ impl Model {
             // Every song of the open artist: the search is of the lists
             // behind them, too.
             return self.artists.rows(&self.tracks);
+        }
+        if listing == Listing::Request {
+            // The library as it is sorted, searched for what the guest
+            // typed over it, not for what the lists behind it are.
+            return crate::library::matching_track_indices(
+                &self.tracks,
+                self.room.pick_query(),
+                self.sort_column,
+                self.sort_direction,
+            );
         }
         let Some((column, direction)) = self.sort_of(listing) else {
             return self.playlist_rows();
@@ -3207,6 +3270,302 @@ mod tests {
         let effects = update(&mut app, Message::Closing);
         assert!(!effects.contains(&Effect::Room(Command::Leave)));
         assert!(!effects.contains(&Effect::AwaitRoomLeft));
+    }
+
+    /// What `effects` ask of a room's link.
+    fn room_commands(effects: &[Effect]) -> Vec<crate::platform::room::Command> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Room(command) => Some(command.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn what_a_guest_asked_for_is_queued_once_its_file_is_a_track_of_the_library() {
+        use crate::platform::room::{test_invite, Command, Event, Heard, Reply, Requested, Song};
+
+        let linked = |heard| Message::Room(room::Message::Linked(Event { session: 1, heard }));
+        let asked = |title: &str| Requested {
+            song: Song {
+                title: title.to_owned(),
+                artist: "Someone".to_owned(),
+                album: String::new(),
+                year: None,
+            },
+            size: 9,
+        };
+        let reply = |request, reply| Command::Reply {
+            peer: 1,
+            request,
+            reply,
+        };
+
+        // A room with Ada in it, hosted by a player whose library has a
+        // folder.
+        let mut app = app_with_tracks(2);
+        let folders = vec![Folder {
+            id: 1,
+            path: PathBuf::from("/music"),
+            available: true,
+        }];
+        let _ = update(&mut app, Message::LibraryEvent(LibraryEvent::Folders(folders)));
+        let _ = update(&mut app, Message::Room(room::Message::CreatePressed));
+        let _ = update(&mut app, linked(Heard::Opened(Ok(test_invite()))));
+        let ada = Heard::Asked {
+            peer: 1,
+            name: "Ada".to_owned(),
+            sound: true,
+        };
+        let _ = update(&mut app, linked(ada));
+        let _ = update(&mut app, Message::Room(room::Message::AcceptPressed(1)));
+        let chosen = room::Message::QueueingChosen(1, room::Queueing::Asks);
+        let lets = Command::Let {
+            peer: 1,
+            requests: true,
+        };
+        assert_eq!(room_commands(&update(&mut app, Message::Room(chosen))), [lets]);
+
+        // What Ada asks for is the host's to take: taken, its file is
+        // fetched, and put in the library beside what the host kept.
+        let requested = Heard::Requested {
+            peer: 1,
+            request: 4,
+            list: None,
+            tracks: vec![asked("One")],
+        };
+        assert!(room_commands(&update(&mut app, linked(requested))).is_empty());
+        let key = app.room.requests()[0].key;
+        let effects = update(&mut app, Message::Room(room::Message::RequestAccepted(key)));
+        let [accepted, Command::Fetch { peer: 1, request: 4, index: 0, to }] =
+            &room_commands(&effects)[..]
+        else {
+            panic!("not fetched: {effects:?}");
+        };
+        assert_eq!(*accepted, reply(4, Reply::Accepted));
+        let fetched = Heard::Fetched {
+            peer: 1,
+            request: 4,
+            index: 0,
+            fetched: Ok(()),
+        };
+        let effects = update(&mut app, linked(fetched));
+        let filing = Effect::FileRoomRequest {
+            session: 1,
+            key,
+            index: 0,
+            from: to.clone(),
+            folder: PathBuf::from("/music/Listen Together"),
+            title: "One".to_owned(),
+        };
+        assert!(effects.contains(&filing), "{effects:?}");
+
+        // In the library's folder, it waits for the library to know it:
+        // then it is queued behind everything, its guest told, its row
+        // gone.
+        let path = PathBuf::from("/music/Listen Together/Someone - One.flac");
+        let filed = room::Message::RequestFiled {
+            session: 1,
+            key,
+            index: 0,
+            filed: Ok(path.clone()),
+        };
+        let effects = update(&mut app, Message::Room(filed));
+        assert!(effects.contains(&Effect::RoomTrackKept));
+        assert!(queued_ids(&app).is_empty());
+        assert!(app.room.has_requests());
+        let known = LibraryEvent::Changed(vec![test_track(9, path, None)]);
+        let effects = update(&mut app, Message::LibraryEvent(known));
+        assert_eq!(queued_ids(&app), [9]);
+        assert_eq!(room_commands(&effects), [reply(4, Reply::Queued)]);
+        assert!(!app.room.has_requests());
+
+        // A file the library has already is queued as soon as it is
+        // filed, up next; and a playlist is made the host's own.
+        let _ = update(&mut app, Message::TrackPressed(Listing::Library, 1));
+        let all = room::Message::QueueingChosen(1, room::Queueing::All);
+        let _ = update(&mut app, Message::Room(all));
+        let requested = Heard::Requested {
+            peer: 1,
+            request: 5,
+            list: Some("Mix".to_owned()),
+            tracks: vec![asked("Two")],
+        };
+        let effects = update(&mut app, linked(requested));
+        assert_eq!(room_commands(&effects).first(), Some(&reply(5, Reply::Accepted)));
+        let key = app.room.requests()[0].key;
+        let fetched = Heard::Fetched {
+            peer: 1,
+            request: 5,
+            index: 0,
+            fetched: Ok(()),
+        };
+        let _ = update(&mut app, linked(fetched));
+        let filed = room::Message::RequestFiled {
+            session: 1,
+            key,
+            index: 0,
+            filed: Ok(track_path(2)),
+        };
+        let effects = update(&mut app, Message::Room(filed));
+        let listed = queued_ids(&app);
+        assert_eq!(listed.len(), 4);
+        assert_eq!(listed[..2], [1, 2]);
+        assert_eq!(current_id(&app), Some(1));
+        assert_eq!(room_commands(&effects), [reply(5, Reply::Queued)]);
+        let made = LibraryCommand::CreatePlaylist {
+            name: "Mix".to_owned(),
+            tracks: vec![2],
+        };
+        assert_eq!(library_commands(&effects), [&made]);
+        assert!(!app.room.has_requests());
+
+        // What is asked for next plays behind it, not before it: in the
+        // order the guests asked.
+        let requested = Heard::Requested {
+            peer: 1,
+            request: 6,
+            list: None,
+            tracks: vec![asked("Three")],
+        };
+        let _ = update(&mut app, linked(requested));
+        let key = app.room.requests()[0].key;
+        let fetched = Heard::Fetched {
+            peer: 1,
+            request: 6,
+            index: 0,
+            fetched: Ok(()),
+        };
+        let _ = update(&mut app, linked(fetched));
+        let filed = room::Message::RequestFiled {
+            session: 1,
+            key,
+            index: 0,
+            filed: Ok(PathBuf::from("/music/Listen Together/Someone - One.flac")),
+        };
+        let _ = update(&mut app, Message::Room(filed));
+        let mut expected = listed.clone();
+        expected.insert(2, 9);
+        assert_eq!(queued_ids(&app), expected);
+        // Once those played, the next one asked for is up next again.
+        let _ = update(&mut app, Message::NextPressed);
+        let _ = update(&mut app, Message::NextPressed);
+        assert_eq!(current_id(&app), Some(9));
+        let requested = Heard::Requested {
+            peer: 1,
+            request: 7,
+            list: None,
+            tracks: vec![asked("Four")],
+        };
+        let _ = update(&mut app, linked(requested));
+        let key = app.room.requests()[0].key;
+        let fetched = Heard::Fetched {
+            peer: 1,
+            request: 7,
+            index: 0,
+            fetched: Ok(()),
+        };
+        let _ = update(&mut app, linked(fetched));
+        let filed = room::Message::RequestFiled {
+            session: 1,
+            key,
+            index: 0,
+            filed: Ok(track_path(1)),
+        };
+        let _ = update(&mut app, Message::Room(filed));
+        expected.insert(3, 1);
+        assert_eq!(queued_ids(&app), expected);
+    }
+
+    #[test]
+    fn a_guest_its_host_lets_picks_a_track_or_a_playlist_for_the_host_to_queue() {
+        use crate::platform::room::{
+            test_invite, Command, Entered, Event, Heard, Reply, Requested, Song, MOST_TRACK,
+        };
+
+        let linked = |heard| Message::Room(room::Message::Linked(Event { session: 1, heard }));
+        let pick = |picking| Message::Room(room::Message::PickPressed(picking));
+        let track = |id: i64| {
+            let requested = Requested {
+                song: Song {
+                    title: format!("Track {id:03}"),
+                    artist: String::new(),
+                    album: "album".to_owned(),
+                    year: None,
+                },
+                size: 1,
+            };
+            (requested, track_path(id))
+        };
+        let says = |app: &Model| -> Vec<String> {
+            app.room.asked_for().iter().map(room::Own::says).collect()
+        };
+
+        let mut app = app_with_tracks(4);
+        let pasted = room::Message::JoinPressed(test_invite().to_string());
+        let _ = update(&mut app, Message::Room(pasted));
+        let _ = update(&mut app, linked(Heard::Joined(Ok(Entered::test("Studio")))));
+
+        // Nothing to pick from until the host lets it ask.
+        let _ = update(&mut app, pick(room::Picking::Song));
+        assert_eq!(app.room.picking(), None);
+        let _ = update(&mut app, linked(Heard::Lets(true)));
+
+        // The library, under a search of its own: the lists behind it are
+        // searched for something else, or nothing.
+        let _ = update(&mut app, pick(room::Picking::Song));
+        assert_eq!(app.rows(Listing::Request).len(), 4);
+        let typed = room::Message::PickSearched("Track 003".to_owned());
+        let _ = update(&mut app, Message::Room(typed));
+        assert_eq!(app.rows(Listing::Request).len(), 1);
+        assert_eq!(app.rows(Listing::Library).len(), 4);
+
+        // A press asks the host for the track and closes what it was
+        // picked from: nothing plays here.
+        let effects = update(&mut app, Message::TrackPressed(Listing::Request, 3));
+        let asked = Command::Request {
+            request: 1,
+            list: None,
+            tracks: vec![track(3)],
+        };
+        assert_eq!(room_commands(&effects), [asked]);
+        assert_eq!(app.room.picking(), None);
+        assert!(app.rows(Listing::Request).is_empty());
+        assert!(queued_ids(&app).is_empty());
+        assert_eq!(says(&app), ["Asked"]);
+        let accepted = Heard::Replied {
+            request: 1,
+            reply: Reply::Accepted,
+        };
+        let _ = update(&mut app, linked(accepted));
+        assert_eq!(says(&app), ["Sending"]);
+
+        // A playlist is asked for as the tracks of it that are there, in
+        // its order.
+        let lists = vec![playlist(7, "Mix", &[2, 99, 1])];
+        let _ = update(&mut app, Message::LibraryEvent(LibraryEvent::Playlists(lists)));
+        let _ = update(&mut app, pick(room::Picking::Playlist));
+        assert_eq!(app.room.picking(), Some(room::Picking::Playlist));
+        let effects = update(&mut app, Message::Room(room::Message::PlaylistPicked(7)));
+        let asked = Command::Request {
+            request: 2,
+            list: Some("Mix".to_owned()),
+            tracks: vec![track(2), track(1)],
+        };
+        assert_eq!(room_commands(&effects), [asked]);
+        assert_eq!(app.room.picking(), None);
+        let shown = &app.room.asked_for()[1];
+        assert_eq!((shown.title.as_str(), shown.byline.as_str()), ("Mix", "Playlist \u{b7} 2 tracks"));
+
+        // A file longer than a room sends is not asked for, and says why.
+        app.tracks[3].size = MOST_TRACK + 1;
+        let _ = update(&mut app, pick(room::Picking::Song));
+        let effects = update(&mut app, Message::TrackPressed(Listing::Request, 4));
+        assert!(room_commands(&effects).is_empty());
+        assert_eq!(app.room.picking(), None);
+        assert_eq!(says(&app), ["Sending", "Asked", "Failed"]);
     }
 
     #[test]

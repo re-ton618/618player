@@ -164,8 +164,9 @@ fn header(store: Store, listing: Listing, layout: &Layout) -> View {
 /// its bottom edge, a detailed one behind its track's cover; the current
 /// track is `card` with accent text. A press plays it; the secondary
 /// button opens the menu that queues it, puts it in a playlist, takes it
-/// out of the one listed, or shows its file in its folder.
-fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> impl IntoElement {
+/// out of the one listed, or shows its file in its folder. What a room's
+/// guest picks a track from has no menu: a press there picks.
+fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> AnyElement {
     let Layout {
         density,
         columns: shown,
@@ -248,6 +249,10 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> im
                 ),
         );
 
+    if listing == Listing::Request {
+        return line.into_element();
+    }
+
     let playlists = store.select(|model| {
         model
             .playlists
@@ -306,5 +311,5 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> im
             .into_element()
         }))
     };
-    menu
+    menu.into_element()
 }

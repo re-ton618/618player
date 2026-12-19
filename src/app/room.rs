@@ -18,6 +18,14 @@
 //! ([`Message::KeepPressed`]), which are copied into the library's first
 //! folder under a name made from their own tags ([`kept`]).
 //!
+//! A host may let a guest have a say in what plays ([`Queueing`]): the
+//! guest then asks for a track of its own library, or a playlist of it, to
+//! be queued. The host takes or turns down what is asked, or has it taken
+//! unasked; what is taken is fetched from the guest a file at a time, put
+//! in the host's library beside the tracks it kept, and queued once the
+//! library knows it ([`take_in`]): up next, behind what was asked for
+//! before it. A playlist becomes one of the host's.
+//!
 //! The room's link ([`crate::platform::room`]) carries it between players,
 //! off the UI thread: an update asks it ([`Command`]) and what it tells
 //! comes back ([`Event`]), each room under a session number of its own, so
@@ -41,9 +49,10 @@ use super::playback::Transport;
 use super::{Effect, Model};
 use crate::audio::{self, Arriving};
 use crate::library::received::{About, Received};
-use crate::library::{Lyrics, Track};
+use crate::library::{LibraryCommand, Lyrics, Track};
 use crate::platform::room::{
-    Command, Entered, Event, Heard, Invite, Programme, Song, Timing, MOST_TRACK,
+    Command, Entered, Event, Heard, Invite, Programme, Reply, Requested, Song, Timing, MOST_LISTED,
+    MOST_REQUESTS, MOST_TRACK,
 };
 
 /// The tracks kept of what was played in the rooms this player was in, and
@@ -61,6 +70,12 @@ const MOST_LINE: usize = 400;
 /// The tracks a guest remembers its host said are too long to be sent: the
 /// last of them.
 const MOST_REFUSED: usize = 64;
+/// The rows a guest has of what it asked its host to queue: for the next,
+/// the oldest the host is done with makes way.
+const MOST_OWN: usize = 16;
+/// How long a guest's row of what it asked for shows the host's last word
+/// on it, before the row goes.
+const ANSWER_SHOWN: std::time::Duration = std::time::Duration::from_secs(5);
 /// The tickets a room's tracks are loaded with start here: far from those
 /// of the user's own tracks, so that what the player reports is told
 /// apart.
@@ -85,6 +100,13 @@ const PAUSED_HERE: &str = "Paused here: the room plays on.";
 const HOST_PAUSED: &str = "The host has paused.";
 const WAITING: &str = "Waiting for the room's track to arrive.";
 const NOWHERE_TO_KEEP: &str = "Add a folder to your library to keep tracks in.";
+const NOWHERE_TO_TAKE: &str = "Add a folder to your library to take tracks in.";
+const NOT_QUEUED: &str = "The host could not queue it.";
+const NOT_ALL_QUEUED: &str = "The host could not queue all of it.";
+const NOTHING_TO_SEND: &str = "None of its tracks can be sent.";
+const TOO_MANY: &str = "Too many requests wait for the host.";
+/// What a playlist that says no name is called.
+const LISTLESS: &str = "Playlist";
 /// How far the file of what plays is here, as Song Information says it.
 const FILE_ARRIVING: &str = "Arriving";
 const FILE_HERE: &str = "Received";
@@ -101,6 +123,8 @@ pub(super) struct Person {
     /// Its player plays the room's sound: one from before rooms had any
     /// sees what plays, and hears nothing.
     pub(super) sound: bool,
+    /// What the host lets it do about the queue.
+    pub(super) queueing: Queueing,
 }
 
 impl Song {
@@ -165,6 +189,36 @@ pub(super) enum Message {
     ListenPressed,
     /// Whether the guests of this player's rooms may keep what plays.
     KeepingChosen(bool),
+    /// What the guest is let do about this player's queue, from now on.
+    QueueingChosen(u64, Queueing),
+    /// What a guest asked to have queued, the request of this key, is
+    /// taken: its tracks are fetched and queued.
+    RequestAccepted(u64),
+    /// The request of this key is turned down, given up as far as it has
+    /// not come, or, having failed, seen: its row goes.
+    RequestDismissed(u64),
+    /// The file a guest sent of a request's track was put in the library,
+    /// at this path; or why it was not.
+    RequestFiled {
+        session: u64,
+        key: u64,
+        index: u32,
+        filed: Result<PathBuf, String>,
+    },
+    /// A guest opens what it picks a track of its own from, or a playlist,
+    /// to ask the host to queue it.
+    PickPressed(Picking),
+    /// What the tracks picked from are searched for, as typed.
+    PickSearched(String),
+    /// What was picked from is closed, with nothing picked.
+    PickClosed,
+    /// The playlist of this id was picked: the host is asked to queue it.
+    /// The app's to take, which knows the playlists
+    /// ([`request_playlist`]).
+    PlaylistPicked(i64),
+    /// What became of what this player asked for as `request` was shown
+    /// long enough: its row goes.
+    AnswerSeen { session: u64, request: u32 },
     /// This device's output is to be taken for this many milliseconds
     /// later, or sooner, than it was.
     DelayNudged(i32),
@@ -223,6 +277,15 @@ enum Place {
         /// The bytes of the file of what plays, when it is too long to be
         /// sent.
         unsent: Option<u64>,
+        /// What the guests asked to have queued, the first first, and the
+        /// key of the last of them.
+        requests: Vec<Asked>,
+        last_request: u64,
+        /// A file was fetched from a guest: there is a folder to empty.
+        fetched: bool,
+        /// The queue's entries of what the guests asked for, by their
+        /// keys, in the order they were queued in: those still to play.
+        upcoming: Vec<u64>,
     },
     Asking,
     Guest {
@@ -269,6 +332,11 @@ struct Hearing {
     waiting: bool,
     /// A file was offered: there is a folder to empty.
     offered: bool,
+    /// The host lets this player ask for tracks of its own to be queued.
+    lets: bool,
+    /// What it asked for, the first first, and the number of the last.
+    asked: Vec<Own>,
+    last_request: u32,
 }
 
 /// A room's track in the engine, under the ticket it was loaded with.
@@ -340,6 +408,253 @@ pub(super) enum Cell {
     Failed(u32, String),
 }
 
+/// What a host lets a guest do about the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Queueing {
+    /// Nothing: it listens.
+    #[default]
+    No,
+    /// It asks, and the host takes or turns down what it asks for.
+    Asks,
+    /// A track it asks for is taken unasked; a playlist is the host's to
+    /// take.
+    Singles,
+    /// Whatever it asks for is taken unasked.
+    All,
+}
+
+impl Queueing {
+    pub(super) const ALL: [Self; 4] = [Self::No, Self::Asks, Self::Singles, Self::All];
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::No => "No queueing",
+            Self::Asks => "Allow queueing",
+            Self::Singles => "Auto queue singles",
+            Self::All => "Queue all",
+        }
+    }
+
+    /// Whether what a guest asks for is taken without the host's word: a
+    /// playlist (`list`), or a track.
+    const fn takes(self, list: bool) -> bool {
+        match self {
+            Self::No | Self::Asks => false,
+            Self::Singles => !list,
+            Self::All => true,
+        }
+    }
+}
+
+/// What a guest picks from to ask its host to queue something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Picking {
+    /// The tracks of its library.
+    Song,
+    /// Its playlists.
+    Playlist,
+}
+
+/// What a guest asked its host to queue, as the host has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Asked {
+    /// What names it here, whoever asked for it.
+    key: u64,
+    peer: u64,
+    /// Its guest's own number for it.
+    request: u32,
+    /// What the guest was called as it asked.
+    by: String,
+    /// The playlist it is; none for a track.
+    list: Option<String>,
+    tracks: Vec<Wanted>,
+    progress: Progress,
+    /// Why the first of its tracks that failed did.
+    why: Option<String>,
+}
+
+/// How far a request is with its host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Progress {
+    /// It waits for the host's word.
+    Asked,
+    /// Taken: its tracks are fetched and queued.
+    Taken,
+    /// Done with, and not all of it queued: why. It stays to be seen.
+    Failed(String),
+}
+
+/// A track of a request, and how far it is on its way into the queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Wanted {
+    song: Song,
+    size: u64,
+    fate: Fate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Fate {
+    /// Its file is not fetched yet.
+    Waiting,
+    Fetching,
+    /// Its file is here, and is being put in the library.
+    Filing,
+    /// Its file is in the library's folder, at this path, until the
+    /// library knows it.
+    Filed(PathBuf),
+    /// In the queue, as the library's track of this id.
+    Queued(i64),
+    Failed,
+}
+
+impl Asked {
+    /// What it is called: the playlist's name, or the track's.
+    fn title(&self) -> &str {
+        let track = self.tracks.first().map(|track| track.song.title.as_str());
+        self.list.as_deref().or(track).unwrap_or_default()
+    }
+
+    /// Where the file of its track `index` is fetched to, among the files
+    /// of the room `session` names.
+    fn fetched_to(&self, session: u64, index: usize) -> PathBuf {
+        files::folder(session).join(format!("asked-{}-{index}", self.key))
+    }
+
+    /// What is said of it once it is done with and not all of it is
+    /// queued, `why` being what kept the first of its tracks that failed.
+    fn failure(&self, why: &str) -> String {
+        let (title, by) = (self.title(), &self.by);
+        let missed = self.tracks.iter().filter(|track| track.fate == Fate::Failed).count();
+        match self.list {
+            Some(_) => format!(
+                "{missed} of the {} tracks of \u{201c}{title}\u{201d} from {by} could not be \
+                 queued. {why}",
+                self.tracks.len()
+            ),
+            None => format!("\u{201c}{title}\u{201d} from {by} could not be queued. {why}"),
+        }
+    }
+
+    /// What its row shows of it.
+    fn row(&self) -> Request {
+        let megabytes = |bytes: u64| bytes.div_ceil(1024 * 1024);
+        let from = format!("from {}", self.by);
+        let byline = match (&self.list, self.tracks.first()) {
+            (Some(_), _) => {
+                let size = self.tracks.iter().map(|track| track.size).sum();
+                let tracks = match self.tracks.len() {
+                    1 => "1 track".to_owned(),
+                    tracks => format!("{tracks} tracks"),
+                };
+                format!("Playlist \u{b7} {tracks} \u{b7} {} MB \u{b7} {from}", megabytes(size))
+            }
+            (None, Some(track)) if !track.song.artist.is_empty() => {
+                format!("{} \u{b7} {from}", track.song.artist)
+            }
+            _ => from,
+        };
+        let line = |track: &Wanted| match track.song.artist.as_str() {
+            "" => track.song.title.clone(),
+            artist => format!("{} \u{2014} {artist}", track.song.title),
+        };
+        let settled = |track: &&Wanted| matches!(track.fate, Fate::Queued(_) | Fate::Failed);
+        let here = |track: &Wanted| matches!(track.fate, Fate::Filing | Fate::Filed(_));
+        let standing = match &self.progress {
+            Progress::Asked => Standing::Asked,
+            Progress::Failed(said) => Standing::Failed(said.clone()),
+            Progress::Taken if self.list.is_some() => Standing::Coming(format!(
+                "Receiving {} of {}",
+                (self.tracks.iter().filter(settled).count() + 1).min(self.tracks.len()),
+                self.tracks.len()
+            )),
+            Progress::Taken => Standing::Coming(match self.tracks.iter().any(here) {
+                true => "Adding".to_owned(),
+                false => "Receiving".to_owned(),
+            }),
+        };
+        Request {
+            key: self.key,
+            title: self.title().to_owned(),
+            byline,
+            tracks: match self.list {
+                Some(_) => self.tracks.iter().map(line).collect(),
+                None => Vec::new(),
+            },
+            standing,
+        }
+    }
+}
+
+/// A row of what the guests of this player's room asked to have queued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Request {
+    pub(super) key: u64,
+    /// The track's name, or the playlist's.
+    pub(super) title: String,
+    /// Who the track is by, or what the playlist holds; and who asked.
+    pub(super) byline: String,
+    /// A playlist's tracks, a line each; none of a track's.
+    pub(super) tracks: Vec<String>,
+    pub(super) standing: Standing,
+}
+
+/// What a request's row offers, or tells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Standing {
+    /// It is the host's to take or turn down.
+    Asked,
+    /// Taken: how far it is.
+    Coming(String),
+    /// Why it was not queued, or not all of it.
+    Failed(String),
+}
+
+/// What this player asked its host to queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Own {
+    request: u32,
+    /// The track's name, or the playlist's.
+    pub(super) title: String,
+    /// Who the track is by, or what the playlist holds.
+    pub(super) byline: String,
+    /// How many tracks it has.
+    tracks: usize,
+    pub(super) answer: Answer,
+}
+
+/// What became of what this player asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Answer {
+    /// The host has not said.
+    Asked,
+    /// Taken: the host fetches the file of this track of it.
+    Sending(u32),
+    Queued,
+    Denied,
+    /// Why it was not asked for, or not queued: what its row says under
+    /// its name.
+    Failed(String),
+}
+
+impl Own {
+    /// What its row says of it, at its end.
+    pub(super) fn says(&self) -> String {
+        match &self.answer {
+            Answer::Asked => "Asked".to_owned(),
+            Answer::Sending(_) if self.tracks <= 1 => "Sending".to_owned(),
+            Answer::Sending(index) => format!("Sending {} of {}", index + 1, self.tracks),
+            Answer::Queued => "Queued".to_owned(),
+            Answer::Denied => "Denied".to_owned(),
+            Answer::Failed(_) => "Failed".to_owned(),
+        }
+    }
+
+    /// Whether the host said its last word on it.
+    fn is_done(&self) -> bool {
+        matches!(self.answer, Answer::Queued | Answer::Denied | Answer::Failed(_))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct State {
     place: Place,
@@ -366,6 +681,10 @@ pub(super) struct State {
     delay_ms: i32,
     /// The last ticket a room's track was loaded with.
     last_ticket: u64,
+    /// What a guest picks from to ask its host to queue something, while
+    /// that is open over the window; and what its tracks are searched for.
+    picking: Option<Picking>,
+    pick_query: String,
 }
 
 /// Outside, with no name: one whose guests may keep what plays.
@@ -383,6 +702,8 @@ impl Default for State {
             keep_in: None,
             delay_ms: 0,
             last_ticket: 0,
+            picking: None,
+            pick_query: String::new(),
         }
     }
 }
@@ -647,6 +968,54 @@ impl State {
             .is_some_and(|hearing| hearing.sound && !hearing.tuned)
     }
 
+    /// Whether the host of the room this player is in lets it ask for
+    /// tracks of its own to be queued.
+    pub(super) fn may_ask(&self) -> bool {
+        self.hearing().is_some_and(|hearing| hearing.lets)
+    }
+
+    /// What this player asked its host to queue, the first first.
+    pub(super) fn asked_for(&self) -> &[Own] {
+        self.hearing().map_or(&[], |hearing| &hearing.asked)
+    }
+
+    /// What a guest picks from, while that is open over the window.
+    pub(super) fn picking(&self) -> Option<Picking> {
+        self.picking
+    }
+
+    /// What the tracks a guest picks from are searched for.
+    pub(super) fn pick_query(&self) -> &str {
+        &self.pick_query
+    }
+
+    /// Whether the guests of the room this player hosts asked for anything
+    /// that still has a row.
+    pub(super) fn has_requests(&self) -> bool {
+        matches!(&self.place, Place::Hosting { requests, .. } if !requests.is_empty())
+    }
+
+    /// What the guests of the room this player hosts asked to have queued,
+    /// a row each, the first first.
+    pub(super) fn requests(&self) -> Vec<Request> {
+        match &self.place {
+            Place::Hosting { requests, .. } => requests.iter().map(Asked::row).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// What a host is to know of the last request that was not queued, or
+    /// not all of it, while its row is there.
+    pub(super) fn unqueued(&self) -> Option<String> {
+        let Place::Hosting { requests, .. } = &self.place else {
+            return None;
+        };
+        requests.iter().rev().find_map(|asked| match &asked.progress {
+            Progress::Failed(said) => Some(said.clone()),
+            _ => None,
+        })
+    }
+
     /// Whether the engine has a track of the room.
     pub(super) fn holds_engine(&self) -> bool {
         self.hearing().is_some_and(|hearing| hearing.loaded.is_some())
@@ -784,8 +1153,103 @@ impl State {
             (Message::RemovePressed(peer), Place::Hosting { guests, .. }) => {
                 if let Some(index) = guests.iter().position(|person| person.id == peer) {
                     guests.remove(index);
-                    return vec![Effect::Room(Command::Remove(peer))];
+                    let mut effects = vec![Effect::Room(Command::Remove(peer))];
+                    effects.extend(self.gone(peer));
+                    return effects;
                 }
+            }
+            (
+                Message::QueueingChosen(peer, queueing),
+                Place::Hosting {
+                    guests, requests, ..
+                },
+            ) => {
+                // A player from before rooms had sound asks for nothing.
+                let guest = guests.iter_mut().find(|guest| guest.id == peer && guest.sound);
+                let Some(guest) = guest.filter(|guest| guest.queueing != queueing) else {
+                    return Vec::new();
+                };
+                let lets = |queueing: Queueing| queueing != Queueing::No;
+                let news = lets(guest.queueing) != lets(queueing);
+                guest.queueing = queueing;
+                let mut effects = Vec::new();
+                if news {
+                    effects.push(Effect::Room(Command::Let {
+                        peer,
+                        requests: lets(queueing),
+                    }));
+                }
+                // What it asked for and waits is taken, where the like is
+                // taken unasked from now on.
+                let taken = |asked: &&Asked| {
+                    asked.peer == peer
+                        && asked.progress == Progress::Asked
+                        && queueing.takes(asked.list.is_some())
+                };
+                let taken = requests.iter().filter(taken).map(|asked| asked.key);
+                for key in taken.collect::<Vec<u64>>() {
+                    effects.extend(self.take(key));
+                }
+                return effects;
+            }
+            (Message::RequestAccepted(key), Place::Hosting { .. }) => return self.take(key),
+            (Message::RequestDismissed(key), Place::Hosting { requests, .. }) => {
+                let Some(index) = requests.iter().position(|asked| asked.key == key) else {
+                    return Vec::new();
+                };
+                let asked = requests.remove(index);
+                // One that failed had the host's last word already.
+                if !matches!(asked.progress, Progress::Failed(_)) {
+                    let mut effects = vec![Effect::Room(Command::Reply {
+                        peer: asked.peer,
+                        request: asked.request,
+                        reply: Reply::Denied,
+                    })];
+                    effects.extend(self.fetch());
+                    return effects;
+                }
+            }
+            (
+                Message::RequestFiled {
+                    session,
+                    key,
+                    index,
+                    filed,
+                },
+                Place::Hosting { requests, .. },
+            ) if session == self.session => {
+                // Dismissed meanwhile, its file stays where it was put.
+                let Some(asked) = requests.iter_mut().find(|asked| asked.key == key) else {
+                    return Vec::new();
+                };
+                let track = asked.tracks.get_mut(index as usize);
+                let Some(track) = track.filter(|track| track.fate == Fate::Filing) else {
+                    return Vec::new();
+                };
+                let mut effects = Vec::new();
+                match filed {
+                    Ok(path) => {
+                        track.fate = Fate::Filed(path);
+                        effects.push(Effect::RoomTrackKept);
+                    }
+                    Err(why) => {
+                        track.fate = Fate::Failed;
+                        asked.why.get_or_insert(kept(&why, MOST_SAID));
+                    }
+                }
+                effects.extend(self.settle());
+                return effects;
+            }
+            (Message::PickPressed(picking), Place::Guest { hearing, .. }) if hearing.lets => {
+                self.picking = Some(picking);
+                self.pick_query.clear();
+            }
+            (Message::PickSearched(typed), _) => self.pick_query = kept(&typed, MOST_TITLE),
+            (Message::PickClosed, _) => self.picking = None,
+            (Message::AnswerSeen { session, request }, Place::Guest { hearing, .. })
+                if session == self.session =>
+            {
+                hearing.asked.retain(|own| own.request != request || !own.is_done());
             }
             (Message::ClearPlayedPressed, place) => {
                 // What plays now has not played out: it stays.
@@ -915,6 +1379,10 @@ impl State {
                     covered: None,
                     carried: (None, None),
                     unsent: None,
+                    requests: Vec::new(),
+                    last_request: 0,
+                    fetched: false,
+                    upcoming: Vec::new(),
                 };
             }
             (Heard::Joined(Ok(entered)), Place::Asking) => {
@@ -951,12 +1419,122 @@ impl State {
                         id: peer,
                         name: called(&kept(&name, MOST_NAME)),
                         sound,
+                        queueing: Queueing::No,
                     });
                 }
             }
             (Heard::Left(peer), Place::Hosting { asking, guests, .. }) => {
                 asking.retain(|person| person.id != peer);
                 guests.retain(|person| person.id != peer);
+                return self.gone(peer);
+            }
+            (
+                Heard::Requested {
+                    peer,
+                    request,
+                    list,
+                    tracks,
+                },
+                Place::Hosting {
+                    guests,
+                    requests,
+                    last_request,
+                    ..
+                },
+            ) => {
+                // Asked once, a request is asked.
+                if requests.iter().any(|asked| asked.peer == peer && asked.request == request) {
+                    return Vec::new();
+                }
+                let guest = guests.iter().find(|guest| guest.id == peer);
+                let fits = !tracks.is_empty() && tracks.len() <= MOST_LISTED;
+                let lets = |guest: &&Person| fits && guest.queueing != Queueing::No;
+                let Some(guest) = guest.filter(lets) else {
+                    return vec![Effect::Room(Command::Reply {
+                        peer,
+                        request,
+                        reply: Reply::Denied,
+                    })];
+                };
+                *last_request += 1;
+                let key = *last_request;
+                // Another player's word, as its name is.
+                let wanted = |track: Requested| Wanted {
+                    song: Song {
+                        title: kept(&track.song.title, MOST_TITLE),
+                        artist: kept(&track.song.artist, MOST_TITLE),
+                        album: kept(&track.song.album, MOST_TITLE),
+                        year: track.song.year,
+                    },
+                    size: track.size,
+                    fate: Fate::Waiting,
+                };
+                let list = list.map(|name| match kept(name.trim(), MOST_TITLE) {
+                    name if name.is_empty() => LISTLESS.to_owned(),
+                    name => name,
+                });
+                let takes = guest.queueing.takes(list.is_some());
+                requests.push(Asked {
+                    key,
+                    peer,
+                    request,
+                    by: guest.name.clone(),
+                    list,
+                    tracks: tracks.into_iter().map(wanted).collect(),
+                    progress: Progress::Asked,
+                    why: None,
+                });
+                if takes {
+                    return self.take(key);
+                }
+            }
+            (
+                Heard::Fetched {
+                    peer,
+                    request,
+                    index,
+                    fetched,
+                },
+                Place::Hosting { .. },
+            ) => return self.fetched(peer, request, index, fetched),
+            (Heard::Lets(lets), Place::Guest { hearing, .. }) => {
+                hearing.lets = lets;
+                // What it picked from is of no use any more.
+                if !lets {
+                    self.picking = None;
+                }
+            }
+            (Heard::Replied { request, reply }, Place::Guest { hearing, .. }) => {
+                let waits = |own: &&mut Own| own.request == request && !own.is_done();
+                if let Some(own) = hearing.asked.iter_mut().find(waits) {
+                    let missed = match own.tracks {
+                        0 | 1 => NOT_QUEUED,
+                        _ => NOT_ALL_QUEUED,
+                    };
+                    own.answer = match reply {
+                        Reply::Denied => Answer::Denied,
+                        Reply::Accepted => Answer::Sending(0),
+                        Reply::Queued => Answer::Queued,
+                        Reply::Failed => Answer::Failed(missed.to_owned()),
+                    };
+                    // The host's last word shows for a while, and then
+                    // its row goes.
+                    if own.is_done() {
+                        return vec![Effect::ForgetRoomAnswer {
+                            session: self.session,
+                            request,
+                            after: ANSWER_SHOWN,
+                        }];
+                    }
+                }
+            }
+            (Heard::Fetching { request, index }, Place::Guest { hearing, .. }) => {
+                let sends = |own: &&mut Own| {
+                    own.request == request && matches!(own.answer, Answer::Sending(_))
+                };
+                if let Some(own) = hearing.asked.iter_mut().find(sends) {
+                    own.answer = Answer::Sending(index);
+                }
             }
             (Heard::Carrying { size, sent }, Place::Hosting { unsent, .. }) => {
                 *unsent = (!sent).then_some(size);
@@ -1372,10 +1950,289 @@ impl State {
         }
     }
 
+    /// Takes the request of `key`, which waits for the host's word: its
+    /// guest is told, and its files are fetched, the first of them now.
+    /// Without a folder to take them in, it fails.
+    fn take(&mut self, key: u64) -> Vec<Effect> {
+        let folder = self.keep_in.is_some();
+        let Place::Hosting { requests, .. } = &mut self.place else {
+            return Vec::new();
+        };
+        let waits = |asked: &&mut Asked| asked.key == key && asked.progress == Progress::Asked;
+        let Some(asked) = requests.iter_mut().find(waits) else {
+            return Vec::new();
+        };
+        let reply = |asked: &Asked, reply| {
+            Effect::Room(Command::Reply {
+                peer: asked.peer,
+                request: asked.request,
+                reply,
+            })
+        };
+        if !folder {
+            for track in &mut asked.tracks {
+                track.fate = Fate::Failed;
+            }
+            asked.progress = Progress::Failed(asked.failure(NOWHERE_TO_TAKE));
+            return vec![reply(asked, Reply::Denied)];
+        }
+        asked.progress = Progress::Taken;
+        let mut effects = vec![reply(asked, Reply::Accepted)];
+        effects.extend(self.fetch());
+        effects
+    }
+
+    /// Has the link fetch the next file of what was taken, from every
+    /// guest it fetches none from: a guest sends one file at a time.
+    fn fetch(&mut self) -> Vec<Effect> {
+        let session = self.session;
+        let Place::Hosting {
+            requests, fetched, ..
+        } = &mut self.place
+        else {
+            return Vec::new();
+        };
+        let fetching = |asked: &&Asked| {
+            asked.tracks.iter().any(|track| track.fate == Fate::Fetching)
+        };
+        let mut busy: Vec<u64> = requests.iter().filter(fetching).map(|asked| asked.peer).collect();
+        let mut effects = Vec::new();
+        for asked in requests.iter_mut().filter(|asked| asked.progress == Progress::Taken) {
+            if busy.contains(&asked.peer) {
+                continue;
+            }
+            let next = asked.tracks.iter().position(|track| track.fate == Fate::Waiting);
+            let next = next.and_then(|index| Some((index, u32::try_from(index).ok()?)));
+            let Some((index, told)) = next else {
+                continue;
+            };
+            asked.tracks[index].fate = Fate::Fetching;
+            busy.push(asked.peer);
+            *fetched = true;
+            effects.push(Effect::Room(Command::Fetch {
+                peer: asked.peer,
+                request: asked.request,
+                index: told,
+                to: asked.fetched_to(session, index),
+            }));
+        }
+        effects
+    }
+
+    /// What came of fetching the file of a request's track: here, it is
+    /// put in the library; and the next file is fetched either way.
+    fn fetched(
+        &mut self,
+        peer: u64,
+        request: u32,
+        index: u32,
+        fetched: Result<(), String>,
+    ) -> Vec<Effect> {
+        let (session, folder) = (self.session, self.keep_in.clone());
+        let Place::Hosting { requests, .. } = &mut self.place else {
+            return Vec::new();
+        };
+        // Dismissed meanwhile, what came of it goes with the room's files.
+        let asked = |asked: &&mut Asked| asked.peer == peer && asked.request == request;
+        let Some(asked) = requests.iter_mut().find(asked) else {
+            return Vec::new();
+        };
+        let at = index as usize;
+        let from = asked.fetched_to(session, at);
+        let key = asked.key;
+        let track = asked.tracks.get_mut(at);
+        let Some(track) = track.filter(|track| track.fate == Fate::Fetching) else {
+            return Vec::new();
+        };
+        let mut effects = Vec::new();
+        match (fetched, folder) {
+            (Ok(()), Some(folder)) => {
+                track.fate = Fate::Filing;
+                effects.push(Effect::FileRoomRequest {
+                    session,
+                    key,
+                    index,
+                    from,
+                    folder,
+                    title: track.song.title.clone(),
+                });
+            }
+            (Ok(()), None) => {
+                track.fate = Fate::Failed;
+                asked.why.get_or_insert(NOWHERE_TO_TAKE.to_owned());
+            }
+            (Err(why), _) => {
+                track.fate = Fate::Failed;
+                asked.why.get_or_insert(kept(&why, MOST_SAID));
+            }
+        }
+        effects.extend(self.fetch());
+        effects.extend(self.settle());
+        effects
+    }
+
+    /// The guest `peer` is in the room no more: what it asked for and the
+    /// host had not taken goes, and what was taken is done with as far as
+    /// it came.
+    fn gone(&mut self, peer: u64) -> Vec<Effect> {
+        let Place::Hosting { requests, .. } = &mut self.place else {
+            return Vec::new();
+        };
+        requests.retain(|asked| asked.peer != peer || asked.progress != Progress::Asked);
+        let cut = |asked: &&mut Asked| asked.peer == peer && asked.progress == Progress::Taken;
+        for asked in requests.iter_mut().filter(cut) {
+            let left = format!("{} left the room.", asked.by);
+            for track in &mut asked.tracks {
+                if matches!(track.fate, Fate::Waiting | Fate::Fetching) {
+                    track.fate = Fate::Failed;
+                    asked.why.get_or_insert_with(|| left.clone());
+                }
+            }
+        }
+        self.settle()
+    }
+
+    /// The files a guest sent that are in the library's folder and wait for
+    /// the library to know them, each with its request's key and its place
+    /// in it: those before which all of their request is queued or failed,
+    /// as a request's tracks are queued in their order.
+    fn filed(&self) -> Vec<(u64, usize, PathBuf)> {
+        let Place::Hosting { requests, .. } = &self.place else {
+            return Vec::new();
+        };
+        let settled = |track: &(usize, &Wanted)| {
+            matches!(track.1.fate, Fate::Queued(_) | Fate::Failed)
+        };
+        let filed = |asked: &Asked| {
+            let tracks = asked.tracks.iter().enumerate().skip_while(settled);
+            let filed = tracks.map_while(|(index, track)| match &track.fate {
+                Fate::Filed(path) => Some((asked.key, index, path.clone())),
+                _ => None,
+            });
+            filed.collect::<Vec<_>>()
+        };
+        requests.iter().flat_map(filed).collect()
+    }
+
+    /// The file of track `index` of the request of `key` is the library's
+    /// track `id`, and in the queue.
+    fn queued(&mut self, key: u64, index: usize, id: i64) {
+        let Place::Hosting { requests, .. } = &mut self.place else {
+            return;
+        };
+        let asked = requests.iter_mut().find(|asked| asked.key == key);
+        if let Some(track) = asked.and_then(|asked| asked.tracks.get_mut(index)) {
+            track.fate = Fate::Queued(id);
+        }
+    }
+
+    /// Is done with the requests every track of which is queued or failed:
+    /// its guest is told, and a playlist is made the host's own of the
+    /// tracks of it that came. One all of which is queued has no row any
+    /// more; one that is not stays, and says why.
+    fn settle(&mut self) -> Vec<Effect> {
+        let Place::Hosting { requests, .. } = &mut self.place else {
+            return Vec::new();
+        };
+        let mut effects = Vec::new();
+        requests.retain_mut(|asked| {
+            let settled = |track: &Wanted| matches!(track.fate, Fate::Queued(_) | Fate::Failed);
+            if asked.progress != Progress::Taken || !asked.tracks.iter().all(settled) {
+                return true;
+            }
+            // A track that is in it twice is in the playlist once.
+            let mut queued: Vec<i64> = Vec::new();
+            for track in &asked.tracks {
+                if let Fate::Queued(id) = track.fate
+                    && !queued.contains(&id)
+                {
+                    queued.push(id);
+                }
+            }
+            let whole = asked.tracks.iter().all(|track| track.fate != Fate::Failed);
+            if let Some(name) = asked.list.clone().filter(|_| !queued.is_empty()) {
+                effects.push(Effect::Library(LibraryCommand::CreatePlaylist {
+                    name,
+                    tracks: queued,
+                }));
+            }
+            effects.push(Effect::Room(Command::Reply {
+                peer: asked.peer,
+                request: asked.request,
+                reply: if whole { Reply::Queued } else { Reply::Failed },
+            }));
+            if !whole {
+                let why = asked.why.take().unwrap_or_else(|| NOT_QUEUED.to_owned());
+                asked.progress = Progress::Failed(asked.failure(&why));
+            }
+            !whole
+        });
+        effects
+    }
+
+    /// Asks the host to queue `tracks` of this player's, each with where
+    /// its file is, as the playlist `list` when one is named; or, when
+    /// they cannot be sent, says why, for as long as a host's last word
+    /// shows. Its row shows it as `title` over `byline`. What it was picked
+    /// from closes.
+    fn ask(
+        &mut self,
+        (title, byline): (String, String),
+        list: Option<String>,
+        tracks: Result<Vec<(Requested, PathBuf)>, String>,
+    ) -> Vec<Effect> {
+        self.picking = None;
+        let session = self.session;
+        let Some(hearing) = self.hearing_mut().filter(|hearing| hearing.lets) else {
+            return Vec::new();
+        };
+        // The oldest row the host is done with makes way.
+        while hearing.asked.len() >= MOST_OWN {
+            let Some(done) = hearing.asked.iter().position(Own::is_done) else {
+                break;
+            };
+            hearing.asked.remove(done);
+        }
+        let waiting = hearing.asked.iter().filter(|own| !own.is_done()).count();
+        let tracks = tracks.and_then(|tracks| match waiting < MOST_REQUESTS {
+            true => Ok(tracks),
+            false => Err(TOO_MANY.to_owned()),
+        });
+        hearing.last_request += 1;
+        let request = hearing.last_request;
+        let own = |tracks: usize, answer| Own {
+            request,
+            title,
+            byline,
+            tracks,
+            answer,
+        };
+        match tracks {
+            Ok(tracks) => {
+                hearing.asked.push(own(tracks.len(), Answer::Asked));
+                vec![Effect::Room(Command::Request {
+                    request,
+                    list,
+                    tracks,
+                })]
+            }
+            Err(why) => {
+                hearing.asked.push(own(0, Answer::Failed(why)));
+                vec![Effect::ForgetRoomAnswer {
+                    session,
+                    request,
+                    after: ANSWER_SHOWN,
+                }]
+            }
+        }
+    }
+
     /// Outside again: the files the room sent go with it.
     fn leave(&mut self, said: Option<String>) -> Vec<Effect> {
         let offered = self.hearing().is_some_and(|hearing| hearing.offered);
+        let offered = offered || matches!(self.place, Place::Hosting { fetched: true, .. });
         self.place = Place::Outside;
+        self.picking = None;
         self.said = said;
         if offered {
             vec![Effect::ClearRoomFiles(files::folder(self.session))]
@@ -1511,6 +2368,143 @@ pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
     let next = model.playback.queued().map(|(_, path)| path.to_path_buf());
     effects.extend(model.room.carry(playing, next));
     effects
+}
+
+/// Queues what the guests of the room this player hosts sent, once the
+/// library knows the files that were put in its folder: a request's
+/// tracks in their order ([`enqueue`]). Called when the library tells of
+/// tracks and when the room does of a file.
+pub(super) fn take_in(model: &mut Model) -> Vec<Effect> {
+    let filed = model.room.filed();
+    if filed.is_empty() {
+        return Vec::new();
+    }
+    // The requests one of whose tracks the library does not know yet: the
+    // tracks behind it wait with it.
+    let mut waits: Vec<u64> = Vec::new();
+    for (key, index, path) in filed {
+        if waits.contains(&key) {
+            continue;
+        }
+        let known = model.tracks.iter().find(|track| track.present && track.path == path);
+        match known.map(|track| track.id) {
+            Some(id) => {
+                enqueue(model, id);
+                model.room.queued(key, index, id);
+            }
+            None => waits.push(key),
+        }
+    }
+    model.room.settle()
+}
+
+/// Queues the library's track `id` for the guest who asked for it: up
+/// next, behind what the guests asked for before it and has not played
+/// yet. Behind everything queued it would not be heard: a track that is
+/// pressed has the whole of its list queued behind it.
+fn enqueue(model: &mut Model, id: i64) {
+    let entry = model.queue.play_next(id);
+    let current = model.queue.current_index();
+    let ahead = |key: &u64| {
+        let index = model.queue.index_of(*key)?;
+        current.is_none_or(|current| index > current).then_some(index)
+    };
+    let Place::Hosting { upcoming, .. } = &mut model.room.place else {
+        return;
+    };
+    upcoming.retain(|key| ahead(key).is_some());
+    let last = upcoming.iter().filter_map(ahead).max();
+    upcoming.push(entry.key);
+    if let Some(last) = last {
+        model.queue.move_to(entry.key, last);
+    }
+}
+
+/// Asks the host of the room this player is in to queue the track of its
+/// library that `track_id` names: one whose file is there, and no longer
+/// than a room sends.
+pub(super) fn request_track(model: &mut Model, track_id: i64) -> Vec<Effect> {
+    let Some(track) = model.playable(track_id).map(|position| &model.tracks[position]) else {
+        return Vec::new();
+    };
+    let song = Song::of(track);
+    let megabytes = |bytes: u64| bytes.div_ceil(1024 * 1024);
+    let tracks = if sendable(track) {
+        let requested = Requested {
+            song: song.clone(),
+            size: track.size,
+        };
+        Ok(vec![(requested, track.path.clone())])
+    } else {
+        Err(format!(
+            "This track is too large to send: {} MB, and a room sends up to {}.",
+            megabytes(track.size),
+            megabytes(MOST_TRACK)
+        ))
+    };
+    model.room.ask((song.title, song.artist), None, tracks)
+}
+
+/// Asks the host of the room this player is in to queue the playlist of
+/// this id: the tracks of it whose files are there and can be sent, in
+/// its order, no more of them than a room takes at once.
+pub(super) fn request_playlist(model: &mut Model, playlist: i64) -> Vec<Effect> {
+    let Some(playlist) = model.playlists.find(playlist) else {
+        return Vec::new();
+    };
+    let name = match kept(playlist.name.trim(), MOST_TITLE) {
+        name if name.is_empty() => LISTLESS.to_owned(),
+        name => name,
+    };
+    let there = playlist.tracks.iter().filter_map(|&id| model.playable(id));
+    let tracks: Vec<(Requested, PathBuf)> = there
+        .map(|position| &model.tracks[position])
+        .filter(|track| sendable(track))
+        .take(MOST_LISTED)
+        .map(|track| {
+            let requested = Requested {
+                song: Song::of(track),
+                size: track.size,
+            };
+            (requested, track.path.clone())
+        })
+        .collect();
+    let byline = match tracks.len() {
+        1 => "Playlist \u{b7} 1 track".to_owned(),
+        tracks => format!("Playlist \u{b7} {tracks} tracks"),
+    };
+    let tracks = match tracks.is_empty() {
+        true => Err(NOTHING_TO_SEND.to_owned()),
+        false => Ok(tracks),
+    };
+    model.room.ask((name.clone(), byline), Some(name), tracks)
+}
+
+/// Whether the file of `track` is one a room sends.
+fn sendable(track: &Track) -> bool {
+    (1..=MOST_TRACK).contains(&track.size)
+}
+
+/// Puts the file at `from`, which a guest sent for a track it called
+/// `title`, in the library: read for what kind of file it is and what it
+/// says of itself, it is copied into `folder` under a name made of its own
+/// tags, as a kept track is ([`kept`]), and the file it arrived as goes.
+/// Where it is now; or why it is not there.
+pub(super) fn file(
+    from: &std::path::Path,
+    folder: &std::path::Path,
+    title: &str,
+) -> Result<PathBuf, String> {
+    let read = crate::library::received::read(from, COVER_SIDE, MOST_COVER);
+    let filed = read.and_then(|read| {
+        let extension = read.extension.ok_or_else(|| NOT_PLAYABLE.to_owned())?;
+        let artist = read.artist.as_deref().unwrap_or_default();
+        // A file without a name goes by the one its guest told.
+        let name = kept::file_name(artist, read.title.as_deref().unwrap_or(title));
+        kept::keep(from, folder, &name, extension).map(|kept| kept.path)
+    });
+    let _ = std::fs::remove_file(from);
+    filed
 }
 
 /// What plays in the room this player is a guest of, when its playback bar
@@ -2551,5 +3545,344 @@ mod tests {
         assert_eq!(timeline.at, at + std::time::Duration::from_millis(50));
         assert_eq!(room.update(Message::DelayNudged(-1_000))[0], kept(-delay::MOST));
         assert_eq!(room.update(Message::DelayNudged(-10)), []);
+    }
+
+    /// A room this player hosts with the guest Ada, peer 1, in it, and a
+    /// folder to take tracks in.
+    fn hosting_ada() -> State {
+        let mut room = hosting();
+        room.keep_in = Some(PathBuf::from("/music/Listen Together"));
+        hear(&mut room, asked(1, "Ada"));
+        let _ = room.update(Message::AcceptPressed(1));
+        room
+    }
+
+    /// What Ada asks for as `request`: a track, or the playlist `list` of
+    /// them.
+    fn request(request: u32, list: Option<&str>, titles: &[&str]) -> Heard {
+        let requested = |title: &&str| Requested {
+            song: song(title),
+            size: 9,
+        };
+        Heard::Requested {
+            peer: 1,
+            request,
+            list: list.map(str::to_owned),
+            tracks: titles.iter().map(requested).collect(),
+        }
+    }
+
+    fn reply(request: u32, reply: Reply) -> Effect {
+        Effect::Room(Command::Reply {
+            peer: 1,
+            request,
+            reply,
+        })
+    }
+
+    /// Where the file of track `index` of the request of `key` is fetched
+    /// to.
+    fn fetched_to(room: &State, key: u64, index: u32) -> PathBuf {
+        files::folder(room.session).join(format!("asked-{key}-{index}"))
+    }
+
+    fn fetch(room: &State, key: u64, request: u32, index: u32) -> Effect {
+        Effect::Room(Command::Fetch {
+            peer: 1,
+            request,
+            index,
+            to: fetched_to(room, key, index),
+        })
+    }
+
+    #[test]
+    fn a_host_takes_what_a_guest_asks_for_as_it_lets_that_guest() {
+        let mut room = hosting_ada();
+        let lets = |requests| Effect::Room(Command::Let { peer: 1, requests });
+        let chosen = |queueing| Message::QueueingChosen(1, queueing);
+
+        // A guest the host does not let is turned down unasked.
+        assert_eq!(heard(&mut room, request(1, None, &["One"])), [reply(1, Reply::Denied)]);
+        assert!(!room.has_requests());
+
+        // Let, what it asks for waits for the host's word; told twice, it
+        // is asked once.
+        assert_eq!(room.update(chosen(Queueing::Asks)), [lets(true)]);
+        assert_eq!(room.update(chosen(Queueing::Asks)), []);
+        assert_eq!(heard(&mut room, request(2, None, &["One"])), []);
+        assert_eq!(heard(&mut room, request(2, None, &["One"])), []);
+        let rows = room.requests();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "One");
+        assert_eq!(rows[0].byline, "Someone \u{b7} from Ada");
+        assert_eq!(rows[0].standing, Standing::Asked);
+        assert!(rows[0].tracks.is_empty());
+
+        // Turned down, its row goes and its guest is told.
+        let denied = [reply(2, Reply::Denied)];
+        assert_eq!(room.update(Message::RequestDismissed(rows[0].key)), denied);
+        assert!(!room.has_requests());
+
+        // Taken, its file is fetched.
+        let _ = heard(&mut room, request(3, None, &["Two"]));
+        let key = room.requests()[0].key;
+        let effects = room.update(Message::RequestAccepted(key));
+        assert_eq!(effects, [reply(3, Reply::Accepted), fetch(&room, key, 3, 0)]);
+        assert_eq!(room.update(Message::RequestAccepted(key)), []);
+        let receiving = Standing::Coming("Receiving".to_owned());
+        assert_eq!(room.requests()[0].standing, receiving);
+
+        // A track is taken unasked where the host said so, its file
+        // fetched once the guest sends no other; a playlist is still the
+        // host's to take.
+        assert_eq!(room.update(chosen(Queueing::Singles)), []);
+        let taken = [reply(4, Reply::Accepted)];
+        assert_eq!(heard(&mut room, request(4, None, &["Three"])), taken);
+        assert_eq!(heard(&mut room, request(5, Some("Mix"), &["Four", "Five"])), []);
+        let rows = room.requests();
+        assert_eq!(rows[1].standing, receiving);
+        assert_eq!(rows[2].standing, Standing::Asked);
+        assert_eq!(rows[2].title, "Mix");
+        assert_eq!(rows[2].byline, "Playlist \u{b7} 2 tracks \u{b7} 1 MB \u{b7} from Ada");
+        assert_eq!(rows[2].tracks, ["Four \u{2014} Someone", "Five \u{2014} Someone"]);
+
+        // Whatever it asks for is taken where the host said that: what
+        // waited, too.
+        assert_eq!(room.update(chosen(Queueing::All)), [reply(5, Reply::Accepted)]);
+        let coming = Standing::Coming("Receiving 1 of 2".to_owned());
+        assert_eq!(room.requests()[2].standing, coming);
+
+        // No longer let, it is told so, and what the host took is still
+        // fetched.
+        assert_eq!(room.update(chosen(Queueing::No)), [lets(false)]);
+        assert_eq!(room.requests().len(), 3);
+        assert_eq!(heard(&mut room, request(6, None, &["Six"])), [reply(6, Reply::Denied)]);
+    }
+
+    #[test]
+    fn nothing_is_taken_without_a_folder_to_take_it_in() {
+        let mut room = hosting_ada();
+        room.keep_in = None;
+        let _ = room.update(Message::QueueingChosen(1, Queueing::All));
+        assert_eq!(heard(&mut room, request(1, None, &["One"])), [reply(1, Reply::Denied)]);
+        let rows = room.requests();
+        let said = format!("\u{201c}One\u{201d} from Ada could not be queued. {NOWHERE_TO_TAKE}");
+        assert_eq!(rows[0].standing, Standing::Failed(said.clone()));
+        assert_eq!(room.unqueued(), Some(said));
+
+        // Seen, its row goes: its guest was told already.
+        assert_eq!(room.update(Message::RequestDismissed(rows[0].key)), []);
+        assert_eq!(room.unqueued(), None);
+    }
+
+    #[test]
+    fn the_files_of_a_request_are_fetched_one_at_a_time_and_queued_in_their_order() {
+        let mut room = hosting_ada();
+        let _ = room.update(Message::QueueingChosen(1, Queueing::All));
+        let effects = heard(&mut room, request(1, Some("Mix"), &["One", "Two", "Three"]));
+        let key = room.requests()[0].key;
+        assert_eq!(effects, [reply(1, Reply::Accepted), fetch(&room, key, 1, 0)]);
+        let fetched = |index, fetched| Heard::Fetched {
+            peer: 1,
+            request: 1,
+            index,
+            fetched,
+        };
+        let filing = |room: &State, index: u32, title: &str| Effect::FileRoomRequest {
+            session: room.session,
+            key,
+            index,
+            from: fetched_to(room, key, index),
+            folder: PathBuf::from("/music/Listen Together"),
+            title: title.to_owned(),
+        };
+        let filed = |room: &State, index: u32, at: &str| Message::RequestFiled {
+            session: room.session,
+            key,
+            index,
+            filed: Ok(PathBuf::from(at)),
+        };
+        let waits = |room: &State| -> Vec<(usize, PathBuf)> {
+            let filed = room.filed().into_iter();
+            filed.map(|(_, index, path)| (index, path)).collect()
+        };
+
+        // Here, a file is put in the library, and the next one fetched;
+        // one that did not come is passed over.
+        let effects = heard(&mut room, fetched(0, Ok(())));
+        assert_eq!(effects, [filing(&room, 0, "One"), fetch(&room, key, 1, 1)]);
+        let coming = Standing::Coming("Receiving 1 of 3".to_owned());
+        assert_eq!(room.requests()[0].standing, coming);
+        let lost = "The track stopped arriving.";
+        let effects = heard(&mut room, fetched(1, Err(lost.to_owned())));
+        assert_eq!(effects, [fetch(&room, key, 1, 2)]);
+        let effects = heard(&mut room, fetched(2, Ok(())));
+        assert_eq!(effects, [filing(&room, 2, "Three")]);
+        // What the link tells twice counts once.
+        assert_eq!(heard(&mut room, fetched(2, Ok(()))), []);
+
+        // The last is in the library's folder first: it waits for the one
+        // before it, as a request's tracks are queued in their order.
+        let (one, three) = ("/music/Listen Together/One.flac", "/music/Listen Together/Three.flac");
+        let message = filed(&room, 2, three);
+        assert_eq!(room.update(message), [Effect::RoomTrackKept]);
+        assert_eq!(waits(&room), []);
+        let message = filed(&room, 0, one);
+        assert_eq!(room.update(message), [Effect::RoomTrackKept]);
+        assert_eq!(waits(&room), [(0, PathBuf::from(one))]);
+        room.queued(key, 0, 11);
+        assert_eq!(room.settle(), []);
+        assert_eq!(waits(&room), [(2, PathBuf::from(three))]);
+
+        // Every track of it queued or failed, the tracks that came are a
+        // playlist of the host's, its guest is told that not all of it
+        // came, and its row stays to say why.
+        room.queued(key, 2, 12);
+        let made = Effect::Library(LibraryCommand::CreatePlaylist {
+            name: "Mix".to_owned(),
+            tracks: vec![11, 12],
+        });
+        assert_eq!(room.settle(), [made, reply(1, Reply::Failed)]);
+        let said = format!(
+            "1 of the 3 tracks of \u{201c}Mix\u{201d} from Ada could not be queued. {lost}"
+        );
+        assert_eq!(room.requests()[0].standing, Standing::Failed(said.clone()));
+        assert_eq!(room.unqueued(), Some(said));
+        assert_eq!(room.settle(), []);
+        assert_eq!(room.update(Message::RequestDismissed(key)), []);
+        assert!(!room.has_requests());
+    }
+
+    #[test]
+    fn what_a_guest_asked_for_goes_with_it_as_far_as_it_had_not_come() {
+        let mut room = hosting_ada();
+        let _ = room.update(Message::QueueingChosen(1, Queueing::Asks));
+        let _ = heard(&mut room, request(1, None, &["One"]));
+        let _ = heard(&mut room, request(2, Some("Mix"), &["Two", "Three"]));
+        let key = room.requests()[1].key;
+        let _ = room.update(Message::RequestAccepted(key));
+        let fetched = Heard::Fetched {
+            peer: 1,
+            request: 2,
+            index: 0,
+            fetched: Ok(()),
+        };
+        let _ = heard(&mut room, fetched);
+
+        // Gone, what waited for the host's word goes; of what was taken,
+        // the file that is here is still queued, and no other comes.
+        assert_eq!(heard(&mut room, Heard::Left(1)), []);
+        assert_eq!(room.requests().len(), 1);
+        let filed = Message::RequestFiled {
+            session: room.session,
+            key,
+            index: 0,
+            filed: Ok(PathBuf::from("/music/Listen Together/Two.flac")),
+        };
+        assert_eq!(room.update(filed), [Effect::RoomTrackKept]);
+        room.queued(key, 0, 7);
+        let made = Effect::Library(LibraryCommand::CreatePlaylist {
+            name: "Mix".to_owned(),
+            tracks: vec![7],
+        });
+        assert_eq!(room.settle(), [made, reply(2, Reply::Failed)]);
+        let said = "1 of the 2 tracks of \u{201c}Mix\u{201d} from Ada could not be queued. Ada left \
+                    the room.";
+        assert_eq!(room.unqueued().as_deref(), Some(said));
+
+        // What was fetched goes with the room.
+        let effects = room.update(Message::LeavePressed);
+        assert!(effects.contains(&Effect::ClearRoomFiles(files::folder(1))));
+    }
+
+    #[test]
+    fn a_guest_asks_for_what_its_host_lets_it_and_is_told_what_became_of_it() {
+        let mut room = guest();
+        let track = |title: &str| {
+            let requested = Requested {
+                song: song(title),
+                size: 9,
+            };
+            (requested, PathBuf::from(format!("/music/{title}.flac")))
+        };
+        let shown = |title: &str| (title.to_owned(), "Someone".to_owned());
+        let says = |room: &State| -> Vec<String> { room.asked_for().iter().map(Own::says).collect() };
+
+        // Not let, it picks from nothing and asks for nothing.
+        assert!(!room.may_ask());
+        let _ = room.update(Message::PickPressed(Picking::Song));
+        assert_eq!(room.picking(), None);
+        assert_eq!(room.ask(shown("One"), None, Ok(vec![track("One")])), []);
+        assert!(room.asked_for().is_empty());
+
+        // Let, what it picked is asked for, and what it picked from
+        // closes.
+        hear(&mut room, Heard::Lets(true));
+        assert!(room.may_ask());
+        let _ = room.update(Message::PickPressed(Picking::Song));
+        let _ = room.update(Message::PickSearched("on".to_owned()));
+        assert_eq!((room.picking(), room.pick_query()), (Some(Picking::Song), "on"));
+        let asked = Effect::Room(Command::Request {
+            request: 1,
+            list: None,
+            tracks: vec![track("One")],
+        });
+        assert_eq!(room.ask(shown("One"), None, Ok(vec![track("One")])), [asked]);
+        assert_eq!(room.picking(), None);
+        assert_eq!(says(&room), ["Asked"]);
+
+        // The host's word, as it comes: its last shows for a while.
+        let replied = |request, reply| Heard::Replied { request, reply };
+        let forgets = |request| {
+            [Effect::ForgetRoomAnswer {
+                session: 1,
+                request,
+                after: ANSWER_SHOWN,
+            }]
+        };
+        hear(&mut room, replied(1, Reply::Accepted));
+        assert_eq!(says(&room), ["Sending"]);
+        assert_eq!(heard(&mut room, replied(1, Reply::Queued)), forgets(1));
+        assert_eq!(says(&room), ["Queued"]);
+        // Its last word is its last.
+        hear(&mut room, replied(1, Reply::Denied));
+        assert_eq!(says(&room), ["Queued"]);
+
+        // A playlist says which of its tracks the host fetches.
+        let list = vec![track("Two"), track("Three")];
+        let _ = room.ask(shown("Mix"), Some("Mix".to_owned()), Ok(list));
+        hear(&mut room, replied(2, Reply::Accepted));
+        hear(&mut room, Heard::Fetching { request: 2, index: 1 });
+        assert_eq!(says(&room), ["Queued", "Sending 2 of 2"]);
+        assert_eq!(heard(&mut room, replied(2, Reply::Failed)), forgets(2));
+        assert_eq!(room.asked_for()[1].answer, Answer::Failed(NOT_ALL_QUEUED.to_owned()));
+
+        // What cannot be sent is not asked for, and says why; and what
+        // the host turns down says so.
+        let unsent = room.ask(shown("Four"), None, Err("Too large.".to_owned()));
+        assert_eq!(unsent, forgets(3));
+        let _ = room.ask(shown("Five"), None, Ok(vec![track("Five")]));
+        assert_eq!(heard(&mut room, replied(4, Reply::Denied)), forgets(4));
+        assert_eq!(says(&room), ["Queued", "Failed", "Failed", "Denied"]);
+
+        // Shown long enough, a row the host is done with goes; one it is
+        // not done with stays, and so does every row of another room's.
+        let _ = room.ask(shown("Six"), None, Ok(vec![track("Six")]));
+        let seen = |session, request| Message::AnswerSeen { session, request };
+        assert_eq!(room.update(seen(1, 1)), []);
+        assert_eq!(room.update(seen(1, 5)), []);
+        assert_eq!(room.update(seen(9, 2)), []);
+        assert_eq!(says(&room), ["Failed", "Failed", "Denied", "Asked"]);
+        for request in 2..=4 {
+            let _ = room.update(seen(1, request));
+        }
+        assert_eq!(says(&room), ["Asked"]);
+
+        // No longer let, what it picks from closes.
+        let _ = room.update(Message::PickPressed(Picking::Playlist));
+        assert_eq!(room.picking(), Some(Picking::Playlist));
+        hear(&mut room, Heard::Lets(false));
+        assert_eq!(room.picking(), None);
+        assert!(!room.may_ask());
     }
 }

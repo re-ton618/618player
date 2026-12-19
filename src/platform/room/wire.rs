@@ -15,6 +15,14 @@
 //! which bytes of a file it wants next ([`Frame::Want`]). The files
 //! themselves go on streams of their own, never in a frame ([`record`]).
 //!
+//! A guest its host lets ([`Frame::Lets`]) asks for tracks of its own to be
+//! queued ([`Frame::Request`], and [`Frame::More`] for what one frame has
+//! no room for). The host says what it makes of the request
+//! ([`Frame::Reply`]) and, having taken it, wants its files one at a time
+//! ([`Frame::Fetch`]): the guest sends each as a host sends an offered one,
+//! its hash ([`Frame::Sum`]) with it, or says it has it no more
+//! ([`Frame::Gone`]).
+//!
 //! What comes in is another player's word: a frame is no longer than
 //! [`MOST_FRAME`], and one that does not read as a frame is none.
 
@@ -23,7 +31,10 @@ use std::io::Cursor;
 use image::{ImageFormat, ImageReader};
 use serde_json::{json, Value};
 
-use super::{hex, unhex, unhex_all, Programme, Song, HASH_LENGTH, MOST_COVER, SECRET_LENGTH};
+use super::{
+    hex, unhex, unhex_all, Programme, Reply, Requested, Song, HASH_LENGTH, MOST_COVER, MOST_LISTED,
+    SECRET_LENGTH,
+};
 
 /// The bytes of a frame's JSON, at most: several times a programme of
 /// names as long as the app tells them, and more than a cover's, which is
@@ -118,6 +129,37 @@ pub(super) enum Frame {
         track: u32,
         bytes: u64,
     },
+    /// The host lets this guest ask for tracks of its own to be queued, or
+    /// no longer does.
+    Lets(bool),
+    /// A guest asks its host to queue tracks of its own: one, or the
+    /// playlist `list` names, `of` tracks in all. `tracks` are its first,
+    /// as many as the frame has room for; the rest follow
+    /// ([`Frame::More`]).
+    Request {
+        request: u32,
+        list: Option<String>,
+        of: u32,
+        tracks: Vec<Requested>,
+    },
+    /// The tracks of a request after those told so far.
+    More {
+        request: u32,
+        tracks: Vec<Requested>,
+    },
+    /// The host's word on a guest's request.
+    Reply {
+        request: u32,
+        reply: Reply,
+    },
+    /// The host wants the file of track `index` of a request it took: its
+    /// guest sends it on streams that say they are of `track`, which names
+    /// the file from here on.
+    Fetch {
+        request: u32,
+        index: u32,
+        track: u32,
+    },
 }
 
 impl Frame {
@@ -147,7 +189,9 @@ impl Frame {
             Self::Offer { track, size, next } => {
                 json!({ "is": "offer", "track": track, "size": size, "next": next })
             }
-            Self::Sum { track, hash } => json!({ "is": "sum", "track": track, "sha256": hex(hash) }),
+            Self::Sum { track, hash } => {
+                json!({ "is": "sum", "track": track, "sha256": hex(hash) })
+            }
             Self::Gone { track } => json!({ "is": "gone", "track": track }),
             Self::State(None) => json!({ "is": "state", "track": null }),
             Self::State(Some(stand)) => json!({
@@ -167,6 +211,39 @@ impl Frame {
                 to,
             } => json!({ "is": "want", "track": track, "stream": stream, "from": from, "to": to }),
             Self::Have { track, bytes } => json!({ "is": "have", "track": track, "bytes": bytes }),
+            Self::Lets(requests) => json!({ "is": "lets", "requests": requests }),
+            Self::Request {
+                request,
+                list,
+                of,
+                tracks,
+            } => json!({
+                "is": "request",
+                "request": request,
+                "list": list,
+                "of": of,
+                "tracks": tracks.iter().map(requested).collect::<Vec<_>>(),
+            }),
+            Self::More { request, tracks } => json!({
+                "is": "more",
+                "request": request,
+                "tracks": tracks.iter().map(requested).collect::<Vec<_>>(),
+            }),
+            Self::Reply { request, reply } => json!({
+                "is": "reply",
+                "request": request,
+                "reply": match reply {
+                    Reply::Denied => "denied",
+                    Reply::Accepted => "accepted",
+                    Reply::Queued => "queued",
+                    Reply::Failed => "failed",
+                },
+            }),
+            Self::Fetch {
+                request,
+                index,
+                track,
+            } => json!({ "is": "fetch", "request": request, "index": index, "track": track }),
             Self::Declined => json!({ "is": "declined" }),
             Self::Told(programme) => json!({
                 "is": "told",
@@ -192,7 +269,8 @@ impl Frame {
         let said: Value = serde_json::from_slice(body).ok()?;
         let text = |key: &str| said.get(key)?.as_str().map(str::to_owned);
         let number = |key: &str| said.get(key)?.as_u64();
-        let track = || u32::try_from(number("track")?).ok();
+        let small = |key: &str| u32::try_from(number(key)?).ok();
+        let track = || small("track");
         let flag = |key: &str| said.get(key)?.as_bool();
         // A player from before a room had sound says nothing of it, and
         // one from after this one speaks of it some other way.
@@ -244,6 +322,35 @@ impl Frame {
             "have" => Some(Self::Have {
                 track: track()?,
                 bytes: number("bytes")?,
+            }),
+            "lets" => Some(Self::Lets(flag("requests")?)),
+            "request" => Some(Self::Request {
+                request: small("request")?,
+                list: match said.get("list") {
+                    None | Some(Value::Null) => None,
+                    Some(name) => Some(name.as_str()?.to_owned()),
+                },
+                of: small("of")?,
+                tracks: read_requested(said.get("tracks")?)?,
+            }),
+            "more" => Some(Self::More {
+                request: small("request")?,
+                tracks: read_requested(said.get("tracks")?)?,
+            }),
+            "reply" => Some(Self::Reply {
+                request: small("request")?,
+                reply: match said.get("reply")?.as_str()? {
+                    "denied" => Reply::Denied,
+                    "accepted" => Reply::Accepted,
+                    "queued" => Reply::Queued,
+                    "failed" => Reply::Failed,
+                    _ => return None,
+                },
+            }),
+            "fetch" => Some(Self::Fetch {
+                request: small("request")?,
+                index: small("index")?,
+                track: track()?,
             }),
             "declined" => Some(Self::Declined),
             "told" => {
@@ -357,6 +464,76 @@ fn read_song(said: &Value) -> Option<Song> {
     })
 }
 
+/// A track a guest asks for, as it is told: a track's names, and the
+/// bytes of its file.
+fn requested(track: &Requested) -> Value {
+    json!({
+        "title": track.song.title,
+        "artist": track.song.artist,
+        "album": track.song.album,
+        "year": track.song.year,
+        "size": track.size,
+    })
+}
+
+/// The tracks a guest asks for, as they were told: no more of them than a
+/// playlist has ([`MOST_LISTED`]).
+fn read_requested(said: &Value) -> Option<Vec<Requested>> {
+    let track = |said: &Value| {
+        Some(Requested {
+            song: read_song(said)?,
+            size: said.get("size")?.as_u64()?,
+        })
+    };
+    said.as_array()?
+        .iter()
+        .take(MOST_LISTED)
+        .map(track)
+        .collect()
+}
+
+/// The frames that ask a host to queue `tracks`, as the playlist `list`
+/// when one is named: a [`Frame::Request`] and, for the tracks it has no
+/// room for, [`Frame::More`]s, none of more than `most` bytes of JSON.
+/// None when there is no track, or one that no frame has room for.
+pub(super) fn requests(
+    request: u32,
+    list: Option<&str>,
+    tracks: &[Requested],
+    most: usize,
+) -> Option<Vec<Frame>> {
+    let of = u32::try_from(tracks.len()).ok().filter(|&of| of > 0)?;
+    let frame = |first: bool, tracks: Vec<Requested>| {
+        if first {
+            Frame::Request {
+                request,
+                list: list.map(str::to_owned),
+                of,
+                tracks,
+            }
+        } else {
+            Frame::More { request, tracks }
+        }
+    };
+    // What a frame without a track takes of the bytes it may have; each
+    // track then takes its own and the comma before it.
+    let room = |first: bool| most.checked_sub(frame(first, Vec::new()).written().len() - 4);
+    let mut frames = Vec::new();
+    let mut held = Vec::new();
+    let mut left = room(true)?;
+    for track in tracks {
+        let bytes = requested(track).to_string().len() + 1;
+        if bytes > left && !held.is_empty() {
+            frames.push(frame(frames.is_empty(), std::mem::take(&mut held)));
+            left = room(false)?;
+        }
+        left = left.checked_sub(bytes)?;
+        held.push(track.clone());
+    }
+    frames.push(frame(frames.is_empty(), held));
+    Some(frames)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,6 +544,13 @@ mod tests {
             artist: "Someone \"S\" Else\n".to_owned(),
             album: String::new(),
             year: Some(1997),
+        }
+    }
+
+    fn asked(title: &str, size: u64) -> Requested {
+        Requested {
+            song: song(title),
+            size,
         }
     }
 
@@ -426,6 +610,44 @@ mod tests {
                 track: 7,
                 bytes: 131_072,
             },
+            Frame::Lets(true),
+            Frame::Request {
+                request: 4,
+                list: None,
+                of: 1,
+                tracks: vec![asked("One", 31_457_280)],
+            },
+            Frame::Request {
+                request: 5,
+                list: Some("Thr\u{e9}e \"mixes\"".to_owned()),
+                of: 3,
+                tracks: vec![asked("One", 9), asked("Two", 10)],
+            },
+            Frame::More {
+                request: 5,
+                tracks: vec![asked("Three", 11)],
+            },
+            Frame::Reply {
+                request: 5,
+                reply: Reply::Denied,
+            },
+            Frame::Reply {
+                request: 5,
+                reply: Reply::Accepted,
+            },
+            Frame::Reply {
+                request: 5,
+                reply: Reply::Queued,
+            },
+            Frame::Reply {
+                request: 5,
+                reply: Reply::Failed,
+            },
+            Frame::Fetch {
+                request: 5,
+                index: 2,
+                track: 9,
+            },
             Frame::Told(Programme::default()),
             Frame::Told(Programme {
                 playing: Some(song("Thr\u{e9}e")),
@@ -468,6 +690,14 @@ mod tests {
             r#"{"is":"state"}"#,
             r#"{"is":"want","track":1,"stream":1,"from":0}"#,
             r#"{"is":"ping","sent":1.5}"#,
+            r#"{"is":"lets"}"#,
+            r#"{"is":"request","request":1,"of":1}"#,
+            r#"{"is":"request","request":1,"list":7,"of":1,"tracks":[]}"#,
+            r#"{"is":"request","request":1,"of":1,"tracks":[{"title":"One"}]}"#,
+            r#"{"is":"request","request":1,"of":1,"tracks":[{"size":9}]}"#,
+            r#"{"is":"more","request":-1,"tracks":[]}"#,
+            r#"{"is":"reply","request":1,"reply":"maybe"}"#,
+            r#"{"is":"fetch","request":1,"index":0}"#,
         ] {
             assert_eq!(Frame::read(said.as_bytes()), None, "{said}");
         }
@@ -566,7 +796,10 @@ mod tests {
             sound: false,
             keeping: false,
         };
-        assert_eq!(Frame::read(br#"{"is":"accepted","host":"Studio"}"#), Some(accepted));
+        assert_eq!(
+            Frame::read(br#"{"is":"accepted","host":"Studio"}"#),
+            Some(accepted)
+        );
         // A later way of speaking of sound is not this one.
         let later = br#"{"is":"accepted","host":"Studio","sound":2,"keeping":true}"#;
         assert!(matches!(
@@ -632,5 +865,72 @@ mod tests {
             panic!("not a programme");
         };
         assert_eq!(read.people.len(), MOST_PEOPLE);
+    }
+
+    #[test]
+    fn a_request_is_told_in_as_many_frames_as_its_tracks_need() {
+        const MOST: usize = 4096;
+        let long = "\u{e9}".repeat(200);
+        let tracks: Vec<Requested> = (0..40)
+            .map(|index| Requested {
+                song: Song {
+                    title: format!("{index} {long}"),
+                    artist: long.clone(),
+                    album: long.clone(),
+                    year: Some(1997),
+                },
+                size: index + 1,
+            })
+            .collect();
+
+        // A track is one frame, which names no playlist.
+        let single = requests(3, None, &tracks[..1], MOST).unwrap();
+        let [Frame::Request {
+            request: 3,
+            list: None,
+            of: 1,
+            tracks: told,
+        }] = single.as_slice()
+        else {
+            panic!("not a track's request: {single:?}");
+        };
+        assert_eq!(told.as_slice(), &tracks[..1]);
+
+        // A playlist's tracks come in their order, over frames none of
+        // which is longer than a guest's may be, and are read as written.
+        let frames = requests(4, Some("Mix"), &tracks, MOST).unwrap();
+        assert!(frames.len() > 1);
+        let mut read = Vec::new();
+        for (index, frame) in frames.iter().enumerate() {
+            let written = frame.written();
+            assert!(written.len() - 4 <= MOST, "{}", written.len());
+            match Frame::read(body(&written)) {
+                Some(Frame::Request {
+                    request: 4,
+                    list,
+                    of: 40,
+                    tracks,
+                }) if index == 0 => {
+                    assert_eq!(list.as_deref(), Some("Mix"));
+                    read.extend(tracks);
+                }
+                Some(Frame::More { request: 4, tracks }) if index > 0 => read.extend(tracks),
+                other => panic!("not a frame of the request: {other:?}"),
+            }
+        }
+        assert_eq!(read, tracks);
+
+        // Nothing is no request, and a track no frame holds is not told.
+        assert_eq!(requests(5, None, &[], MOST), None);
+        assert_eq!(requests(5, None, &tracks[..1], 64), None);
+        // More tracks than a playlist has are not read.
+        let many = Frame::More {
+            request: 6,
+            tracks: vec![asked("One", 1); MOST_LISTED + 5],
+        };
+        let Some(Frame::More { tracks, .. }) = Frame::read(body(&many.written())) else {
+            panic!("not more of a request");
+        };
+        assert_eq!(tracks.len(), MOST_LISTED);
     }
 }

@@ -282,7 +282,9 @@ impl Store {
                 Effect::Room(command) => {
                     // What a room sends goes in this run's folder, made
                     // and held before the first file comes.
-                    if matches!(command, crate::platform::room::Command::Join { .. }) {
+                    // So does what a host fetches from its guests.
+                    use crate::platform::room::Command;
+                    if matches!(command, Command::Join { .. } | Command::Fetch { .. }) {
                         super::room::hold_files();
                     }
                     self.room.with(|room| room.send(command));
@@ -331,6 +333,41 @@ impl Store {
                             session,
                             track,
                             kept,
+                        }));
+                    });
+                }
+                Effect::ForgetRoomAnswer {
+                    session,
+                    request,
+                    after,
+                } => {
+                    let store = *self;
+                    spawn(async move {
+                        let _ = blocking(move || std::thread::sleep(after)).await;
+                        store.dispatch(Message::Room(RoomMessage::AnswerSeen { session, request }));
+                    });
+                }
+                Effect::FileRoomRequest {
+                    session,
+                    key,
+                    index,
+                    from,
+                    folder,
+                    title,
+                } => {
+                    let store = *self;
+                    spawn(async move {
+                        let filed = blocking(move || super::room::file(&from, &folder, &title))
+                            .await
+                            .unwrap_or_else(|error| Err(error.to_string()));
+                        if let Err(error) = &filed {
+                            eprintln!("A guest's track was not taken: {error}");
+                        }
+                        store.dispatch(Message::Room(RoomMessage::RequestFiled {
+                            session,
+                            key,
+                            index,
+                            filed,
                         }));
                     });
                 }

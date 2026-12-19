@@ -11,6 +11,7 @@ mod playlist_prompt;
 mod playlists;
 mod queue_list;
 mod room;
+mod room_pick;
 mod settings;
 mod song_information;
 mod stats;
@@ -30,6 +31,7 @@ pub(super) use format::total_duration;
 pub(super) use playback::progress;
 pub(super) use playlist_prompt::playlist_prompt;
 pub(super) use playlists::{confirm_delete, track_count, year_span};
+pub(super) use room_pick::{pick_playlist, pick_song};
 pub(super) use settings::category_page;
 pub(super) use song_information::{current_artwork, current_details, Details};
 pub(super) use top_bar::room_cell;
@@ -54,8 +56,9 @@ const REGION_GAP: f32 = 8.0;
 
 /// The main window's content: the top bar, the workspace and the playback
 /// bar, over the edges that resize the frameless window (macOS resizes its
-/// framed one itself), and under the album and the prompt that open over
-/// it. Every scroll view in it draws the app's bar.
+/// framed one itself), and under the album, what a room's guest picks from
+/// and the prompt that open over it. Every scroll view in it draws the
+/// app's bar.
 pub(crate) fn root() -> impl IntoElement {
     crate::ui::use_app_scrollbars();
     let root = view()
@@ -78,5 +81,7 @@ pub(crate) fn root() -> impl IntoElement {
     // tracks, and goes over it.
     root.child(albums::album_view())
         .child(artists::artist_view())
+        .child(room_pick::pick_song())
+        .child(room_pick::pick_playlist())
         .child(playlist_prompt::playlist_prompt())
 }

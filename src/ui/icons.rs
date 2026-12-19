@@ -35,6 +35,8 @@ pub(crate) enum Icon {
     VolumeLow,
     /// A speaker, silent.
     VolumeMuted,
+    /// A tick: the cell that takes what a row offers.
+    Check,
 }
 
 impl Icon {
@@ -75,6 +77,7 @@ impl Icon {
             Self::VolumeMuted => {
                 r#"<path d="M11 5 6 9H3v6h3l5 4z"/><path d="m16 10 5 5M21 10l-5 5"/>"#
             }
+            Self::Check => r#"<path d="M20 6 9 17l-5-5"/>"#,
         }
     }
 
