@@ -1,12 +1,12 @@
-Listen Together, hardened: a security pass over rooms, and newer libraries underneath.
+Listen Together: guests can ask the host to queue songs and playlists.
 
-- Listen Together: someone who has seen a room's join code can no longer use up its host's memory without being let in
-- Listen Together: a room's cover is drawn again by the app before it is shown, so no picture a host sends reaches the system's image reader as it was sent
-- Listen Together: a player takes no more messages and files from the other than a room sends; whoever sends more waits
-- Listen Together: a guest holds at most 2 GB of a room's tracks at a time on Android (4 GB elsewhere), the oldest making way
-- Listen Together: a name, a title and the name of a kept file can no longer be written to read backwards, or as a file of another kind
-- Listen Together: a damaged track kept from a room no longer stops playback or the library until the app is restarted
-- Listen Together: the tracks a room sends are kept in a folder only your own user can open (Linux, macOS, Android)
-- SQLite updated for CVE-2026-119375, with the other libraries that had advisories; NSH 0.10.1
-- Listen Together finds a room and, where two players cannot reach each other directly, carries it through n0's public servers (iroh): they see the IP addresses of the people in a room, and never what plays, which only the players can read. The people in a room can see each other's IP address too, and a host sends its guests the files it plays, so open and join rooms only with people you trust
-- Known limits, as in 0.1.12: a room needs the internet, even between two devices at home; it holds 16 people; a track larger than 256 MB is shown and not sent; a host uploads each track to every guest at once; keeping needs Android 11 or later; when someone's app is killed or loses its network, the others find out after about half a minute; a join code is of no use once its room is closed
+- Listen Together: a host can let a guest queue music, from that guest's row in Room participants. Pick Allow queueing (you accept or deny each request), Auto queue singles, or Queue all
+- Listen Together: a guest who is allowed gets two buttons, Queue a song and Share a playlist, and picks from their own library
+- Listen Together: the host sees each request under the room and accepts or denies it. An accepted song is sent over, saved to the host's library and plays next
+- Listen Together: a shared playlist is added to the host's playlists too
+- Listen Together: the guest sees if a request was queued or denied, and the note goes away after 5 seconds
+- Listen Together: Now Playing and Song Information show the room's track, cover and lyrics while you are in a room
+- Settings: a simpler theme switcher, and four volume styles for the playback bar
+- The Settings button is now on the right of the top bar
+- Fixed long setting names being cut off
+- Good to know: both people need this version to queue music; a song larger than 256 MB cannot be sent; a shared playlist sends up to 500 songs
