@@ -12,6 +12,7 @@ mod listing;
 mod lists;
 mod lyrics;
 mod media_session;
+mod mixes_tab;
 mod mobile;
 mod mornye;
 mod playback;
@@ -39,7 +40,7 @@ use nsh_core::prelude::SharedString;
 use crate::audio;
 use crate::library::{
     Catalog, Folder, LibraryCommand, LibraryEvent, Listen, Moment, Period, SortColumn,
-    SortDirection, Track,
+    Rule, SortDirection, Track,
 };
 
 pub(crate) use layout::Layout;
@@ -160,6 +161,8 @@ pub(crate) struct Model {
     duplicates: duplicates::State,
     /// The timer that pauses what plays, whether its tab is open or not.
     sleep_timer: sleep_timer::State,
+    /// What the Mixes tab shows, and the mix open over the window.
+    mixes: mixes_tab::State,
     /// When each listen under way started, by its serial: what names it
     /// in the library.
     listens: HashMap<u64, Moment>,
@@ -219,6 +222,7 @@ impl Default for Model {
             stats: stats_tab::State::default(),
             duplicates: duplicates::State::default(),
             sleep_timer: sleep_timer::State::default(),
+            mixes: mixes_tab::State::default(),
             listens: HashMap::new(),
             clock: Moment::now,
         };
@@ -460,6 +464,25 @@ enum Message {
     ArtistPressed(SharedString),
     /// The open artist is to close.
     ArtistClosed,
+    /// Opens the mix over the window.
+    MixPressed(Rule),
+    MixClosed,
+    /// Plays the mix from its first track, or shuffled.
+    MixPlayPressed {
+        rule: Rule,
+        shuffled: bool,
+    },
+    /// Queues the mix right after the current track, or at the end.
+    MixQueuePressed {
+        rule: Rule,
+        next: bool,
+    },
+    /// Asks for the name of the playlist the mix is kept as.
+    MixSavePressed(Rule),
+    /// Pauses the analysis of the tracks, or lets it go on.
+    AnalysisPausePressed(bool),
+    /// Analyses though the phone is not charging.
+    AnalyseNowPressed,
     /// The artist's songs are to play from the first, as the queue.
     ArtistPlayPressed(SharedString),
     /// The artist's songs are to play right after the current one
@@ -763,6 +786,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     model.sync_listings();
     effects.extend(model.sync_stats());
     effects.extend(model.sync_duplicates());
+    effects.extend(model.sync_mixes());
     effects.extend(model.sync_queued());
     effects.extend(model.sync_playlist_artwork());
     effects.extend(model.sync_lyrics());
@@ -816,8 +840,17 @@ impl Model {
                         self.tracks_changed();
                     }
                     self.stats.stale();
+                    self.mixes.stale();
                 }
                 LibraryEvent::Stats(report) => self.stats.answered(report),
+                LibraryEvent::Analysis(progress) => self.mixes.progressed(progress),
+                LibraryEvent::Mixes(mixes) => {
+                    let (tracks, positions) = (&self.tracks, &self.track_positions);
+                    let track = |id: i64| positions.get(&id).map(|&position| &tracks[position]);
+                    self.mixes.answered(*mixes, track);
+                    // The open mix may be another than it was, or gone.
+                    self.mark_stale(Listing::Mix);
+                }
                 LibraryEvent::Exported(done) => {
                     if let Err(error) = &done {
                         eprintln!("Listening history export failed: {error}");
@@ -1380,6 +1413,49 @@ impl Model {
                     self.mark_stale(Listing::Artist);
                 }
             }
+            Message::MixPressed(rule) => {
+                if self.mixes.open(rule) {
+                    self.mark_stale(Listing::Mix);
+                    return vec![Effect::ScrollToTop(Listing::Mix)];
+                }
+            }
+            Message::MixClosed => {
+                if self.mixes.close() {
+                    self.mark_stale(Listing::Mix);
+                }
+            }
+            Message::MixPlayPressed { rule, shuffled } => {
+                let listed = self.mix_tracks(&rule);
+                // Shuffled, it starts somewhere else each time.
+                let start = if shuffled {
+                    (self.clock)().utc_ms.unsigned_abs() as usize % listed.len().max(1)
+                } else {
+                    0
+                };
+                if let Some(&first) = listed.get(start) {
+                    self.queue.set_shuffle(shuffled);
+                    return self.play_listed(listed, first);
+                }
+            }
+            Message::MixQueuePressed { rule, next } => {
+                let listed = self.mix_tracks(&rule);
+                self.enqueue(listed, next);
+            }
+            Message::MixSavePressed(rule) => {
+                let tracks = self.mix_tracks(&rule);
+                if !tracks.is_empty() {
+                    self.playlists.prompt = Some(playlists::Prompt {
+                        purpose: playlists::Purpose::Create(tracks),
+                        name: rule.title(),
+                    });
+                }
+            }
+            Message::AnalysisPausePressed(paused) => {
+                return vec![Effect::Library(LibraryCommand::PauseAnalysis(paused))];
+            }
+            Message::AnalyseNowPressed => {
+                return vec![Effect::Library(LibraryCommand::AnalyseNow)];
+            }
             Message::ArtistPlayPressed(artist) => {
                 let listed = self.artist_tracks(&artist);
                 if let Some(&first) = listed.first() {
@@ -1813,6 +1889,29 @@ impl Model {
             .then_some(Effect::Library(LibraryCommand::FindDuplicates))
     }
 
+    /// Asks the library for the day's mixes while the Mixes tab shows, or
+    /// one of them is open, and they are not up to date.
+    fn sync_mixes(&mut self) -> Option<Effect> {
+        if !self.tabs.shows(tabs::Kind::Mixes) && self.mixes.opened().is_none() {
+            return None;
+        }
+        let today = (self.clock)().local().date();
+        self.mixes
+            .ask(today)
+            .map(|day| Effect::Library(LibraryCommand::Mixes(day)))
+    }
+
+    /// The ids of the tracks of the mix of `rule` that are there, in its
+    /// order.
+    fn mix_tracks(&self, rule: &Rule) -> Vec<i64> {
+        self.mixes
+            .tracks(rule)
+            .iter()
+            .copied()
+            .filter(|&id| self.can_play(id))
+            .collect()
+    }
+
     /// The naming prompt's name, when it has one, makes the playlist or
     /// renames it, and the prompt goes.
     fn confirm_prompt(&mut self) -> Vec<Effect> {
@@ -2148,7 +2247,7 @@ impl Model {
             Listing::Library | Listing::Request => Some((self.sort_column, self.sort_direction)),
             Listing::RecentlyAdded => Some((SortColumn::Added, SortDirection::Descending)),
             Listing::MostPlayed => Some((SortColumn::Plays, SortDirection::Descending)),
-            Listing::Playlist | Listing::Album | Listing::Artist => None,
+            Listing::Playlist | Listing::Album | Listing::Artist | Listing::Mix => None,
         }
     }
 
@@ -2198,6 +2297,7 @@ impl Model {
             Listing::Playlist => self.tabs.shows(tabs::Kind::Playlists),
             Listing::Album => self.albums.opened().is_some(),
             Listing::Artist => self.artists.opened().is_some(),
+            Listing::Mix => self.mixes.opened().is_some(),
             Listing::Request => self.room.picking() == Some(room::Picking::Song),
         }
     }
@@ -2313,6 +2413,15 @@ impl Model {
             // Every song of the open artist: the search is of the lists
             // behind them, too.
             return self.artists.rows(&self.tracks);
+        }
+        if listing == Listing::Mix {
+            // The open mix as it was made, less what has gone since.
+            return self.mixes.opened().map_or_else(Vec::new, |mix| {
+                self.mix_tracks(&mix.rule)
+                    .into_iter()
+                    .map(|id| self.track_positions[&id])
+                    .collect()
+            });
         }
         if listing == Listing::Request {
             // The library as it is sorted, searched for what the guest
@@ -3382,6 +3491,172 @@ mod tests {
             Message::Tabs(tabs::Message::Open(tabs::Kind::Queue)),
         );
         assert!(effects.is_empty(), "{effects:?}");
+    }
+
+    /// The mixes of 15 June 2024: Calm of tracks 3, 1 and 2 and Unheard
+    /// of tracks 2 and 9, in those orders.
+    fn two_mixes() -> Message {
+        let mix = |rule, tracks: &[i64]| crate::library::Mix {
+            rule,
+            tracks: tracks.to_vec(),
+            cover: tracks[..1].to_vec(),
+        };
+        Message::LibraryEvent(LibraryEvent::Mixes(Box::new(crate::library::Mixes {
+            day: chrono::NaiveDate::from_ymd_opt(2024, 6, 15).unwrap(),
+            mixes: vec![mix(Rule::Calm, &[3, 1, 2]), mix(Rule::Unheard, &[2, 9])],
+            awaited: Vec::new(),
+        })))
+    }
+
+    /// The days `effects` ask the library for the mixes of.
+    fn mixes_asked(effects: &[Effect]) -> Vec<chrono::NaiveDate> {
+        library_commands(effects)
+            .into_iter()
+            .filter_map(|command| match command {
+                LibraryCommand::Mixes(day) => Some(*day),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_mixes_tab_asks_for_the_days_mixes_while_it_shows_and_again_the_day_after() {
+        use crate::library::{Activity, Progress};
+        use chrono::NaiveDate;
+
+        let mut app = app_with_three_tracks();
+        // 15 June 2024, 23:30 where the user is.
+        app.clock = || Moment {
+            utc_ms: 1_718_487_000_000,
+            offset_min: 120,
+        };
+        let day = |day| NaiveDate::from_ymd_opt(2024, 6, day).unwrap();
+        // Hidden, it asks for nothing, whatever the analysis says.
+        let progress = |analysed, activity| {
+            Message::LibraryEvent(LibraryEvent::Analysis(Progress {
+                total: 3,
+                analysed,
+                activity,
+            }))
+        };
+        assert!(mixes_asked(&update(&mut app, progress(1, Activity::Working))).is_empty());
+
+        let shown = update(
+            &mut app,
+            Message::Tabs(tabs::Message::Open(tabs::Kind::Mixes)),
+        );
+        assert_eq!(mixes_asked(&shown), [day(15)]);
+        assert!(mixes_asked(&update(&mut app, two_mixes())).is_empty());
+        assert_eq!(app.mixes.tiles().len(), 2);
+        assert_eq!(app.mixes.tiles()[0].detail, "3 songs");
+
+        // The analysis ends: what waited for it may be a mix now.
+        assert_eq!(
+            mixes_asked(&update(&mut app, progress(3, Activity::Done))),
+            [day(15)]
+        );
+        assert!(mixes_asked(&update(&mut app, two_mixes())).is_empty());
+
+        // An hour on it is tomorrow there, though not yet in UTC.
+        app.clock = || Moment {
+            utc_ms: 1_718_490_600_000,
+            offset_min: 120,
+        };
+        assert_eq!(
+            mixes_asked(&update(&mut app, Message::PromptCancelled)),
+            [day(16)]
+        );
+    }
+
+    #[test]
+    fn an_open_mix_lists_its_tracks_in_its_order_and_plays_queues_and_is_kept() {
+        let mut app = app_with_tracks(5);
+        show(&mut app, tabs::Kind::Mixes);
+        let _ = update(&mut app, two_mixes());
+
+        let opened = update(&mut app, Message::MixPressed(Rule::Calm));
+        assert!(opened.contains(&Effect::ScrollToTop(Listing::Mix)));
+        let listed = |app: &Model| -> Vec<i64> {
+            app.rows(Listing::Mix)
+                .iter()
+                .map(|&position| app.tracks[position].id)
+                .collect()
+        };
+        assert_eq!(listed(&app), [3, 1, 2]);
+
+        // A row of it plays the mix from there.
+        let _ = update(&mut app, Message::TrackPressed(Listing::Mix, 1));
+        assert_eq!(current_id(&app), Some(1));
+        assert_eq!(queued_ids(&app), [3, 1, 2]);
+
+        // Another mix, whose track 9 the library does not have: it is
+        // neither listed nor played.
+        let _ = update(&mut app, Message::MixPressed(Rule::Unheard));
+        assert_eq!(listed(&app), [2]);
+        let _ = update(
+            &mut app,
+            Message::MixPlayPressed {
+                rule: Rule::Calm,
+                shuffled: false,
+            },
+        );
+        assert_eq!(current_id(&app), Some(3));
+        assert!(!app.queue.shuffled());
+        let _ = update(
+            &mut app,
+            Message::MixQueuePressed {
+                rule: Rule::Unheard,
+                next: false,
+            },
+        );
+        assert_eq!(queued_ids(&app), [3, 1, 2, 2]);
+
+        // Shuffled, the whole mix is queued, in some order.
+        let _ = update(
+            &mut app,
+            Message::MixPlayPressed {
+                rule: Rule::Calm,
+                shuffled: true,
+            },
+        );
+        assert!(app.queue.shuffled());
+        let mut queued = queued_ids(&app);
+        queued.sort_unstable();
+        assert_eq!(queued, [1, 2, 3]);
+
+        // Kept as a playlist under its name, which the user may change.
+        let _ = update(&mut app, Message::MixSavePressed(Rule::Calm));
+        let made = update(&mut app, Message::PromptConfirmed);
+        assert_eq!(
+            library_commands(&made),
+            [&LibraryCommand::CreatePlaylist {
+                name: "Calm".into(),
+                tracks: vec![3, 1, 2],
+            }]
+        );
+
+        // A track of the open mix goes from the disk, and from its list.
+        let _ = update(&mut app, Message::MixPressed(Rule::Calm));
+        let gone = absent(&app, 1);
+        let _ = update(&mut app, gone);
+        assert_eq!(listed(&app), [3, 2]);
+
+        let _ = update(&mut app, Message::MixClosed);
+        assert!(app.mixes.opened().is_none());
+        assert!(listed(&app).is_empty());
+    }
+
+    #[test]
+    fn the_analysis_is_paused_and_started_through_the_library() {
+        let mut app = app_with_three_tracks();
+        assert_eq!(
+            library_commands(&update(&mut app, Message::AnalysisPausePressed(true))),
+            [&LibraryCommand::PauseAnalysis(true)]
+        );
+        assert_eq!(
+            library_commands(&update(&mut app, Message::AnalyseNowPressed)),
+            [&LibraryCommand::AnalyseNow]
+        );
     }
 
     #[test]

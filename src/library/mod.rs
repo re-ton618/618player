@@ -6,10 +6,12 @@
 //! reads the tags and watches the folders, so that none of it holds the
 //! UI thread.
 
+mod analyser;
 mod artwork;
 mod cache;
 mod catalog;
 mod duplicates;
+mod features;
 mod filter;
 #[cfg_attr(
     not(test),
@@ -20,6 +22,8 @@ mod listens;
 mod lyrics;
 mod metadata;
 mod migrations;
+/// The day's mixes, made of the library, the listens and the analysis.
+pub(crate) mod mixes;
 pub(crate) mod received;
 #[cfg(test)]
 mod scale;
@@ -29,8 +33,10 @@ mod stats;
 mod track;
 mod watcher;
 
+use chrono::NaiveDate;
 use std::path::PathBuf;
 
+pub(crate) use analyser::{Activity, Progress};
 pub(crate) use artwork::{
     Thumbnail, data_uri_thumbnail, load_embedded_data_uri, load_embedded_thumbnail,
 };
@@ -52,6 +58,7 @@ pub(crate) use identity::{MatchLevel, TrackIdentity, DURATION_SUPPORT_MS};
 pub(crate) use identity::{IdentityIndex, MatchGroup, TrackMatch};
 pub(crate) use listens::{Listen, ListenEnd, Moment};
 pub(crate) use scanner::modified_ns;
+pub(crate) use mixes::{Awaited, Mix, Mixes, Rule};
 pub(crate) use service::Library;
 pub(crate) use stats::{Bar, Entry, Period, Report};
 pub(crate) use track::{MetadataState, Track, TrackUpdate, VARIOUS_ARTISTS};
@@ -130,6 +137,14 @@ pub(crate) enum LibraryCommand {
     /// is told back as [`LibraryEvent::DuplicatesMerged`]; removing their
     /// files is the app's.
     MergeDuplicates(Vec<Merge>),
+    /// Makes the mixes of this day, told back as [`LibraryEvent::Mixes`].
+    Mixes(NaiveDate),
+    /// Pauses the analysis of the tracks, or lets it go on; kept for the
+    /// next run.
+    PauseAnalysis(bool),
+    /// Analyses though the device would rather not (a phone that is not
+    /// charging), until the app closes.
+    AnalyseNow,
 }
 
 #[derive(Debug, Clone)]
@@ -155,6 +170,10 @@ pub(crate) enum LibraryEvent {
     Duplicates(Box<Duplicates>),
     /// What came of merging duplicates: the copies whose files may go.
     DuplicatesMerged(Box<Merged>),
+    /// How far the analysis of the tracks is.
+    Analysis(Progress),
+    /// The mixes of the day that was asked for.
+    Mixes(Box<Mixes>),
     Failed(String),
 }
 

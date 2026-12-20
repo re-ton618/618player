@@ -28,6 +28,8 @@ pub(super) enum Kind {
     /// The bands that shape what plays, and their presets.
     Equalizer,
     Playlists,
+    /// The mixes made for the day out of the library.
+    Mixes,
     /// Listening stats, and the recap of a period.
     Stats,
     /// What the Mornye paired with is asked to fetch, and how far it is.
@@ -43,13 +45,14 @@ pub(super) enum Kind {
 
 impl Kind {
     /// Every tab, in the order the + menu offers them.
-    pub(super) const ALL: [Self; 16] = [
+    pub(super) const ALL: [Self; 18] = [
         Self::Library,
         Self::Albums,
         Self::Artists,
         Self::RecentlyAdded,
         Self::MostPlayed,
         Self::Playlists,
+        Self::Mixes,
         Self::Stats,
         Self::Mornye,
         Self::Room,
@@ -76,6 +79,7 @@ impl Kind {
             Self::Visualizer => "Visualizer",
             Self::Equalizer => "Equalizer",
             Self::Playlists => "Playlists",
+            Self::Mixes => "Mixes",
             Self::Stats => "Stats",
             Self::Mornye => "Mornye",
             Self::Room => "Listen Together",
@@ -98,6 +102,7 @@ impl Kind {
             Self::Visualizer => "visualizer",
             Self::Equalizer => "equalizer",
             Self::Playlists => "playlists",
+            Self::Mixes => "mixes",
             Self::Stats => "stats",
             Self::Mornye => "mornye",
             Self::Room => "room",
@@ -718,6 +723,7 @@ mod tests {
                 | Kind::RecentlyAdded
                 | Kind::MostPlayed
                 | Kind::Playlists
+                | Kind::Mixes
                 | Kind::Stats
                 | Kind::Mornye
                 | Kind::Room

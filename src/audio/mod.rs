@@ -11,6 +11,8 @@
 //! Apart from all that, [`waveform`] reads the shape of a whole file for
 //! the seek bar, on the thread of whoever asks.
 
+/// What a track sounds like, for the mixes.
+pub(crate) mod analysis;
 pub(crate) mod arriving;
 mod chime;
 mod convert;

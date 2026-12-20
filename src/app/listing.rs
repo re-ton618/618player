@@ -23,10 +23,12 @@ pub(super) enum Listing {
     /// open over the window: the library as it is sorted, under a search
     /// of its own. A press on a row of it picks, and plays nothing.
     Request,
+    /// The mix open over the window, in the order it was made in.
+    Mix,
 }
 
 impl Listing {
-    pub(super) const ALL: [Self; 7] = [
+    pub(super) const ALL: [Self; 8] = [
         Self::Library,
         Self::RecentlyAdded,
         Self::MostPlayed,
@@ -34,6 +36,7 @@ impl Listing {
         Self::Album,
         Self::Artist,
         Self::Request,
+        Self::Mix,
     ];
     pub(super) const COUNT: usize = Self::ALL.len();
 

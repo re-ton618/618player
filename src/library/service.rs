@@ -9,15 +9,21 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use chrono::NaiveDate;
+
+use super::analyser::{Analyser, Progress};
 use super::cache::{Cache, CacheResult};
 use super::duplicates::{self, Merge, Merged, Removal};
 use super::identity::IdentityIndex;
+use super::features;
 use super::listens::{self, Moment};
 use super::metadata::{self, MetadataJob};
+use super::mixes::{self, Mixes};
 use super::scanner::{self, is_within};
 use super::stats::{self, Period, Report};
 use super::watcher::{Change, Dirty, Pending, Watcher};
 use super::{Folder, LibraryCommand, LibraryEvent, TrackUpdate};
+use crate::audio::analysis;
 
 const METADATA_BATCH_SIZE: usize = 64;
 const MAX_METADATA_WORKERS: usize = 4;
@@ -28,6 +34,8 @@ const FOLDER_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 enum Input {
     Command(LibraryCommand),
     Disk(Change),
+    /// The analysis' thread says how far it is.
+    Analysis(Progress),
     /// Answered once everything sent before it is done.
     Sync(Sender<()>),
     Stop,
@@ -102,6 +110,7 @@ fn run(
             return;
         }
     };
+    let analysis = disk.clone();
     let watcher = Watcher::new(move |change| {
         let _ = disk.send(Input::Disk(change));
     });
@@ -115,6 +124,8 @@ fn run(
         unsettled: true,
         emit,
         listening: true,
+        analysis,
+        analyser: None,
     };
 
     service.emit(LibraryEvent::Loaded(service.cache.tracks()));
@@ -147,6 +158,7 @@ fn run(
             match taken {
                 Input::Command(command) => service.handle(command),
                 Input::Disk(change) => service.pending.note(change, Instant::now()),
+                Input::Analysis(progress) => service.emit(LibraryEvent::Analysis(progress)),
                 Input::Sync(done) => {
                     let _ = done.send(());
                 }
@@ -186,6 +198,11 @@ struct Service<E> {
     emit: E,
     /// Somebody still takes the events.
     listening: bool,
+    /// Where the analysis' thread says how far it is.
+    analysis: Sender<Input>,
+    /// The analysis of the tracks, from the first time the library is
+    /// complete: it starts behind the scan, not beside it.
+    analyser: Option<Analyser>,
 }
 
 impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
@@ -273,6 +290,23 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
                 }
                 self.emit(LibraryEvent::DuplicatesMerged(Box::new(merged)));
             }
+            LibraryCommand::Mixes(day) => match self.mixes(day) {
+                Ok(mixes) => self.emit(LibraryEvent::Mixes(Box::new(mixes))),
+                Err(error) => self.fail(error),
+            },
+            LibraryCommand::PauseAnalysis(paused) => {
+                if let Err(error) = features::set_paused(self.cache.connection(), paused) {
+                    self.fail(error);
+                }
+                if let Some(analyser) = &self.analyser {
+                    analyser.pause(paused);
+                }
+            }
+            LibraryCommand::AnalyseNow => {
+                if let Some(analyser) = &self.analyser {
+                    analyser.force();
+                }
+            }
         }
     }
 
@@ -326,6 +360,42 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
                 failed: Some(error.to_string()),
             },
         }
+    }
+
+    /// The mixes of `day`: the ones made for it before as they were, and
+    /// what the tracks analysed since add to them.
+    fn mixes(&mut self, day: NaiveDate) -> CacheResult<Mixes> {
+        let listens = self.cache.listens_since(i64::MIN)?;
+        let connection = self.cache.connection();
+        let told = features::all(connection, analysis::VERSION)?;
+        let kept = features::kept_mixes(connection, day)?;
+        let made = mixes::build(
+            self.cache.every_track(),
+            &mixes::heard(&listens, day),
+            &told,
+            day,
+            &kept,
+        );
+        if made.mixes != kept_as_made(&kept, &made) {
+            features::keep_mixes(self.cache.connection(), day, &made.mixes)?;
+        }
+        Ok(made)
+    }
+
+    /// Starts the analysis of the tracks, or tells it that they changed.
+    fn analyse(&mut self) {
+        if let Some(analyser) = &self.analyser {
+            return analyser.wake();
+        }
+        let connection = self.cache.connection();
+        let Some(database) = connection.path().map(PathBuf::from) else {
+            return;
+        };
+        let paused = features::paused(connection).unwrap_or(false);
+        let told = self.analysis.clone();
+        self.analyser = Some(Analyser::spawn(&database, paused, move |progress| {
+            let _ = told.send(Input::Analysis(progress));
+        }));
     }
 
     /// The listening stats of `period`, up to now.
@@ -546,8 +616,25 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
         if self.unsettled && self.jobs.is_empty() {
             self.unsettled = false;
             self.emit(LibraryEvent::Complete);
+            self.analyse();
         }
     }
+}
+
+/// The mixes that were kept, with the covers `made` gave them: equal to
+/// what was made when nothing is to be written.
+fn kept_as_made(kept: &[mixes::Mix], made: &Mixes) -> Vec<mixes::Mix> {
+    kept.iter()
+        .map(|mix| mixes::Mix {
+            cover: made
+                .mixes
+                .iter()
+                .find(|other| other.rule == mix.rule)
+                .map(|other| other.cover.clone())
+                .unwrap_or_default(),
+            ..mix.clone()
+        })
+        .collect()
 }
 
 fn extract_batch(jobs: &[MetadataJob]) -> Vec<TrackUpdate> {
@@ -699,7 +786,9 @@ mod tests {
                 LibraryEvent::DuplicatesMerged(merged) => self.merged = Some(*merged),
                 LibraryEvent::Complete
                 | LibraryEvent::Stats(_)
-                | LibraryEvent::Exported(_) => {}
+                | LibraryEvent::Exported(_)
+                | LibraryEvent::Analysis(_)
+                | LibraryEvent::Mixes(_) => {}
                 LibraryEvent::Failed(error) => panic!("{what}: {error}"),
             }
         }
@@ -763,6 +852,73 @@ mod tests {
             }
         }
         (home, music)
+    }
+
+    #[test]
+    fn the_tracks_are_analysed_behind_the_scan_and_the_days_mixes_are_made_and_kept() {
+        use crate::library::{Activity, Rule};
+
+        let (home, music) = music();
+        for track in 3..=14 {
+            write_wav(&music.join("first").join(format!("{track}.wav")), 44_100, 4_410);
+        }
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| library.present().len() == 16);
+        let next = |library: &Following, what: &str| {
+            library
+                .events
+                .recv_timeout(PATIENCE)
+                .unwrap_or_else(|_| panic!("{what}: not in time"))
+        };
+
+        // Every track is looked at once the scan is over, the ones that
+        // tell nothing (these are silent) too.
+        loop {
+            if let LibraryEvent::Analysis(progress) = next(&library, "the analysis") {
+                assert_eq!(progress.total, 16);
+                if progress.activity == Activity::Done {
+                    assert_eq!(progress.analysed, 16);
+                    break;
+                }
+            }
+        }
+
+        let day = NaiveDate::from_ymd_opt(2024, 6, 15).unwrap();
+        let made = |library: &Following| {
+            library.send(LibraryCommand::Mixes(day));
+            loop {
+                if let LibraryEvent::Mixes(mixes) = next(library, "the mixes") {
+                    return *mixes;
+                }
+            }
+        };
+        let first = made(&library);
+        assert_eq!(first.day, day);
+        // Nothing was played and nothing tells how it sounds. The files
+        // are new, and that is a mix; the songs never played would be the
+        // same one again and are not made. The rest say what they wait for.
+        let [fresh] = &first.mixes[..] else {
+            panic!("one mix: {:?}", first.mixes);
+        };
+        assert_eq!(fresh.rule, Rule::RecentlyAdded);
+        assert_eq!(fresh.tracks.len(), 16);
+        assert!(first.awaited.iter().any(|awaited| awaited.title == "Calm"));
+
+        // Paused, and the library started again: the pause and the day's
+        // mixes are as they were.
+        library.send(LibraryCommand::PauseAnalysis(true));
+        library.library.as_ref().unwrap().sync(PATIENCE);
+        library.stop();
+        let mut library = Following::start(home.path(), &music);
+        library.until("the second run", |library| library.present().len() == 16);
+        loop {
+            if let LibraryEvent::Analysis(progress) = next(&library, "the paused analysis") {
+                assert_eq!(progress.activity, Activity::Paused);
+                break;
+            }
+        }
+        assert_eq!(made(&library), first);
+        library.stop();
     }
 
     #[test]

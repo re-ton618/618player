@@ -148,6 +148,37 @@ pub(crate) fn cache_dir() -> Option<PathBuf> {
     CACHE_DIR.get().cloned()
 }
 
+/// Whether the library's tracks may be analysed now: only while the
+/// phone charges. Decoding forty seconds of every track is minutes of a
+/// core at work for a large library, which a phone on its battery should
+/// not be made to spend unasked; and Android stops an app's threads soon
+/// after it leaves the screen unless it plays, so the analysis could not
+/// be promised to finish in the background anyway. It goes on while the
+/// app is open, or plays, on the charger; the Mixes tab says so and lets
+/// the user start it regardless.
+///
+/// `BatteryManager.isCharging` (Android 6); "no" where it cannot be
+/// asked.
+pub(crate) fn may_analyse() -> bool {
+    let charging = nsh_android::with_env(|env| {
+        let context = context();
+        let service = JObject::from(env.new_string("batterymanager")?);
+        let manager = env
+            .call_method(
+                &context,
+                "getSystemService",
+                "(Ljava/lang/String;)Ljava/lang/Object;",
+                &[JValue::Object(&service)],
+            )?
+            .l()?;
+        if manager.is_null() {
+            return Ok(false);
+        }
+        env.call_method(&manager, "isCharging", "()Z", &[])?.z()
+    });
+    charging.unwrap_or(false)
+}
+
 /// The shared Music folder, the library's first.
 pub(crate) fn audio_dir() -> Option<PathBuf> {
     Some(PathBuf::from("/storage/emulated/0/Music"))

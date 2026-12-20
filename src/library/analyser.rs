@@ -1,0 +1,474 @@
+//! The thread that analyses the library's tracks ([`crate::audio::analysis`]),
+//! one at a time, behind everything else the app does.
+//!
+//! It is one thread that rests after each track for as long as the track
+//! took ([`REST`]), so that it never has more than half of one core, and
+//! reads a file's two excerpts only: the player and the UI have threads
+//! of their own and are never waited on. What it has done is in the
+//! database, a row a track ([`super::features`]): it picks up where it
+//! was when the app starts again, and a track is analysed once, until
+//! its file changes or the analysis does.
+//!
+//! It stops between two packets of a file when it is paused, when the
+//! device may not be worked on ([`crate::platform::may_analyse`]) or when
+//! the library goes.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use rusqlite::Connection;
+
+use super::cache::CacheResult;
+use super::features::{self, Job};
+use crate::audio::analysis::{self, Features};
+
+/// How many tracks are taken from the database at a time.
+const BATCH: usize = 32;
+/// How long it rests after a track, as a share of what the track took,
+/// and at least.
+const REST: f64 = 1.0;
+const LEAST_REST: Duration = Duration::from_millis(20);
+/// How often it says how far it is while it works.
+const TOLD_EVERY: Duration = Duration::from_secs(1);
+/// How often it looks whether the device may be worked on by now.
+const ALLOWED_CHECK: Duration = Duration::from_secs(30);
+/// How long it waits before it tries a database that failed again.
+const RETRY: Duration = Duration::from_secs(30);
+
+/// What the analysis is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Activity {
+    /// Tracks are being analysed.
+    #[default]
+    Working,
+    /// The user paused it.
+    Paused,
+    /// The device is not to be worked on now: a phone that is not
+    /// charging.
+    Waiting,
+    /// Every track is analysed.
+    Done,
+}
+
+/// How far the analysis is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Progress {
+    /// The tracks that are there, and those of them that are analysed
+    /// (the ones that could not be among them).
+    pub(crate) total: usize,
+    pub(crate) analysed: usize,
+    pub(crate) activity: Activity,
+}
+
+/// What reads a file: the analysis, or a test's stand-in for it.
+type Analyse = fn(&Path, &dyn Fn() -> bool) -> Result<Features, String>;
+
+/// What the thread is told from outside.
+struct Control {
+    paused: AtomicBool,
+    /// Analyse though the device is not to be worked on: the user asked.
+    forced: AtomicBool,
+    stopped: AtomicBool,
+}
+
+/// The handle of the analysis' thread, which ends when this is dropped.
+pub(super) struct Analyser {
+    control: Arc<Control>,
+    wake: Sender<()>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Analyser {
+    /// Starts the analysis of the library whose database is at
+    /// `database`, on a connection of its own. `tell` is given how far
+    /// it is, now and then.
+    pub(super) fn spawn(
+        database: &Path,
+        paused: bool,
+        tell: impl FnMut(Progress) + Send + 'static,
+    ) -> Self {
+        Self::spawn_with(
+            database,
+            paused,
+            analysis::analyse_file,
+            crate::platform::may_analyse,
+            tell,
+        )
+    }
+
+    fn spawn_with(
+        database: &Path,
+        paused: bool,
+        analyse: Analyse,
+        allowed: fn() -> bool,
+        tell: impl FnMut(Progress) + Send + 'static,
+    ) -> Self {
+        let control = Arc::new(Control {
+            paused: AtomicBool::new(paused),
+            forced: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+        });
+        let (wake, woken) = mpsc::channel();
+        let database = database.to_path_buf();
+        let thread = std::thread::Builder::new()
+            .name("analysis".to_owned())
+            .spawn({
+                let control = Arc::clone(&control);
+                move || {
+                    let worker = Worker {
+                        control,
+                        woken,
+                        analyse,
+                        allowed,
+                        tell,
+                        told: None,
+                    };
+                    worker.run(&database);
+                }
+            })
+            .inspect_err(|error| eprintln!("Analysis thread failed to start: {error}"))
+            .ok();
+        Self {
+            control,
+            wake,
+            thread,
+        }
+    }
+
+    /// Pauses the analysis, or lets it go on.
+    pub(super) fn pause(&self, paused: bool) {
+        self.control.paused.store(paused, Ordering::Relaxed);
+        self.wake();
+    }
+
+    /// Analyses now, whatever the device says, until the app closes.
+    pub(super) fn force(&self) {
+        self.control.forced.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    /// The tracks may have changed: there may be more to analyse.
+    pub(super) fn wake(&self) {
+        let _ = self.wake.send(());
+    }
+}
+
+impl Drop for Analyser {
+    fn drop(&mut self) {
+        self.control.stopped.store(true, Ordering::Relaxed);
+        self.wake();
+        // It leaves the file it is in at the next packet; its hold on
+        // the database goes with it.
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct Worker<T> {
+    control: Arc<Control>,
+    woken: Receiver<()>,
+    analyse: Analyse,
+    allowed: fn() -> bool,
+    tell: T,
+    /// What was told last, and when.
+    told: Option<(Progress, Instant)>,
+}
+
+impl<T: FnMut(Progress)> Worker<T> {
+    fn run(mut self, database: &Path) {
+        while !self.stopped() {
+            if let Err(error) = self.work(database) {
+                crate::platform::report_error(&format!("Analysis failed: {error}"));
+                self.wait(Some(RETRY));
+            }
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.control.stopped.load(Ordering::Relaxed)
+    }
+
+    /// What keeps it from working now, if anything does.
+    fn held(&self) -> Option<Activity> {
+        if self.control.paused.load(Ordering::Relaxed) {
+            Some(Activity::Paused)
+        } else if !self.control.forced.load(Ordering::Relaxed) && !(self.allowed)() {
+            Some(Activity::Waiting)
+        } else {
+            None
+        }
+    }
+
+    /// Waits until it is woken, at most `patience`; takes every waking
+    /// there is, so that many of them are one.
+    fn wait(&self, patience: Option<Duration>) {
+        match patience {
+            Some(patience) => match self.woken.recv_timeout(patience) {
+                Ok(()) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+            },
+            None => {
+                let _ = self.woken.recv();
+            }
+        }
+        while self.woken.try_recv().is_ok() {}
+    }
+
+    /// Analyses what is due until it is stopped, from a connection of
+    /// its own: the library's thread keeps its own for itself.
+    fn work(&mut self, database: &Path) -> CacheResult<()> {
+        let connection = Connection::open(database)?;
+        connection.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+        while !self.stopped() {
+            if let Some(held) = self.held() {
+                self.tell(&connection, held, true)?;
+                // The device is asked again now and then; a pause ends
+                // with a waking.
+                self.wait((held == Activity::Waiting).then_some(ALLOWED_CHECK));
+                continue;
+            }
+            let jobs = features::due(&connection, analysis::VERSION, BATCH)?;
+            if jobs.is_empty() {
+                self.tell(&connection, Activity::Done, true)?;
+                self.wait(None);
+                continue;
+            }
+            for job in jobs {
+                if self.stopped() || self.held().is_some() {
+                    break;
+                }
+                self.tell(&connection, Activity::Working, false)?;
+                let started = Instant::now();
+                let Some(told) = self.analysed(&job) else {
+                    // Left half-way: it is due as before.
+                    break;
+                };
+                features::store(&connection, &job, analysis::VERSION, &told)?;
+                let rest = started.elapsed().mul_f64(REST).max(LEAST_REST);
+                // A waking does not cut the rest short: it is looked
+                // into at the next track.
+                std::thread::sleep(rest);
+            }
+        }
+        Ok(())
+    }
+
+    /// What the analysis tells of `job`'s file, or why nothing; none
+    /// when it was told to leave it.
+    fn analysed(&self, job: &Job) -> Option<Result<Features, String>> {
+        let control = &self.control;
+        let leave = || {
+            control.stopped.load(Ordering::Relaxed) || control.paused.load(Ordering::Relaxed)
+        };
+        match (self.analyse)(&job.path, &leave) {
+            Err(error) if error == analysis::CANCELLED => None,
+            told => Some(told),
+        }
+    }
+
+    /// Says how far the analysis is: at once when `now`, or when what it
+    /// does changed; else no more often than [`TOLD_EVERY`].
+    fn tell(&mut self, connection: &Connection, activity: Activity, now: bool) -> CacheResult<()> {
+        let due = self.told.is_none_or(|(told, at)| {
+            now || told.activity != activity || at.elapsed() >= TOLD_EVERY
+        });
+        if !due {
+            return Ok(());
+        }
+        let (total, left) = features::counts(connection, analysis::VERSION)?;
+        let progress = Progress {
+            total,
+            analysed: total - left.min(total),
+            activity,
+        };
+        if self.told.is_none_or(|(told, _)| told != progress) {
+            (self.tell)(progress);
+        }
+        self.told = Some((progress, Instant::now()));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+
+    use super::super::features::tests::{file, library, told};
+    use super::*;
+
+    /// How long a test waits for the thread before it fails.
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    fn ready(_: &Path, _: &dyn Fn() -> bool) -> Result<Features, String> {
+        Ok(told(120.0))
+    }
+
+    fn never() -> bool {
+        false
+    }
+
+    fn always() -> bool {
+        true
+    }
+
+    /// An analysis of the library at `database` that sends what it tells.
+    fn started(
+        database: &Path,
+        paused: bool,
+        analyse: Analyse,
+        allowed: fn() -> bool,
+    ) -> (Analyser, Receiver<Progress>) {
+        let (tell, told) = mpsc::channel();
+        let analyser = Analyser::spawn_with(database, paused, analyse, allowed, move |progress| {
+            let _ = tell.send(progress);
+        });
+        (analyser, told)
+    }
+
+    /// What the analysis tells next that `wanted` holds of.
+    fn awaited(told: &Receiver<Progress>, wanted: impl Fn(Progress) -> bool) -> Progress {
+        let until = Instant::now() + PATIENCE;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let progress = told.recv_timeout(left).expect("the analysis says how far it is");
+            if wanted(progress) {
+                return progress;
+            }
+        }
+    }
+
+    fn done(progress: Progress) -> bool {
+        progress.activity == Activity::Done
+    }
+
+    fn rows(database: &Path) -> i64 {
+        Connection::open(database)
+            .and_then(|connection| {
+                connection.query_row("SELECT COUNT(*) FROM track_features", [], |row| row.get(0))
+            })
+            .expect("the rows are counted")
+    }
+
+    #[test]
+    fn every_track_is_analysed_once_and_a_second_run_finds_nothing_to_do() -> CacheResult<()> {
+        static ANALYSED: AtomicUsize = AtomicUsize::new(0);
+        fn counted(path: &Path, leave: &dyn Fn() -> bool) -> Result<Features, String> {
+            ANALYSED.fetch_add(1, Ordering::Relaxed);
+            ready(path, leave)
+        }
+        let (directory, cache, _) = library(&["a.flac", "b.flac", "c.flac"])?;
+        let database = directory.path().join("library.sqlite3");
+
+        let (analyser, told) = started(&database, false, counted, always);
+        let end = awaited(&told, done);
+        assert_eq!((end.total, end.analysed), (3, 3));
+        drop(analyser);
+        assert_eq!(ANALYSED.load(Ordering::Relaxed), 3);
+        assert_eq!(features::all(cache.connection(), analysis::VERSION)?.len(), 3);
+
+        // The app starts again: what was done is not done again.
+        let (analyser, told) = started(&database, false, counted, always);
+        assert_eq!(awaited(&told, done).analysed, 3);
+        drop(analyser);
+        assert_eq!(ANALYSED.load(Ordering::Relaxed), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_changes_is_analysed_again_once_the_analysis_is_woken() -> CacheResult<()> {
+        let (directory, mut cache, folder) = library(&["a.flac", "b.flac"])?;
+        let root = directory.path();
+        let (analyser, told) = started(&root.join("library.sqlite3"), false, ready, always);
+        awaited(&told, done);
+
+        let files = vec![file(root, "a.flac", 11), file(root, "b.flac", 20), file(root, "c.flac", 30)];
+        cache.reconcile(folder, &[root.to_path_buf()], files)?;
+        analyser.wake();
+
+        let end = awaited(&told, |progress| done(progress) && progress.total == 3);
+        assert_eq!(end.analysed, 3);
+        drop(analyser);
+        assert!(features::due(cache.connection(), analysis::VERSION, 10)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_paused_analysis_does_nothing_until_it_is_let_go_on() -> CacheResult<()> {
+        let (directory, _cache, _) = library(&["a.flac", "b.flac"])?;
+        let database = directory.path().join("library.sqlite3");
+        let (analyser, told) = started(&database, true, ready, always);
+
+        let held = awaited(&told, |_| true);
+        assert_eq!(held, Progress { total: 2, analysed: 0, activity: Activity::Paused });
+        assert_eq!(rows(&database), 0);
+
+        analyser.pause(false);
+        assert_eq!(awaited(&told, done).analysed, 2);
+
+        // And paused again, it says so though nothing is left to do.
+        analyser.pause(true);
+        assert_eq!(awaited(&told, |_| true).activity, Activity::Paused);
+        Ok(())
+    }
+
+    #[test]
+    fn a_device_that_is_not_to_be_worked_on_waits_until_the_user_says_otherwise() -> CacheResult<()>
+    {
+        let (directory, _cache, _) = library(&["a.flac"])?;
+        let database = directory.path().join("library.sqlite3");
+        let (analyser, told) = started(&database, false, ready, never);
+
+        assert_eq!(awaited(&told, |_| true).activity, Activity::Waiting);
+        assert_eq!(rows(&database), 0);
+
+        analyser.force();
+        assert_eq!(awaited(&told, done).analysed, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_it_is_in_is_left_when_the_analysis_is_paused_or_dropped() -> CacheResult<()> {
+        /// The file the stand-in is in, once it is.
+        static INSIDE: Mutex<Option<Sender<()>>> = Mutex::new(None);
+        fn long(_: &Path, leave: &dyn Fn() -> bool) -> Result<Features, String> {
+            if let Some(inside) = INSIDE.lock().unwrap().as_ref() {
+                let _ = inside.send(());
+            }
+            let until = Instant::now() + PATIENCE;
+            while Instant::now() < until {
+                if leave() {
+                    return Err(analysis::CANCELLED.to_owned());
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(told(120.0))
+        }
+        let (directory, _cache, _) = library(&["a.flac", "b.flac"])?;
+        let database = directory.path().join("library.sqlite3");
+        let (inside, entered) = mpsc::channel();
+        *INSIDE.lock().unwrap() = Some(inside);
+        let (analyser, told) = started(&database, false, long, always);
+
+        entered.recv_timeout(PATIENCE).expect("a file is being analysed");
+        let began = Instant::now();
+        analyser.pause(true);
+        assert_eq!(
+            awaited(&told, |progress| progress.activity == Activity::Paused).analysed,
+            0
+        );
+        // What was left half-way has no row: it is due as before.
+        assert_eq!(rows(&database), 0);
+
+        analyser.pause(false);
+        entered.recv_timeout(PATIENCE).expect("a file is being analysed again");
+        drop(analyser);
+        assert!(began.elapsed() < PATIENCE / 2, "it did not wait the file out");
+        assert_eq!(rows(&database), 0);
+        Ok(())
+    }
+}
