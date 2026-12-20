@@ -100,7 +100,7 @@ pub(crate) fn fingerprint(path: &Path) -> Option<(u64, i64)> {
 
 /// When the file was last written, in nanoseconds since 1970, and 0 when
 /// that is not told.
-fn modified_ns(metadata: &Metadata) -> i64 {
+pub(crate) fn modified_ns(metadata: &Metadata) -> i64 {
     metadata
         .modified()
         .ok()

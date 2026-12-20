@@ -149,11 +149,33 @@ pub(super) fn page(store: Store) -> View {
         .border_l_1()
         .border_color(border)
     };
-    let page = page.child(section_title("Listen Together")).child(
-        label_column_row("Guests keep tracks")
-            .child(keep("Off", false))
-            .child(keep("On", true)),
-    );
+    // In another player's room, a track this library has is played from
+    // here, or the host's file of it is taken all the same.
+    let plays_own = store.select(|model| model.room.plays_own());
+    let own = move |label, on: bool| {
+        ui::choice(
+            label,
+            move || plays_own.get() == on,
+            move || {
+                let chosen = crate::app::room::Message::OwnChosen(on);
+                store.dispatch(Message::Room(chosen));
+            },
+        )
+        .border_l_1()
+        .border_color(border)
+    };
+    let page = page
+        .child(section_title("Listen Together"))
+        .child(
+            label_column_row("Guests keep tracks")
+                .child(keep("Off", false))
+                .child(keep("On", true)),
+        )
+        .child(
+            label_column_row("Play my own copy of a room's track")
+                .child(own("Off", false))
+                .child(own("On", true)),
+        );
     #[cfg(not(target_os = "android"))]
     let page = page.child(section_title("Discord")).child(
         label_column_row("Show what plays")

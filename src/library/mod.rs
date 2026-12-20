@@ -13,7 +13,7 @@ mod duplicates;
 mod filter;
 #[cfg_attr(
     not(test),
-    allow(dead_code, reason = "the rooms are built on the rest of it next")
+    allow(dead_code, reason = "not every part of it has a caller yet")
 )]
 mod identity;
 mod listens;
@@ -47,10 +47,11 @@ pub(crate) use filter::{
 pub(crate) use duplicates::{
     Found as Duplicates, Group as DuplicateGroup, Merge, Merged, Refusal, Removal, Seen,
 };
-pub(crate) use identity::MatchLevel;
-#[allow(unused_imports, reason = "the rooms are built on them next")]
-pub(crate) use identity::{IdentityIndex, MatchGroup, TrackIdentity, TrackMatch};
+pub(crate) use identity::{MatchLevel, TrackIdentity, DURATION_SUPPORT_MS};
+#[allow(unused_imports, reason = "not every part of it has a caller yet")]
+pub(crate) use identity::{IdentityIndex, MatchGroup, TrackMatch};
 pub(crate) use listens::{Listen, ListenEnd, Moment};
+pub(crate) use scanner::modified_ns;
 pub(crate) use service::Library;
 pub(crate) use stats::{Bar, Entry, Period, Report};
 pub(crate) use track::{MetadataState, Track, TrackUpdate, VARIOUS_ARTISTS};

@@ -279,6 +279,9 @@ struct Session {
     starving: bool,
     /// The decoder was stopped by what has not arrived of its file.
     lacked: bool,
+    /// Why the file that is heard could not be decoded to its end, when
+    /// that is not its end: a room's track is given up for it.
+    broke: Option<String>,
     /// Where the file before ended, in seconds, as this one took over.
     handed: Option<f64>,
 }
@@ -299,6 +302,8 @@ struct Next {
     /// The feed's frame its first one is, once it has begun to be decoded.
     start: Option<u64>,
     decoded: bool,
+    /// Why it could not be decoded to its end ([`Session::broke`]).
+    broke: Option<String>,
 }
 
 impl<E: FnMut(Event) -> bool> Engine<E> {
@@ -461,6 +466,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                 decoder,
                 start: None,
                 decoded: false,
+                broke: None,
             }),
             Err(error) => {
                 eprintln!("Queued file failed to open: {error}");
@@ -669,6 +675,14 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                     return true;
                 };
                 let format = output.format();
+                // A file of this player's own cannot be decoded any further,
+                // short of its end: given up, so that the room's is played.
+                if session.ticket == stream.ticket
+                    && stream.source.was_here()
+                    && let Some(error) = session.broke.take()
+                {
+                    return self.give_up(stream, error);
+                }
                 // What it takes has not arrived: silent until it has, and
                 // then back where the room is by then.
                 if session.lacked || (session.starving && session.is_played_out()) {
@@ -692,12 +706,20 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                                 decoder,
                                 start: None,
                                 decoded: false,
+                                broke: None,
                             });
                         }
                         Err(Lack::NotYet) => {}
                         Err(Lack::Failed(error)) => {
                             eprintln!("Queued track failed to open: {error}");
+                            // Of a file of this player's own it is told,
+                            // so that the room's is queued in its place.
+                            let (ticket, own) = (next.ticket, next.source.was_here());
                             stream.next = None;
+                            if own {
+                                self.emit(Event::Failed { ticket, error });
+                            }
+                            return true;
                         }
                     }
                 }
@@ -775,6 +797,11 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             Err(Lack::NotYet) => {
                 self.say_waiting(stream, now);
                 return true;
+            }
+            // A file of this player's own that cannot be read where the
+            // room is: given up, so that the room's is played.
+            Err(Lack::Failed(error)) if stream.source.was_here() => {
+                return self.give_up(stream, error);
             }
             // The room is past the end of what there is of the track.
             Ok(_) | Err(Lack::Failed(_)) => {
@@ -1012,6 +1039,7 @@ impl Session {
             fade: 0,
             starving: false,
             lacked: false,
+            broke: None,
             handed: None,
         }
     }
@@ -1238,6 +1266,7 @@ impl Session {
         self.path = next.decoder.path().map(Arc::from).filter(|_| !self.trimmed);
         self.decoder = next.decoder;
         self.decoded = next.decoded;
+        self.broke = next.broke;
         self.base = Duration::ZERO;
         self.origin = start;
         // The pace it was brought to stays as it is.
@@ -1361,6 +1390,10 @@ impl Session {
                         return;
                     }
                     crate::platform::report_error(&format!("Playback stopped: {error}"));
+                    match &mut self.next {
+                        Some(next) if queued => next.broke = Some(error),
+                        _ => self.broke = Some(error),
+                    }
                     true
                 }
             };
@@ -1451,6 +1484,7 @@ mod tests {
             decoder: Decoder::open(second).unwrap(),
             start: None,
             decoded: false,
+            broke: None,
         });
         (session, source)
     }
@@ -1632,6 +1666,7 @@ mod tests {
             decoder: Decoder::open(&second).unwrap(),
             start: None,
             decoded: false,
+            broke: None,
         });
         let (heard, _) = play_out(&mut session, &mut source, format);
         assert_same(&heard, &whole);
@@ -1687,6 +1722,7 @@ mod tests {
             decoder: Decoder::open(&second).unwrap(),
             start: None,
             decoded: false,
+            broke: None,
         });
         let (heard, events) = play_out(&mut session, &mut source, format);
 
@@ -1808,6 +1844,54 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_was_here_all_along_plays_whole_and_says_so_when_it_breaks_off() {
+        let (folder, bytes, _, whole, _) = arriving(30);
+        let format = Format {
+            rate: RATE,
+            channels: 1,
+        };
+        // This player's own file of a room's track: read as an arriving
+        // one, with nothing to wait for, to its end.
+        let path = folder.path().join("sent.wav");
+        let own = Arriving::whole(path.clone()).unwrap();
+        let (feed, mut source) = Feed::new(format);
+        let decoder = Decoder::open_arriving(&own).unwrap();
+        let mut session = Session::new(1, decoder, feed);
+        let (heard, events) = play_out(&mut session, &mut source, format);
+        assert_same(&heard, &whole);
+        assert_eq!(events.last(), Some(&Event::Finished { ticket: 1 }));
+        assert!(session.broke.is_none() && !session.lacked);
+
+        // Cut short while it plays, it does not wait for what will never
+        // come, as an arriving file would: it broke, which is said, so
+        // that the room's file is asked for.
+        let own = Arriving::whole(path.clone()).unwrap();
+        let (feed, mut source) = Feed::new(format);
+        let decoder = Decoder::open_arriving(&own).unwrap();
+        let mut session = Session::new(2, decoder, feed);
+        let mut heard = Vec::new();
+        session.advance(format);
+        source.take(&mut heard, format.channels);
+        assert!(!heard.is_empty() && heard.len() < whole.len() / 4 && session.broke.is_none());
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+        for _ in 0..1_000 {
+            session.advance(format);
+            source.take(&mut heard, format.channels);
+            if session.broke.is_some() {
+                break;
+            }
+        }
+        assert!(!session.lacked && !session.starving);
+        assert!(session.broke.as_deref().is_some_and(|error| !error.is_empty()), "{:?}", session.broke);
+        assert!(heard.len() < whole.len());
+
+        // One that is no sound at all is not opened, and does not wait.
+        std::fs::write(&path, vec![7; 4_096]).unwrap();
+        let own = Arriving::whole(path).unwrap();
+        assert!(matches!(Decoder::open_arriving(&own), Err(Lack::Failed(_))));
+    }
+
+    #[test]
     fn an_arriving_file_is_sought_in_once_what_that_takes_has_arrived() {
         let (_folder, bytes, arriving, whole, asks) = arriving(30);
         let format = Format {
@@ -1897,6 +1981,7 @@ mod tests {
             decoder: Decoder::open(&second).unwrap(),
             start: None,
             decoded: false,
+            broke: None,
         });
 
         let (heard, events) = play_out(&mut session, &mut source, format);

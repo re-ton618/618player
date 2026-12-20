@@ -26,6 +26,15 @@
 //! library knows it ([`take_in`]): up next, behind what was asked for
 //! before it. A playlist becomes one of the host's.
 //!
+//! A file is not sent to a player that has the song ([`own`]). A guest
+//! whose library holds what the room plays is told what song it is, plays
+//! its own file of it where the host is, and takes the host's after all
+//! when its own turns out to be gone, changed or unplayable, in the
+//! middle of the track too. It is shown by what its own file says, as a
+//! file that arrived is, with a word that it is from its library; and
+//! there is nothing of it to keep. A host that has what a guest asks it
+//! to queue queues its own.
+//!
 //! The room's link ([`crate::platform::room`]) carries it between players,
 //! off the UI thread: an update asks it ([`Command`]) and what it tells
 //! comes back ([`Event`]), each room under a session number of its own, so
@@ -36,6 +45,7 @@ mod files;
 mod keeping;
 pub(super) mod kept;
 mod name;
+mod own;
 mod played;
 
 use std::path::PathBuf;
@@ -49,10 +59,10 @@ use super::playback::Transport;
 use super::{Effect, Model};
 use crate::audio::{self, Arriving};
 use crate::library::received::{About, Received};
-use crate::library::{LibraryCommand, Lyrics, Track};
+use crate::library::{LibraryCommand, Lyrics, Track, TrackIdentity};
 use crate::platform::room::{
-    Command, Entered, Event, Heard, Invite, Programme, Reply, Requested, Song, Timing, MOST_LISTED,
-    MOST_REQUESTS, MOST_TRACK,
+    Command, Entered, Event, Heard, Invite, Programme, Reply, Requested, Song, Timing,
+    MOST_LISTED, MOST_REQUESTS, MOST_TRACK,
 };
 
 /// The tracks kept of what was played in the rooms this player was in, and
@@ -110,6 +120,10 @@ const LISTLESS: &str = "Playlist";
 /// How far the file of what plays is here, as Song Information says it.
 const FILE_ARRIVING: &str = "Arriving";
 const FILE_HERE: &str = "Received";
+const FILE_OWN: &str = "From your library";
+/// The songs a host named whose files this player has not looked for yet,
+/// at most: what plays and what follows are two.
+const MOST_NAMED: usize = 8;
 const FILE_WRONG: &str = "Not the file the host said";
 const FILE_UNPLAYABLE: &str = "Cannot be played here";
 const FILE_REFUSED: &str = "Too large to send";
@@ -189,6 +203,9 @@ pub(super) enum Message {
     ListenPressed,
     /// Whether the guests of this player's rooms may keep what plays.
     KeepingChosen(bool),
+    /// Whether this player, a guest, plays its own copy of what a room
+    /// plays when it has one.
+    OwnChosen(bool),
     /// What the guest is let do about this player's queue, from now on.
     QueueingChosen(u64, Queueing),
     /// What a guest asked to have queued, the request of this key, is
@@ -286,6 +303,8 @@ enum Place {
         /// The queue's entries of what the guests asked for, by their
         /// keys, in the order they were queued in: those still to play.
         upcoming: Vec<u64>,
+        /// What songs the link was last told the files it sends are.
+        named: Vec<(PathBuf, TrackIdentity)>,
     },
     Asking,
     Guest {
@@ -337,6 +356,9 @@ struct Hearing {
     /// What it asked for, the first first, and the number of the last.
     asked: Vec<Own>,
     last_request: u32,
+    /// The songs the host said its tracks are, which this player's
+    /// library is still to be looked through for ([`sync`]).
+    named: Vec<(u32, TrackIdentity)>,
 }
 
 /// A room's track in the engine, under the ticket it was loaded with.
@@ -364,6 +386,12 @@ struct Copy {
     /// The lyrics in its tags.
     lyrics: Option<Arc<Lyrics>>,
     keep: Keep,
+    /// This player's own file of the song, which is played in place of
+    /// the room's: nothing of that one arrives then.
+    mine: Option<Arriving>,
+    /// The host said what song it is, and whether this player has it is
+    /// not known yet: nothing of it is played until it is.
+    named: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,6 +427,9 @@ pub(super) enum Cell {
     None,
     /// Its file is still arriving, and is not asked to be kept.
     Receiving,
+    /// It was played from this player's own library: nothing was sent,
+    /// and there is nothing to keep.
+    Own,
     /// It can be kept: the room's number of it.
     Keep(u32),
     /// It is kept once it has arrived, or is being copied now.
@@ -492,10 +523,22 @@ struct Wanted {
     fate: Fate,
 }
 
+/// Where what a guest asked for is to be queued from, once it is here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Here {
+    /// The file the guest sent, in the library's folder.
+    Filed(PathBuf),
+    /// The track of this id, which the library had.
+    Held(i64),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Fate {
     /// Its file is not fetched yet.
     Waiting,
+    /// The library has the song, as this track of it: that is queued,
+    /// and nothing is fetched.
+    Held(i64),
     Fetching,
     /// Its file is here, and is being put in the library.
     Filing,
@@ -558,7 +601,9 @@ impl Asked {
             artist => format!("{} \u{2014} {artist}", track.song.title),
         };
         let settled = |track: &&Wanted| matches!(track.fate, Fate::Queued(_) | Fate::Failed);
-        let here = |track: &Wanted| matches!(track.fate, Fate::Filing | Fate::Filed(_));
+        let here = |track: &Wanted| {
+            matches!(track.fate, Fate::Filing | Fate::Filed(_) | Fate::Held(_))
+        };
         let standing = match &self.progress {
             Progress::Asked => Standing::Asked,
             Progress::Failed(said) => Standing::Failed(said.clone()),
@@ -685,9 +730,16 @@ pub(super) struct State {
     /// that is open over the window; and what its tracks are searched for.
     picking: Option<Picking>,
     pick_query: String,
+    /// Whether this player, a guest, plays its own copy of what a room
+    /// plays when it has one.
+    own: bool,
+    /// The tracks of the library that are what a guest asks for in the
+    /// request about to be heard, one for each of its tracks ([`look`]).
+    holds: Vec<Option<i64>>,
 }
 
-/// Outside, with no name: one whose guests may keep what plays.
+/// Outside, with no name: one whose guests may keep what plays, and that
+/// plays its own copies.
 impl Default for State {
     fn default() -> Self {
         Self {
@@ -704,6 +756,8 @@ impl Default for State {
             last_ticket: 0,
             picking: None,
             pick_query: String::new(),
+            own: true,
+            holds: Vec::new(),
         }
     }
 }
@@ -719,6 +773,7 @@ impl State {
             played: played::saved(),
             keeping: keeping::saved(),
             delay_ms: delay::saved(),
+            own: own::saved(),
             ..Self::default()
         }
     }
@@ -749,6 +804,12 @@ impl State {
     /// Whether the guests of this player's rooms may keep what plays.
     pub(super) fn keeping(&self) -> bool {
         self.keeping
+    }
+
+    /// Whether this player, a guest, plays its own copy of what a room
+    /// plays when it has one.
+    pub(super) fn plays_own(&self) -> bool {
+        self.own
     }
 
     /// How late this device's output is taken to be, in milliseconds.
@@ -869,7 +930,11 @@ impl State {
         if hearing.refused.iter().any(|(refused, _)| *refused == track) {
             return Some(FILE_REFUSED);
         }
-        Some(match hearing.copy(track)?.arrived {
+        let copy = hearing.copy(track)?;
+        if copy.mine.is_some() {
+            return Some(FILE_OWN);
+        }
+        Some(match copy.arrived {
             Arrived::Arriving => FILE_ARRIVING,
             Arrived::Whole => FILE_HERE,
             Arrived::Wrong => FILE_WRONG,
@@ -917,13 +982,13 @@ impl State {
     pub(super) fn cells(&self) -> Vec<Cell> {
         let hearing = self.hearing();
         let cell = |song: &Song| {
-            let Some(hearing) = hearing.filter(|hearing| hearing.keeping) else {
-                return Cell::None;
-            };
-            // The last file of that track the room sent.
-            let copy = hearing.copies.iter().rev().find(|copy| copy.is(song));
-            copy.map_or(Cell::None, Copy::cell)
+            // The last file of that track the room sent, or this player
+            // had: its own is said whether or not anything may be kept.
+            let copy = hearing?.copies.iter().rev().find(|copy| copy.is(song))?;
+            let cell = copy.cell();
+            (cell == Cell::Own || hearing?.keeping).then_some(cell)
         };
+        let cell = |song: &Song| cell(song).unwrap_or(Cell::None);
         self.played.iter().map(cell).collect()
     }
 
@@ -1117,11 +1182,13 @@ impl State {
             (Message::JoinPressed(pasted), Place::Outside) => match Invite::read(&pasted) {
                 Some(invite) => {
                     self.place = Place::Asking;
+                    let own = self.own;
                     return self.enter(|session, name| Command::Join {
                         session,
                         invite,
                         name,
                         folder: files::folder(session),
+                        own,
                     });
                 }
                 None => self.said = Some(NOT_AN_INVITE.to_owned()),
@@ -1292,6 +1359,13 @@ impl State {
                 }
                 return effects;
             }
+            // Heard from the next room on: this one was entered as it was.
+            (Message::OwnChosen(own), _) => {
+                if self.own != own {
+                    self.own = own;
+                    return vec![Effect::SaveRoomOwn(own)];
+                }
+            }
             (Message::DelayNudged(by), _) => {
                 let delay = (self.delay_ms + by).clamp(-delay::MOST, delay::MOST);
                 if delay == self.delay_ms {
@@ -1383,6 +1457,7 @@ impl State {
                     last_request: 0,
                     fetched: false,
                     upcoming: Vec::new(),
+                    named: Vec::new(),
                 };
             }
             (Heard::Joined(Ok(entered)), Place::Asking) => {
@@ -1467,8 +1542,12 @@ impl State {
                 };
                 *last_request += 1;
                 let key = *last_request;
+                // What the library has of them, when it was looked through
+                // for just these.
+                let mut holds = std::mem::take(&mut self.holds).into_iter();
+                holds = if holds.len() == tracks.len() { holds } else { Vec::new().into_iter() };
                 // Another player's word, as its name is.
-                let wanted = |track: Requested| Wanted {
+                let mut wanted = |track: Requested| Wanted {
                     song: Song {
                         title: kept(&track.song.title, MOST_TITLE),
                         artist: kept(&track.song.artist, MOST_TITLE),
@@ -1476,7 +1555,7 @@ impl State {
                         year: track.song.year,
                     },
                     size: track.size,
-                    fate: Fate::Waiting,
+                    fate: holds.next().flatten().map_or(Fate::Waiting, Fate::Held),
                 };
                 let list = list.map(|name| match kept(name.trim(), MOST_TITLE) {
                     name if name.is_empty() => LISTLESS.to_owned(),
@@ -1489,7 +1568,7 @@ impl State {
                     request,
                     by: guest.name.clone(),
                     list,
-                    tracks: tracks.into_iter().map(wanted).collect(),
+                    tracks: tracks.into_iter().map(&mut wanted).collect(),
                     progress: Progress::Asked,
                     why: None,
                 });
@@ -1594,9 +1673,54 @@ impl State {
                         about: None,
                         lyrics: None,
                         keep: Keep::No,
+                        mine: None,
+                        // Until the library was looked through for it.
+                        named: hearing.named.iter().any(|(named, _)| *named == track),
                     });
                 }
                 return self.drive();
+            }
+            (Heard::Named { track, song }, Place::Guest { hearing, .. }) => {
+                // A song said before its file is offered, and once: the
+                // library is looked through for it once it is ([`sync`]).
+                if hearing.copy(track).is_none()
+                    && hearing.named.iter().all(|(named, _)| *named != track)
+                {
+                    if hearing.named.len() >= MOST_NAMED {
+                        hearing.named.remove(0);
+                    }
+                    hearing.named.push((track, song));
+                }
+            }
+            (Heard::Owned { track, source }, Place::Guest { hearing, .. }) => {
+                let session = self.session;
+                let Some(copy) = hearing.copy_mut(track) else {
+                    return Vec::new();
+                };
+                copy.named = false;
+                // What the room sent whole is what it has.
+                let source = source.filter(|_| copy.arrived == Arrived::Arriving);
+                let mut effects = Vec::new();
+                if copy.mine != source {
+                    // It says of itself what its own file says, as one
+                    // that arrived does.
+                    effects.extend(source.as_ref().map(|source| Effect::ReadRoomTrack {
+                        session,
+                        track,
+                        path: source.path().to_path_buf(),
+                    }));
+                    copy.mine = source;
+                    // The engine has the other file of it: this one is
+                    // given to it in its place.
+                    if hearing.loaded.is_some_and(|loaded| loaded.track == track) {
+                        hearing.loaded = None;
+                    }
+                    if hearing.queued.is_some_and(|queued| queued.track == track) {
+                        hearing.queued = None;
+                    }
+                }
+                effects.extend(self.drive());
+                return effects;
             }
             (Heard::Refused { track, size }, Place::Guest { hearing, .. }) => {
                 if hearing.refused.len() >= MOST_REFUSED {
@@ -1612,7 +1736,15 @@ impl State {
                 if copy.arrived == Arrived::Arriving {
                     copy.arrived = if whole { Arrived::Whole } else { Arrived::Wrong };
                 }
+                // The room's file is the one it has from here on.
+                copy.named = false;
+                let mine = copy.mine.take().is_some();
                 if whole {
+                    // What its own file said of it is not what this one
+                    // does.
+                    if mine {
+                        copy.about = None;
+                    }
                     return vec![Effect::ReadRoomTrack {
                         session: self.session,
                         track,
@@ -1724,7 +1856,8 @@ impl State {
         let Some(copy) = hearing.copy_mut(track) else {
             return Vec::new();
         };
-        if matches!(copy.keep, Keep::Saving | Keep::Kept) {
+        // Its own file is in the library already: nothing is kept of it.
+        if matches!(copy.keep, Keep::Saving | Keep::Kept) || copy.mine.is_some() {
             return Vec::new();
         }
         match (copy.arrived, &copy.read) {
@@ -1793,7 +1926,7 @@ impl State {
             hearing.duration_ms = None;
             return effects;
         };
-        let playable = |copy: &&Copy| copy.arrived != Arrived::Unplayable;
+        let playable = |copy: &&Copy| copy.arrived != Arrived::Unplayable && !copy.named;
         // The engine went on to the queued track as the one before ran
         // out, and the host's word is still of that one: it is late, and
         // nothing is loaded for it.
@@ -1807,10 +1940,11 @@ impl State {
         if let Some(loaded) = ahead.filter(|_| hearing.advanced.is_some()) {
             return self.queue_following(loaded.track, ticket, effects);
         }
-        let Some(source) = hearing.copy(track).filter(playable).map(|copy| copy.source.clone())
-        else {
-            // Its file is not offered, too long to be sent, or cannot be
-            // played: shown where the host says it is, and not heard.
+        let Some(source) = hearing.copy(track).filter(playable).map(Copy::played) else {
+            // Its file is not offered, too long to be sent, cannot be
+            // played, or may be one this player has itself, which is
+            // known in a moment: shown where the host says it is, and
+            // not heard.
             drop_loaded(hearing, &mut effects);
             hearing.position_ms = millis(timeline.position_at(Instant::now()));
             return effects;
@@ -1861,13 +1995,13 @@ impl State {
         let Some(hearing) = self.hearing_mut() else {
             return effects;
         };
-        let playable = |copy: &&Copy| copy.arrived != Arrived::Unplayable;
+        let playable = |copy: &&Copy| copy.arrived != Arrived::Unplayable && !copy.named;
         let following = hearing.following.filter(|&next| next != track);
         let queued = hearing.queued.map(|queued| queued.track);
         if following != queued {
             let source = following
                 .and_then(|next| hearing.copy(next).filter(playable))
-                .map(|copy| copy.source.clone());
+                .map(Copy::played);
             match (following, source) {
                 (Some(next), Some(source)) => {
                     ticket += 1;
@@ -1891,11 +2025,15 @@ impl State {
         effects
     }
 
-    /// Takes what the engine reported of a room's track.
+    /// Takes what the engine reported of a room's track. A file of this
+    /// player's own that fails, at its start or in the middle of it, is
+    /// given up for the room's: the host is asked for that, and it is
+    /// played from where the room is once enough of it is here.
     pub(super) fn report(&mut self, event: audio::Event) -> Vec<Effect> {
         let Some(hearing) = self.hearing_mut() else {
             return Vec::new();
         };
+        let mut failed = None;
         let loaded = |hearing: &Hearing, ticket: u64| {
             hearing.loaded.is_some_and(|loaded| loaded.ticket == ticket)
         };
@@ -1919,17 +2057,53 @@ impl State {
                 hearing.waiting = waiting;
             }
             audio::Event::Failed { ticket, error } if loaded(hearing, ticket) => {
-                crate::platform::report_error(&format!("A room's track failed: {error}"));
                 let track = hearing.loaded.take().map(|loaded| loaded.track);
                 hearing.queued = None;
                 hearing.waiting = false;
                 if let Some(copy) = track.and_then(|track| hearing.copy_mut(track)) {
-                    copy.arrived = Arrived::Unplayable;
+                    if copy.mine.take().is_some() {
+                        eprintln!("An own copy of a room's track failed: {error}");
+                        copy.clear_read();
+                        failed = track;
+                    } else {
+                        crate::platform::report_error(&format!("A room's track failed: {error}"));
+                        copy.arrived = Arrived::Unplayable;
+                    }
+                }
+            }
+            // The file queued behind what plays, which only one of this
+            // player's own is said to have failed.
+            audio::Event::Failed { ticket, error }
+                if hearing.queued.is_some_and(|queued| queued.ticket == ticket) =>
+            {
+                let track = hearing.queued.take().map(|queued| queued.track);
+                if let Some(copy) = track.and_then(|track| hearing.copy_mut(track))
+                    && copy.mine.take().is_some()
+                {
+                    eprintln!("An own copy of a room's track failed: {error}");
+                    copy.clear_read();
+                    failed = track;
                 }
             }
             _ => {}
         }
-        Vec::new()
+        let Some(track) = failed else {
+            return Vec::new();
+        };
+        // Its rows of what played go by what the host told again, until
+        // the host's file says what it is.
+        let copy = hearing.copy_mut(track);
+        if let Some((Some((read, _)), Some(told))) = copy.map(|copy| (copy.read.take(), copy.told.clone()))
+            && read != told
+        {
+            for row in self.played.iter_mut().filter(|row| **row == read) {
+                *row = told.clone();
+                self.played_changed = true;
+            }
+        }
+        let mut effects = vec![Effect::Room(Command::Own { track, mine: None })];
+        effects.extend(self.drive());
+        effects
     }
 
     /// The bar's play and pause, for a guest that listens to its room:
@@ -1963,6 +2137,8 @@ impl State {
     /// guest is told, and its files are fetched, the first of them now.
     /// Without a folder to take them in, it fails.
     fn take(&mut self, key: u64) -> Vec<Effect> {
+        // What the library has all of needs none.
+        let held = |asked: &Asked| asked.tracks.iter().all(|track| matches!(track.fate, Fate::Held(_)));
         let folder = self.keep_in.is_some();
         let Place::Hosting { requests, .. } = &mut self.place else {
             return Vec::new();
@@ -1978,7 +2154,7 @@ impl State {
                 reply,
             })
         };
-        if !folder {
+        if !folder && !held(asked) {
             for track in &mut asked.tracks {
                 track.fate = Fate::Failed;
             }
@@ -2102,10 +2278,11 @@ impl State {
     }
 
     /// The files a guest sent that are in the library's folder and wait for
-    /// the library to know them, each with its request's key and its place
-    /// in it: those before which all of their request is queued or failed,
-    /// as a request's tracks are queued in their order.
-    fn filed(&self) -> Vec<(u64, usize, PathBuf)> {
+    /// the library to know them, and the tracks the library had all along
+    /// of what was taken, each with its request's key and its place in
+    /// it: those before which all of their request is queued or failed, as
+    /// a request's tracks are queued in their order.
+    fn filed(&self) -> Vec<(u64, usize, Here)> {
         let Place::Hosting { requests, .. } = &self.place else {
             return Vec::new();
         };
@@ -2115,12 +2292,50 @@ impl State {
         let filed = |asked: &Asked| {
             let tracks = asked.tracks.iter().enumerate().skip_while(settled);
             let filed = tracks.map_while(|(index, track)| match &track.fate {
-                Fate::Filed(path) => Some((asked.key, index, path.clone())),
+                Fate::Filed(path) => Some((asked.key, index, Here::Filed(path.clone()))),
+                Fate::Held(id) => Some((asked.key, index, Here::Held(*id))),
                 _ => None,
             });
             filed.collect::<Vec<_>>()
         };
-        requests.iter().flat_map(filed).collect()
+        let taken = requests.iter().filter(|asked| asked.progress == Progress::Taken);
+        taken.flat_map(filed).collect()
+    }
+
+    /// The library has the track of `key` at `index` no more: its file is
+    /// fetched from the guest who asked for it after all.
+    fn unheld(&mut self, key: u64, index: usize) {
+        let folder = self.keep_in.is_some();
+        let Place::Hosting { requests, .. } = &mut self.place else {
+            return;
+        };
+        let Some(asked) = requests.iter_mut().find(|asked| asked.key == key) else {
+            return;
+        };
+        let Some(track) = asked.tracks.get_mut(index) else {
+            return;
+        };
+        // Which takes a folder to put it in, as any file of a guest's.
+        if folder {
+            track.fate = Fate::Waiting;
+        } else {
+            track.fate = Fate::Failed;
+            asked.why.get_or_insert(NOWHERE_TO_TAKE.to_owned());
+        }
+    }
+
+    /// Has the link tell the guests that may have them what songs the
+    /// files it sends are, when this player hosts and they are not what
+    /// it was last told.
+    fn tell_songs(&mut self, now: Vec<(PathBuf, TrackIdentity)>) -> Option<Effect> {
+        let Place::Hosting { named, .. } = &mut self.place else {
+            return None;
+        };
+        if *named == now {
+            return None;
+        }
+        named.clone_from(&now);
+        Some(Effect::Room(Command::Name(now)))
     }
 
     /// The file of track `index` of the request of `key` is the library's
@@ -2326,8 +2541,24 @@ impl Copy {
         self.told.is_some() && (self.told.as_ref() == Some(song) || read)
     }
 
+    /// The file of it that is played: this player's own, when it has one.
+    fn played(&self) -> Arriving {
+        self.mine.as_ref().unwrap_or(&self.source).clone()
+    }
+
+    /// Forgets what a file of it said of itself, but for its name, which
+    /// its rows of what played go by: another one is played.
+    fn clear_read(&mut self) {
+        self.cover = None;
+        self.about = None;
+        self.lyrics = None;
+    }
+
     /// What a row of what played offers of this file.
     fn cell(&self) -> Cell {
+        if self.mine.is_some() {
+            return Cell::Own;
+        }
         match (&self.keep, self.arrived) {
             (Keep::Kept, _) => Cell::Kept,
             (Keep::Wanted | Keep::Saving, _) => Cell::Keeping,
@@ -2355,6 +2586,9 @@ pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
         .folders
         .first()
         .map(|folder| folder.path.join(kept::FOLDER));
+    if model.room.stage() == Stage::Guest {
+        return answer(model);
+    }
     if model.room.stage() != Stage::Hosting {
         return Vec::new();
     }
@@ -2375,8 +2609,67 @@ pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
     }
     let playing = model.current_track().map(|track| track.path.clone());
     let next = model.playback.queued().map(|(_, path)| path.to_path_buf());
+    // What songs they are is told before their files are given to send.
+    let following = model.playback.queued().and_then(|(entry, _)| {
+        let index = model.queue.index_of(entry)?;
+        let id = model.queue.entries().get(index)?.track_id;
+        Some(&model.tracks[model.playable(id)?])
+    });
+    let songs = [model.current_track(), following].into_iter().flatten();
+    let named = |track: &Track| Some((track.path.clone(), own::named(track)?));
+    let carried = |path: &PathBuf| playing.as_ref() == Some(path) || next.as_ref() == Some(path);
+    let named: Vec<_> = songs.filter_map(named).filter(|(path, _)| carried(path)).collect();
+    effects.extend(model.room.tell_songs(named));
     effects.extend(model.room.carry(playing, next));
     effects
+}
+
+/// Says, of each track the host of the room this player is in named,
+/// whether this player has the song: its own file of it, when its library
+/// holds one that may stand in for the host's ([`own::copy`]) and it plays
+/// its own copies at all, or that it has none.
+fn answer(model: &mut Model) -> Vec<Effect> {
+    let own = model.room.own;
+    let Some(hearing) = model.room.hearing_mut().filter(|hearing| !hearing.named.is_empty())
+    else {
+        return Vec::new();
+    };
+    // Those whose files are offered: a song is the song of a file.
+    let offered = |hearing: &Hearing, track: u32| hearing.copy(track).is_some();
+    let (named, waits): (Vec<_>, Vec<_>) = std::mem::take(&mut hearing.named)
+        .into_iter()
+        .partition(|(track, _)| offered(hearing, *track));
+    hearing.named = waits;
+    let answer = |(track, song): (u32, TrackIdentity)| {
+        let mine = own.then(|| own::copy(&model.tracks, &song)).flatten();
+        Effect::Room(Command::Own {
+            track,
+            mine: mine.map(own::mine),
+        })
+    };
+    named.into_iter().map(answer).collect()
+}
+
+/// Looks through the library for what a guest asks to have queued, when
+/// `message` is the link telling of such a request: what the host has is
+/// queued as its own, and not fetched ([`own::held`]). To be called right
+/// before the room takes `message`.
+pub(super) fn look(model: &mut Model, message: &Message) {
+    model.room.holds.clear();
+    let Message::Linked(Event {
+        heard: Heard::Requested { tracks, .. },
+        ..
+    }) = message
+    else {
+        return;
+    };
+    if model.room.stage() != Stage::Hosting || tracks.len() > MOST_LISTED {
+        return;
+    }
+    let held = |asked: &Requested| {
+        own::held(&model.tracks, &asked.song, &asked.recording).map(|track| track.id)
+    };
+    model.room.holds = tracks.iter().map(held).collect();
 }
 
 /// Queues what the guests of the room this player hosts sent, once the
@@ -2391,20 +2684,35 @@ pub(super) fn take_in(model: &mut Model) -> Vec<Effect> {
     // The requests one of whose tracks the library does not know yet: the
     // tracks behind it wait with it.
     let mut waits: Vec<u64> = Vec::new();
-    for (key, index, path) in filed {
+    let mut unheld = false;
+    for (key, index, here) in filed {
         if waits.contains(&key) {
             continue;
         }
-        let known = model.tracks.iter().find(|track| track.present && track.path == path);
-        match known.map(|track| track.id) {
-            Some(id) => {
+        let known = match &here {
+            Here::Filed(path) => {
+                let known = |track: &&Track| track.present && track.path == *path;
+                model.tracks.iter().find(known).map(|track| track.id)
+            }
+            Here::Held(id) => model.playable(*id).map(|_| *id),
+        };
+        match (known, here) {
+            (Some(id), _) => {
                 enqueue(model, id);
                 model.room.queued(key, index, id);
             }
-            None => waits.push(key),
+            (None, Here::Filed(_)) => waits.push(key),
+            // Gone from the library since it was asked for: fetched.
+            (None, Here::Held(_)) => {
+                model.room.unheld(key, index);
+                unheld = true;
+                waits.push(key);
+            }
         }
     }
-    model.room.settle()
+    let mut effects = if unheld { model.room.fetch() } else { Vec::new() };
+    effects.extend(model.room.settle());
+    effects
 }
 
 /// Queues the library's track `id` for the guest who asked for it: up
@@ -2442,6 +2750,7 @@ pub(super) fn request_track(model: &mut Model, track_id: i64) -> Vec<Effect> {
         let requested = Requested {
             song: song.clone(),
             size: track.size,
+            recording: own::recording(track),
         };
         Ok(vec![(requested, track.path.clone())])
     } else {
@@ -2474,6 +2783,7 @@ pub(super) fn request_playlist(model: &mut Model, playlist: i64) -> Vec<Effect> 
             let requested = Requested {
                 song: Song::of(track),
                 size: track.size,
+                recording: own::recording(track),
             };
             (requested, track.path.clone())
         })
@@ -2555,6 +2865,11 @@ pub(super) fn save_keeping(keeping: bool) {
     keeping::save(keeping);
 }
 
+/// Keeps whether this player plays its own copy of what a room plays.
+pub(super) fn save_own(own: bool) {
+    own::save(own);
+}
+
 /// Keeps how late this device's output is taken to be.
 pub(super) fn save_delay(delay_ms: i32) {
     delay::save(delay_ms);
@@ -2623,6 +2938,7 @@ pub(super) mod tests {
             invite: invite(),
             name: name.to_owned(),
             folder: files::folder(session),
+            own: true,
         })
     }
 
@@ -3436,6 +3752,227 @@ pub(super) mod tests {
         assert_eq!(room.update(Message::KeepPressed(1)), []);
     }
 
+    /// The song the host says its track is, before it offers its file.
+    fn named(track: u32, title: &str) -> Heard {
+        Heard::Named {
+            track,
+            song: TrackIdentity {
+                title: title.to_owned(),
+                artist: Some("Someone".to_owned()),
+                duration_ms: Some(215_000),
+                ..TrackIdentity::default()
+            },
+        }
+    }
+
+    /// A file of this player's own library, as the link opened it.
+    fn own_file(folder: &std::path::Path, name: &str) -> Arriving {
+        let path = folder.join(name);
+        std::fs::write(&path, [7; 64]).unwrap();
+        Arriving::whole(path).unwrap()
+    }
+
+    #[test]
+    fn a_guest_that_has_the_rooms_track_plays_its_own_file_of_it_where_the_room_is() {
+        let (folder, one) = arriving();
+        let (_other, two) = arriving();
+        let own = own_file(folder.path(), "own.flac");
+        let mut room = guest();
+        room.keep_in = Some(folder.path().join("Music").join(kept::FOLDER));
+        let session = room.session;
+        hear(&mut room, Heard::Told(programme("One", &["Ada"])));
+        let offered = |track, source: &Arriving, next| Heard::Offered {
+            track,
+            source: source.clone(),
+            next,
+        };
+
+        // Named and offered, the track waits for its library to be looked
+        // through: nothing of the host's is played meanwhile.
+        hear(&mut room, named(1, "One"));
+        assert_eq!(heard(&mut room, offered(1, &one, false)), []);
+        assert_eq!(heard(&mut room, timed(1, 30, true)), []);
+        assert!(!room.holds_engine());
+
+        // Its own file is what the engine is given, where the room is,
+        // and what is read for what the track says of itself.
+        let owned = |track, source: Option<&Arriving>| Heard::Owned {
+            track,
+            source: source.cloned(),
+        };
+        let effects = heard(&mut room, owned(1, Some(&own)));
+        let reads = |source: &Arriving| Effect::ReadRoomTrack {
+            session,
+            track: 1,
+            path: source.path().to_path_buf(),
+        };
+        assert!(effects.contains(&reads(&own)), "{effects:?}");
+        let [audio::Command::Stream { ticket, source, timeline }] = commands(&effects)[..] else {
+            panic!("not loaded: {effects:?}");
+        };
+        assert_eq!(source, &own);
+        assert_eq!(timeline.position, std::time::Duration::from_secs(30));
+        let first = *ticket;
+        assert!(State::owns(first) && room.holds_engine());
+
+        // It is the room's track still: shown in the bar, by what its own
+        // file says, and said to be from this player's library.
+        assert_eq!(room.playing().map(|song| song.title.as_str()), Some("One"));
+        assert_eq!(room.file(), Some(FILE_OWN));
+        assert_eq!(room.cells(), [Cell::Own]);
+        let was_read = |track, read| Message::TrackRead { session, track, read };
+        let _ = room.update(was_read(1, read("One (my rip)", Some("flac"))));
+        assert_eq!(room.playing().map(|song| song.title.as_str()), Some("One (my rip)"));
+        assert_eq!(titles(room.played()), ["One (my rip)"]);
+        assert!(room.cover().is_some());
+
+        // There is nothing to keep of it: it is in the library already,
+        // and leaving takes nothing away.
+        assert_eq!(room.update(Message::KeepPressed(1)), []);
+        assert_eq!(room.update(Message::KeepAllPressed), []);
+        assert_eq!(room.cells(), [Cell::Own]);
+        assert_eq!(room.unkept(), 0);
+        // Said so where the host lets nothing be kept, too.
+        hear(&mut room, Heard::Keeping(false));
+        assert_eq!(room.cells(), [Cell::Own]);
+        hear(&mut room, Heard::Keeping(true));
+
+        // The host goes on telling where the track is: followed.
+        let effects = heard(&mut room, timed(1, 32, true));
+        assert!(matches!(
+            commands(&effects)[..],
+            [audio::Command::Follow { ticket, .. }] if *ticket == first
+        ));
+
+        // What follows is its own as well, queued behind the first.
+        hear(&mut room, named(2, "Two"));
+        let _ = heard(&mut room, offered(2, &two, true));
+        let own_two = own_file(folder.path(), "own-two.flac");
+        let effects = heard(&mut room, owned(2, Some(&own_two)));
+        let Some(audio::Command::QueueStream { ticket, source }) = commands(&effects).last() else {
+            panic!("not queued: {effects:?}");
+        };
+        assert_eq!(source, &own_two);
+        let second = *ticket;
+
+        // The queued file cannot be opened: the host's is wanted, and
+        // queued in its place, with what plays not touched.
+        let failed = |ticket| audio::Event::Failed {
+            ticket,
+            error: "no sound in it".to_owned(),
+        };
+        let effects = room.report(failed(second));
+        let wants = |track| Effect::Room(Command::Own { track, mine: None });
+        assert_eq!(effects.first(), Some(&wants(2)));
+        assert!(matches!(
+            commands(&effects)[..],
+            [audio::Command::Follow { ticket, .. }, audio::Command::QueueStream { source, .. }]
+                if *ticket == first && source == &two
+        ), "{effects:?}");
+        assert_eq!(room.file(), Some(FILE_OWN));
+
+        // The file that plays breaks off in the middle of the track: the
+        // host's is wanted, and played where the room is, as a file that
+        // is still arriving.
+        let effects = room.report(failed(first));
+        assert_eq!(effects.first(), Some(&wants(1)));
+        let Some(audio::Command::Stream { ticket, source, .. }) = commands(&effects).first() else {
+            panic!("the host's file is not loaded: {effects:?}");
+        };
+        assert_eq!(source, &one);
+        let third = *ticket;
+        assert_ne!(third, first);
+        assert_eq!(room.file(), Some("Arriving"));
+        assert_eq!(room.cells(), [Cell::Receiving]);
+        // It goes by what the host told again, until its file is read.
+        assert_eq!(room.playing().map(|song| song.title.as_str()), Some("One"));
+        assert!(room.cover().is_none());
+        // What the link says came of it changes nothing more.
+        let effects = heard(&mut room, owned(1, None));
+        assert!(matches!(
+            commands(&effects)[..],
+            [audio::Command::Follow { ticket, .. }] if *ticket == third
+        ));
+        assert_eq!(titles(room.played()), ["One"]);
+
+        // Here whole, it is a track of the room as any: read, and kept
+        // when asked.
+        let effects = heard(&mut room, Heard::Received { track: 1, whole: true });
+        assert_eq!(effects, [reads(&one)]);
+        assert_eq!(room.file(), Some("Received"));
+        assert_eq!(room.cells(), [Cell::Keep(1)]);
+        assert_eq!(room.unkept(), 1);
+        // And the host's file failing is the end of it, as it was.
+        assert_eq!(room.report(failed(third)), []);
+        assert_eq!(room.note().as_deref(), Some(NOT_PLAYABLE));
+    }
+
+    #[test]
+    fn a_guest_plays_the_hosts_file_of_a_track_it_has_no_file_of_its_own_for() {
+        let (folder, one) = arriving();
+        let mut room = guest();
+        hear(&mut room, Heard::Told(programme("One", &["Ada"])));
+        let offered = Heard::Offered {
+            track: 1,
+            source: one.clone(),
+            next: false,
+        };
+        hear(&mut room, named(1, "One"));
+        let _ = heard(&mut room, offered);
+        assert_eq!(heard(&mut room, timed(1, 30, true)), []);
+
+        // It has none, or its own was not there as its library read it:
+        // the host's is played as it arrives.
+        let none = Heard::Owned { track: 1, source: None };
+        let effects = heard(&mut room, none);
+        assert!(matches!(
+            commands(&effects)[..],
+            [audio::Command::Stream { source, .. }] if source == &one
+        ));
+        assert_eq!(room.file(), Some("Arriving"));
+        assert_eq!(room.cells(), [Cell::Receiving]);
+
+        // An own file said late, for a track that is here whole by then,
+        // is not played: the room's is the one it has.
+        let _ = heard(&mut room, Heard::Received { track: 1, whole: true });
+        let late = Heard::Owned {
+            track: 1,
+            source: Some(own_file(folder.path(), "own.flac")),
+        };
+        let effects = heard(&mut room, late);
+        assert!(matches!(commands(&effects)[..], [audio::Command::Follow { .. }]), "{effects:?}");
+        assert_eq!(effects.len(), 1);
+        assert_eq!(room.file(), Some("Received"));
+        // And one for a track the room does not offer is nothing.
+        let stray = Heard::Owned {
+            track: 9,
+            source: Some(own_file(folder.path(), "stray.flac")),
+        };
+        assert_eq!(heard(&mut room, stray), []);
+
+        // No more songs are held to be looked for than a room names.
+        for track in 10..40 {
+            hear(&mut room, named(track, "Song"));
+        }
+        let Place::Guest { hearing, .. } = &room.place else {
+            panic!("not a guest");
+        };
+        assert_eq!(hearing.named.len(), MOST_NAMED);
+    }
+
+    #[test]
+    fn whether_its_own_copies_are_played_is_kept_and_said_when_a_room_is_joined() {
+        let mut room = State::default();
+        assert!(room.plays_own());
+        assert_eq!(room.update(Message::OwnChosen(false)), [Effect::SaveRoomOwn(false)]);
+        assert!(!room.plays_own());
+        let effects = room.update(Message::JoinPressed(invite().to_string()));
+        assert!(matches!(
+            &effects[..],
+            [Effect::Room(Command::Join { own: false, .. })]
+        ));
+    }
+
     #[test]
     fn nothing_is_kept_where_the_host_does_not_let_it_or_there_is_nowhere_to() {
         let (_folder, one) = arriving();
@@ -3595,6 +4132,7 @@ pub(super) mod tests {
         let requested = |title: &&str| Requested {
             song: song(title),
             size: 9,
+            recording: crate::platform::room::Recording::default(),
         };
         Heard::Requested {
             peer: 1,
@@ -3736,7 +4274,11 @@ pub(super) mod tests {
         };
         let waits = |room: &State| -> Vec<(usize, PathBuf)> {
             let filed = room.filed().into_iter();
-            filed.map(|(_, index, path)| (index, path)).collect()
+            let at = |(_, index, here)| match here {
+                Here::Filed(path) => Some((index, path)),
+                Here::Held(_) => None,
+            };
+            filed.filter_map(at).collect()
         };
 
         // Here, a file is put in the library, and the next one fetched;
@@ -3834,6 +4376,7 @@ pub(super) mod tests {
             let requested = Requested {
                 song: song(title),
                 size: 9,
+                recording: crate::platform::room::Recording::default(),
             };
             (requested, PathBuf::from(format!("/music/{title}.flac")))
         };

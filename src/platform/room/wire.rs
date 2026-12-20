@@ -23,6 +23,13 @@
 //! its hash ([`Frame::Sum`]) with it, or says it has it no more
 //! ([`Frame::Gone`]).
 //!
+//! A guest that says so as it asks (`"own"`, which a player from before
+//! it neither says nor minds) is told what song an offered file is
+//! ([`Frame::Named`], right before its [`Frame::Offer`]), and is sent no
+//! byte of that file unasked: having the song itself, it says so
+//! ([`Frame::Own`]) and plays its own copy; having it not, or no more, it
+//! wants the file's bytes as it does those of any other.
+//!
 //! What comes in is another player's word: a frame is no longer than
 //! [`MOST_FRAME`], and one that does not read as a frame is none.
 
@@ -32,9 +39,10 @@ use image::{ImageFormat, ImageReader};
 use serde_json::{json, Value};
 
 use super::{
-    hex, unhex, unhex_all, Programme, Reply, Requested, Song, HASH_LENGTH, MOST_COVER, MOST_LISTED,
-    SECRET_LENGTH,
+    hex, unhex, unhex_all, Programme, Recording, Reply, Requested, Song, HASH_LENGTH, MOST_COVER,
+    MOST_LISTED, SECRET_LENGTH,
 };
+use crate::library::TrackIdentity;
 
 /// The bytes of a frame's JSON, at most: several times a programme of
 /// names as long as the app tells them, and more than a cover's, which is
@@ -47,6 +55,14 @@ const MOST_PEOPLE: usize = 64;
 pub(super) const MOST_COVER_SIDE: u32 = 1024;
 /// The version of how a room's sound is spoken of.
 const SOUND: u64 = 1;
+/// The version of how a guest's own copies are spoken of.
+const OWN: u64 = 1;
+/// The bytes of a name a song is told by, at most: its title, its artist
+/// or its album. A song told by a longer one is not told.
+const MOST_NAMED: usize = 1024;
+/// The bytes of what is told as an ISRC or as a recording's id, at most:
+/// either is far shorter, as the library writes it.
+const MOST_CODE: usize = 64;
 /// The bytes of a file one record of its stream carries, at most.
 pub(super) const MOST_RECORD: usize = 64 * 1024;
 /// The bytes before a record's own: where in the file they go (eight, the
@@ -74,6 +90,10 @@ pub(super) enum Frame {
         name: String,
         /// The guest's player plays a room's sound.
         sound: bool,
+        /// The guest's player plays its own copy of what the room plays,
+        /// when it has one: it is told what song a file is, and sent the
+        /// file only once it wants it.
+        own: bool,
     },
     Accepted {
         host: String,
@@ -92,6 +112,17 @@ pub(super) enum Frame {
         track: u32,
         size: u64,
         next: bool,
+    },
+    /// What song the file of a track is, which the host offers next: for
+    /// a guest that may have it. No byte of that file is sent unasked.
+    Named {
+        track: u32,
+        song: TrackIdentity,
+    },
+    /// A guest has the song of an offered track itself, and plays that:
+    /// it is sent nothing of the file until it wants some.
+    Own {
+        track: u32,
     },
     /// The SHA-256 of an offered file.
     Sum {
@@ -170,11 +201,13 @@ impl Frame {
                 secret,
                 name,
                 sound,
+                own,
             } => json!({
                 "is": "ask",
                 "secret": hex(secret),
                 "name": name,
                 "sound": sound.then_some(SOUND),
+                "own": own.then_some(OWN),
             }),
             Self::Accepted {
                 host,
@@ -189,6 +222,17 @@ impl Frame {
             Self::Offer { track, size, next } => {
                 json!({ "is": "offer", "track": track, "size": size, "next": next })
             }
+            Self::Named { track, song } => json!({
+                "is": "named",
+                "track": track,
+                "title": song.title,
+                "artist": song.artist,
+                "album": song.album,
+                "isrc": song.isrc,
+                "recording": song.recording_id,
+                "duration": song.duration_ms,
+            }),
+            Self::Own { track } => json!({ "is": "own", "track": track }),
             Self::Sum { track, hash } => {
                 json!({ "is": "sum", "track": track, "sha256": hex(hash) })
             }
@@ -280,6 +324,8 @@ impl Frame {
                 secret: unhex(said.get("secret")?.as_str()?)?,
                 name: text("name")?,
                 sound,
+                // As of sound: said this way, or not at all.
+                own: number("own") == Some(OWN),
             }),
             "accepted" => Some(Self::Accepted {
                 host: text("host")?,
@@ -291,6 +337,18 @@ impl Frame {
                 size: number("size")?,
                 next: flag("next")?,
             }),
+            "named" => Some(Self::Named {
+                track: track()?,
+                song: TrackIdentity {
+                    title: named(&said, "title")??,
+                    artist: named(&said, "artist")?,
+                    album: named(&said, "album")?,
+                    isrc: code(&said, "isrc"),
+                    recording_id: code(&said, "recording"),
+                    duration_ms: number("duration"),
+                },
+            }),
+            "own" => Some(Self::Own { track: track()? }),
             "sum" => Some(Self::Sum {
                 track: track()?,
                 hash: unhex(said.get("sha256")?.as_str()?)?,
@@ -380,6 +438,40 @@ impl Frame {
     }
 }
 
+/// A name a song is told by, under `key`: none when it has none (the
+/// inner one), and nothing at all (the outer one) for what is no text,
+/// or is longer than a name may be ([`MOST_NAMED`]).
+fn named(said: &Value, key: &str) -> Option<Option<String>> {
+    match said.get(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(name) => {
+            let name = name.as_str().filter(|name| name.len() <= MOST_NAMED)?;
+            Some(Some(name.to_owned()))
+        }
+    }
+}
+
+/// Whether `song` is told as it is: none of its names or codes is longer
+/// than one is read ([`MOST_NAMED`]). One that is not is not told at all,
+/// and its file is sent as any other.
+pub(super) fn tellable(song: &TrackIdentity) -> bool {
+    let name = |name: &Option<String>| name.as_ref().is_none_or(|name| name.len() <= MOST_NAMED);
+    let code = |code: &Option<String>| code.as_ref().is_none_or(|code| code.len() <= MOST_CODE);
+    song.title.len() <= MOST_NAMED
+        && name(&song.artist)
+        && name(&song.album)
+        && code(&song.isrc)
+        && code(&song.recording_id)
+}
+
+/// What is told as an ISRC or as a recording's id, under `key`: none for
+/// what is no text, or longer than either is. A song is told without it
+/// then, by its names.
+fn code(said: &Value, key: &str) -> Option<String> {
+    let code = said.get(key)?.as_str()?;
+    (code.len() <= MOST_CODE).then(|| code.to_owned())
+}
+
 /// Whether `bytes` are a cover as a room takes one: a JPEG, by its head,
 /// of no more bytes and no more pixels a side than one may have. Its
 /// pixels are not read here.
@@ -464,16 +556,34 @@ fn read_song(said: &Value) -> Option<Song> {
     })
 }
 
-/// A track a guest asks for, as it is told: a track's names, and the
+/// A track a guest asks for, as it is told: a track's names, what tells
+/// its recording, and the
 /// bytes of its file.
 fn requested(track: &Requested) -> Value {
-    json!({
+    let mut told = json!({
         "title": track.song.title,
         "artist": track.song.artist,
         "album": track.song.album,
         "year": track.song.year,
         "size": track.size,
-    })
+    });
+    // What tells the recording, where the track has any of it: a host
+    // from before it was told reads the rest as it always did.
+    let Recording {
+        isrc,
+        recording_id,
+        duration_ms,
+    } = &track.recording;
+    if let Some(isrc) = isrc {
+        told["isrc"] = json!(isrc);
+    }
+    if let Some(recording) = recording_id {
+        told["recording"] = json!(recording);
+    }
+    if let Some(duration) = duration_ms {
+        told["duration"] = json!(duration);
+    }
+    told
 }
 
 /// The tracks a guest asks for, as they were told: no more of them than a
@@ -483,6 +593,11 @@ fn read_requested(said: &Value) -> Option<Vec<Requested>> {
         Some(Requested {
             song: read_song(said)?,
             size: said.get("size")?.as_u64()?,
+            recording: Recording {
+                isrc: code(said, "isrc"),
+                recording_id: code(said, "recording"),
+                duration_ms: said.get("duration").and_then(Value::as_u64),
+            },
         })
     };
     said.as_array()?
@@ -547,10 +662,23 @@ mod tests {
         }
     }
 
-    fn asked(title: &str, size: u64) -> Requested {
+    fn asked_for(title: &str, size: u64) -> Requested {
         Requested {
             song: song(title),
             size,
+            recording: Recording::default(),
+        }
+    }
+
+    /// A song with all there is to tell of one.
+    fn named() -> TrackIdentity {
+        TrackIdentity {
+            isrc: Some("USRC17607839".to_owned()),
+            recording_id: Some("b1a9c0e9-d987-4042-ae91-78d6a3267d69".to_owned()),
+            title: "One".to_owned(),
+            artist: Some("Someone".to_owned()),
+            album: Some("Songs".to_owned()),
+            duration_ms: Some(215_000),
         }
     }
 
@@ -568,7 +696,26 @@ mod tests {
                 secret: [0xa5; SECRET_LENGTH],
                 name: "Ada".to_owned(),
                 sound: true,
+                own: true,
             },
+            Frame::Ask {
+                secret: [0xa5; SECRET_LENGTH],
+                name: "Ada".to_owned(),
+                sound: true,
+                own: false,
+            },
+            Frame::Named {
+                track: 3,
+                song: named(),
+            },
+            Frame::Named {
+                track: 4,
+                song: TrackIdentity {
+                    title: "One".to_owned(),
+                    ..TrackIdentity::default()
+                },
+            },
+            Frame::Own { track: 3 },
             Frame::Accepted {
                 host: "Studio".to_owned(),
                 sound: true,
@@ -615,17 +762,17 @@ mod tests {
                 request: 4,
                 list: None,
                 of: 1,
-                tracks: vec![asked("One", 31_457_280)],
+                tracks: vec![asked_for("One", 31_457_280)],
             },
             Frame::Request {
                 request: 5,
                 list: Some("Thr\u{e9}e \"mixes\"".to_owned()),
                 of: 3,
-                tracks: vec![asked("One", 9), asked("Two", 10)],
+                tracks: vec![asked_for("One", 9), asked_for("Two", 10)],
             },
             Frame::More {
                 request: 5,
-                tracks: vec![asked("Three", 11)],
+                tracks: vec![asked_for("Three", 11)],
             },
             Frame::Reply {
                 request: 5,
@@ -698,6 +845,13 @@ mod tests {
             r#"{"is":"more","request":-1,"tracks":[]}"#,
             r#"{"is":"reply","request":1,"reply":"maybe"}"#,
             r#"{"is":"fetch","request":1,"index":0}"#,
+            r#"{"is":"named","track":1}"#,
+            r#"{"is":"named","title":"One"}"#,
+            r#"{"is":"named","track":1,"title":7}"#,
+            r#"{"is":"named","track":1,"title":"One","artist":7}"#,
+            r#"{"is":"named","track":1,"title":"One","album":["Songs"]}"#,
+            r#"{"is":"own"}"#,
+            r#"{"is":"own","track":-1}"#,
         ] {
             assert_eq!(Frame::read(said.as_bytes()), None, "{said}");
         }
@@ -811,6 +965,7 @@ mod tests {
             secret: [0xa5; SECRET_LENGTH],
             name: "Ada".to_owned(),
             sound: true,
+            own: true,
         };
         let said: Value = serde_json::from_slice(body(&ask.written())).unwrap();
         assert_eq!(said["is"], "ask");
@@ -867,6 +1022,159 @@ mod tests {
         assert_eq!(read.people.len(), MOST_PEOPLE);
     }
 
+    /// What 0.1.14 reads of a frame, as its reader did: the kinds it
+    /// knows by what they must say, and none for any other.
+    fn read_by_0_1_14(body: &[u8]) -> Option<&'static str> {
+        let said: Value = serde_json::from_slice(body).ok()?;
+        let has = |key: &str| said.get(key).is_some();
+        match said.get("is")?.as_str()? {
+            "ask" => (has("secret") && has("name")).then_some("ask"),
+            "offer" => (has("track") && has("size") && has("next")).then_some("offer"),
+            "want" => (has("track") && has("stream") && has("from") && has("to")).then_some("want"),
+            "request" => (has("request") && has("of") && has("tracks")).then_some("request"),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_player_from_before_own_copies_is_read_and_passes_over_what_tells_of_them() {
+        // What 0.1.14 asks with says nothing of own copies: it is told
+        // no song, and sent every file.
+        let asked = format!(
+            r#"{{"is":"ask","secret":"{}","name":"Ada","sound":1}}"#,
+            hex(&[0xa5; SECRET_LENGTH])
+        );
+        let read = Frame::read(asked.as_bytes());
+        assert!(matches!(read, Some(Frame::Ask { sound: true, own: false, .. })));
+        // A later way of speaking of them is not this one.
+        let later = format!(
+            r#"{{"is":"ask","secret":"{}","name":"Ada","sound":1,"own":2}}"#,
+            hex(&[0xa5; SECRET_LENGTH])
+        );
+        let read = Frame::read(later.as_bytes());
+        assert!(matches!(read, Some(Frame::Ask { sound: true, own: false, .. })));
+
+        // What this one asks with has all that 0.1.14 reads of it, and
+        // says it plays its own copies only when it does.
+        let ask = |own| Frame::Ask {
+            secret: [0xa5; SECRET_LENGTH],
+            name: "Ada".to_owned(),
+            sound: true,
+            own,
+        };
+        for own in [false, true] {
+            let written = ask(own).written();
+            assert_eq!(read_by_0_1_14(body(&written)), Some("ask"));
+            let said: Value = serde_json::from_slice(body(&written)).unwrap();
+            assert_eq!(said["sound"], 1);
+            assert_eq!(said["own"] == 1, own);
+        }
+
+        // The frames that tell of them are none to 0.1.14, which passes
+        // over what it does not know; the ones around them are what
+        // they were.
+        let song = named();
+        assert_eq!(read_by_0_1_14(body(&Frame::Named { track: 3, song }.written())), None);
+        assert_eq!(read_by_0_1_14(body(&Frame::Own { track: 3 }.written())), None);
+        let offer = Frame::Offer {
+            track: 3,
+            size: 9,
+            next: false,
+        };
+        assert_eq!(read_by_0_1_14(body(&offer.written())), Some("offer"));
+        let want = Frame::Want {
+            track: 3,
+            stream: 1,
+            from: 0,
+            to: 9,
+        };
+        assert_eq!(read_by_0_1_14(body(&want.written())), Some("want"));
+
+        // A request tells its recording beside what 0.1.14 reads of a
+        // track, and one from 0.1.14 is read as one that tells none.
+        let mut track = asked_for("One", 9);
+        track.recording = Recording {
+            isrc: Some("USRC17607839".to_owned()),
+            recording_id: None,
+            duration_ms: Some(215_000),
+        };
+        let request = Frame::Request {
+            request: 1,
+            list: None,
+            of: 1,
+            tracks: vec![track.clone()],
+        };
+        let written = request.written();
+        assert_eq!(read_by_0_1_14(body(&written)), Some("request"));
+        let said: Value = serde_json::from_slice(body(&written)).unwrap();
+        let told = &said["tracks"][0];
+        assert_eq!(told["title"], "One");
+        assert_eq!(told["size"], 9);
+        assert_eq!(told["isrc"], "USRC17607839");
+        assert_eq!(told.get("recording"), None);
+        assert_eq!(Frame::read(body(&written)), Some(request));
+        let old = br#"{"is":"request","request":1,"list":null,"of":1,"tracks":[{"title":"One","artist":"","album":"","year":null,"size":9}]}"#;
+        let Some(Frame::Request { tracks, .. }) = Frame::read(old) else {
+            panic!("a request of 0.1.14 is not read");
+        };
+        assert_eq!(tracks[0].recording, Recording::default());
+        assert_eq!(tracks[0].size, 9);
+    }
+
+    #[test]
+    fn a_song_is_told_by_no_more_than_a_name_and_a_code_are_long() {
+        let long = "n".repeat(MOST_NAMED + 1);
+        let fits = "n".repeat(MOST_NAMED);
+        let named = |key: &str, value: &str| {
+            let mut said = json!({"is": "named", "track": 1, "title": "One"});
+            said[key] = json!(value);
+            Frame::read(said.to_string().as_bytes())
+        };
+        // A name that is too long is no song at all: its file is sent.
+        for key in ["title", "artist", "album"] {
+            assert_eq!(named(key, &long), None, "{key}");
+            assert!(named(key, &fits).is_some(), "{key}");
+        }
+        // A code that is too long, or is no text, is no code: the song
+        // is told by its names.
+        let code = "c".repeat(MOST_CODE + 1);
+        for key in ["isrc", "recording"] {
+            let Some(Frame::Named { song, .. }) = named(key, &code) else {
+                panic!("a song with a long {key} is not read");
+            };
+            assert_eq!((song.isrc, song.recording_id), (None, None));
+        }
+        let odd = br#"{"is":"named","track":1,"title":"One","isrc":7,"duration":"long"}"#;
+        let Some(Frame::Named { song, .. }) = Frame::read(odd) else {
+            panic!("a song with an odd code is not read");
+        };
+        assert_eq!(song, TrackIdentity { title: "One".to_owned(), ..TrackIdentity::default() });
+
+        // And none that would not be read is told.
+        let mut song = self::named();
+        assert!(tellable(&song));
+        song.album = Some(long.clone());
+        assert!(!tellable(&song));
+        song.album = None;
+        song.isrc = Some(code);
+        assert!(!tellable(&song));
+
+        // As long as it gets, a song fits the frame a guest reads.
+        let song = TrackIdentity {
+            isrc: Some("c".repeat(MOST_CODE)),
+            recording_id: Some("c".repeat(MOST_CODE)),
+            title: "\u{1}".repeat(MOST_NAMED),
+            artist: Some("\u{1}".repeat(MOST_NAMED)),
+            album: Some("\u{1}".repeat(MOST_NAMED)),
+            duration_ms: Some(u64::MAX),
+        };
+        assert!(tellable(&song));
+        let frame = Frame::Named { track: u32::MAX, song };
+        let written = frame.written();
+        assert!(body(&written).len() <= MOST_FRAME);
+        assert_eq!(Frame::read(body(&written)), Some(frame));
+    }
+
     #[test]
     fn a_request_is_told_in_as_many_frames_as_its_tracks_need() {
         const MOST: usize = 4096;
@@ -880,6 +1188,12 @@ mod tests {
                     year: Some(1997),
                 },
                 size: index + 1,
+                // As long as what tells a recording gets.
+                recording: Recording {
+                    isrc: Some("USRC17607839".to_owned()),
+                    recording_id: Some("b1a9c0e9-d987-4042-ae91-78d6a3267d69".to_owned()),
+                    duration_ms: Some(u64::MAX),
+                },
             })
             .collect();
 
@@ -926,7 +1240,7 @@ mod tests {
         // More tracks than a playlist has are not read.
         let many = Frame::More {
             request: 6,
-            tracks: vec![asked("One", 1); MOST_LISTED + 5],
+            tracks: vec![asked_for("One", 1); MOST_LISTED + 5],
         };
         let Some(Frame::More { tracks, .. }) = Frame::read(body(&many.written())) else {
             panic!("not more of a request");

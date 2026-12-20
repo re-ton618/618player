@@ -81,6 +81,8 @@ pub(crate) struct Arriving(Arc<Shared>);
 struct Shared {
     path: PathBuf,
     size: u64,
+    /// It was here before it was asked for ([`Arriving::whole`]).
+    was_here: bool,
     /// Counts what happened to the file: a reader that lacked something
     /// tries again only once this moved.
     version: AtomicU64,
@@ -137,12 +139,37 @@ impl Arriving {
         Ok(Self(Arc::new(Shared {
             path,
             size,
+            was_here: false,
             version: AtomicU64::new(0),
             state: Mutex::new(State {
                 file: Some(file),
                 have: Spans::default(),
                 gone: false,
                 end: 0,
+                written: Instant::now(),
+                asked: None,
+                ask: None,
+            }),
+        })))
+    }
+
+    /// The file at `path` as it is now, every byte of it here: one this
+    /// player had all along, read as an arriving one is. It lacks nothing,
+    /// and nothing is written to it.
+    pub(crate) fn whole(path: PathBuf) -> io::Result<Self> {
+        let size = File::open(&path)?.metadata()?.len();
+        let mut have = Spans::default();
+        have.add(0, size);
+        Ok(Self(Arc::new(Shared {
+            path,
+            size,
+            was_here: true,
+            version: AtomicU64::new(0),
+            state: Mutex::new(State {
+                file: None,
+                have,
+                gone: false,
+                end: size,
                 written: Instant::now(),
                 asked: None,
                 ask: None,
@@ -188,6 +215,12 @@ impl Arriving {
         state.file = None;
         drop(state);
         self.0.version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Whether it is a file this player had all along ([`Self::whole`]),
+    /// not one that arrived.
+    pub(crate) fn was_here(&self) -> bool {
+        self.0.was_here
     }
 
     pub(crate) fn is_gone(&self) -> bool {
@@ -332,6 +365,11 @@ impl Read for Reader {
         }
         let most = usize::try_from(ahead).map_or(buffer.len(), |ahead| ahead.min(buffer.len()));
         let read = self.file.read(&mut buffer[..most])?;
+        if read == 0 {
+            // Bytes that were here are not: the file was cut short under
+            // its reader, which is not its end.
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "the file is shorter than it was"));
+        }
         self.at += read as u64;
         self.file_at = self.at;
         self.reading.at.store(self.at, Ordering::Relaxed);
@@ -363,6 +401,34 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let arriving = Arriving::create(folder.path().join("1"), size).unwrap();
         (folder, arriving)
+    }
+
+    #[test]
+    fn a_file_that_was_here_all_along_is_read_whole_and_never_written() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("own.flac");
+        std::fs::write(&path, b"all of it").unwrap();
+        let own = Arriving::whole(path.clone()).unwrap();
+        assert!(own.is_whole() && !own.is_gone());
+        assert_eq!((own.size(), own.have(), own.gap(0)), (9, 9, None));
+        let mut read = String::new();
+        own.reader().unwrap().read_to_string(&mut read).unwrap();
+        assert_eq!(read, "all of it");
+        // Nothing arrives of it, and taking it back leaves the file.
+        assert!(own.write(0, b"x").is_err());
+        own.withdraw();
+        assert!(own.reader().unwrap().read(&mut [0; 4]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"all of it");
+        // One that is not there is no file.
+        assert!(Arriving::whole(folder.path().join("none")).is_err());
+
+        // Cut short under its reader, it fails: that is not its end.
+        let own = Arriving::whole(path.clone()).unwrap();
+        let mut reader = own.reader().unwrap();
+        assert_eq!(reader.read(&mut [0; 4]).unwrap(), 4);
+        File::create(&path).unwrap().write_all(b"all").unwrap();
+        let cut = reader.read(&mut [0; 4]).unwrap_err();
+        assert_eq!(cut.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
