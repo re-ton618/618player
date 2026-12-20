@@ -16,6 +16,7 @@ const MIGRATIONS: &[Migration] = &[
     play_counts,
     listening_history,
     track_identifiers,
+    dismissed_duplicates,
 ];
 
 /// Brings `connection`'s schema up to this build's. A database a newer
@@ -175,6 +176,22 @@ fn track_identifiers(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
          ALTER TABLE tracks ADD COLUMN recording_id TEXT;
 
          UPDATE tracks SET metadata_state = 0 WHERE metadata_state = 1;",
+    )
+}
+
+/// Step 6: the sets of tracks the user said are not duplicates of each
+/// other (`super::duplicates`), named by the ids of their tracks, which a
+/// track keeps through every rescan.
+fn dismissed_duplicates(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "CREATE TABLE dismissed_duplicates (
+             set_id INTEGER NOT NULL,
+             track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+             PRIMARY KEY (set_id, track_id)
+         ) WITHOUT ROWID;
+
+         CREATE INDEX dismissed_duplicates_track_id
+             ON dismissed_duplicates(track_id);",
     )
 }
 

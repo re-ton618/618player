@@ -3,6 +3,7 @@ mod artists;
 mod backup;
 mod dates;
 mod deletion;
+mod duplicates;
 mod equalizer;
 mod input;
 mod layout;
@@ -149,6 +150,9 @@ pub(crate) struct Model {
     lyrics: lyrics::State,
     /// What the Stats tab shows.
     stats: stats_tab::State,
+    /// The songs the library has more than one file of, and what is
+    /// chosen of them (the Duplicates tab).
+    duplicates: duplicates::State,
     /// When each listen under way started, by its serial: what names it
     /// in the library.
     listens: HashMap<u64, Moment>,
@@ -205,6 +209,7 @@ impl Default for Model {
             artists: artists::State::default(),
             lyrics: lyrics::State::default(),
             stats: stats_tab::State::default(),
+            duplicates: duplicates::State::default(),
             listens: HashMap::new(),
             clock: Moment::now,
         };
@@ -488,6 +493,8 @@ enum Message {
     DeleteFilePressed(i64),
     /// The file of the track of this id was deleted.
     FileDeleted(i64),
+    /// The Duplicates tab was used, or what it asked for came back.
+    Duplicates(duplicates::Message),
     /// Every setting is to be backed up to a file the user chooses.
     BackUpPressed,
     /// A backup the user chooses is to be taken up.
@@ -663,6 +670,24 @@ enum Effect {
         title: String,
         mode: deletion::Mode,
     },
+    /// Asks the user whether these copies of songs the library has more
+    /// than once are to be removed: how many files, how many bytes, and
+    /// where they go. A yes comes back as
+    /// [`duplicates::Message::Confirmed`].
+    ConfirmDuplicates {
+        merges: Vec<crate::library::Merge>,
+        copies: usize,
+        bytes: u64,
+        mode: deletion::Mode,
+    },
+    /// Removes the files of copies whose playlists and listens the copies
+    /// that stay have by now, as `mode` says, each only if it and the file
+    /// of the copy that stays are still as they were scanned. What came
+    /// of it comes back as [`duplicates::Message::FilesRemoved`].
+    RemoveDuplicateFiles {
+        removals: Vec<crate::library::Removal>,
+        mode: deletion::Mode,
+    },
     /// Shows the system's save dialog and writes a backup of every setting
     /// and these folders where the user chose; what came of it comes back
     /// as [`Message::BackedUp`].
@@ -692,6 +717,9 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     if matches!(message, Message::LibraryEvent(_)) {
         model.mornye.library_changed();
     }
+    if let Message::LibraryEvent(event) = &message {
+        model.duplicates.library_changed(event);
+    }
     let (held, tuned) = (model.room.holds_engine(), model.room.tuned());
     let mut effects = model.handle(message);
     model.share_engine(held, tuned, &mut effects);
@@ -713,6 +741,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     model.sync_artists();
     model.sync_listings();
     effects.extend(model.sync_stats());
+    effects.extend(model.sync_duplicates());
     effects.extend(model.sync_queued());
     effects.extend(model.sync_playlist_artwork());
     effects.extend(model.sync_lyrics());
@@ -781,6 +810,10 @@ impl Model {
                     if self.playlists.chosen().map(|playlist| playlist.id) != shown {
                         return vec![Effect::ScrollToTop(Listing::Playlist)];
                     }
+                }
+                LibraryEvent::Duplicates(found) => duplicates::found(self, found),
+                LibraryEvent::DuplicatesMerged(merged) => {
+                    return duplicates::merged(self, *merged);
                 }
                 LibraryEvent::Failed(error) => crate::platform::report_error(&format!("Library failed: {error}")),
             },
@@ -1414,6 +1447,7 @@ impl Model {
                 }
             }
             Message::FileDeleted(track_id) => return self.file_deleted(track_id),
+            Message::Duplicates(message) => return duplicates::update(self, message),
             // The session is given out by `update`, which also waits for
             // the room to be left.
             Message::Closing => return self.room.close(),
@@ -1736,6 +1770,13 @@ impl Model {
         self.stats
             .ask(today)
             .map(|period| Effect::Library(LibraryCommand::Stats(period)))
+    }
+
+    /// Asks the library for its duplicates while the Duplicates tab shows
+    /// and those it shows are behind.
+    fn sync_duplicates(&mut self) -> Option<Effect> {
+        (self.tabs.shows(tabs::Kind::Duplicates) && self.duplicates.ask())
+            .then_some(Effect::Library(LibraryCommand::FindDuplicates))
     }
 
     /// The naming prompt's name, when it has one, makes the playlist or

@@ -6,6 +6,8 @@ use nsh_core::prelude::*;
 
 use super::{CELL_PADDING, TAG_LETTER_SPACING, TAG_TEXT_SIZE};
 use crate::app::store::Store;
+#[cfg(not(target_os = "android"))]
+use crate::app::tabs::{Kind, Message as TabMessage};
 use crate::app::Message;
 use crate::library::Folder;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
@@ -66,7 +68,8 @@ pub(super) fn page(store: Store) -> View {
 }
 
 /// Where a file deleted from a track's menu goes: to the system's trash,
-/// or off the disk for good.
+/// or off the disk for good; and the way to the Duplicates tab, which
+/// deletes the same way.
 #[cfg(not(target_os = "android"))]
 fn deletion(store: Store) -> View {
     use crate::app::deletion::Mode;
@@ -83,11 +86,25 @@ fn deletion(store: Store) -> View {
         .border_color(border)
     };
 
-    view().w_full().child(section_title("Files")).child(
-        ui::label_column_row("When deleting a file")
-            .child(mode(Mode::Trash))
-            .child(mode(Mode::Permanent)),
-    )
+    view()
+        .w_full()
+        .child(section_title("Files"))
+        .child(
+            ui::label_column_row("When deleting a file")
+                .child(mode(Mode::Trash))
+                .child(mode(Mode::Permanent)),
+        )
+        .child(
+            ui::label_column_row("The same song more than once")
+                .child(view().flex_1())
+                .child(
+                    ui::button("Find duplicates", move || {
+                        store.dispatch(Message::Tabs(TabMessage::Open(Kind::Duplicates)));
+                    })
+                    .border_l_1()
+                    .border_color(border),
+                ),
+        )
 }
 
 /// A folder: its path, `NOT FOUND` while it is not there (an unplugged

@@ -2605,7 +2605,7 @@ fn called(name: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::platform::room::{test_invite as invite, Entered};
 
@@ -2656,7 +2656,7 @@ mod tests {
         }
     }
 
-    fn hosting() -> State {
+    pub(in crate::app) fn hosting() -> State {
         let mut room = State::default();
         assert_eq!(room.update(Message::CreatePressed), [open(1, NAMELESS)]);
         hear(&mut room, Heard::Opened(Ok(invite())));

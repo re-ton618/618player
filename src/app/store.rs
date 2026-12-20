@@ -492,6 +492,15 @@ impl Store {
                     title,
                     mode,
                 } => self.delete_file(track, path, title, mode),
+                Effect::ConfirmDuplicates {
+                    merges,
+                    copies,
+                    bytes,
+                    mode,
+                } => self.confirm_duplicates(merges, copies, bytes, mode),
+                Effect::RemoveDuplicateFiles { removals, mode } => {
+                    self.remove_duplicate_files(removals, mode);
+                }
                 Effect::BackUp { folders, at } => self.back_up(folders, at),
                 Effect::PickBackup => self.pick_backup(),
                 Effect::CopyPreferences(folders) => self.copy_preferences(folders),
@@ -553,6 +562,100 @@ impl Store {
                         .await;
                 }
             }
+        });
+    }
+
+    /// Asks the user, in the system's alert, whether `copies` files of
+    /// songs the library has more than once are to be removed, saying
+    /// that it is files that go, where to, and how much room that makes.
+    /// Asked whichever way files are deleted: these are many at once.
+    fn confirm_duplicates(
+        &self,
+        merges: Vec<library::Merge>,
+        copies: usize,
+        bytes: u64,
+        mode: deletion::Mode,
+    ) {
+        let store = *self;
+        let files = if copies == 1 {
+            "1 file".to_owned()
+        } else {
+            format!("{copies} files")
+        };
+        let size = super::view::file_size(bytes);
+        let trash = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
+        let (title, description, action) = match mode {
+            deletion::Mode::Trash => (
+                format!("Move {files} to the {trash}?"),
+                format!(
+                    "{files} ({size}) are taken off the disk and put in the {trash}, where they \
+                     can be taken back from. A copy of every song stays, and gets the playlists, \
+                     play counts and listening history of those that go."
+                ),
+                "Move",
+            ),
+            deletion::Mode::Permanent => (
+                format!("Delete {files} from disk?"),
+                format!(
+                    "{files} ({size}) are deleted from the disk for good; they cannot be taken \
+                     back. A copy of every song stays, and gets the playlists, play counts and \
+                     listening history of those that go."
+                ),
+                "Delete",
+            ),
+        };
+        spawn(async move {
+            let answer = alert_dialog()
+                .title(title)
+                .description(description)
+                .cancel("cancel", "Cancel")
+                .destructive("remove", action)
+                .show();
+            let sure = answer
+                .await
+                .is_ok_and(|answer| answer.action.as_deref() == Some("remove"));
+            if sure {
+                store.dispatch(Message::Duplicates(
+                    super::duplicates::Message::Confirmed(merges),
+                ));
+            }
+        });
+    }
+
+    /// Removes the files of `removals` as `mode` says, one after another:
+    /// each once more only if it and the file of the copy that stays are
+    /// as they were scanned, read right before it goes.
+    fn remove_duplicate_files(&self, removals: Vec<library::Removal>, mode: deletion::Mode) {
+        let store = *self;
+        spawn(async move {
+            let (mut gone, mut left) = (Vec::new(), Vec::new());
+            for removal in removals {
+                let track = removal.track;
+                let path = removal.file.0.clone();
+                let stale = blocking(move || removal.stale()).await;
+                let removed = match stale {
+                    Err(error) => Err(error.to_string()),
+                    Ok(Some(why)) => Err(why.said().to_owned()),
+                    Ok(None) => match mode {
+                        deletion::Mode::Trash => move_to_trash(path).await.map(|_| ()),
+                        deletion::Mode::Permanent => blocking(move || {
+                            std::fs::remove_file(&path).map_err(|error| error.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|error| Err(error.to_string())),
+                    },
+                };
+                match removed {
+                    Ok(()) => gone.push(track),
+                    Err(error) => {
+                        eprintln!("Removing a duplicate failed: {error}");
+                        left.push((track, error));
+                    }
+                }
+            }
+            store.dispatch(Message::Duplicates(
+                super::duplicates::Message::FilesRemoved { gone, left },
+            ));
         });
     }
 

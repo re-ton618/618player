@@ -34,12 +34,14 @@ pub(super) enum Kind {
     Mornye,
     /// The room friends are let into, to hear what plays here.
     Room,
+    /// The songs the library has more than one file of.
+    Duplicates,
     Settings,
 }
 
 impl Kind {
     /// Every tab, in the order the + menu offers them.
-    pub(super) const ALL: [Self; 15] = [
+    pub(super) const ALL: [Self; 16] = [
         Self::Library,
         Self::Albums,
         Self::Artists,
@@ -54,6 +56,7 @@ impl Kind {
         Self::SongInformation,
         Self::Visualizer,
         Self::Equalizer,
+        Self::Duplicates,
         Self::Settings,
     ];
 
@@ -73,6 +76,7 @@ impl Kind {
             Self::Stats => "Stats",
             Self::Mornye => "Mornye",
             Self::Room => "Listen Together",
+            Self::Duplicates => "Duplicates",
             Self::Settings => "Settings",
         }
     }
@@ -93,13 +97,15 @@ impl Kind {
             Self::Stats => "stats",
             Self::Mornye => "mornye",
             Self::Room => "room",
+            Self::Duplicates => "duplicates",
             Self::Settings => "settings",
         }
     }
 
-    /// Whether the + menus offer it: a phone pairs with no Mornye.
+    /// Whether the + menus offer it: a phone pairs with no Mornye, and
+    /// deletes no files, a duplicate's no more than another's.
     pub(super) const fn offered(self) -> bool {
-        !(cfg!(target_os = "android") && matches!(self, Self::Mornye))
+        !(cfg!(target_os = "android") && matches!(self, Self::Mornye | Self::Duplicates))
     }
 
     pub(super) fn from_slug(slug: &str) -> Option<Self> {
@@ -712,6 +718,7 @@ mod tests {
                 | Kind::Room
                 | Kind::Visualizer
                 | Kind::Equalizer
+                | Kind::Duplicates
                 | N
                 | Q
                 | S

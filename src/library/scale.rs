@@ -283,6 +283,17 @@ fn scale_of_identity_at_50_000_tracks() {
         });
         println!("    {} groups", groups.len());
     }
+    // What the Duplicates tab is told: the groups, the best copy first.
+    let by_id: std::collections::HashMap<i64, Track> =
+        tracks.iter().map(|track| (track.id, track.clone())).collect();
+    let found = timed("duplicates: found among 60,000 tracks", || {
+        super::duplicates::find(&index, &by_id, &super::duplicates::Dismissed::default())
+    });
+    println!(
+        "    {} sure groups, {} possible",
+        found.sure.len(),
+        found.possible.len()
+    );
     let mut index = index;
     timed("identity: 60,000 tracks updated one by one", || {
         for track in &tracks {

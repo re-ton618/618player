@@ -224,6 +224,21 @@ impl State {
         entry
     }
 
+    /// Has every entry of track `from` be of track `into`, another file
+    /// of its song, where it is and under its key.
+    pub(super) fn repoint(&mut self, from: i64, into: i64) {
+        let mut changed = false;
+        let entries = self
+            .order
+            .iter_mut()
+            .chain(self.unshuffled.iter_mut().flatten());
+        for entry in entries.filter(|entry| entry.track_id == from) {
+            entry.track_id = into;
+            changed = true;
+        }
+        self.revision += u64::from(changed);
+    }
+
     /// Takes the entry of `key` out.
     pub(super) fn remove(&mut self, key: u64) -> Removed {
         let Some(index) = self.index_of(key) else {

@@ -2,6 +2,7 @@ mod add_tab_menu;
 mod albums;
 mod artists;
 mod columns;
+mod duplicates;
 mod equalizer;
 mod format;
 mod mornye;
@@ -28,7 +29,7 @@ mod workspace;
 
 pub(super) use albums::album_view;
 pub(super) use artists::artist_view;
-pub(super) use format::total_duration;
+pub(super) use format::{file_size, total_duration};
 pub(super) use playback::progress;
 pub(super) use playlist_prompt::playlist_prompt;
 pub(super) use update_prompt::update_prompt;

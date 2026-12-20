@@ -9,10 +9,11 @@
 mod artwork;
 mod cache;
 mod catalog;
+mod duplicates;
 mod filter;
 #[cfg_attr(
     not(test),
-    allow(dead_code, reason = "the duplicate finder and the rooms are built on it next")
+    allow(dead_code, reason = "the rooms are built on the rest of it next")
 )]
 mod identity;
 mod listens;
@@ -43,8 +44,12 @@ pub(crate) use lyrics::parse as parse_lyrics;
 pub(crate) use filter::{
     SortColumn, SortDirection, album_track_indices, matching_in_order, matching_track_indices,
 };
-#[allow(unused_imports, reason = "the duplicate finder and the rooms are built on it next")]
-pub(crate) use identity::{IdentityIndex, MatchGroup, MatchLevel, TrackIdentity, TrackMatch};
+pub(crate) use duplicates::{
+    Found as Duplicates, Group as DuplicateGroup, Merge, Merged, Refusal, Removal, Seen,
+};
+pub(crate) use identity::MatchLevel;
+#[allow(unused_imports, reason = "the rooms are built on them next")]
+pub(crate) use identity::{IdentityIndex, MatchGroup, TrackIdentity, TrackMatch};
 pub(crate) use listens::{Listen, ListenEnd, Moment};
 pub(crate) use service::Library;
 pub(crate) use stats::{Bar, Entry, Period, Report};
@@ -109,6 +114,21 @@ pub(crate) enum LibraryCommand {
     ExportListens(PathBuf),
     /// Scans every folder again: the app may read what it could not.
     Rescan,
+    /// Finds the songs the library has more than one file of, told back
+    /// as [`LibraryEvent::Duplicates`].
+    FindDuplicates,
+    /// These tracks are not duplicates of each other: the group of them
+    /// is found no more. The duplicates are told again.
+    DismissDuplicates(Vec<i64>),
+    /// Forgets every group that was dismissed. The duplicates are told
+    /// again.
+    RestoreDismissedDuplicates,
+    /// Gives what belongs to copies that are to go (their places in the
+    /// playlists, their listens and their plays) to the copies that stay,
+    /// for those whose files are still as they were scanned. Which may go
+    /// is told back as [`LibraryEvent::DuplicatesMerged`]; removing their
+    /// files is the app's.
+    MergeDuplicates(Vec<Merge>),
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +150,10 @@ pub(crate) enum LibraryEvent {
     Stats(Box<Report>),
     /// The listening history was written to this file, or why not.
     Exported(Result<PathBuf, String>),
+    /// The duplicates asked for.
+    Duplicates(Box<Duplicates>),
+    /// What came of merging duplicates: the copies whose files may go.
+    DuplicatesMerged(Box<Merged>),
     Failed(String),
 }
 

@@ -5,7 +5,7 @@ use chrono::{DateTime, Local};
 use crate::app::dates;
 
 /// Bytes in the largest binary unit under 1024 of them, to a tenth.
-pub(super) fn file_size(bytes: u64) -> String {
+pub(in crate::app) fn file_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     if bytes < 1_024 {
         return format!("{bytes} bytes");

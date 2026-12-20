@@ -10,6 +10,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::cache::{Cache, CacheResult};
+use super::duplicates::{self, Merge, Merged, Removal};
+use super::identity::IdentityIndex;
 use super::listens::{self, Moment};
 use super::metadata::{self, MetadataJob};
 use super::scanner::{self, is_within};
@@ -109,6 +111,7 @@ fn run(
         watcher,
         pending: Pending::default(),
         jobs: VecDeque::new(),
+        identity: None,
         unsettled: true,
         emit,
         listening: true,
@@ -174,6 +177,10 @@ struct Service<E> {
     /// Tracks whose tags are to be read, a batch at a time between
     /// whatever else is asked.
     jobs: VecDeque<i64>,
+    /// What tells the songs of the library apart, from when its
+    /// duplicates are first asked for, and kept true from then on: made
+    /// once, here, off the UI thread.
+    identity: Option<IdentityIndex>,
     /// Something changed since the library was last said to be complete.
     unsettled: bool,
     emit: E,
@@ -246,6 +253,78 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
                 ));
             }
             LibraryCommand::Rescan => self.rescan(Dirty::Everything),
+            LibraryCommand::FindDuplicates => self.find_duplicates(),
+            LibraryCommand::DismissDuplicates(tracks) => {
+                if let Err(error) = self.cache.dismiss_duplicates(&tracks) {
+                    self.fail(error);
+                }
+                self.find_duplicates();
+            }
+            LibraryCommand::RestoreDismissedDuplicates => {
+                if let Err(error) = self.cache.restore_dismissed_duplicates() {
+                    self.fail(error);
+                }
+                self.find_duplicates();
+            }
+            LibraryCommand::MergeDuplicates(merges) => {
+                let merged = self.merge_duplicates(&merges);
+                if !merged.removals.is_empty() {
+                    self.refresh_playlists();
+                }
+                self.emit(LibraryEvent::DuplicatesMerged(Box::new(merged)));
+            }
+        }
+    }
+
+    /// Tells the app the library's duplicates as they are now.
+    fn find_duplicates(&mut self) {
+        let dismissed = match self.cache.dismissed_duplicates() {
+            Ok(dismissed) => dismissed,
+            Err(error) => return self.fail(error),
+        };
+        let tracks = self.cache.by_id();
+        let index = self
+            .identity
+            .get_or_insert_with(|| IdentityIndex::of(tracks.values()));
+        let found = duplicates::find(index, tracks, &dismissed);
+        self.emit(LibraryEvent::Duplicates(Box::new(found)));
+    }
+
+    /// Checks `merges` against the database and the disk, and gives what
+    /// belongs to the copies that may go to the copies that stay.
+    fn merge_duplicates(&mut self, merges: &[Merge]) -> Merged {
+        let tracks = self.cache.by_id();
+        let (allowed, refused) = duplicates::checked(merges, tracks, scanner::fingerprint);
+        let file = |id: &i64| {
+            let track = &tracks[id];
+            (track.path.clone(), track.size, track.modified_ns)
+        };
+        let removals: Vec<Removal> = allowed
+            .iter()
+            .map(|(track, into)| Removal {
+                track: *track,
+                into: *into,
+                file: file(track),
+                kept_file: file(into),
+            })
+            .collect();
+        match self.cache.merge_duplicates(&allowed) {
+            Ok(plays) => {
+                // The stats are of other tracks from here on.
+                self.unsettled |= !removals.is_empty();
+                Merged {
+                    removals,
+                    refused,
+                    plays,
+                    failed: None,
+                }
+            }
+            Err(error) => Merged {
+                removals: Vec::new(),
+                refused,
+                plays: Vec::new(),
+                failed: Some(error.to_string()),
+            },
         }
     }
 
@@ -419,6 +498,11 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
 
     fn changed(&mut self, tracks: Vec<super::Track>) {
         if !tracks.is_empty() {
+            if let Some(index) = &mut self.identity {
+                for track in &tracks {
+                    index.update(track);
+                }
+            }
             self.unsettled = true;
             self.emit(LibraryEvent::Changed(tracks));
         }
@@ -445,6 +529,11 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
         let updates = extract_batch(&jobs);
         match self.cache.store_updates(&updates) {
             Ok(()) => {
+                if let Some(index) = &mut self.identity {
+                    for track in updates.iter().filter_map(|update| self.cache.track(update.id)) {
+                        index.update(track);
+                    }
+                }
                 self.unsettled = true;
                 self.emit(LibraryEvent::MetadataBatch(updates));
             }
@@ -520,6 +609,9 @@ mod tests {
         changes: usize,
         /// How many tracks' tags it told it read.
         read: usize,
+        /// The duplicates it told last, and what came of the last merge.
+        duplicates: Option<crate::library::Duplicates>,
+        merged: Option<Merged>,
     }
 
     impl Following {
@@ -544,6 +636,8 @@ mod tests {
                 playlists: Vec::new(),
                 changes: 0,
                 read: 0,
+                duplicates: None,
+                merged: None,
             }
         }
 
@@ -562,31 +656,51 @@ mod tests {
                     .recv_timeout(left)
                     .unwrap_or_else(|_| panic!("{what}: not in time"));
                 complete = matches!(event, LibraryEvent::Complete);
-                match event {
-                    LibraryEvent::Loaded(tracks) => {
-                        self.tracks = tracks.into_iter().map(|track| (track.id, track)).collect();
-                    }
-                    LibraryEvent::Changed(tracks) => {
-                        self.changes += 1;
-                        for track in tracks {
-                            self.tracks.insert(track.id, track);
-                        }
-                    }
-                    LibraryEvent::MetadataBatch(updates) => {
-                        self.read += updates.len();
-                        for update in updates {
-                            if let Some(track) = self.tracks.get_mut(&update.id) {
-                                track.apply(update);
-                            }
-                        }
-                    }
-                    LibraryEvent::Folders(folders) => self.folders = folders,
-                    LibraryEvent::Playlists(playlists) => self.playlists = playlists,
-                    LibraryEvent::Complete
-                    | LibraryEvent::Stats(_)
-                    | LibraryEvent::Exported(_) => {}
-                    LibraryEvent::Failed(error) => panic!("{what}: {error}"),
+                self.take(what, event);
+            }
+        }
+
+        /// Takes events until `done` holds, whether the library is
+        /// complete or not: what it answers is told at once.
+        fn until_told(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+            let deadline = Instant::now() + PATIENCE;
+            while !done(self) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let event = self
+                    .events
+                    .recv_timeout(left)
+                    .unwrap_or_else(|_| panic!("{what}: not in time"));
+                self.take(what, event);
+            }
+        }
+
+        fn take(&mut self, what: &str, event: LibraryEvent) {
+            match event {
+                LibraryEvent::Loaded(tracks) => {
+                    self.tracks = tracks.into_iter().map(|track| (track.id, track)).collect();
                 }
+                LibraryEvent::Changed(tracks) => {
+                    self.changes += 1;
+                    for track in tracks {
+                        self.tracks.insert(track.id, track);
+                    }
+                }
+                LibraryEvent::MetadataBatch(updates) => {
+                    self.read += updates.len();
+                    for update in updates {
+                        if let Some(track) = self.tracks.get_mut(&update.id) {
+                            track.apply(update);
+                        }
+                    }
+                }
+                LibraryEvent::Folders(folders) => self.folders = folders,
+                LibraryEvent::Playlists(playlists) => self.playlists = playlists,
+                LibraryEvent::Duplicates(found) => self.duplicates = Some(*found),
+                LibraryEvent::DuplicatesMerged(merged) => self.merged = Some(*merged),
+                LibraryEvent::Complete
+                | LibraryEvent::Stats(_)
+                | LibraryEvent::Exported(_) => {}
+                LibraryEvent::Failed(error) => panic!("{what}: {error}"),
             }
         }
 
@@ -1069,6 +1183,224 @@ mod tests {
 
         let scans = library.changes - changes_before;
         assert!(scans <= 10, "500 files took {scans} scans");
+        library.stop();
+    }
+
+    /// One song as three files of `music`: tagged alike, of other lengths
+    /// of file, with an ISRC that tells them one recording.
+    fn copies(music: &Path) -> [PathBuf; 3] {
+        use lofty::config::WriteOptions;
+        use lofty::tag::{ItemKey, Tag, TagExt, TagType};
+
+        let paths = ["first/song.wav", "second/song.wav", "second/again.wav"].map(|at| music.join(at));
+        for (path, rate) in paths.iter().zip([96_000, 48_000, 44_100]) {
+            write_wav(path, rate, rate);
+            let mut tag = Tag::new(TagType::Id3v2);
+            tag.insert_text(ItemKey::TrackTitle, "Song".to_owned());
+            tag.insert_text(ItemKey::TrackArtist, "Artist".to_owned());
+            tag.insert_text(ItemKey::Isrc, "USRC17607839".to_owned());
+            tag.save_to_path(path, WriteOptions::default()).unwrap();
+        }
+        paths
+    }
+
+    fn all_read(library: &Following, files: usize) -> bool {
+        let present = library.present();
+        present.len() == files
+            && present
+                .iter()
+                .all(|track| track.metadata_state == MetadataState::Ready)
+    }
+
+    fn found(library: &mut Following) -> crate::library::Duplicates {
+        library.duplicates = None;
+        library.send(LibraryCommand::FindDuplicates);
+        library.until_told("the duplicates", |library| library.duplicates.is_some());
+        library.duplicates.take().unwrap()
+    }
+
+    fn merge(library: &mut Following, merges: Vec<Merge>) -> Merged {
+        library.merged = None;
+        library.send(LibraryCommand::MergeDuplicates(merges));
+        library.until_told("the merge", |library| library.merged.is_some());
+        library.merged.take().unwrap()
+    }
+
+    #[test]
+    fn duplicates_follow_the_disk_and_a_dismissed_group_survives_rescans_and_a_restart() {
+        use crate::library::MatchLevel;
+
+        let (home, music) = music();
+        let [best, second, third] = copies(&music);
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| all_read(library, 7));
+        let id = |library: &Following, path: &Path| {
+            library.tracks.values().find(|track| track.path == path).unwrap().id
+        };
+        let ids = [&best, &second, &third].map(|path| id(&library, path));
+
+        // One group, the file of the highest rate first; the four files
+        // that came with the folder are one song each.
+        let told = found(&mut library);
+        assert_eq!(told.sure.len(), 1);
+        assert_eq!(told.sure[0].level, MatchLevel::Exact);
+        assert_eq!(told.sure[0].tracks, ids);
+        assert_eq!((told.files, told.unread, told.dismissed), (7, 0, 0));
+
+        // A copy that goes from the disk goes from the group, and comes
+        // back to it with its file.
+        let aside = home.path().join("aside.wav");
+        fs::rename(&third, &aside).unwrap();
+        library.until("a copy gone", |library| all_read(library, 6));
+        assert_eq!(found(&mut library).sure[0].tracks, ids[..2]);
+
+        // The two that are left are said not to be duplicates.
+        library.send(LibraryCommand::DismissDuplicates(ids[..2].to_vec()));
+        library.duplicates = None;
+        library.until_told("the dismissal", |library| library.duplicates.is_some());
+        let told = library.duplicates.take().unwrap();
+        assert!(told.sure.is_empty() && told.possible.is_empty());
+        assert_eq!(told.dismissed, 1);
+
+        // Still so after everything is scanned again, and after a restart.
+        library.send(LibraryCommand::Rescan);
+        assert_eq!(found(&mut library).dismissed, 1);
+        library.stop();
+        let mut library = Following::start(home.path(), &music);
+        library.until("the second run", |library| all_read(library, 6));
+        let told = found(&mut library);
+        assert!(told.sure.is_empty());
+        assert_eq!(told.dismissed, 1);
+
+        // A copy that was not there to be judged brings the group back.
+        fs::rename(&aside, &third).unwrap();
+        library.until("the copy back", |library| all_read(library, 7));
+        let told = found(&mut library);
+        assert_eq!(told.sure.len(), 1);
+        assert_eq!(told.sure[0].tracks.len(), 3);
+        assert_eq!(told.dismissed, 0);
+
+        // And all of it comes back when the dismissals are forgotten.
+        library.send(LibraryCommand::DismissDuplicates(told.sure[0].tracks.clone()));
+        library.duplicates = None;
+        library.until_told("the dismissal", |library| library.duplicates.is_some());
+        assert_eq!(library.duplicates.take().unwrap().dismissed, 1);
+        library.send(LibraryCommand::RestoreDismissedDuplicates);
+        library.until_told("the restoring", |library| library.duplicates.is_some());
+        assert_eq!(library.duplicates.take().unwrap().sure.len(), 1);
+        library.stop();
+    }
+
+    #[test]
+    fn a_merge_carries_playlists_and_listens_over_and_spares_files_that_changed() {
+        use crate::library::listens::{Listen, ListenEnd, Moment};
+        use crate::library::{Refusal, Seen};
+
+        let (home, music) = music();
+        let [best, second, third] = copies(&music);
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| all_read(library, 7));
+        let track = |library: &Following, path: &Path| {
+            library.tracks.values().find(|track| track.path == path).unwrap().clone()
+        };
+        let (keep, lesser, least) = (
+            track(&library, &best),
+            track(&library, &second),
+            track(&library, &third),
+        );
+        let other = library.named("1.wav").unwrap().id;
+
+        library.send(LibraryCommand::CreatePlaylist {
+            name: "Both".to_owned(),
+            tracks: vec![lesser.id, other, keep.id],
+        });
+        library.send(LibraryCommand::CreatePlaylist {
+            name: "Lesser".to_owned(),
+            tracks: vec![other, least.id, lesser.id],
+        });
+        let heard = |track_id: i64, at: i64| {
+            LibraryCommand::RecordListen(Listen {
+                track_id,
+                started: Moment {
+                    utc_ms: at,
+                    offset_min: 0,
+                },
+                heard_ms: 1_000,
+                counted: true,
+                end: Some(ListenEnd::Finished),
+            })
+        };
+        library.send(heard(keep.id, 1_000));
+        library.send(heard(lesser.id, 2_000));
+        library.send(heard(lesser.id, 3_000));
+        library.send(heard(least.id, 4_000));
+
+        // The least copy is written to after it was scanned and chosen:
+        // it is not what the user saw, and stays. So would the others if
+        // the copy to keep had changed.
+        let asked = vec![Merge {
+            keep: Seen::of(&keep),
+            remove: vec![Seen::of(&lesser), Seen::of(&least), Seen::of(&keep)],
+        }];
+        write_wav(&third, 44_100, 22_050);
+        let merged = merge(&mut library, asked);
+        let removed: Vec<i64> = merged.removals.iter().map(|removal| removal.track).collect();
+        assert_eq!(removed, [lesser.id]);
+        assert_eq!(merged.removals[0].into, keep.id);
+        assert_eq!(merged.removals[0].file.0, second);
+        assert_eq!(merged.removals[0].stale(), None);
+        assert!(merged.refused.contains(&(keep.id, Refusal::Kept)));
+        let least_refused = merged.refused.iter().find(|(id, _)| *id == least.id).unwrap().1;
+        assert_eq!(least_refused, Refusal::Changed);
+        assert_eq!(merged.failed, None);
+        // Its plays are the kept copy's.
+        assert_eq!(merged.plays, [(keep.id, 3), (lesser.id, 0)]);
+
+        // The playlists have the copy that stays where the other was,
+        // once; nothing of the file is touched by the library.
+        library.until_playlists(
+            "the playlists merged",
+            &[
+                ("Both", vec![other, keep.id]),
+                ("Lesser", vec![other, least.id, keep.id]),
+            ],
+        );
+        assert!(second.is_file() && best.is_file());
+
+        // A listen of the removed copy that was under way is the kept
+        // copy's too, and the stats count them all as its.
+        library.send(heard(lesser.id, 5_000));
+        library.send(LibraryCommand::Stats(Period::AllTime));
+        let deadline = Instant::now() + PATIENCE;
+        let report = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match library.events.recv_timeout(left).expect("the stats") {
+                LibraryEvent::Stats(report) => break report,
+                LibraryEvent::Failed(error) => panic!("{error}"),
+                _ => {}
+            }
+        };
+        let plays = |id: i64| {
+            report
+                .top_tracks
+                .iter()
+                .find(|entry| entry.track_id == Some(id))
+                .map(|entry| entry.plays)
+        };
+        assert_eq!(plays(keep.id), Some(4));
+        assert_eq!(plays(lesser.id), None);
+
+        // The file removed, as the app does once the merge is told: the
+        // track goes absent and what is left is no group of three.
+        fs::remove_file(&second).unwrap();
+        library.until("the copy gone", |library| library.present().len() == 6);
+
+        // After a restart the plays and the history are as they were.
+        library.stop();
+        let mut library = Following::start(home.path(), &music);
+        library.until("the second run", |library| library.present().len() == 6);
+        assert_eq!(library.tracks[&keep.id].play_count, 4);
+        assert_eq!(library.tracks[&lesser.id].play_count, 0);
         library.stop();
     }
 }

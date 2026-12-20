@@ -88,6 +88,16 @@ pub(super) fn scan(
     tracks
 }
 
+/// How large the file at `path` is and when it was last written, as a
+/// scan tells them of a track ([`DiscoveredTrack`]); none when no file is
+/// there.
+pub(crate) fn fingerprint(path: &Path) -> Option<(u64, i64)> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    metadata
+        .is_file()
+        .then(|| (metadata.len(), modified_ns(&metadata)))
+}
+
 /// When the file was last written, in nanoseconds since 1970, and 0 when
 /// that is not told.
 fn modified_ns(metadata: &Metadata) -> i64 {
