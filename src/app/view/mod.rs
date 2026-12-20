@@ -23,6 +23,7 @@ mod track_list;
 mod track_rows;
 mod visualizer;
 mod volume_control;
+mod waveform;
 #[cfg(not(target_os = "macos"))]
 mod window_frame;
 mod workspace;

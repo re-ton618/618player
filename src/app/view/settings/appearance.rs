@@ -1,5 +1,5 @@
 //! Appearance: the theme the app is drawn in, whether it follows the
-//! album art, and how the playback bar shows the volume.
+//! album art, and how the playback bar shows the position and the volume.
 
 use nsh_base::{select, theme, SelectEntry, SelectItem};
 use nsh_core::prelude::*;
@@ -24,19 +24,39 @@ const LIST_MAX_HEIGHT: f32 = 360.0;
 /// Clears the row's line under the trigger.
 const LIST_OFFSET: f32 = 1.0;
 
-/// Appearance: the theme, and (a computer's) how the playback bar shows
-/// the volume.
+/// Appearance: the theme, and how the playback bar shows the position
+/// and (a computer's) the volume.
 pub(super) fn page(store: Store) -> View {
     let page = view()
         .w_full()
         .child(section_title("Theme"))
         .child(theme_row(store))
         .child(adaptive_row(store));
-    #[cfg(not(target_os = "android"))]
     let page = page
         .child(section_title("Playback bar"))
-        .child(volume_styles(store));
+        .child(seek_bars(store));
+    #[cfg(not(target_os = "android"))]
+    let page = page.child(volume_styles(store));
     page
+}
+
+/// How the playback bar shows where the track is: a line, or the shape of
+/// the track's sound, which is read of its file the first time it plays.
+fn seek_bars(store: Store) -> View {
+    let border = move || theme().border;
+    let waveform = store.select(|model| model.waveform);
+    let bar = move |label, shown: bool| {
+        ui::choice(
+            label,
+            move || waveform.get() == shown,
+            move || store.dispatch(Message::WaveformChosen(shown)),
+        )
+        .border_l_1()
+        .border_color(border)
+    };
+    label_column_row("Seek bar")
+        .child(bar("Line", false))
+        .child(bar("Waveform", true))
 }
 
 /// "Theme", then at the right end, fixed in size: the previous theme, the

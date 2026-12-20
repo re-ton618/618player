@@ -7,6 +7,9 @@
 //! The engine runs on a thread of its own: it decodes (Symphonia), converts
 //! to the output's layout and rate (Rubato) and feeds a ring that the
 //! output's callback (CPAL) drains, through the equalizer.
+//!
+//! Apart from all that, [`waveform`] reads the shape of a whole file for
+//! the seek bar, on the thread of whoever asks.
 
 pub(crate) mod arriving;
 mod chime;
@@ -16,6 +19,7 @@ mod engine;
 pub(crate) mod equalizer;
 mod output;
 pub(crate) mod tap;
+pub(crate) mod waveform;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
