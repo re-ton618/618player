@@ -98,6 +98,7 @@ impl Store {
             .spawn(super::room::sweep_files);
         super::input::bind(move |message| store.dispatch(Message::Tabs(message)));
         super::media_session::bind(store, player_for_media);
+        super::sleep_timer::bind(store);
         store.request_audio_access();
         store.follow_artwork(drawn_theme);
         // A newer version, at launch and then as often as the user chose;
@@ -496,6 +497,7 @@ impl Store {
                 Effect::PickBackup => self.pick_backup(),
                 Effect::CopyPreferences(folders) => self.copy_preferences(folders),
                 Effect::PastePreferences => self.paste_preferences(),
+                Effect::Quit => super::sleep_timer::quit(*self),
                 Effect::CheckForUpdates => {
                     use crate::platform::updates::{Feed, Origin};
                     Feed::App.check(Origin::User)

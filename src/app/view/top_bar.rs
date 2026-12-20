@@ -117,6 +117,16 @@ pub(super) fn top_bar() -> impl IntoElement {
                 .child(room_cell(|| {}))
         }));
 
+    // While a sleep timer is armed, the cell that says so, before the
+    // settings'.
+    let sleep_timer = when(super::sleep_timer_armed(store), move || {
+        super::sleep_timer_cell(|| {})
+            .w(px(BAR_CELL_WIDTH))
+            .h_full()
+            .border_l_1()
+            .border_color(border)
+    });
+
     view()
         .h(px(TOP_BAR_HEIGHT))
         .flex_shrink_0()
@@ -127,6 +137,7 @@ pub(super) fn top_bar() -> impl IntoElement {
         .window_drag(true)
         .child(quick_access)
         .child(view().flex_1())
+        .child(sleep_timer)
         .child(settings)
         .child(window_controls())
         .child(centered_search)

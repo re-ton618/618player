@@ -34,12 +34,14 @@ pub(super) enum Kind {
     Mornye,
     /// The room friends are let into, to hear what plays here.
     Room,
+    /// The timer that pauses what plays, and what it is set to.
+    SleepTimer,
     Settings,
 }
 
 impl Kind {
     /// Every tab, in the order the + menu offers them.
-    pub(super) const ALL: [Self; 15] = [
+    pub(super) const ALL: [Self; 16] = [
         Self::Library,
         Self::Albums,
         Self::Artists,
@@ -54,6 +56,7 @@ impl Kind {
         Self::SongInformation,
         Self::Visualizer,
         Self::Equalizer,
+        Self::SleepTimer,
         Self::Settings,
     ];
 
@@ -73,6 +76,7 @@ impl Kind {
             Self::Stats => "Stats",
             Self::Mornye => "Mornye",
             Self::Room => "Listen Together",
+            Self::SleepTimer => "Sleep Timer",
             Self::Settings => "Settings",
         }
     }
@@ -93,6 +97,7 @@ impl Kind {
             Self::Stats => "stats",
             Self::Mornye => "mornye",
             Self::Room => "room",
+            Self::SleepTimer => "sleep-timer",
             Self::Settings => "settings",
         }
     }
@@ -712,6 +717,7 @@ mod tests {
                 | Kind::Room
                 | Kind::Visualizer
                 | Kind::Equalizer
+                | Kind::SleepTimer
                 | N
                 | Q
                 | S

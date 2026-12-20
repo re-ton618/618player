@@ -37,6 +37,8 @@ pub(crate) enum Icon {
     VolumeMuted,
     /// A tick: the cell that takes what a row offers.
     Check,
+    /// A crescent: the sign that the sleep timer is armed.
+    Moon,
 }
 
 impl Icon {
@@ -78,6 +80,7 @@ impl Icon {
                 r#"<path d="M11 5 6 9H3v6h3l5 4z"/><path d="m16 10 5 5M21 10l-5 5"/>"#
             }
             Self::Check => r#"<path d="M20 6 9 17l-5-5"/>"#,
+            Self::Moon => r#"<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z"/>"#,
         }
     }
 

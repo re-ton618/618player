@@ -19,6 +19,7 @@ mod queue;
 mod room;
 mod session;
 mod settings_tab;
+mod sleep_timer;
 mod stats_tab;
 mod store;
 mod tab_store;
@@ -149,6 +150,8 @@ pub(crate) struct Model {
     lyrics: lyrics::State,
     /// What the Stats tab shows.
     stats: stats_tab::State,
+    /// The timer that pauses what plays, whether its tab is open or not.
+    sleep_timer: sleep_timer::State,
     /// When each listen under way started, by its serial: what names it
     /// in the library.
     listens: HashMap<u64, Moment>,
@@ -205,6 +208,7 @@ impl Default for Model {
             artists: artists::State::default(),
             lyrics: lyrics::State::default(),
             stats: stats_tab::State::default(),
+            sleep_timer: sleep_timer::State::default(),
             listens: HashMap::new(),
             clock: Moment::now,
         };
@@ -506,6 +510,8 @@ enum Message {
         kind: backup::Kind,
         result: Result<Box<backup::Restored>, String>,
     },
+    /// The sleep timer was set or called off, or is to look at the clock.
+    SleepTimer(sleep_timer::Message),
     /// The window is about to close.
     Closing,
 }
@@ -678,6 +684,9 @@ enum Effect {
     PastePreferences,
     /// Asks for a newer version of the app and shows what came of it.
     CheckForUpdates,
+    /// Closes the app, as its window's close button does: the sleep
+    /// timer's.
+    Quit,
     /// Waits a moment for the library to write what it was sent: the app
     /// is closing.
     SyncLibrary,
@@ -1417,6 +1426,7 @@ impl Model {
             // The session is given out by `update`, which also waits for
             // the room to be left.
             Message::Closing => return self.room.close(),
+            Message::SleepTimer(message) => return sleep_timer::update(self, message),
         }
 
         Vec::new()

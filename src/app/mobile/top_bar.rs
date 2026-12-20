@@ -90,6 +90,16 @@ pub(super) fn top_bar(split: Signal<Split>) -> impl IntoElement {
             .child(crate::app::view::room_cell(move || reveal(Half::Upper)))
     });
 
+    // While a sleep timer is armed, the cell that says so: it opens the
+    // Sleep Timer tab above.
+    let sleep_timer = when(crate::app::view::sleep_timer_armed(store), move || {
+        crate::app::view::sleep_timer_cell(move || reveal(Half::Upper))
+            .w(px(SETTINGS_WIDTH))
+            .h_full()
+            .border_l_1()
+            .border_color(border)
+    });
+
     view()
         .h(px(TOP_BAR_HEIGHT))
         .flex_shrink_0()
@@ -99,5 +109,6 @@ pub(super) fn top_bar(split: Signal<Split>) -> impl IntoElement {
         .border_color(border)
         .child(settings)
         .child(search)
+        .child(sleep_timer)
         .child(room)
 }
