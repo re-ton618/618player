@@ -673,7 +673,7 @@ impl Cache {
                     release_id = ?15, sample_rate = ?16, bit_depth = ?17, channels = ?18,
                     codec = ?19, bitrate_kbps = ?20, track_gain_db = ?21, track_peak = ?22,
                     album_gain_db = ?23, album_peak = ?24, metadata_state = ?25,
-                    metadata_error = ?26
+                    metadata_error = ?26, isrc = ?27, recording_id = ?28
                  WHERE id = ?1",
             )?;
             for update in updates {
@@ -705,6 +705,8 @@ impl Cache {
                     metadata.replay_gain.album_peak,
                     update.metadata_state.as_i64(),
                     update.metadata_error,
+                    metadata.isrc,
+                    metadata.recording_id,
                 ])?;
             }
         }
@@ -725,7 +727,7 @@ impl Cache {
                     duration_ms, track_number, track_total, disc_number, disc_total,
                     compilation, release_id, sample_rate, bit_depth, channels, codec,
                     bitrate_kbps, track_gain_db, track_peak, album_gain_db, album_peak,
-                    metadata_state, metadata_error, play_count
+                    metadata_state, metadata_error, play_count, isrc, recording_id
              FROM tracks",
         )?;
         let rows = statement.query_map([], |row| {
@@ -755,6 +757,8 @@ impl Cache {
                     disc_total: row.get(19)?,
                     compilation: row.get(20)?,
                     release_id: row.get(21)?,
+                    isrc: row.get(34)?,
+                    recording_id: row.get(35)?,
                     sample_rate: row.get(22)?,
                     bit_depth: row.get(23)?,
                     channels: row.get(24)?,
@@ -1049,6 +1053,8 @@ mod tests {
             disc_total: Some(2),
             compilation: true,
             release_id: Some("release".into()),
+            isrc: Some("USRC17607839".into()),
+            recording_id: Some("b1a9c0e9-d987-4042-ae91-78d6a3267d69".into()),
             sample_rate: Some(96_000),
             bit_depth: Some(24),
             channels: Some(2),
@@ -1078,6 +1084,8 @@ mod tests {
         assert_eq!((track.track_total, track.disc_total), (Some(9), Some(2)));
         assert!(track.compilation);
         assert_eq!(track.release_id, metadata.release_id);
+        assert_eq!(track.isrc, metadata.isrc);
+        assert_eq!(track.recording_id, metadata.recording_id);
         assert_eq!(
             (track.sample_rate, track.bit_depth, track.channels),
             (Some(96_000), Some(24), Some(2))
@@ -1086,6 +1094,97 @@ mod tests {
         assert_eq!(track.bitrate_kbps, Some(2_900));
         assert_eq!(track.replay_gain, metadata.replay_gain);
         assert_eq!(track.duration_ms, Some(123_456));
+        Ok(())
+    }
+
+    #[test]
+    fn a_library_read_before_identifiers_reads_its_files_once_more_and_no_more(
+    ) -> CacheResult<()> {
+        let directory = tempdir()?;
+        let root = directory.path();
+        let database = root.join("library.sqlite3");
+        let files = || {
+            vec![
+                file(root, "a.flac", 10, Some("a")),
+                file(root, "b.flac", 11, Some("b")),
+                file(root, "c.wma", 12, Some("c")),
+            ]
+        };
+        // The database as the build before the identifiers left it: a
+        // folder, and its three files read.
+        let (folder, a, b) = (1, 7, 42);
+        {
+            let mut connection = Connection::open(&database)?;
+            migrations::tests::before_identifiers(&mut connection);
+            connection.execute(
+                "INSERT INTO folders (id, path) VALUES (?1, ?2)",
+                params![folder, path_to_bytes(root)],
+            )?;
+            for (id, file, state) in [(a, 0, 1), (b, 1, 1), (b + 1, 2, 2)] {
+                let file = &files()[file];
+                let title = if id == a { "A" } else { "B" };
+                connection.execute(
+                    "INSERT INTO tracks (id, folder_id, path, relative_path, size, modified_ns,
+                                         file_identity, present, title, artist, duration_ms,
+                                         metadata_state)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, 'Cached artist', 1000, ?9)",
+                    params![
+                        id,
+                        folder,
+                        path_to_bytes(&file.path),
+                        path_to_bytes(&file.relative_path),
+                        to_i64(file.size),
+                        file.modified_ns,
+                        file.file_identity,
+                        title,
+                        state,
+                    ],
+                )?;
+            }
+            connection.execute_batch(
+                "INSERT INTO playlists (id, name) VALUES (1, 'Kept');
+                 INSERT INTO playlist_tracks (playlist_id, track_id, position)
+                 VALUES (1, 42, 0), (1, 7, 1);",
+            )?;
+        }
+
+        // Opened by this build, its tracks are the tracks they were and
+        // show what they showed, and those with tags are due.
+        let mut cache = Cache::open_at(&database)?;
+        let tracks = cache.tracks();
+        assert_eq!(
+            tracks.iter().map(|track| track.id).collect::<Vec<_>>(),
+            [a, b, a.max(b) + 1]
+        );
+        assert_eq!(tracks[0].title, "A");
+        assert_eq!(tracks[0].artist.as_deref(), Some("Cached artist"));
+        assert_eq!(tracks[0].isrc, None);
+        assert_eq!(cache.playlists()?[0].tracks, [b, a]);
+        let launch = scan(&mut cache, folder, root, files());
+        let mut due = launch.jobs.clone();
+        due.sort_unstable();
+        assert_eq!(due, [a, b]);
+        // Nothing of them changed that a list would show.
+        assert!(launch.changed.is_empty());
+
+        let read = |id: i64, title: &str, isrc: Option<&str>| {
+            let mut update = ready(id, title);
+            update.metadata.isrc = isrc.map(str::to_owned);
+            update
+        };
+        cache.store_updates(&[read(a, "A", Some("USRC17607839")), read(b, "B", None)])?;
+
+        // From then on a launch reads nothing: not the file that has an
+        // identifier, nor the one that has none to give.
+        for _ in 0..2 {
+            drop(cache);
+            cache = Cache::open_at(&database)?;
+            let launch = scan(&mut cache, folder, root, files());
+            assert!(launch.jobs.is_empty() && launch.changed.is_empty());
+            let tracks = cache.tracks();
+            assert_eq!(tracks[0].isrc.as_deref(), Some("USRC17607839"));
+            assert_eq!(tracks[1].isrc, None);
+        }
         Ok(())
     }
 

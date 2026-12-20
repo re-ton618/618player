@@ -518,6 +518,8 @@ mod tests {
         playlists: Vec<super::super::Playlist>,
         /// How many times it told of changed tracks.
         changes: usize,
+        /// How many tracks' tags it told it read.
+        read: usize,
     }
 
     impl Following {
@@ -541,6 +543,7 @@ mod tests {
                 folders: Vec::new(),
                 playlists: Vec::new(),
                 changes: 0,
+                read: 0,
             }
         }
 
@@ -570,6 +573,7 @@ mod tests {
                         }
                     }
                     LibraryEvent::MetadataBatch(updates) => {
+                        self.read += updates.len();
                         for update in updates {
                             if let Some(track) = self.tracks.get_mut(&update.id) {
                                 track.apply(update);
@@ -695,6 +699,102 @@ mod tests {
         let csv = fs::read_to_string(&exported).unwrap();
         assert_eq!(csv.lines().count(), 2);
         assert!(csv.lines().nth(1).unwrap().contains(",60000,1,finished,"));
+        library.stop();
+    }
+
+    #[test]
+    fn a_library_scanned_before_identifiers_gets_them_on_its_next_run_alone() {
+        use lofty::config::WriteOptions;
+        use lofty::tag::{ItemKey, Tag, TagExt, TagType};
+
+        use crate::library::{IdentityIndex, MatchLevel, TrackIdentity};
+
+        let (home, music) = music();
+        // One recording in two folders, told by its ISRC alone.
+        let isrc = |album: &str, written: &str, title: &str| {
+            let mut tag = Tag::new(TagType::Id3v2);
+            tag.insert_text(ItemKey::TrackTitle, title.to_owned());
+            tag.insert_text(ItemKey::Isrc, written.to_owned());
+            tag.save_to_path(music.join(album).join("1.wav"), WriteOptions::default())
+                .unwrap();
+        };
+        isrc("first", "USRC17607839", "Song");
+        isrc("second", "US-RC1-76-07839", "The Song, Misnamed");
+        // What a scan tells of the files, taken from a library elsewhere.
+        let elsewhere = tempdir().unwrap();
+        let mut library = Following::start(elsewhere.path(), &music);
+        library.until("the first scan", |library| library.present().len() == 4);
+        let scanned: Vec<Track> = library.present().into_iter().cloned().collect();
+        let ids: Vec<i64> = scanned.iter().map(|track| track.id + 100).collect();
+        library.stop();
+
+        // The database as the build before the identifiers left it, every
+        // file read: nothing but the step says to read one again.
+        {
+            let mut connection =
+                rusqlite::Connection::open(home.path().join("library.sqlite3")).unwrap();
+            crate::library::migrations::tests::before_identifiers(&mut connection);
+            for track in &scanned {
+                connection
+                    .execute(
+                        "INSERT INTO tracks (id, path, relative_path, size, modified_ns,
+                                             file_identity, present, title, duration_ms,
+                                             metadata_state)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 'As it was read', ?7, 1)",
+                        rusqlite::params![
+                            track.id + 100,
+                            track.path.to_str().unwrap(),
+                            track.relative_path.to_str().unwrap(),
+                            track.size as i64,
+                            track.modified_ns,
+                            track.file_identity,
+                            track.duration_ms.map(|duration| duration as i64),
+                        ],
+                    )
+                    .unwrap();
+            }
+        }
+
+        // The next run reads every file once more, unasked, and has them.
+        let mut library = Following::start(home.path(), &music);
+        library.until("the upgrade", |library| library.read == 4);
+        let present = library.present();
+        assert_eq!(
+            present.iter().map(|track| track.id).collect::<Vec<_>>(),
+            ids
+        );
+        let tagged: Vec<&&Track> = present.iter().filter(|track| track.isrc.is_some()).collect();
+        assert_eq!(tagged.len(), 2);
+        assert!(tagged
+            .iter()
+            .all(|track| track.isrc.as_deref() == Some("USRC17607839")));
+        // And with them the two copies are known as one song.
+        let index = IdentityIndex::of(present.iter().copied());
+        let found = index.matches(&TrackIdentity::of(tagged[0]));
+        assert_eq!(
+            found
+                .iter()
+                .map(|found| (found.track_id, found.level))
+                .collect::<Vec<_>>(),
+            [
+                (tagged[0].id, MatchLevel::Exact),
+                (tagged[1].id, MatchLevel::Exact)
+            ]
+        );
+        library.stop();
+
+        // The run after that reads nothing.
+        let mut library = Following::start(home.path(), &music);
+        library.until("the run after", |library| library.present().len() == 4);
+        assert_eq!(library.read, 0);
+        assert_eq!(
+            library
+                .present()
+                .iter()
+                .filter(|track| track.isrc.is_some())
+                .count(),
+            2
+        );
         library.stop();
     }
 

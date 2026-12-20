@@ -22,6 +22,11 @@ getrandom = "0.3"
 # Scales the covers the lists show (`src/library/artwork.rs`). Already built
 # for nsh; the JPEG decoder is the one its SVGs bring, so it adds no crate.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+# Unicode's decompositions, for telling two spellings of a title as one
+# song (`src/library/identity.rs`): they are a table, not code to write by
+# hand. Already built with that table for iroh's and nsh's URLs (`idna`), on
+# every platform, so it adds no crate.
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 # Carries a room between players (`src/platform/room/link.rs`): QUIC to a
 # friend's player by its key, straight through the routers between them
 # where that works and through n0's relays where it does not. Some 150

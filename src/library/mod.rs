@@ -10,6 +10,11 @@ mod artwork;
 mod cache;
 mod catalog;
 mod filter;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the duplicate finder and the rooms are built on it next")
+)]
+mod identity;
 mod listens;
 mod lyrics;
 mod metadata;
@@ -38,6 +43,8 @@ pub(crate) use lyrics::parse as parse_lyrics;
 pub(crate) use filter::{
     SortColumn, SortDirection, album_track_indices, matching_in_order, matching_track_indices,
 };
+#[allow(unused_imports, reason = "the duplicate finder and the rooms are built on it next")]
+pub(crate) use identity::{IdentityIndex, MatchGroup, MatchLevel, TrackIdentity, TrackMatch};
 pub(crate) use listens::{Listen, ListenEnd, Moment};
 pub(crate) use service::Library;
 pub(crate) use stats::{Bar, Entry, Period, Report};

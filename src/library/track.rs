@@ -83,6 +83,10 @@ pub(crate) struct Metadata {
     pub(crate) compilation: bool,
     /// The MusicBrainz release the file is tagged as part of.
     pub(crate) release_id: Option<String>,
+    /// The ISRC of the recording, twelve letters and digits in upper case.
+    pub(crate) isrc: Option<String>,
+    /// The MusicBrainz recording the file is tagged as, in lower case.
+    pub(crate) recording_id: Option<String>,
     pub(crate) sample_rate: Option<u32>,
     pub(crate) bit_depth: Option<u8>,
     pub(crate) channels: Option<u8>,
@@ -131,6 +135,10 @@ pub(crate) struct Track {
     pub(crate) disc_total: Option<u32>,
     pub(crate) compilation: bool,
     pub(crate) release_id: Option<String>,
+    /// What tells the recording whatever file it is in
+    /// ([`super::identity`]): its ISRC, and its MusicBrainz recording id.
+    pub(crate) isrc: Option<String>,
+    pub(crate) recording_id: Option<String>,
     pub(crate) sample_rate: Option<u32>,
     pub(crate) bit_depth: Option<u8>,
     pub(crate) channels: Option<u8>,
@@ -188,6 +196,8 @@ impl Track {
             disc_total: None,
             compilation: false,
             release_id: None,
+            isrc: None,
+            recording_id: None,
             sample_rate: None,
             bit_depth: None,
             channels: None,
@@ -229,6 +239,8 @@ impl Track {
         self.disc_total = metadata.disc_total;
         self.compilation = metadata.compilation;
         self.release_id = metadata.release_id;
+        self.isrc = metadata.isrc;
+        self.recording_id = metadata.recording_id;
         self.sample_rate = metadata.sample_rate;
         self.bit_depth = metadata.bit_depth;
         self.channels = metadata.channels;

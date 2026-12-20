@@ -10,7 +10,13 @@ use rusqlite::{Connection, Transaction};
 
 type Migration = fn(&Transaction<'_>) -> rusqlite::Result<()>;
 
-const MIGRATIONS: &[Migration] = &[baseline, library_model, play_counts, listening_history];
+const MIGRATIONS: &[Migration] = &[
+    baseline,
+    library_model,
+    play_counts,
+    listening_history,
+    track_identifiers,
+];
 
 /// Brings `connection`'s schema up to this build's. A database a newer
 /// build has stepped further is refused rather than guessed at.
@@ -158,6 +164,20 @@ fn listening_history(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
+/// Step 5: what tells a recording whatever file it is in
+/// (`super::identity`): its ISRC and its MusicBrainz recording id. Tracks
+/// that were read before are read once more for them, as at step 2:
+/// keeping what they show until then, the absent ones when they are back.
+/// A track whose tags could not be read has none to give, and is left.
+fn track_identifiers(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "ALTER TABLE tracks ADD COLUMN isrc TEXT;
+         ALTER TABLE tracks ADD COLUMN recording_id TEXT;
+
+         UPDATE tracks SET metadata_state = 0 WHERE metadata_state = 1;",
+    )
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use rusqlite::Connection;
@@ -203,6 +223,23 @@ pub(super) mod tests {
 
         CREATE INDEX IF NOT EXISTS playlist_tracks_track_id
              ON playlist_tracks(track_id);";
+
+    /// Brings a new database to the schema of the last build before the
+    /// identifiers: every step before theirs, whichever those are.
+    pub(in crate::library) fn before_identifiers(connection: &mut Connection) {
+        let step = MIGRATIONS
+            .iter()
+            .position(|step| std::ptr::fn_addr_eq(*step, track_identifiers as Migration))
+            .unwrap();
+        for migration in &MIGRATIONS[..step] {
+            let transaction = connection.transaction().unwrap();
+            migration(&transaction).unwrap();
+            transaction.commit().unwrap();
+        }
+        connection
+            .pragma_update(None, "user_version", step as u32)
+            .unwrap();
+    }
 
     fn version(connection: &Connection) -> usize {
         connection
@@ -320,6 +357,74 @@ pub(super) mod tests {
                 .unwrap(),
             3
         );
+    }
+
+    #[test]
+    fn a_library_read_before_identifiers_is_due_to_be_read_once_more() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        before_identifiers(&mut connection);
+        assert!(!columns(&connection, "tracks").contains(&"isrc".to_owned()));
+        connection
+            .execute_batch(
+                "INSERT INTO tracks (id, path, relative_path, size, modified_ns, title, artist,
+                                     duration_ms, metadata_state, metadata_error, present,
+                                     play_count)
+                 VALUES (1, '/music/read.flac', 'read.flac', 1, 1, 'Read', 'Artist', 1000,
+                         1, NULL, 1, 7),
+                        (2, '/music/new.flac', 'new.flac', 1, 1, 'new', NULL, NULL,
+                         0, NULL, 1, 0),
+                        (3, '/music/old.wma', 'old.wma', 1, 1, 'old', NULL, NULL,
+                         2, NULL, 1, 0),
+                        (4, '/music/broken.flac', 'broken.flac', 1, 1, 'broken', NULL, NULL,
+                         3, 'not audio', 1, 0),
+                        (5, '/music/gone.flac', 'gone.flac', 1, 1, 'Gone', 'Artist', 1000,
+                         1, NULL, 0, 2);",
+            )
+            .unwrap();
+
+        migrate(&mut connection).unwrap();
+
+        assert_eq!(version(&connection), MIGRATIONS.len());
+        type Row = (i64, String, Option<String>, i64, i64, Option<String>, Option<String>);
+        let tracks: Vec<Row> = connection
+            .prepare(
+                "SELECT id, title, artist, metadata_state, play_count, isrc, recording_id
+                 FROM tracks ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        // The read tracks are due again, showing what they showed; a file
+        // with no tags to read, or none that could be, is left as it is.
+        let artist = || Some("Artist".to_owned());
+        assert_eq!(
+            tracks,
+            [
+                (1, "Read".to_owned(), artist(), 0, 7, None, None),
+                (2, "new".to_owned(), None, 0, 0, None, None),
+                (3, "old".to_owned(), None, 2, 0, None, None),
+                (4, "broken".to_owned(), None, 3, 0, None, None),
+                (5, "Gone".to_owned(), artist(), 0, 2, None, None),
+            ]
+        );
+        let error: Option<String> = connection
+            .query_row("SELECT metadata_error FROM tracks WHERE id = 4", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(error.as_deref(), Some("not audio"));
     }
 
     #[test]

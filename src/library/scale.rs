@@ -9,6 +9,7 @@ use std::time::Instant;
 use super::cache::Cache;
 use super::catalog::Catalog;
 use super::filter::{matching_track_indices, SortColumn, SortDirection};
+use super::identity::{IdentityIndex, MatchLevel, TrackIdentity};
 use super::scanner::{self, DiscoveredTrack};
 use super::track::{FileRecord, Metadata, MetadataState, Track, TrackUpdate};
 
@@ -52,6 +53,8 @@ fn metadata(index: usize) -> Metadata {
         disc_total: Some(1),
         compilation,
         release_id: None,
+        isrc: None,
+        recording_id: None,
         sample_rate: Some(if album.is_multiple_of(4) {
             96_000
         } else {
@@ -232,6 +235,60 @@ fn scale_of_search_sort_and_catalog_at_50_000_tracks() {
         catalog.albums().len(),
         catalog.artists().len()
     );
+}
+
+#[test]
+#[ignore = "a measurement, not a check"]
+fn scale_of_identity_at_50_000_tracks() {
+    // Every fifth track has a second copy by key, every fiftieth a third
+    // by ISRC under another title.
+    let mut tracks: Vec<Track> = (0..TRACKS).map(generated_track).collect();
+    let mut copies = Vec::new();
+    for (index, track) in tracks.iter_mut().enumerate() {
+        if index.is_multiple_of(50) {
+            track.isrc = Some(format!("USRC1{index:07}"));
+        }
+        if index.is_multiple_of(5) {
+            let mut copy = track.clone();
+            copy.id += TRACKS as i64;
+            copy.title = format!("{} (2011 Remaster) [feat. Guest {index}]", copy.title);
+            copies.push(copy);
+        }
+    }
+    tracks.extend(copies);
+
+    let index = timed("identity: the index of 60,000 tracks", || {
+        IdentityIndex::of(&tracks)
+    });
+    let identities = timed("identity: 60,000 identities made of their tracks", || {
+        tracks.iter().map(TrackIdentity::of).collect::<Vec<_>>()
+    });
+    let found = timed("identity: 60,000 lookups, each folding what it asks", || {
+        identities
+            .iter()
+            .map(|identity| index.matches(identity).len())
+            .sum::<usize>()
+    });
+    assert_eq!(found, 40_000 + 2 * 2 * 10_000);
+    let found = timed("identity: 60,000 lookups of the library's own tracks", || {
+        tracks
+            .iter()
+            .map(|track| index.matches_of(track.id).len())
+            .sum::<usize>()
+    });
+    assert_eq!(found, 2 * 10_000);
+    for level in [MatchLevel::Exact, MatchLevel::Strong, MatchLevel::Weak] {
+        let groups = timed(&format!("identity: grouped at {level:?}"), || {
+            index.groups(level)
+        });
+        println!("    {} groups", groups.len());
+    }
+    let mut index = index;
+    timed("identity: 60,000 tracks updated one by one", || {
+        for track in &tracks {
+            index.update(track);
+        }
+    });
 }
 
 #[test]

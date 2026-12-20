@@ -6,6 +6,7 @@ use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey, Tag};
 
+use super::identity;
 use super::track::{fallback_title, Metadata, MetadataState, ReplayGain, TrackUpdate};
 
 /// What R128 gains (Opus) are measured against sits this far under
@@ -80,6 +81,10 @@ fn read(path: &Path) -> lofty::error::Result<Metadata> {
         disc_total: tag.and_then(Accessor::disk_total),
         compilation: text(ItemKey::FlagCompilation).is_some_and(|flag| flag != "0"),
         release_id: text(ItemKey::MusicBrainzReleaseId),
+        isrc: text(ItemKey::Isrc).as_deref().and_then(identity::isrc),
+        recording_id: text(ItemKey::MusicBrainzRecordingId)
+            .as_deref()
+            .and_then(identity::recording_id),
         sample_rate: properties.sample_rate(),
         bit_depth: properties.bit_depth(),
         channels: properties.channels(),
@@ -150,7 +155,8 @@ pub(super) mod tests {
     use std::path::Path;
 
     use lofty::config::WriteOptions;
-    use lofty::tag::{ItemKey, Tag, TagExt, TagType};
+    use lofty::id3::v2::Id3v2Tag;
+    use lofty::tag::{ItemKey, ItemValue, Tag, TagExt, TagItem, TagType};
 
     use super::*;
 
@@ -208,6 +214,7 @@ pub(super) mod tests {
             (ItemKey::AlbumArtist, "Ensemble"),
             (ItemKey::Composer, "Composer"),
             (ItemKey::FlagCompilation, "1"),
+            (ItemKey::Isrc, "us-rc1-76-07839"),
             (ItemKey::ReplayGainTrackGain, "-7.25 dB"),
             (ItemKey::ReplayGainTrackPeak, "0.95"),
             (ItemKey::ReplayGainAlbumGain, "-8.00 dB"),
@@ -215,7 +222,16 @@ pub(super) mod tests {
         ] {
             tag.insert_text(key, value.to_owned());
         }
-        tag.save_to_path(&path, WriteOptions::default()).unwrap();
+        // ID3v2 keeps the recording id in a frame of its own (UFID), which
+        // has no name to check the key against.
+        tag.insert_unchecked(TagItem::new(
+            ItemKey::MusicBrainzRecordingId,
+            ItemValue::Text("B1A9C0E9-D987-4042-AE91-78D6A3267D69".to_owned()),
+        ));
+        // Written as ID3v2 itself, which is what makes the frame of it.
+        Id3v2Tag::from(tag)
+            .save_to_path(&path, WriteOptions::default())
+            .unwrap();
 
         let update = extract(&MetadataJob { id: 7, path });
 
@@ -234,6 +250,12 @@ pub(super) mod tests {
             (Some(2), Some(2))
         );
         assert!(metadata.compilation);
+        // The identifiers are kept as they are compared, not as written.
+        assert_eq!(metadata.isrc.as_deref(), Some("USRC17607839"));
+        assert_eq!(
+            metadata.recording_id.as_deref(),
+            Some("b1a9c0e9-d987-4042-ae91-78d6a3267d69")
+        );
         assert_eq!(metadata.duration_ms, Some(500));
         assert_eq!(metadata.sample_rate, Some(48_000));
         assert_eq!(metadata.bit_depth, Some(16));
