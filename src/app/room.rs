@@ -1421,12 +1421,21 @@ impl State {
                         sound,
                         queueing: Queueing::No,
                     });
+                    // The host may be looking elsewhere: it is to answer.
+                    return vec![Effect::Chime(audio::Chime::JoinRequest)];
                 }
             }
             (Heard::Left(peer), Place::Hosting { asking, guests, .. }) => {
                 asking.retain(|person| person.id != peer);
+                let before = guests.len();
                 guests.retain(|person| person.id != peer);
-                return self.gone(peer);
+                // A guest the host removed is gone already, and unheard.
+                let was_in = guests.len() != before;
+                let mut effects = self.gone(peer);
+                if was_in {
+                    effects.insert(0, Effect::Chime(audio::Chime::Left));
+                }
+                return effects;
             }
             (
                 Heard::Requested {
@@ -2623,11 +2632,11 @@ mod tests {
     }
 
     /// Tells `room` what the link heard of its session, which asks nothing
-    /// of the link: at most, what played is kept.
+    /// of the link: at most, what played is kept, or a sound is played.
     fn hear(room: &mut State, heard: Heard) {
         let session = room.session;
         let effects = room.update(linked(session, heard));
-        let kept = |effect: &Effect| matches!(effect, Effect::SaveRoomPlayed(_));
+        let kept = |effect: &Effect| matches!(effect, Effect::SaveRoomPlayed(_) | Effect::Chime(_));
         assert!(effects.iter().all(kept), "{effects:?}");
     }
 
@@ -2777,6 +2786,29 @@ mod tests {
         assert_eq!(room.update(Message::DeclinePressed(1)), []);
         assert!(room.asking().is_empty());
         assert_eq!(names(room.guests()), ["Bo"]);
+    }
+
+    #[test]
+    fn a_host_hears_who_asks_to_join_and_which_guest_leaves() {
+        let chime = |chime| vec![Effect::Chime(chime)];
+        let mut room = hosting();
+        let session = room.session;
+        let heard = |room: &mut State, heard| room.update(linked(session, heard));
+
+        assert_eq!(heard(&mut room, asked(1, "Ada")), chime(audio::Chime::JoinRequest));
+        // Asked again, or by who is in, it is not told twice.
+        assert_eq!(heard(&mut room, asked(1, "Ada")), []);
+        let _ = room.update(Message::AcceptPressed(1));
+        assert_eq!(heard(&mut room, asked(1, "Ada")), []);
+        assert_eq!(heard(&mut room, asked(2, "Bo")), chime(audio::Chime::JoinRequest));
+        assert_eq!(heard(&mut room, asked(3, "Cy")), chime(audio::Chime::JoinRequest));
+        let _ = room.update(Message::AcceptPressed(3));
+
+        // Who only asked, or was removed, goes unheard.
+        assert_eq!(heard(&mut room, Heard::Left(2)), []);
+        let _ = room.update(Message::RemovePressed(3));
+        assert_eq!(heard(&mut room, Heard::Left(3)), []);
+        assert_eq!(heard(&mut room, Heard::Left(1)), chime(audio::Chime::Left));
     }
 
     #[test]
@@ -3771,7 +3803,7 @@ mod tests {
 
         // Gone, what waited for the host's word goes; of what was taken,
         // the file that is here is still queued, and no other comes.
-        assert_eq!(heard(&mut room, Heard::Left(1)), []);
+        assert_eq!(heard(&mut room, Heard::Left(1)), [Effect::Chime(audio::Chime::Left)]);
         assert_eq!(room.requests().len(), 1);
         let filed = Message::RequestFiled {
             session: room.session,

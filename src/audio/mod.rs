@@ -9,6 +9,7 @@
 //! output's callback (CPAL) drains, through the equalizer.
 
 pub(crate) mod arriving;
+mod chime;
 mod convert;
 mod decoder;
 mod engine;
@@ -21,6 +22,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 pub(crate) use arriving::Arriving;
+pub(crate) use chime::{Chime, play as play_chime};
 
 /// What the app asks of the engine. A `ticket` names the load, the queued
 /// file or the seek it comes with; every [`Event`] carries the latest one
@@ -207,6 +209,14 @@ impl Player {
     pub(crate) fn sender(&self) -> mpsc::Sender<Command> {
         self.commands.clone()
     }
+}
+
+/// The factor a volume, in percent, scales the samples by: squared, which
+/// is closer to how loud a setting sounds. Full volume leaves the samples as
+/// they are.
+fn gain(percent: u8) -> f32 {
+    let level = f32::from(percent.min(100)) / 100.0;
+    level * level
 }
 
 /// The layout of interleaved frames: how many a second, of how many samples.

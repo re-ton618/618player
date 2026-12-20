@@ -6,7 +6,7 @@
 //! a file of the user's own, which may be one a room sent and the user kept.
 
 use std::fs::File;
-use std::io::ErrorKind;
+use std::io::{Cursor, ErrorKind};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -60,6 +60,8 @@ fn codecs() -> &'static CodecRegistry {
 enum From {
     File(PathBuf),
     Arriving(Arriving),
+    /// A sound built into the app, and its kind (its extension).
+    Bytes(&'static [u8], &'static str),
 }
 
 /// Why an arriving file is not read.
@@ -104,6 +106,25 @@ impl Decoder {
         guarded(|| {
             Self::probe(
                 From::File(path.to_path_buf()),
+                None,
+                stream,
+                &hint,
+                MetadataOptions::default(),
+            )
+        })
+    }
+
+    /// Opens a sound built into the app; `extension` tells its kind.
+    pub(super) fn open_bytes(
+        bytes: &'static [u8],
+        extension: &'static str,
+    ) -> Result<Self, String> {
+        let mut hint = Hint::new();
+        hint.with_extension(extension);
+        let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+        guarded(|| {
+            Self::probe(
+                From::Bytes(bytes, extension),
                 None,
                 stream,
                 &hint,
@@ -202,7 +223,7 @@ impl Decoder {
     pub(super) fn path(&self) -> Option<&Path> {
         match &self.from {
             From::File(path) => Some(path),
-            From::Arriving(_) => None,
+            From::Arriving(_) | From::Bytes(..) => None,
         }
     }
 
@@ -346,6 +367,7 @@ impl Decoder {
     pub(super) fn restart(&mut self) -> Result<(), String> {
         *self = match &self.from {
             From::File(path) => Self::open(path)?,
+            From::Bytes(bytes, extension) => Self::open_bytes(bytes, extension)?,
             From::Arriving(source) => Self::open_arriving(source).map_err(|lack| match lack {
                 Lack::NotYet => "not arrived yet".to_owned(),
                 Lack::Failed(error) => error,

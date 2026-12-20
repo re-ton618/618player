@@ -418,10 +418,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                 }
             }
             Command::Volume(percent) => {
-                // Squared: closer to how loud a setting sounds. Full volume
-                // leaves the samples as they are.
-                let level = f32::from(percent.min(100)) / 100.0;
-                self.gain = level * level;
+                self.gain = super::gain(percent);
                 if let Some(output) = &self.output {
                     output.set_gain(self.gain);
                 }

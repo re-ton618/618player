@@ -316,6 +316,10 @@ impl Store {
                     self.list(listing).scroll_to_offset(px(0.0), false);
                 }
                 Effect::Player(command) => self.player.with(|player| player.send(command)),
+                Effect::Chime(chime) => {
+                    let volume = self.model.with_untracked(|model| model.playback.volume());
+                    audio::play_chime(chime, volume);
+                }
                 Effect::PickFolder => self.pick_folder(),
                 Effect::Library(command) => self.library.with(|library| library.send(command)),
                 Effect::SaveWorkspace(workspace) => {

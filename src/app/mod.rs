@@ -520,6 +520,8 @@ enum Effect {
     LoadLyrics(lyrics::Request),
     ScrollToTop(Listing),
     Player(audio::Command),
+    /// Plays a short sound that tells the user something happened.
+    Chime(audio::Chime),
     /// Shows the system's folder dialog; the choice comes back as
     /// [`Message::FolderPicked`].
     PickFolder,
@@ -3406,7 +3408,8 @@ mod tests {
             name: "Ada".to_owned(),
             sound: true,
         };
-        assert!(update(&mut app, linked(asked)).is_empty());
+        let chimed = [Effect::Chime(audio::Chime::JoinRequest)];
+        assert_eq!(update(&mut app, linked(asked)), chimed);
         let effects = update(&mut app, Message::Room(room::Message::AcceptPressed(1)));
         let accepted = Command::Answer {
             peer: 1,
