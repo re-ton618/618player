@@ -46,7 +46,9 @@ mod workspace;
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
-use super::view::{album_view, artist_view, pick_playlist, pick_song, playlist_prompt};
+use super::view::{
+    album_view, artist_view, pick_playlist, pick_song, playlist_prompt, update_prompt,
+};
 use pages::Pages;
 use split::Split;
 
@@ -90,4 +92,5 @@ pub(crate) fn root() -> impl IntoElement {
         .child(pick_song())
         .child(pick_playlist())
         .child(playlist_prompt())
+        .child(update_prompt())
 }

@@ -97,8 +97,9 @@ impl Store {
         super::input::bind(move |message| store.dispatch(Message::Tabs(message)));
         super::media_session::bind(store, player_for_media);
         store.request_audio_access();
-        // A newer version, if there is one; nothing shows otherwise.
-        crate::platform::updates::check(true);
+        // A newer version, at launch and then as often as the user chose;
+        // nothing shows unless one is found.
+        crate::platform::updates::start();
         store
     }
 
@@ -406,7 +407,10 @@ impl Store {
                     title,
                     mode,
                 } => self.delete_file(track, path, title, mode),
-                Effect::CheckForUpdates => crate::platform::updates::check(false),
+                Effect::CheckForUpdates => {
+                    use crate::platform::updates::{Feed, Origin};
+                    Feed::App.check(Origin::User)
+                }
                 Effect::SyncLibrary => self
                     .library
                     .with(|library| library.sync(std::time::Duration::from_secs(1))),

@@ -8,6 +8,7 @@ mod mornye;
 mod now_playing;
 mod playback;
 mod playlist_prompt;
+mod update_prompt;
 mod playlists;
 mod queue_list;
 mod room;
@@ -30,6 +31,7 @@ pub(super) use artists::artist_view;
 pub(super) use format::total_duration;
 pub(super) use playback::progress;
 pub(super) use playlist_prompt::playlist_prompt;
+pub(super) use update_prompt::update_prompt;
 pub(super) use playlists::{confirm_delete, track_count, year_span};
 pub(super) use room_pick::{pick_playlist, pick_song};
 pub(super) use settings::category_page;
@@ -84,4 +86,5 @@ pub(crate) fn root() -> impl IntoElement {
         .child(room_pick::pick_song())
         .child(room_pick::pick_playlist())
         .child(playlist_prompt::playlist_prompt())
+        .child(update_prompt::update_prompt())
 }

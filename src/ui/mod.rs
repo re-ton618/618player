@@ -7,6 +7,7 @@
 
 mod icons;
 mod menus;
+mod progress;
 mod rows;
 mod scrollbar;
 
@@ -17,8 +18,9 @@ pub(crate) use icons::Icon;
 pub(crate) use menus::{
     bar_menu, menu_divider, menu_line, menu_row, menu_submenu, subject_menu, SHOW_IN_FOLDER,
 };
+pub(crate) use progress::{progress_fill, progress_line};
 pub(crate) use rows::{
-    button, choice, label_column_row, section_title, LABEL_COLUMN_WIDTH, ROW_HEIGHT,
+    accent_button, button, choice, label_column_row, section_title, LABEL_COLUMN_WIDTH, ROW_HEIGHT,
 };
 pub(crate) use scrollbar::use_app_scrollbars;
 
@@ -109,6 +111,25 @@ pub(crate) fn chrome_text_button(
         .accessibility_label(label)
         .on_press(on_press)
         .child(cell_label(label))
+}
+
+/// A [`chrome_text_button`] in the accent, semibold: the action a prompt
+/// is for.
+pub(crate) fn chrome_accent_button(
+    label: &'static str,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
+    chrome_states!(nsh_base::button())
+        .px(px(LABEL_CELL_PADDING))
+        .accessibility_label(label)
+        .on_press(on_press)
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .number_of_lines(1)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().primary),
+        )
 }
 
 /// A [`chrome_text_button`]'s look with no press of its own: the trigger

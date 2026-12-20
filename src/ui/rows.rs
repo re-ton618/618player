@@ -52,6 +52,20 @@ pub(crate) fn button(label: &'static str, on_press: impl Fn() + 'static) -> Butt
         )
 }
 
+/// A [`button`] in the accent, semibold: the action a row is for.
+pub(crate) fn accent_button(label: &'static str, on_press: impl Fn() + 'static) -> ButtonElement {
+    cell_states!(nsh_base::button())
+        .accessibility_label(label)
+        .on_press(on_press)
+        .child(
+            text(label)
+                .text_size(px(CELL_TEXT_SIZE))
+                .number_of_lines(1)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().primary),
+        )
+}
+
 /// One of a row of equal cells that choose one of two or three: the
 /// chosen one in the accent on a tint of it, the rest muted. The caller
 /// gives each its left edge.
