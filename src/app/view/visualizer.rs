@@ -1,6 +1,8 @@
 //! The Visualizer tab: what plays, drawn as it sounds, in one of a few
 //! styles ([`Style`]). A scroll over the tab moves to the next or the one
-//! before, its name showing a moment at the top.
+//! before, its name showing a moment at the top. As the tab opens, a
+//! notice under the name says so for a few seconds, or until the first
+//! scroll.
 //!
 //! Each style is a module of its own under [`styles`], with all that is
 //! its alone; nothing here knows one from another. The GPU draws it where
@@ -51,6 +53,10 @@ const SWIPE_PAUSE: Duration = Duration::from_millis(250);
 /// A style's name at the top after a scroll: shown this long, then fading
 /// this many milliseconds; inset, its dots over its text.
 const TOAST_SHOWN: Duration = Duration::from_millis(1400);
+/// How to move between the styles, under the name as the tab opens: shown
+/// this long, then fading as the name does.
+const HINT_SHOWN: Duration = Duration::from_secs(5);
+const HINT: &str = "Scroll to see different styles";
 const TOAST_FADE_MS: f32 = 400.0;
 const TOAST_INSET: f32 = 12.0;
 const TOAST_PADDING_X: f32 = 12.0;
@@ -65,14 +71,20 @@ pub(super) fn visualizer() -> impl IntoElement {
     // The style's name shows as the tab opens, and after each scroll.
     let named_until = signal(Some(Instant::now() + TOAST_SHOWN));
     let style = signal(Style::saved());
+    // How to move to another, only as the tab opens, until the first scroll.
+    let hinted = signal(true);
     listen(picture, style, named_until);
+    spawn(async move {
+        timer(HINT_SHOWN).await;
+        hinted.set(false);
+    });
     let resting = computed(move || picture.with(Picture::at_rest));
 
     view()
         .flex_1()
         .min_h(px(0.0))
         .overflow_hidden()
-        .on_wheel(scroller(style, named_until))
+        .on_wheel(scroller(style, named_until, hinted))
         .child(dynamic(move || {
             let style = style.get();
             when(shaders_available, move || match shader::program(style) {
@@ -81,16 +93,17 @@ pub(super) fn visualizer() -> impl IntoElement {
             })
             .otherwise(move || canvas::cpu(style, picture).into_element())
         }))
-        .child(toast(style, named_until))
+        .child(toasts(style, named_until, hinted))
 }
 
 /// What a scroll over the tab does: down to the next style, up to the one
 /// before, round the ends; a mouse wheel's notch each, a touchpad's swipe
 /// once however far it glides. Control + wheel is a zoom or a pinch, not
-/// this.
+/// this. The first puts away how to.
 fn scroller(
     style: Signal<Style>,
     named_until: Signal<Option<Instant>>,
+    hinted: Signal<bool>,
 ) -> impl Fn(&WheelEvent) + 'static {
     let swipe = Rc::new(Cell::new(Swipe::default()));
     move |event: &WheelEvent| {
@@ -110,6 +123,9 @@ fn scroller(
             style.set(next);
             next.save();
             named_until.set(Some(now + TOAST_SHOWN));
+            if hinted.get_untracked() {
+                hinted.set(false);
+            }
         }
     }
 }
@@ -156,11 +172,33 @@ fn direction(along: f32) -> isize {
     }
 }
 
-/// The style's name at the top, fading out a moment after a scroll, under
-/// dots for where it is among the others: the dots stay put while the
-/// name's width changes.
-fn toast(style: Signal<Style>, named_until: Signal<Option<Instant>>) -> impl IntoElement {
-    let shown = computed(move || named_until.get().is_some());
+/// What shows at the top: the style's name, and as the tab opens how to
+/// move to another.
+fn toasts(
+    style: Signal<Style>,
+    named_until: Signal<Option<Instant>>,
+    hinted: Signal<bool>,
+) -> impl IntoElement {
+    view()
+        .absolute()
+        .top(px(TOAST_INSET))
+        .left(px(0.0))
+        .right(px(0.0))
+        .flex_col()
+        .items_center()
+        .gap(px(TOAST_GAP))
+        .child(toast(style, named_until))
+        .child(
+            pill(move || hinted.get()).child(
+                caption(HINT, TOAST_TEXT_SIZE).text_color(move || theme().popover_foreground),
+            ),
+        )
+}
+
+/// The style's name, fading out a moment after a scroll, under dots for
+/// where it is among the others: the dots stay put while the name's width
+/// changes.
+fn toast(style: Signal<Style>, named_until: Signal<Option<Instant>>) -> View {
     let dots = Style::ALL.map(|dot| {
         view().w(px(DOT)).h(px(DOT)).rounded_full().bg(move || {
             if style.get() == dot {
@@ -170,35 +208,33 @@ fn toast(style: Signal<Style>, named_until: Signal<Option<Instant>>) -> impl Int
             }
         })
     });
-    view()
-        .absolute()
-        .top(px(TOAST_INSET))
-        .left(px(0.0))
-        .right(px(0.0))
-        .items_center()
+    pill(move || named_until.get().is_some())
+        .child(view().flex_row().gap(px(DOT_GAP)).children(dots))
         .child(
-            view()
-                .flex_col()
-                .items_center()
-                .gap(px(TOAST_GAP))
-                .px(px(TOAST_PADDING_X))
-                .py(px(TOAST_PADDING_Y))
-                .bg(move || theme().popover)
-                .border_1()
-                .border_color(move || theme().border)
-                .opacity(move || if shown.get() { 1.0_f32 } else { 0.0 })
-                .transition_opacity()
-                .duration(TOAST_FADE_MS)
-                .ease_out()
-                .child(view().flex_row().gap(px(DOT_GAP)).children(dots))
-                .child(
-                    caption(
-                        move || SharedString::from(style.get().label()),
-                        TOAST_TEXT_SIZE,
-                    )
-                    .text_color(move || theme().popover_foreground),
-                ),
+            caption(
+                move || SharedString::from(style.get().label()),
+                TOAST_TEXT_SIZE,
+            )
+            .text_color(move || theme().popover_foreground),
         )
+}
+
+/// A notice at the top, there while `shown` and fading out when not.
+fn pill(shown: impl Fn() -> bool + 'static) -> View {
+    let shown = computed(shown);
+    view()
+        .flex_col()
+        .items_center()
+        .gap(px(TOAST_GAP))
+        .px(px(TOAST_PADDING_X))
+        .py(px(TOAST_PADDING_Y))
+        .bg(move || theme().popover)
+        .border_1()
+        .border_color(move || theme().border)
+        .opacity(move || if shown.get() { 1.0_f32 } else { 0.0 })
+        .transition_opacity()
+        .duration(TOAST_FADE_MS)
+        .ease_out()
 }
 
 /// Has the output keep what it plays while the tab shows, and steps the
