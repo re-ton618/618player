@@ -65,7 +65,7 @@ struct File {
 /// the session (its tracks are this library's), what played in rooms, the
 /// Mornye paired with (its key), and whether debug information is
 /// collected.
-const FILES: [File; 16] = [
+const FILES: [File; 17] = [
     File {
         name: "theme-v1.txt",
         shared: true,
@@ -76,6 +76,10 @@ const FILES: [File; 16] = [
     },
     File {
         name: "volume-style-v1.txt",
+        shared: true,
+    },
+    File {
+        name: "waveform-v1.txt",
         shared: true,
     },
     File {
@@ -184,6 +188,7 @@ pub(super) struct Restored {
     pub(super) dates: dates::Format,
     pub(super) deletion: deletion::Mode,
     pub(super) volume_style: volume_style::Style,
+    pub(super) waveform: bool,
     pub(super) equalizer: equalizer::State,
     pub(super) listen_percent: u8,
     pub(super) albums: albums::Preferences,
@@ -335,6 +340,7 @@ pub(super) fn take_up(bundle: &Bundle) -> Result<Restored, String> {
         dates: dates::saved(),
         deletion: deletion::saved(),
         volume_style: volume_style::saved(),
+        waveform: super::waveform::saved(),
         equalizer: equalizer::saved(),
         listen_percent: super::listening::saved(),
         albums: albums::saved(),

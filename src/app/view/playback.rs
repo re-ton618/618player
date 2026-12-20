@@ -2,6 +2,7 @@ use nsh_base::{slider, theme, SliderValue};
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
+use super::waveform::wave;
 use super::{volume_control, BAR_CELL_WIDTH, BAR_ICON_SIZE, PLAYBACK_BAR_HEIGHT};
 use crate::app::playback::Transport;
 use crate::app::queue::Repeat;
@@ -36,6 +37,9 @@ const PROGRESS_THUMB_WIDTH: f32 = 2.0;
 const PROGRESS_THUMB_HEIGHT: f32 = 11.0;
 /// What a drag or an arrow key moves the position by: a second.
 const PROGRESS_STEP_MS: f64 = 1_000.0;
+/// The least the line's waveform is tall, and so the least of it that
+/// takes presses, when the user has it drawn as one.
+const WAVEFORM_MIN_HEIGHT: f32 = 24.0;
 const TIME_TEXT_SIZE: f32 = 10.0;
 
 /// The bar under the workspace: artwork, the track's name and artist and
@@ -201,7 +205,22 @@ pub(in crate::app) fn progress(store: Store, hit_height: f32, text_size: f32) ->
     };
 
     let muted = move || theme().muted_foreground;
-    let line = slider()
+    // The line as the shape of the track's sound, for the user who asked
+    // for it, once that is read: until then, and of a room's track, a line.
+    let waveform = store.select(|model| model.waveform);
+    let shape = store.waveform();
+    let drawn = computed(move || shape.with(Option::is_some));
+    let rail = move |color: fn() -> AdaptiveColor| {
+        move || {
+            if drawn.get() {
+                AdaptiveColor::TRANSPARENT
+            } else {
+                color()
+            }
+        }
+    };
+    let line = move |hit_height: f32| {
+        slider()
         .min(0.0)
         .max(move || duration.get().map_or(1.0, |end| end.max(1) as f64))
         .step(PROGRESS_STEP_MS)
@@ -222,10 +241,41 @@ pub(in crate::app) fn progress(store: Store, hit_height: f32, text_size: f32) ->
         .flex_1()
         .min_w(px(0.0))
         .track_style(move |s| s.h(px(hit_height)).justify_center())
-        .indicator_style(|s| s.h(px(PROGRESS_TRACK_HEIGHT)).bg(move || theme().border))
-        .range_style(|s| s.bg(move || theme().primary))
+        .indicator_style(move |s| {
+            s.h(px(PROGRESS_TRACK_HEIGHT))
+                .bg(rail(|| theme().border))
+        })
+        .range_style(move |s| s.bg(rail(|| theme().primary)))
         .thumb_class("bg-primary hover:bg-foreground active:bg-foreground disabled:opacity-0")
-        .thumb_style(|s| s.w(px(PROGRESS_THUMB_WIDTH)).h(px(PROGRESS_THUMB_HEIGHT)));
+        .thumb_style(|s| s.w(px(PROGRESS_THUMB_WIDTH)).h(px(PROGRESS_THUMB_HEIGHT)))
+    };
+    let played = move || {
+        let end = duration.get().map_or(0, |end| end.max(1));
+        if end == 0 {
+            0.0
+        } else {
+            (shown() as f64 / end as f64) as f32
+        }
+    };
+    // The waveform takes presses over all its height, which is the
+    // line's own where that is taller (a phone's).
+    let wave_height = hit_height.max(WAVEFORM_MIN_HEIGHT);
+    let line = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .child(when(waveform, move || {
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .h(px(wave_height))
+                .flex_row()
+                .items_center()
+                .child(wave(shape, played))
+                .child(line(wave_height))
+        }))
+        .child(when(move || !waveform.get(), move || line(hit_height)));
 
     view()
         .flex_1()

@@ -1,6 +1,8 @@
 //! The app's store: the [`Model`] in one signal, the only writer of it, and
 //! the effects its updates ask for.
 
+use std::rc::Rc;
+
 use nsh_base::alert_dialog;
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
@@ -8,11 +10,13 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use super::room::Message as RoomMessage;
 use super::thumbnails::{self, Limits, Thumbnails};
+use super::waveform::Waveforms;
 use super::{
     Effect, Listing, Message, Model, albums, artists, backup, deletion, lyrics, playback, playlists,
     session, update,
 };
 use crate::audio;
+use crate::audio::waveform::Shape;
 use crate::library::{self, Library};
 use crate::platform::mornye;
 use crate::platform::room::Link;
@@ -35,6 +39,8 @@ pub(crate) struct Store {
     thumbnails: Thumbnails,
     /// The covers of the Albums tab's tiles.
     album_covers: Thumbnails,
+    /// The shape of the track the seek bar shows.
+    waveforms: Waveforms,
     /// The root's owner, which the store was made under: what its effects
     /// start lives as long as it does.
     owner: Owner,
@@ -75,6 +81,7 @@ impl Store {
             })),
             thumbnails: Thumbnails::new(Limits::ROWS),
             album_covers: Thumbnails::new(Limits::TILES),
+            waveforms: Waveforms::new(),
             owner: Owner::current(),
         };
         spawn(async move {
@@ -98,6 +105,7 @@ impl Store {
             .spawn(super::room::sweep_files);
         super::input::bind(move |message| store.dispatch(Message::Tabs(message)));
         super::media_session::bind(store, player_for_media);
+        super::sleep_timer::bind(store);
         store.request_audio_access();
         store.follow_artwork(drawn_theme);
         // A newer version, at launch and then as often as the user chose;
@@ -242,6 +250,13 @@ impl Store {
     ) -> Memo<T> {
         let model = self.model;
         computed(move || model.with(&read))
+    }
+
+    /// The shape of the sound of the track the seek bar shows, once it is
+    /// read: none while it is not, for a track that has none, and while
+    /// the bar is to be a line ([`super::waveform::source`]).
+    pub(super) fn waveform(&self) -> Memo<Option<Rc<Shape>>> {
+        self.waveforms.shape(self.select(super::waveform::source))
     }
 
     /// The cover `source` names, small, once it is read: what a row of a
@@ -469,6 +484,7 @@ impl Store {
                 Effect::SaveDates(format) => super::dates::save(format),
                 Effect::SaveDeletion(mode) => super::deletion::save(mode),
                 Effect::SaveVolumeStyle(style) => super::volume_style::save(style),
+                Effect::SaveWaveform(shown) => super::waveform::save(shown),
                 Effect::SaveAlbumPreferences(preferences) => albums::save(preferences),
                 Effect::ScrollAlbumsToTop => {
                     self.album_grid.scroll_to_offset(px(0.0), false);
@@ -506,6 +522,7 @@ impl Store {
                 Effect::PickBackup => self.pick_backup(),
                 Effect::CopyPreferences(folders) => self.copy_preferences(folders),
                 Effect::PastePreferences => self.paste_preferences(),
+                Effect::Quit => super::sleep_timer::quit(*self),
                 Effect::CheckForUpdates => {
                     use crate::platform::updates::{Feed, Origin};
                     Feed::App.check(Origin::User)

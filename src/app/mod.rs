@@ -20,6 +20,7 @@ mod queue;
 mod room;
 mod session;
 mod settings_tab;
+mod sleep_timer;
 mod stats_tab;
 mod store;
 mod tab_store;
@@ -28,6 +29,7 @@ mod thumbnails;
 mod view;
 mod visualizer;
 mod volume_style;
+mod waveform;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -116,6 +118,9 @@ pub(crate) struct Model {
     deletion: deletion::Mode,
     /// How the playback bar shows the volume (the Settings tab).
     volume_style: volume_style::Style,
+    /// Whether the seek bar is drawn as the shape of the track's sound
+    /// (the Settings tab).
+    waveform: bool,
     /// When the settings were last backed up, and what came of the last
     /// backup, import or copy of them (the Settings tab).
     backup: backup::Status,
@@ -153,6 +158,8 @@ pub(crate) struct Model {
     /// The songs the library has more than one file of, and what is
     /// chosen of them (the Duplicates tab).
     duplicates: duplicates::State,
+    /// The timer that pauses what plays, whether its tab is open or not.
+    sleep_timer: sleep_timer::State,
     /// When each listen under way started, by its serial: what names it
     /// in the library.
     listens: HashMap<u64, Moment>,
@@ -195,6 +202,7 @@ impl Default for Model {
             dates: dates::Format::default(),
             deletion: deletion::Mode::default(),
             volume_style: volume_style::Style::default(),
+            waveform: false,
             backup: backup::Status::default(),
             playback: playback::State::default(),
             equalizer: equalizer::State::default(),
@@ -210,6 +218,7 @@ impl Default for Model {
             lyrics: lyrics::State::default(),
             stats: stats_tab::State::default(),
             duplicates: duplicates::State::default(),
+            sleep_timer: sleep_timer::State::default(),
             listens: HashMap::new(),
             clock: Moment::now,
         };
@@ -401,6 +410,8 @@ enum Message {
         allow(dead_code, reason = "a phone's bar has no volume")
     )]
     VolumeStyleChosen(volume_style::Style),
+    /// Whether the seek bar is to be drawn as a waveform (the Settings tab).
+    WaveformChosen(bool),
     /// The user asked for a newer version of the app (the Settings tab).
     CheckForUpdatesPressed,
     /// The Playlists tab is to show the playlist of this id.
@@ -513,6 +524,8 @@ enum Message {
         kind: backup::Kind,
         result: Result<Box<backup::Restored>, String>,
     },
+    /// The sleep timer was set or called off, or is to look at the clock.
+    SleepTimer(sleep_timer::Message),
     /// The window is about to close.
     Closing,
 }
@@ -653,6 +666,8 @@ enum Effect {
     SaveDeletion(deletion::Mode),
     /// Keeps how the volume is shown for the next launch.
     SaveVolumeStyle(volume_style::Style),
+    /// Keeps whether the seek bar is a waveform for the next launch.
+    SaveWaveform(bool),
     /// Keeps how the Albums tab is shown for the next launch.
     SaveAlbumPreferences(albums::Preferences),
     /// Scrolls the Albums tab's grid to its top.
@@ -706,6 +721,9 @@ enum Effect {
     PastePreferences,
     /// Asks for a newer version of the app and shows what came of it.
     CheckForUpdates,
+    /// Closes the app, as its window's close button does: the sleep
+    /// timer's.
+    Quit,
     /// Waits a moment for the library to write what it was sent: the app
     /// is closing.
     SyncLibrary,
@@ -1221,6 +1239,12 @@ impl Model {
                     return vec![Effect::SaveVolumeStyle(style)];
                 }
             }
+            Message::WaveformChosen(shown) => {
+                if self.waveform != shown {
+                    self.waveform = shown;
+                    return vec![Effect::SaveWaveform(shown)];
+                }
+            }
             Message::BackUpPressed => {
                 return vec![Effect::BackUp {
                     folders: self.folder_paths(),
@@ -1457,6 +1481,7 @@ impl Model {
             // The session is given out by `update`, which also waits for
             // the room to be left.
             Message::Closing => return self.room.close(),
+            Message::SleepTimer(message) => return sleep_timer::update(self, message),
         }
 
         Vec::new()
@@ -1531,6 +1556,7 @@ impl Model {
             dates,
             deletion,
             volume_style,
+            waveform,
             equalizer,
             listen_percent,
             albums,
@@ -1550,6 +1576,7 @@ impl Model {
         self.dates = dates;
         self.deletion = deletion;
         self.volume_style = volume_style;
+        self.waveform = waveform;
         self.playback.set_listen_percent(listen_percent);
         self.albums.preferences = albums;
         self.albums.mark_stale();
@@ -1613,6 +1640,7 @@ impl Model {
             dates: dates::saved(),
             deletion: deletion::saved(),
             volume_style: volume_style::saved(),
+            waveform: waveform::saved(),
             backup: backup::Status {
                 last: backup::last_backup(),
                 said: None,
@@ -5078,6 +5106,7 @@ mod tests {
             dates: dates::Format::default(),
             deletion: deletion::Mode::default(),
             volume_style: volume_style::Style::default(),
+            waveform: true,
             equalizer: equalizer::State::default(),
             listen_percent: app.playback.listen_percent(),
             albums: albums::Preferences::default(),

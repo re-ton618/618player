@@ -36,6 +36,8 @@ pub(super) enum Kind {
     Room,
     /// The songs the library has more than one file of.
     Duplicates,
+    /// The timer that pauses what plays, and what it is set to.
+    SleepTimer,
     Settings,
 }
 
@@ -57,6 +59,7 @@ impl Kind {
         Self::Visualizer,
         Self::Equalizer,
         Self::Duplicates,
+        Self::SleepTimer,
         Self::Settings,
     ];
 
@@ -77,6 +80,7 @@ impl Kind {
             Self::Mornye => "Mornye",
             Self::Room => "Listen Together",
             Self::Duplicates => "Duplicates",
+            Self::SleepTimer => "Sleep Timer",
             Self::Settings => "Settings",
         }
     }
@@ -98,6 +102,7 @@ impl Kind {
             Self::Mornye => "mornye",
             Self::Room => "room",
             Self::Duplicates => "duplicates",
+            Self::SleepTimer => "sleep-timer",
             Self::Settings => "settings",
         }
     }
@@ -719,6 +724,7 @@ mod tests {
                 | Kind::Visualizer
                 | Kind::Equalizer
                 | Kind::Duplicates
+                | Kind::SleepTimer
                 | N
                 | Q
                 | S

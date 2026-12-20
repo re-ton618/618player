@@ -6,7 +6,7 @@ use nsh_core::prelude::*;
 use super::track_list::track_list;
 use super::{
     add_tab_menu, albums, artists, equalizer, mornye, now_playing, playlists, queue_list, room,
-    settings, song_information, stats, tab_strip, visualizer, REGION_GAP,
+    settings, sleep_timer, song_information, stats, tab_strip, visualizer, REGION_GAP,
 };
 use crate::app::listing::Listing;
 use crate::app::store::{store, Store};
@@ -130,6 +130,7 @@ pub(in crate::app) fn content(kind: Kind) -> AnyElement {
         Kind::Visualizer => visualizer::visualizer().into_element(),
         Kind::Equalizer => equalizer::equalizer().into_element(),
         Kind::Duplicates => super::duplicates::duplicates().into_element(),
+        Kind::SleepTimer => sleep_timer::sleep_timer().into_element(),
         Kind::Settings => settings::settings().into_element(),
     }
 }
