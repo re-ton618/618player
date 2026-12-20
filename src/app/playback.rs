@@ -588,6 +588,12 @@ impl State {
         self.artwork.image()
     }
 
+    /// Whether the current track's artwork is being read: it is not yet
+    /// known whether it has one.
+    pub(super) fn artwork_reading(&self) -> bool {
+        matches!(self.artwork, Artwork::Reading { .. })
+    }
+
     pub(super) fn volume(&self) -> u8 {
         self.volume
     }

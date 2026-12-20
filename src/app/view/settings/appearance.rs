@@ -1,5 +1,5 @@
-//! Appearance: the theme the app is drawn in, and how the playback bar
-//! shows the volume.
+//! Appearance: the theme the app is drawn in, whether it follows the
+//! album art, and how the playback bar shows the volume.
 
 use nsh_base::{select, theme, SelectEntry, SelectItem};
 use nsh_core::prelude::*;
@@ -30,7 +30,8 @@ pub(super) fn page(store: Store) -> View {
     let page = view()
         .w_full()
         .child(section_title("Theme"))
-        .child(theme_row(store));
+        .child(theme_row(store))
+        .child(adaptive_row(store));
     #[cfg(not(target_os = "android"))]
     let page = page
         .child(section_title("Playback bar"))
@@ -116,6 +117,26 @@ fn theme_row(store: Store) -> View {
         .child(step("\u{2039}", "Previous theme", -1))
         .child(list)
         .child(step("\u{203a}", "Next theme", 1))
+}
+
+/// "Match album art": Off, or On, where what plays with a cover draws the
+/// app in the theme that suits its colors, and the theme above is drawn
+/// for what has none.
+fn adaptive_row(store: Store) -> View {
+    let border = move || theme().border;
+    let adaptive = store.select(|model| model.adaptive_theme);
+    let choice = move |label, on: bool| {
+        ui::choice(
+            label,
+            move || adaptive.get() == on,
+            move || store.dispatch(Message::AdaptiveThemeChosen(on)),
+        )
+        .border_l_1()
+        .border_color(border)
+    };
+    label_column_row("Match album art")
+        .child(choice("Off", false))
+        .child(choice("On", true))
 }
 
 /// `at` moved `by` along a list of `count`, going round at its ends.

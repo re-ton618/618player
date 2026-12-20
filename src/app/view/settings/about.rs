@@ -7,14 +7,18 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::{CELL_PADDING, CHOSEN_TINT};
-use crate::app::Message;
+use crate::app::backup::Kind;
 use crate::app::store::Store;
-use crate::app::view::update_prompt::{Phase, figures, fraction, notes_view, share};
+use crate::app::view::update_prompt::{figures, fraction, notes_view, share, Phase};
+use crate::app::Message;
 use crate::platform::updates::{
-    self, DOWNLOAD_AND_RELAUNCH, Feed, Interval, RELAUNCH, State, Step,
+    self, Feed, Interval, State, Step, DOWNLOAD_AND_RELAUNCH, RELAUNCH,
 };
 use crate::theme::CHROME_BORDER_WIDTH;
 use crate::ui::{self, hint, label_column_row, section_title};
+
+/// What a settings row says.
+const SAID_TEXT_SIZE: f32 = 11.0;
 
 /// The cells of a version's row, as its update changes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +78,70 @@ pub(super) fn page(store: Store) -> View {
             store.dispatch(Message::CheckForUpdatesPressed)
         }))
         .child(schedule)
+        .child(section_title("Settings"))
+        .child(settings_row(
+            store,
+            "Backup",
+            Kind::Backup,
+            Message::BackupImportPressed,
+            ("Back up", Message::BackUpPressed),
+        ))
+        .child(settings_row(
+            store,
+            "Share preferences",
+            Kind::Share,
+            Message::ShareImportPressed,
+            ("Copy", Message::ShareCopyPressed),
+        ))
+}
+
+/// A row that takes the settings out of the app (`out`) or back in: what
+/// came of the last of them, or when the settings were last backed up,
+/// then Import and the way out.
+fn settings_row(
+    store: Store,
+    name: &'static str,
+    kind: Kind,
+    import: Message,
+    out: (&'static str, Message),
+) -> View {
+    let border = move || theme().border;
+    let line = store.select(move |model| model.backup.line(kind, model.dates));
+    let said = dynamic(move || {
+        let Some((said, warning)) = line.get() else {
+            return view().into_element();
+        };
+        let said = text(SharedString::from(said))
+            .text_size(px(SAID_TEXT_SIZE))
+            .number_of_lines(1);
+        if warning {
+            said.text_color(crate::theme::warning).into_element()
+        } else {
+            said.text_color(move || theme().muted_foreground)
+                .into_element()
+        }
+    });
+    let (out_label, out) = out;
+    label_column_row(name)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .px(px(CELL_PADDING))
+                .justify_center()
+                .child(said),
+        )
+        .child(
+            ui::button("Import", move || store.dispatch(import.clone()))
+                .border_l_1()
+                .border_color(border),
+        )
+        .child(
+            ui::accent_button(out_label, move || store.dispatch(out.clone()))
+                .border_l_1()
+                .border_color(border),
+        )
 }
 
 /// A version's row: the version, what its update is and how far, filling

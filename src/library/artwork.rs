@@ -75,6 +75,13 @@ pub(super) fn jpeg(side: u32, rgba: Vec<u8>, most: usize) -> Result<Option<Vec<u
     Ok(None)
 }
 
+/// The picture in a base64 `data:` URI (the artwork the views show),
+/// scaled to a square of `side` pixels ([`cut`]).
+pub(crate) fn data_uri_thumbnail(uri: &str, side: u32) -> Result<Thumbnail, String> {
+    let bytes = data_uri_bytes(uri).ok_or("not a base64 data: URI")?;
+    thumbnail(&bytes, side)
+}
+
 /// A JPEG as a `data:` URI an image view can show.
 pub(crate) fn jpeg_data_uri(jpeg: &[u8]) -> String {
     data_uri("image/jpeg", jpeg)
@@ -146,6 +153,35 @@ fn data_uri(mime: &str, bytes: &[u8]) -> String {
     uri
 }
 
+/// The bytes of a base64 `data:` URI, as [`data_uri`] writes it; none
+/// for anything else.
+fn data_uri_bytes(uri: &str) -> Option<Vec<u8>> {
+    let (head, body) = uri.strip_prefix("data:")?.split_once(',')?;
+    if !head.ends_with(";base64") {
+        return None;
+    }
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let body = body.trim_end_matches('=').as_bytes();
+    let mut bytes = Vec::with_capacity(body.len() * 3 / 4);
+    for chunk in body.chunks(4) {
+        if chunk.len() == 1 {
+            return None;
+        }
+        let n = chunk.iter().enumerate().try_fold(0u32, |n, (i, &c)| {
+            Some(n | (u32::from(value(c)?) << (18 - 6 * i)))
+        })?;
+        bytes.extend(&n.to_be_bytes()[1..chunk.len()]);
+    }
+    Some(bytes)
+}
+
 pub(super) fn preferred_picture(tags: &[Tag]) -> Option<&Picture> {
     tags.iter()
         .find_map(|tag| tag.get_picture_type(PictureType::CoverFront))
@@ -209,6 +245,17 @@ mod tests {
             data_uri("image/jpeg", b"foobar"),
             "data:image/jpeg;base64,Zm9vYmFy"
         );
+    }
+
+    #[test]
+    fn data_uris_read_back_as_their_bytes() {
+        for length in 0..8 {
+            let bytes: Vec<u8> = (0..length).map(|i| (i * 37 + 200) as u8).collect();
+            assert_eq!(data_uri_bytes(&data_uri("image/png", &bytes)), Some(bytes));
+        }
+        assert_eq!(data_uri_bytes("data:image/png,abcd"), None);
+        assert_eq!(data_uri_bytes("data:image/png;base64,ab!d"), None);
+        assert_eq!(data_uri_bytes("https://example.com/a.png"), None);
     }
 
     #[test]

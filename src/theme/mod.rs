@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
+mod adaptive;
+
+pub(crate) use adaptive::for_cover;
+
 type StoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const CHOICE_HEADER: &str = "618player-theme-v1";
@@ -194,20 +198,29 @@ pub(crate) fn apply(id: Id) {
     }
 }
 
+/// What the user chose of the theme: one, and whether the album art
+/// picks one instead while a track with a cover plays ([`for_cover`]);
+/// the chosen one is drawn when it does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Choice {
+    pub(crate) id: Id,
+    pub(crate) adaptive: bool,
+}
+
 /// The theme the user chose last, or the default.
-pub(crate) fn saved() -> Id {
+pub(crate) fn saved() -> Choice {
     match load_from(&choice_path()) {
         Ok(choice) => choice.unwrap_or_default(),
         Err(error) => {
             eprintln!("Theme restore failed: {error}");
-            Id::default()
+            Choice::default()
         }
     }
 }
 
-/// Keeps `id` as the theme of the next launch.
-pub(crate) fn save(id: Id) {
-    if let Err(error) = save_to(&choice_path(), id) {
+/// Keeps `choice` for the next launch.
+pub(crate) fn save(choice: Choice) {
+    if let Err(error) = save_to(&choice_path(), choice) {
         eprintln!("Theme save failed: {error}");
     }
 }
@@ -218,7 +231,7 @@ fn choice_path() -> PathBuf {
         .join("618player/theme-v1.txt")
 }
 
-fn load_from(path: &Path) -> StoreResult<Option<Id>> {
+fn load_from(path: &Path) -> StoreResult<Option<Choice>> {
     let contents = match fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -232,16 +245,28 @@ fn load_from(path: &Path) -> StoreResult<Option<Id>> {
         .next()
         .and_then(|line| line.strip_prefix("theme="))
         .ok_or("missing theme line")?;
-    Id::from_slug(slug)
-        .map(Some)
-        .ok_or_else(|| format!("unknown theme {slug:?}").into())
+    let id = Id::from_slug(slug).ok_or_else(|| format!("unknown theme {slug:?}"))?;
+    // Saved since album-aware themes came; off in a file from before.
+    let adaptive = match lines.next().and_then(|line| line.strip_prefix("adaptive=")) {
+        None | Some("0") => false,
+        Some("1") => true,
+        Some(other) => return Err(format!("unknown adaptive {other:?}").into()),
+    };
+    Ok(Some(Choice { id, adaptive }))
 }
 
-fn save_to(path: &Path, id: Id) -> StoreResult<()> {
+fn save_to(path: &Path, choice: Choice) -> StoreResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, format!("{CHOICE_HEADER}\ntheme={}\n", id.slug()))?;
+    fs::write(
+        path,
+        format!(
+            "{CHOICE_HEADER}\ntheme={}\nadaptive={}\n",
+            choice.id.slug(),
+            u8::from(choice.adaptive)
+        ),
+    )?;
     Ok(())
 }
 
@@ -294,12 +319,25 @@ mod tests {
         let path = directory.path().join("nested/theme.txt");
         assert_eq!(load_from(&path).unwrap(), None);
         for id in Id::ALL {
-            save_to(&path, id).unwrap();
-            assert_eq!(load_from(&path).unwrap(), Some(id));
+            for adaptive in [false, true] {
+                let choice = Choice { id, adaptive };
+                save_to(&path, choice).unwrap();
+                assert_eq!(load_from(&path).unwrap(), Some(choice));
+            }
         }
+        // A file from before album-aware themes.
         fs::write(&path, format!("{CHOICE_HEADER}\r\ntheme=nord\r\n")).unwrap();
-        assert_eq!(load_from(&path).unwrap(), Some(Id::Nord));
-        for bad in ["theme=nord\n", "618player-theme-v1\ntheme=paper\n", ""] {
+        let nord = Choice {
+            id: Id::Nord,
+            adaptive: false,
+        };
+        assert_eq!(load_from(&path).unwrap(), Some(nord));
+        for bad in [
+            "theme=nord\n",
+            "618player-theme-v1\ntheme=paper\n",
+            "618player-theme-v1\ntheme=nord\nadaptive=yes\n",
+            "",
+        ] {
             fs::write(&path, bad).unwrap();
             assert!(load_from(&path).is_err(), "accepted {bad:?}");
         }

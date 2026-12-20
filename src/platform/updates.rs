@@ -363,6 +363,13 @@ pub(crate) fn start() {
     });
 }
 
+/// Takes up how often the app checks as its file says, once settings
+/// were imported over it.
+pub(crate) fn reload() {
+    let interval = saved();
+    Feed::App.state().update(|state| state.interval = interval);
+}
+
 /// Keeps how often the app checks; a check that is now due starts at the
 /// schedule's next look.
 pub(crate) fn choose(interval: Interval) {

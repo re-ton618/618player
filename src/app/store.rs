@@ -2,14 +2,14 @@
 //! the effects its updates ask for.
 
 use nsh_base::alert_dialog;
-use nsh_core::file_dialog::{FileFilter, OpenDialog};
+use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::room::Message as RoomMessage;
 use super::thumbnails::{self, Limits, Thumbnails};
 use super::{
-    Effect, Listing, Message, Model, albums, artists, deletion, lyrics, playback, playlists,
+    Effect, Listing, Message, Model, albums, artists, backup, deletion, lyrics, playback, playlists,
     session, update,
 };
 use crate::audio;
@@ -48,8 +48,10 @@ impl Store {
         let (library_events, mut library_reports) = unbounded_channel();
         let (room_events, mut room_reports) = unbounded_channel();
         let model = Model::restored();
-        // The theme the last run was in, before anything is drawn.
+        // The theme the last run was in, before anything is drawn; a
+        // cover's, if it follows the album art, once one is read.
         crate::theme::apply(model.theme);
+        let drawn_theme = model.theme;
         let player = audio::Player::spawn(move |event| events.send(event).is_ok());
         // A room this player hosts tells its guests where what is heard is.
         let heard = player.clock();
@@ -97,6 +99,7 @@ impl Store {
         super::input::bind(move |message| store.dispatch(Message::Tabs(message)));
         super::media_session::bind(store, player_for_media);
         store.request_audio_access();
+        store.follow_artwork(drawn_theme);
         // A newer version, at launch and then as often as the user chose;
         // nothing shows unless one is found.
         crate::platform::updates::start();
@@ -131,6 +134,87 @@ impl Store {
                         AudioAccess::Held | AudioAccess::Refused => {}
                     }
                 });
+            });
+        });
+    }
+
+    /// Draws the app in the theme the user chose or, while it follows the
+    /// album art and what plays has a cover, in the theme that suits the
+    /// cover's colors ([`crate::theme::for_cover`]), worked out off the UI
+    /// thread. `drawn` is the theme the app is drawn in already.
+    ///
+    /// A cover's theme is the effect's task: the effect, running again for
+    /// the next cover, lets go of one still being worked out.
+    fn follow_artwork(&self, drawn: crate::theme::Id) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        /// The side of the square of the cover its colors are read from.
+        const SIDE: u32 = 32;
+
+        /// What the theme follows of the current cover.
+        #[derive(Clone, PartialEq)]
+        enum Cover {
+            /// None, or the theme follows no album art: the chosen theme.
+            None,
+            /// Being read: the theme drawn stays until it is here, so that
+            /// going from one track to the next never shows the chosen
+            /// theme in between.
+            Reading,
+            Shown(SharedString),
+        }
+
+        let wanted = self.select(|model| {
+            let cover = if !model.adaptive_theme {
+                Cover::None
+            } else if super::room::showing(model).is_none()
+                && model.current_track().is_some()
+                && model.playback.artwork_reading()
+            {
+                Cover::Reading
+            } else {
+                let cover = super::view::current_artwork(model);
+                if cover.is_empty() {
+                    Cover::None
+                } else {
+                    Cover::Shown(cover)
+                }
+            };
+            (model.theme, cover)
+        });
+        let drawn = Rc::new(Cell::new(drawn));
+        // Drawing the app in the theme it is in already would draw it all
+        // again for nothing.
+        let draw = move |drawn: &Cell<crate::theme::Id>, id| {
+            if drawn.replace(id) != id {
+                crate::theme::apply(id);
+            }
+        };
+        effect(move || {
+            let (chosen, cover) = wanted.get();
+            let cover = match cover {
+                Cover::None => {
+                    draw(&drawn, chosen);
+                    return;
+                }
+                Cover::Reading => return,
+                Cover::Shown(cover) => cover,
+            };
+            let drawn = drawn.clone();
+            spawn(async move {
+                let picked = blocking(move || {
+                    library::data_uri_thumbnail(&cover, SIDE)
+                        .map(|thumbnail| crate::theme::for_cover(&thumbnail.rgba, chosen))
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+                match picked {
+                    Ok(id) => draw(&drawn, id),
+                    Err(error) => {
+                        eprintln!("Album theme failed: {error}");
+                        draw(&drawn, chosen);
+                    }
+                }
             });
         });
     }
@@ -243,10 +327,7 @@ impl Store {
                 Effect::FlushSession(session) => {
                     self.session.with(|writer| writer.flush(session));
                 }
-                Effect::ApplyTheme(theme) => {
-                    crate::theme::apply(theme);
-                    crate::theme::save(theme);
-                }
+                Effect::SaveTheme(choice) => crate::theme::save(choice),
                 Effect::SaveListenPercent(percent) => super::listening::save(percent),
                 Effect::SaveEqualizer(equalizer) => super::equalizer::save(&equalizer),
                 Effect::PickFilters => self.pick_filters(),
@@ -407,6 +488,10 @@ impl Store {
                     title,
                     mode,
                 } => self.delete_file(track, path, title, mode),
+                Effect::BackUp { folders, at } => self.back_up(folders, at),
+                Effect::PickBackup => self.pick_backup(),
+                Effect::CopyPreferences(folders) => self.copy_preferences(folders),
+                Effect::PastePreferences => self.paste_preferences(),
                 Effect::CheckForUpdates => {
                     use crate::platform::updates::{Feed, Origin};
                     Feed::App.check(Origin::User)
@@ -604,6 +689,100 @@ impl Store {
                 Err(error) => eprintln!("Folder dialog failed: {error}"),
             }
         });
+    }
+
+    /// Asks the user where to back the settings up to, in the system's
+    /// dialog, and writes the backup there off the UI thread. Nothing when
+    /// the user chose nowhere.
+    fn back_up(&self, folders: Vec<std::path::PathBuf>, at: crate::library::Moment) {
+        let store = *self;
+        let day = at.local().format("%Y-%m-%d");
+        let dialog = SaveDialog::new()
+            .file_name(format!("618player-settings-{day}.txt"))
+            .filter(FileFilter::new("618 Player settings", ["txt"]))
+            .title("Back up settings")
+            .button_label("Back up");
+        spawn(async move {
+            let path = match pick_save_path(dialog).await {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(error) => {
+                    store.dispatch(Message::BackedUp(Err(error)));
+                    return;
+                }
+            };
+            let done = blocking(move || backup::back_up(&path, &folders, at))
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+            store.dispatch(Message::BackedUp(done.map(|()| at)));
+        });
+    }
+
+    /// Asks the user for a backup, in the system's dialog, and takes it up
+    /// off the UI thread. Nothing when the user chose none.
+    fn pick_backup(&self) {
+        let store = *self;
+        let dialog = OpenDialog::files()
+            .filter(FileFilter::new("618 Player settings", ["txt"]))
+            .title("Import settings")
+            .button_label("Import");
+        spawn(async move {
+            let path = match pick_paths(dialog).await {
+                Ok(picked) => picked.into_iter().flatten().next(),
+                Err(error) => {
+                    store.imported(backup::Kind::Backup, Err(error));
+                    return;
+                }
+            };
+            let Some(path) = path else {
+                return;
+            };
+            let result = blocking(move || {
+                let bundle = backup::read(&backup::read_file(&path)?)?;
+                backup::take_up(&bundle).map(Box::new)
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+            store.imported(backup::Kind::Backup, result);
+        });
+    }
+
+    /// Puts the preferences a friend may take up on the clipboard.
+    fn copy_preferences(&self, folders: Vec<std::path::PathBuf>) {
+        let store = *self;
+        spawn(async move {
+            let copied = match blocking(move || backup::share_code(&folders)).await {
+                Ok(code) => !matches!(set_clipboard_text(code).await, ClipboardWrite::Failed),
+                Err(_) => false,
+            };
+            store.dispatch(Message::PreferencesCopied(copied));
+        });
+    }
+
+    /// Takes up the preferences on the clipboard, only what a friend may
+    /// take up of them, off the UI thread.
+    fn paste_preferences(&self) {
+        let store = *self;
+        spawn(async move {
+            let text = clipboard_text().await;
+            let result = blocking(move || {
+                let bundle = backup::read(&text)?.only_shared();
+                backup::take_up(&bundle).map(Box::new)
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+            store.imported(backup::Kind::Share, result);
+        });
+    }
+
+    /// Tells the update what came of taking up settings; how often updates
+    /// are checked for is the updater's own.
+    fn imported(&self, kind: backup::Kind, result: Result<Box<backup::Restored>, String>) {
+        let taken_up = result.is_ok();
+        self.dispatch(Message::SettingsImported { kind, result });
+        if taken_up {
+            crate::platform::updates::reload();
+        }
     }
 
     /// Asks the user for a filter list, in the system's dialog, and reads

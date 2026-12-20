@@ -66,7 +66,7 @@ impl Category {
             }
             Self::Appearance if cfg!(target_os = "android") => "The theme the app is drawn in.",
             Self::Appearance => "The theme, and how the playback bar shows the volume.",
-            Self::About => "The version that runs, and updates.",
+            Self::About => "The version that runs, updates, and backing up your settings.",
             Self::Debug => "Debug information to copy into a bug report.",
         }
     }

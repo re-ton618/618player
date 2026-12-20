@@ -1,5 +1,6 @@
 mod albums;
 mod artists;
+mod backup;
 mod dates;
 mod deletion;
 mod equalizer;
@@ -94,8 +95,11 @@ pub(crate) struct Model {
     tabs: tabs::State,
     /// The category the Settings tab shows.
     settings_category: settings_tab::Category,
-    /// The theme the app is drawn in.
+    /// The theme the app is drawn in, when it follows no album art.
     theme: crate::theme::Id,
+    /// Whether the theme follows the current track's album art: one of
+    /// the themes, picked for the cover's colors (the Settings tab).
+    adaptive_theme: bool,
     /// Whether what plays shows on Discord (the Settings tab).
     discord_presence: bool,
     /// The Mornye that fetches music, and what was last asked of it (the
@@ -111,6 +115,9 @@ pub(crate) struct Model {
     deletion: deletion::Mode,
     /// How the playback bar shows the volume (the Settings tab).
     volume_style: volume_style::Style,
+    /// When the settings were last backed up, and what came of the last
+    /// backup, import or copy of them (the Settings tab).
+    backup: backup::Status,
     playback: playback::State,
     /// What the Equalizer tab sets, and the presets it offers.
     equalizer: equalizer::State,
@@ -176,6 +183,7 @@ impl Default for Model {
             tabs: tabs::State::default(),
             settings_category: settings_tab::Category::default(),
             theme: crate::theme::Id::default(),
+            adaptive_theme: false,
             discord_presence: false,
             mornye: mornye::State::default(),
             list_preferences: lists::Preferences::default(),
@@ -183,6 +191,7 @@ impl Default for Model {
             dates: dates::Format::default(),
             deletion: deletion::Mode::default(),
             volume_style: volume_style::Style::default(),
+            backup: backup::Status::default(),
             playback: playback::State::default(),
             equalizer: equalizer::State::default(),
             equalizer_notice: None,
@@ -304,6 +313,8 @@ enum Message {
     SettingsCategoryPressed(settings_tab::Category),
     /// A theme was chosen (the Settings tab).
     ThemeChosen(crate::theme::Id),
+    /// The theme is to follow the album art, or not (the Settings tab).
+    AdaptiveThemeChosen(bool),
     /// The share of a track, in percent, to hear before it counts as
     /// listened to (the Settings tab).
     ListenPercentChosen(u8),
@@ -477,6 +488,24 @@ enum Message {
     DeleteFilePressed(i64),
     /// The file of the track of this id was deleted.
     FileDeleted(i64),
+    /// Every setting is to be backed up to a file the user chooses.
+    BackUpPressed,
+    /// A backup the user chooses is to be taken up.
+    BackupImportPressed,
+    /// The preferences a friend may take up are to go on the clipboard.
+    ShareCopyPressed,
+    /// The preferences on the clipboard are to be taken up.
+    ShareImportPressed,
+    /// The settings were backed up at this moment, or why not.
+    BackedUp(Result<Moment, String>),
+    /// The shared preferences went on the clipboard, or did not.
+    PreferencesCopied(bool),
+    /// A backup or shared preferences were taken up, their files written
+    /// over the settings' own, or why not.
+    SettingsImported {
+        kind: backup::Kind,
+        result: Result<Box<backup::Restored>, String>,
+    },
     /// The window is about to close.
     Closing,
 }
@@ -501,8 +530,9 @@ enum Effect {
     SaveSession(session::Session),
     /// Saves the session before the app goes: waited for.
     FlushSession(session::Session),
-    /// Draws the app in this theme, and keeps it for the next launch.
-    ApplyTheme(crate::theme::Id),
+    /// Keeps what was chosen of the theme for the next launch. The store
+    /// draws the app in it as the model changes (`Store::follow_artwork`).
+    SaveTheme(crate::theme::Choice),
     /// Keeps the listening threshold, in percent, for the next launch.
     SaveListenPercent(u8),
     /// Keeps the equalizer and its presets for the next launch.
@@ -631,6 +661,19 @@ enum Effect {
         title: String,
         mode: deletion::Mode,
     },
+    /// Shows the system's save dialog and writes a backup of every setting
+    /// and these folders where the user chose; what came of it comes back
+    /// as [`Message::BackedUp`].
+    BackUp { folders: Vec<PathBuf>, at: Moment },
+    /// Shows the system's open dialog for a backup and takes it up; it
+    /// comes back as [`Message::SettingsImported`].
+    PickBackup,
+    /// Puts the preferences a friend may take up and these folders on the
+    /// clipboard; it comes back as [`Message::PreferencesCopied`].
+    CopyPreferences(Vec<PathBuf>),
+    /// Takes up the preferences on the clipboard; they come back as
+    /// [`Message::SettingsImported`].
+    PastePreferences,
     /// Asks for a newer version of the app and shows what came of it.
     CheckForUpdates,
     /// Waits a moment for the library to write what it was sent: the app
@@ -1033,7 +1076,13 @@ impl Model {
             Message::ThemeChosen(theme) => {
                 if self.theme != theme {
                     self.theme = theme;
-                    return vec![Effect::ApplyTheme(theme)];
+                    return vec![Effect::SaveTheme(self.theme_choice())];
+                }
+            }
+            Message::AdaptiveThemeChosen(adaptive) => {
+                if self.adaptive_theme != adaptive {
+                    self.adaptive_theme = adaptive;
+                    return vec![Effect::SaveTheme(self.theme_choice())];
                 }
             }
             Message::ListenPercentChosen(percent) => {
@@ -1131,6 +1180,40 @@ impl Model {
                     return vec![Effect::SaveVolumeStyle(style)];
                 }
             }
+            Message::BackUpPressed => {
+                return vec![Effect::BackUp {
+                    folders: self.folder_paths(),
+                    at: (self.clock)(),
+                }];
+            }
+            Message::BackupImportPressed => return vec![Effect::PickBackup],
+            Message::ShareCopyPressed => {
+                return vec![Effect::CopyPreferences(self.folder_paths())];
+            }
+            Message::ShareImportPressed => return vec![Effect::PastePreferences],
+            Message::BackedUp(done) => match done {
+                Ok(at) => {
+                    self.backup.last = Some(at);
+                    self.backup.said = None;
+                }
+                Err(why) => {
+                    self.backup.said = Some(backup::Said::Failed(backup::Kind::Backup, why));
+                }
+            },
+            Message::PreferencesCopied(copied) => {
+                self.backup.said = Some(if copied {
+                    backup::Said::Copied
+                } else {
+                    backup::Said::Failed(backup::Kind::Share, "Couldn't copy".to_owned())
+                });
+            }
+            Message::SettingsImported { kind, result } => match result {
+                Ok(restored) => {
+                    self.backup.said = Some(backup::Said::Imported(kind));
+                    return self.take_up_settings(*restored);
+                }
+                Err(why) => self.backup.said = Some(backup::Said::Failed(kind, why)),
+            },
             Message::CheckForUpdatesPressed => return vec![Effect::CheckForUpdates],
             Message::PlaylistChosen(id) => {
                 if self.playlists.choose(id) {
@@ -1391,6 +1474,65 @@ impl Model {
         effects
     }
 
+    /// The paths of the folders the library is made of.
+    fn folder_paths(&self) -> Vec<PathBuf> {
+        self.folders.iter().map(|folder| folder.path.clone()).collect()
+    }
+
+    /// Takes up the settings a backup or shared preferences wrote, as a
+    /// launch would, and adds the folders of theirs the library lacks.
+    fn take_up_settings(&mut self, restored: backup::Restored) -> Vec<Effect> {
+        let backup::Restored {
+            theme,
+            discord_presence,
+            list_preferences,
+            dates,
+            deletion,
+            volume_style,
+            equalizer,
+            listen_percent,
+            albums,
+            artists,
+            tabs,
+            folders,
+        } = restored;
+        let mut effects = Vec::new();
+        // Its file is written already; the store draws the app in it.
+        self.theme = theme.id;
+        self.adaptive_theme = theme.adaptive;
+        if self.discord_presence != discord_presence {
+            self.discord_presence = discord_presence;
+            effects.push(Effect::ChooseDiscordPresence(discord_presence));
+        }
+        self.list_preferences = list_preferences;
+        self.dates = dates;
+        self.deletion = deletion;
+        self.volume_style = volume_style;
+        self.playback.set_listen_percent(listen_percent);
+        self.albums.preferences = albums;
+        self.albums.mark_stale();
+        self.artists.preferences = artists;
+        self.artists.tracks_changed();
+        if let Some(tabs) = tabs {
+            self.tabs = match Layout::current() {
+                Layout::Mobile => tabs.stacked(),
+                Layout::Desktop => tabs,
+            };
+        }
+        self.mark_all_stale();
+        self.equalizer_notice = None;
+        effects.extend(self.tune(false, move |state| {
+            *state = equalizer;
+            true
+        }));
+        for folder in folders {
+            if !self.folders.iter().any(|known| known.path == folder) {
+                effects.push(Effect::Library(LibraryCommand::AddFolder(folder)));
+            }
+        }
+        effects
+    }
+
     /// `listed` plays right after the current track (`next`), in its
     /// order, or after everything queued.
     fn enqueue(&mut self, listed: Vec<i64>, next: bool) {
@@ -1407,11 +1549,21 @@ impl Model {
         }
     }
 
+    /// What the user chose of the theme, as it is kept.
+    fn theme_choice(&self) -> crate::theme::Choice {
+        crate::theme::Choice {
+            id: self.theme,
+            adaptive: self.adaptive_theme,
+        }
+    }
+
     /// The model at start: the workspace's tabs and the session as they
     /// were saved.
     fn restored() -> Self {
+        let theme = crate::theme::saved();
         let mut model = Self {
-            theme: crate::theme::saved(),
+            theme: theme.id,
+            adaptive_theme: theme.adaptive,
             discord_presence: crate::platform::presence::saved(),
             mornye: mornye::State::restored(),
             room: room::State::restored(),
@@ -1419,6 +1571,10 @@ impl Model {
             dates: dates::saved(),
             deletion: deletion::saved(),
             volume_style: volume_style::saved(),
+            backup: backup::Status {
+                last: backup::last_backup(),
+                said: None,
+            },
             equalizer: equalizer::saved(),
             ..Self::default()
         };
@@ -4551,18 +4707,112 @@ mod tests {
     }
 
     #[test]
-    fn choosing_a_theme_applies_it_once() {
-        let mut app = Model::default();
-        assert_eq!(app.theme, crate::theme::Id::default());
-        let effects = update(&mut app, Message::ThemeChosen(crate::theme::Id::Dracula));
-        assert!(effects.contains(&Effect::ApplyTheme(crate::theme::Id::Dracula)));
-        assert_eq!(app.theme, crate::theme::Id::Dracula);
-        let effects = update(&mut app, Message::ThemeChosen(crate::theme::Id::Dracula));
-        assert!(
-            !effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::ApplyTheme(_)))
+    fn imported_settings_are_taken_up_and_only_the_folders_the_library_lacks_are_added() {
+        let mut app = Model {
+            folders: vec![Folder {
+                id: 1,
+                path: PathBuf::from("/music"),
+                available: true,
+            }],
+            ..Model::default()
+        };
+
+        let effects = update(&mut app, Message::BackUpPressed);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::BackUp { folders, .. } if folders == &[PathBuf::from("/music")]
+        )));
+
+        let theme = crate::theme::Choice {
+            id: crate::theme::Id::Nord,
+            adaptive: true,
+        };
+        let restored = backup::Restored {
+            theme,
+            discord_presence: app.discord_presence,
+            list_preferences: lists::Preferences::default(),
+            dates: dates::Format::default(),
+            deletion: deletion::Mode::default(),
+            volume_style: volume_style::Style::default(),
+            equalizer: equalizer::State::default(),
+            listen_percent: app.playback.listen_percent(),
+            albums: albums::Preferences::default(),
+            artists: artists::Preferences::default(),
+            tabs: None,
+            folders: vec![PathBuf::from("/music"), PathBuf::from("/more music")],
+        };
+        let effects = update(
+            &mut app,
+            Message::SettingsImported {
+                kind: backup::Kind::Share,
+                result: Ok(Box::new(restored)),
+            },
         );
+        assert_eq!(app.theme_choice(), theme);
+        let added: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Library(LibraryCommand::AddFolder(path)) => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(added, [PathBuf::from("/more music")]);
+        assert_eq!(
+            app.backup.said,
+            Some(backup::Said::Imported(backup::Kind::Share))
+        );
+
+        let _ = update(
+            &mut app,
+            Message::SettingsImported {
+                kind: backup::Kind::Backup,
+                result: Err("Not 618 Player settings".to_owned()),
+            },
+        );
+        assert_eq!(app.theme_choice(), theme);
+        assert_eq!(
+            app.backup.said,
+            Some(backup::Said::Failed(
+                backup::Kind::Backup,
+                "Not 618 Player settings".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn choosing_a_theme_keeps_it_once() {
+        use crate::theme::{Choice, Id};
+
+        let saves = |effects: &[Effect]| {
+            effects
+                .iter()
+                .filter(|effect| matches!(effect, Effect::SaveTheme(_)))
+                .count()
+        };
+        let mut app = Model::default();
+        assert_eq!(app.theme, Id::default());
+        assert!(!app.adaptive_theme);
+        let effects = update(&mut app, Message::ThemeChosen(Id::Dracula));
+        assert!(effects.contains(&Effect::SaveTheme(Choice {
+            id: Id::Dracula,
+            adaptive: false,
+        })));
+        assert_eq!(app.theme, Id::Dracula);
+        assert_eq!(saves(&update(&mut app, Message::ThemeChosen(Id::Dracula))), 0);
+        // Following the album art keeps the chosen theme for tracks
+        // without a cover.
+        let effects = update(&mut app, Message::AdaptiveThemeChosen(true));
+        assert!(effects.contains(&Effect::SaveTheme(Choice {
+            id: Id::Dracula,
+            adaptive: true,
+        })));
+        assert!(app.adaptive_theme);
+        assert_eq!(saves(&update(&mut app, Message::AdaptiveThemeChosen(true))), 0);
+        let effects = update(&mut app, Message::ThemeChosen(Id::Nord));
+        assert!(effects.contains(&Effect::SaveTheme(Choice {
+            id: Id::Nord,
+            adaptive: true,
+        })));
     }
 
     #[test]
