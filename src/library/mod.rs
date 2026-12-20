@@ -6,14 +6,18 @@
 //! reads the tags and watches the folders, so that none of it holds the
 //! UI thread.
 
+mod analyser;
 mod artwork;
 mod cache;
 mod catalog;
+mod features;
 mod filter;
 mod listens;
 mod lyrics;
 mod metadata;
 mod migrations;
+/// The day's mixes, made of the library, the listens and the analysis.
+pub(crate) mod mixes;
 pub(crate) mod received;
 #[cfg(test)]
 mod scale;
@@ -23,8 +27,10 @@ mod stats;
 mod track;
 mod watcher;
 
+use chrono::NaiveDate;
 use std::path::PathBuf;
 
+pub(crate) use analyser::{Activity, Progress};
 pub(crate) use artwork::{
     Thumbnail, data_uri_thumbnail, load_embedded_data_uri, load_embedded_thumbnail,
 };
@@ -39,6 +45,7 @@ pub(crate) use filter::{
     SortColumn, SortDirection, album_track_indices, matching_in_order, matching_track_indices,
 };
 pub(crate) use listens::{Listen, ListenEnd, Moment};
+pub(crate) use mixes::{Awaited, Mix, Mixes, Rule};
 pub(crate) use service::Library;
 pub(crate) use stats::{Bar, Entry, Period, Report};
 pub(crate) use track::{MetadataState, Track, TrackUpdate, VARIOUS_ARTISTS};
@@ -102,6 +109,14 @@ pub(crate) enum LibraryCommand {
     ExportListens(PathBuf),
     /// Scans every folder again: the app may read what it could not.
     Rescan,
+    /// Makes the mixes of this day, told back as [`LibraryEvent::Mixes`].
+    Mixes(NaiveDate),
+    /// Pauses the analysis of the tracks, or lets it go on; kept for the
+    /// next run.
+    PauseAnalysis(bool),
+    /// Analyses though the device would rather not (a phone that is not
+    /// charging), until the app closes.
+    AnalyseNow,
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +138,10 @@ pub(crate) enum LibraryEvent {
     Stats(Box<Report>),
     /// The listening history was written to this file, or why not.
     Exported(Result<PathBuf, String>),
+    /// How far the analysis of the tracks is.
+    Analysis(Progress),
+    /// The mixes of the day that was asked for.
+    Mixes(Box<Mixes>),
     Failed(String),
 }
 

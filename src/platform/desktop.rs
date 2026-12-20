@@ -47,6 +47,12 @@ pub(crate) fn report_error(said: &str) {
     crate::diagnostics::note(said);
 }
 
+/// Whether the library's tracks may be analysed now: always, on a
+/// computer. The analysis keeps itself to half of one core.
+pub(crate) fn may_analyse() -> bool {
+    true
+}
+
 /// Nothing to ask: the desktop lets the app read the user's files.
 pub(crate) async fn request_audio_access() -> AudioAccess {
     AudioAccess::Held

@@ -4,6 +4,7 @@ mod artists;
 mod columns;
 mod equalizer;
 mod format;
+mod mixes;
 mod mornye;
 mod now_playing;
 mod playback;
@@ -28,6 +29,7 @@ mod workspace;
 
 pub(super) use albums::album_view;
 pub(super) use artists::artist_view;
+pub(super) use mixes::mix_view;
 pub(super) use format::total_duration;
 pub(super) use playback::progress;
 pub(super) use playlist_prompt::playlist_prompt;
@@ -83,6 +85,7 @@ pub(crate) fn root() -> impl IntoElement {
     // tracks, and goes over it.
     root.child(albums::album_view())
         .child(artists::artist_view())
+        .child(mixes::mix_view())
         .child(room_pick::pick_song())
         .child(room_pick::pick_playlist())
         .child(playlist_prompt::playlist_prompt())

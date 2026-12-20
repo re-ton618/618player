@@ -1,0 +1,394 @@
+//! What the analysis told of each track, kept in the library database in
+//! a table of its own ([`super::migrations`], step 5), and what goes with
+//! it there: whether the user paused the analysis, and the mixes made
+//! for the day.
+//!
+//! A row is of one file as it was (its size and when it was written) and
+//! of one version of the analysis. A track whose row is of neither any
+//! more is due again; so is one with no row. A file that could not be
+//! analysed has a row saying why, and is left alone until it changes.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use chrono::NaiveDate;
+use rusqlite::{params, Connection, OptionalExtension};
+
+use super::cache::{read_path, CacheResult};
+use super::mixes::{Mix, Rule};
+use crate::audio::analysis::{Features, Key};
+
+/// The setting that says the user paused the analysis.
+const PAUSED: &str = "analysis_paused";
+/// The setting that holds the mixes of the day they were last made on.
+const MIXES: &str = "mixes";
+
+/// A track to analyse: its file, and what tells it apart as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Job {
+    pub(super) track_id: i64,
+    pub(super) path: PathBuf,
+    pub(super) size: u64,
+    pub(super) modified_ns: i64,
+}
+
+/// What makes a track due: it is there, and no row is of its file as it
+/// is and of this version of the analysis.
+const DUE: &str = "FROM tracks
+     LEFT JOIN track_features AS told ON told.track_id = tracks.id
+     WHERE tracks.present
+       AND (told.track_id IS NULL
+            OR told.version <> ?1
+            OR told.size <> tracks.size
+            OR told.modified_ns <> tracks.modified_ns)";
+
+/// The next `most` tracks due for `version` of the analysis: the ones
+/// listened to most first, so that the mixes of what the user plays come
+/// first.
+pub(super) fn due(connection: &Connection, version: u32, most: usize) -> CacheResult<Vec<Job>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT tracks.id, tracks.path, tracks.size, tracks.modified_ns {DUE}
+         ORDER BY tracks.play_count DESC, tracks.id LIMIT ?2"
+    ))?;
+    let jobs = statement
+        .query_map(params![version, most as i64], |row| {
+            Ok(Job {
+                track_id: row.get(0)?,
+                path: read_path(row, 1)?,
+                size: row.get::<_, i64>(2)?.cast_unsigned(),
+                modified_ns: row.get(3)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(jobs)
+}
+
+/// How many tracks are there, and how many of them are due.
+pub(super) fn counts(connection: &Connection, version: u32) -> CacheResult<(usize, usize)> {
+    let present: i64 =
+        connection.query_row("SELECT COUNT(*) FROM tracks WHERE present", [], |row| {
+            row.get(0)
+        })?;
+    let due: i64 = connection.query_row(&format!("SELECT COUNT(*) {DUE}"), [version], |row| {
+        row.get(0)
+    })?;
+    Ok((present as usize, due as usize))
+}
+
+/// Keeps what the analysis told of `job`'s file, or why it told nothing,
+/// in place of what was kept of the track before. A track that went from
+/// the database meanwhile is let go.
+pub(super) fn store(
+    connection: &Connection,
+    job: &Job,
+    version: u32,
+    told: &Result<Features, String>,
+) -> CacheResult<()> {
+    let features = told.as_ref().ok();
+    let value = |of: fn(&Features) -> f32| features.map(|features| f64::from(of(features)));
+    connection.execute(
+        "INSERT OR REPLACE INTO track_features
+             (track_id, size, modified_ns, version, bpm, bpm_confidence, loudness_db,
+              loudness_range_db, brightness_hz, energy, key, key_clarity, error)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
+         WHERE EXISTS (SELECT 1 FROM tracks WHERE id = ?1)",
+        params![
+            job.track_id,
+            job.size.cast_signed(),
+            job.modified_ns,
+            version,
+            value(|features| features.bpm),
+            value(|features| features.bpm_confidence),
+            value(|features| features.loudness_db),
+            value(|features| features.loudness_range_db),
+            value(|features| features.brightness_hz),
+            value(|features| features.energy),
+            features.and_then(|features| features.key).map(Key::code),
+            value(|features| features.key_clarity),
+            told.as_ref().err(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// What `version` of the analysis told of every track that is there,
+/// where it is of the file as it is now.
+pub(super) fn all(connection: &Connection, version: u32) -> CacheResult<HashMap<i64, Features>> {
+    let mut statement = connection.prepare(
+        "SELECT told.track_id, told.bpm, told.bpm_confidence, told.loudness_db,
+                told.loudness_range_db, told.brightness_hz, told.energy, told.key,
+                told.key_clarity
+         FROM track_features AS told
+         JOIN tracks ON tracks.id = told.track_id
+         WHERE tracks.present AND told.error IS NULL AND told.version = ?1
+           AND told.size = tracks.size AND told.modified_ns = tracks.modified_ns
+           AND told.energy IS NOT NULL",
+    )?;
+    let value = |row: &rusqlite::Row<'_>, index: usize| -> rusqlite::Result<f32> {
+        Ok(row.get::<_, Option<f64>>(index)?.unwrap_or_default() as f32)
+    };
+    let features = statement
+        .query_map([version], |row| {
+            Ok((
+                row.get(0)?,
+                Features {
+                    bpm: value(row, 1)?,
+                    bpm_confidence: value(row, 2)?,
+                    loudness_db: value(row, 3)?,
+                    loudness_range_db: value(row, 4)?,
+                    brightness_hz: value(row, 5)?,
+                    energy: value(row, 6)?,
+                    key: row.get::<_, Option<u8>>(7)?.and_then(Key::from_code),
+                    key_clarity: value(row, 8)?,
+                },
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(features)
+}
+
+/// Whether the user paused the analysis.
+pub(super) fn paused(connection: &Connection) -> CacheResult<bool> {
+    Ok(setting(connection, PAUSED)?.is_some_and(|value| value == "1"))
+}
+
+pub(super) fn set_paused(connection: &Connection, paused: bool) -> CacheResult<()> {
+    set(connection, PAUSED, if paused { "1" } else { "0" })
+}
+
+/// The mixes that were made for `day`, if the last made were for it:
+/// what is on show stays through the day, and through a restart.
+pub(super) fn kept_mixes(connection: &Connection, day: NaiveDate) -> CacheResult<Vec<Mix>> {
+    let Some(kept) = setting(connection, MIXES)? else {
+        return Ok(Vec::new());
+    };
+    let mut lines = kept.lines();
+    if lines.next() != Some(day.to_string().as_str()) {
+        return Ok(Vec::new());
+    }
+    Ok(lines
+        .filter_map(|line| {
+            let (rule, tracks) = line.split_once('\t')?;
+            let tracks = tracks
+                .split(',')
+                .map(|id| id.parse().ok())
+                .collect::<Option<Vec<i64>>>()?;
+            Some(Mix {
+                rule: Rule::from_slug(rule)?,
+                tracks,
+                cover: Vec::new(),
+            })
+        })
+        .collect())
+}
+
+/// Keeps `mixes` as the ones made for `day`.
+pub(super) fn keep_mixes(connection: &Connection, day: NaiveDate, mixes: &[Mix]) -> CacheResult<()> {
+    let mut kept = day.to_string();
+    for mix in mixes {
+        let tracks: Vec<String> = mix.tracks.iter().map(i64::to_string).collect();
+        kept.push_str(&format!("\n{}\t{}", mix.rule.slug(), tracks.join(",")));
+    }
+    set(connection, MIXES, &kept)
+}
+
+fn setting(connection: &Connection, key: &str) -> CacheResult<Option<String>> {
+    Ok(connection
+        .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+            row.get(0)
+        })
+        .optional()?)
+}
+
+fn set(connection: &Connection, key: &str, value: &str) -> CacheResult<()> {
+    connection.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [key, value],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::path::Path;
+
+    use tempfile::{tempdir, TempDir};
+
+    use super::super::cache::Cache;
+    use super::super::scanner::DiscoveredTrack;
+    use super::*;
+
+    /// A library of one folder with the files `names`, each as large as
+    /// its place among them (from 1) times ten.
+    pub(in crate::library) fn library(names: &[&str]) -> CacheResult<(TempDir, Cache, i64)> {
+        let directory = tempdir()?;
+        let mut cache = Cache::open_at(&directory.path().join("library.sqlite3"))?;
+        let folder = cache.add_folder(directory.path())?.expect("a new folder");
+        let files = names
+            .iter()
+            .enumerate()
+            .map(|(place, name)| file(directory.path(), name, (place as u64 + 1) * 10))
+            .collect();
+        cache.reconcile(folder, &[directory.path().to_path_buf()], files)?;
+        Ok((directory, cache, folder))
+    }
+
+    pub(in crate::library) fn file(root: &Path, name: &str, size: u64) -> DiscoveredTrack {
+        DiscoveredTrack {
+            path: root.join(name),
+            relative_path: PathBuf::from(name),
+            size,
+            modified_ns: size as i64 * 2,
+            file_identity: None,
+        }
+    }
+
+    pub(in crate::library) fn told(bpm: f32) -> Features {
+        Features {
+            bpm,
+            bpm_confidence: 0.75,
+            loudness_db: -14.5,
+            loudness_range_db: 6.25,
+            brightness_hz: 1800.0,
+            energy: 0.5,
+            key: Some(Key::new(9, true)),
+            key_clarity: 0.25,
+        }
+    }
+
+    #[test]
+    fn what_is_told_of_a_track_is_kept_and_the_track_is_due_no_more() -> CacheResult<()> {
+        let (_directory, cache, _) = library(&["a.flac", "b.flac"])?;
+        let connection = cache.connection();
+        let jobs = due(connection, 1, 10)?;
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(counts(connection, 1)?, (2, 2));
+        assert!(all(connection, 1)?.is_empty());
+
+        store(connection, &jobs[0], 1, &Ok(told(120.0)))?;
+
+        assert_eq!(due(connection, 1, 10)?, jobs[1..]);
+        assert_eq!(counts(connection, 1)?, (2, 1));
+        assert_eq!(
+            all(connection, 1)?,
+            HashMap::from([(jobs[0].track_id, told(120.0))])
+        );
+        // No more than asked for.
+        assert_eq!(due(connection, 1, 0)?, []);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_could_not_be_analysed_is_left_alone_and_tells_nothing() -> CacheResult<()> {
+        let (_directory, cache, _) = library(&["a.flac"])?;
+        let connection = cache.connection();
+        let jobs = due(connection, 1, 10)?;
+
+        store(connection, &jobs[0], 1, &Err("no audio".to_owned()))?;
+
+        assert_eq!(due(connection, 1, 10)?, []);
+        assert_eq!(counts(connection, 1)?, (1, 0));
+        assert!(all(connection, 1)?.is_empty());
+        let error: String =
+            connection.query_row("SELECT error FROM track_features", [], |row| row.get(0))?;
+        assert_eq!(error, "no audio");
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_file_and_another_version_of_the_analysis_make_a_track_due_again(
+    ) -> CacheResult<()> {
+        let (directory, mut cache, folder) = library(&["a.flac", "b.flac"])?;
+        for job in due(cache.connection(), 1, 10)? {
+            store(cache.connection(), &job, 1, &Ok(told(120.0)))?;
+        }
+        assert_eq!(due(cache.connection(), 1, 10)?, []);
+
+        // Another analysis: everything again, and nothing of the old one.
+        assert_eq!(due(cache.connection(), 2, 10)?.len(), 2);
+        assert!(all(cache.connection(), 2)?.is_empty());
+
+        // The first file is written again; the second is as it was.
+        let root = directory.path();
+        let files = vec![file(root, "a.flac", 11), file(root, "b.flac", 20)];
+        cache.reconcile(folder, &[root.to_path_buf()], files)?;
+        let again = due(cache.connection(), 1, 10)?;
+        assert_eq!(again.len(), 1);
+        assert_eq!((again[0].size, again[0].modified_ns), (11, 22));
+        // What was told of the file as it was is not told of it now.
+        assert_eq!(all(cache.connection(), 1)?.len(), 1);
+
+        store(cache.connection(), &again[0], 1, &Ok(told(90.0)))?;
+        assert_eq!(all(cache.connection(), 1)?[&again[0].track_id].bpm, 90.0);
+        let rows: i64 =
+            cache
+                .connection()
+                .query_row("SELECT COUNT(*) FROM track_features", [], |row| row.get(0))?;
+        assert_eq!(rows, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_is_gone_is_not_due_and_tells_nothing() -> CacheResult<()> {
+        let (directory, mut cache, folder) = library(&["a.flac", "b.flac"])?;
+        for job in due(cache.connection(), 1, 10)? {
+            store(cache.connection(), &job, 1, &Ok(told(120.0)))?;
+        }
+        let root = directory.path();
+        cache.reconcile(folder, &[root.to_path_buf()], vec![file(root, "b.flac", 20)])?;
+
+        assert_eq!(counts(cache.connection(), 1)?, (1, 0));
+        assert_eq!(all(cache.connection(), 1)?.len(), 1);
+        assert_eq!(due(cache.connection(), 2, 10)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn what_is_told_of_a_track_the_database_no_longer_has_is_let_go() -> CacheResult<()> {
+        let (_directory, cache, _) = library(&["a.flac"])?;
+        let connection = cache.connection();
+        let gone = Job {
+            track_id: 999,
+            path: PathBuf::from("/gone.flac"),
+            size: 1,
+            modified_ns: 1,
+        };
+        store(connection, &gone, 1, &Ok(told(120.0)))?;
+        let rows: i64 =
+            connection.query_row("SELECT COUNT(*) FROM track_features", [], |row| row.get(0))?;
+        assert_eq!(rows, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn the_pause_and_the_mixes_of_the_day_are_kept() -> CacheResult<()> {
+        let (_directory, cache, _) = library(&[])?;
+        let connection = cache.connection();
+        assert!(!paused(connection)?);
+        set_paused(connection, true)?;
+        assert!(paused(connection)?);
+        set_paused(connection, false)?;
+        assert!(!paused(connection)?);
+
+        let day = NaiveDate::from_ymd_opt(2024, 6, 15).unwrap();
+        assert_eq!(kept_mixes(connection, day)?, []);
+        let mixes = vec![
+            Mix {
+                rule: Rule::Genre("Hip-Hop/Rap".to_owned()),
+                tracks: vec![3, 1, 2],
+                cover: Vec::new(),
+            },
+            Mix {
+                rule: Rule::Decade(1990),
+                tracks: vec![7],
+                cover: Vec::new(),
+            },
+        ];
+        keep_mixes(connection, day, &mixes)?;
+        assert_eq!(kept_mixes(connection, day)?, mixes);
+        // They are that day's, and no other's.
+        assert_eq!(kept_mixes(connection, day.succ_opt().unwrap())?, []);
+        Ok(())
+    }
+}

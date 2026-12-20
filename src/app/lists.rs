@@ -167,6 +167,8 @@ impl List {
             Listing::Playlist => Self::Playlists,
             Listing::Album => Self::Albums,
             Listing::Artist => Self::Artists,
+            // A mix is a playlist nobody wrote.
+            Listing::Mix => Self::Playlists,
             // Picked from as the library is listed.
             Listing::Request => Self::Library,
         }

@@ -363,6 +363,17 @@ impl Cache {
         Ok((&self.tracks, self.listened.insert(listened)))
     }
 
+    /// The database itself, for what is kept in it beside the tracks
+    /// ([`super::features`]).
+    pub(super) fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
+    /// Every track of the database, absent ones too, in no order.
+    pub(super) fn every_track(&self) -> impl Iterator<Item = &Track> {
+        self.tracks.values()
+    }
+
     /// A track of the database by id, absent or not.
     pub(super) fn track(&self, id: i64) -> Option<&Track> {
         self.tracks.get(&id)
@@ -888,7 +899,7 @@ fn from_i64(value: i64) -> u64 {
     value.max(0) as u64
 }
 
-fn read_path(row: &Row<'_>, index: usize) -> rusqlite::Result<PathBuf> {
+pub(super) fn read_path(row: &Row<'_>, index: usize) -> rusqlite::Result<PathBuf> {
     Ok(match row.get_ref(index)? {
         ValueRef::Blob(bytes) => PathBuf::from(bytes_to_os_string(bytes)),
         ValueRef::Text(bytes) => PathBuf::from(String::from_utf8_lossy(bytes).into_owned()),

@@ -8,6 +8,8 @@
 //! to the output's layout and rate (Rubato) and feeds a ring that the
 //! output's callback (CPAL) drains, through the equalizer.
 
+/// What a track sounds like, for the mixes.
+pub(crate) mod analysis;
 pub(crate) mod arriving;
 mod chime;
 mod convert;

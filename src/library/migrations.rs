@@ -10,7 +10,13 @@ use rusqlite::{Connection, Transaction};
 
 type Migration = fn(&Transaction<'_>) -> rusqlite::Result<()>;
 
-const MIGRATIONS: &[Migration] = &[baseline, library_model, play_counts, listening_history];
+const MIGRATIONS: &[Migration] = &[
+    baseline,
+    library_model,
+    play_counts,
+    listening_history,
+    track_features,
+];
 
 /// Brings `connection`'s schema up to this build's. A database a newer
 /// build has stepped further is refused rather than guessed at.
@@ -155,6 +161,35 @@ fn listening_history(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
          );
 
          CREATE INDEX listens_started_at ON listens(started_at);",
+    )
+}
+
+/// Step 5: what each track sounds like, as the analysis told it
+/// ([`crate::audio::analysis`]), in a table of its own: the tracks are
+/// not touched. A row says which file it was told of (its size and when
+/// it was written) and by which version of the analysis; a file that
+/// changed, or an analysis that did, is told again. Values are kept as
+/// they were measured, each beside how sure it is. A file that could not
+/// be analysed has a row too, with why, so that it is not tried on every
+/// launch.
+fn track_features(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "CREATE TABLE track_features (
+             track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+             size INTEGER NOT NULL,
+             modified_ns INTEGER NOT NULL,
+             version INTEGER NOT NULL,
+             analysed_at INTEGER NOT NULL DEFAULT (unixepoch()),
+             bpm REAL,
+             bpm_confidence REAL,
+             loudness_db REAL,
+             loudness_range_db REAL,
+             brightness_hz REAL,
+             energy REAL,
+             key INTEGER,
+             key_clarity REAL,
+             error TEXT
+         );",
     )
 }
 
@@ -384,5 +419,81 @@ pub(super) mod tests {
             .pragma_update(None, "user_version", MIGRATIONS.len() as u32 + 1)
             .unwrap();
         assert!(migrate(&mut connection).is_err());
+    }
+
+    #[test]
+    fn a_database_of_the_build_before_the_analysis_gains_its_table_and_loses_nothing() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        // As the build with four steps left it, with a track and a listen.
+        for (index, step) in MIGRATIONS[..4].iter().enumerate() {
+            let transaction = connection.transaction().unwrap();
+            step(&transaction).unwrap();
+            transaction
+                .pragma_update(None, "user_version", index as u32 + 1)
+                .unwrap();
+            transaction.commit().unwrap();
+        }
+        connection
+            .execute_batch(
+                "INSERT INTO tracks (id, path, relative_path, size, modified_ns, title,
+                                     metadata_state, play_count)
+                 VALUES (7, '/music/a.flac', 'a.flac', 10, 20, 'A', 1, 3);
+                 INSERT INTO listens (track_id, started_at, utc_offset_min, heard_ms, counted)
+                 VALUES (7, 1000, 60, 5000, 1);",
+            )
+            .unwrap();
+        let tracks_before = columns(&connection, "tracks");
+
+        migrate(&mut connection).unwrap();
+        assert_eq!(version(&connection), MIGRATIONS.len());
+        // The step adds its table and changes no other.
+        assert_eq!(columns(&connection, "tracks"), tracks_before);
+        assert_eq!(
+            columns(&connection, "track_features"),
+            [
+                "track_id",
+                "size",
+                "modified_ns",
+                "version",
+                "analysed_at",
+                "bpm",
+                "bpm_confidence",
+                "loudness_db",
+                "loudness_range_db",
+                "brightness_hz",
+                "energy",
+                "key",
+                "key_clarity",
+                "error"
+            ]
+        );
+        let kept: (String, u32, i64) = connection
+            .query_row(
+                "SELECT title, play_count, (SELECT COUNT(*) FROM listens) FROM tracks WHERE id = 7",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, ("A".to_owned(), 3, 1));
+
+        // One row a track, gone with its track; nothing analysed yet.
+        let rows = |connection: &Connection| -> i64 {
+            connection
+                .query_row("SELECT COUNT(*) FROM track_features", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(rows(&connection), 0);
+        let insert = "INSERT INTO track_features (track_id, size, modified_ns, version, bpm)
+                      VALUES (?1, 10, 20, 1, 120.0)";
+        connection.execute(insert, [7]).unwrap();
+        assert!(connection.execute(insert, [7]).is_err());
+        assert!(connection.execute(insert, [8]).is_err());
+        connection.execute("DELETE FROM tracks WHERE id = 7", []).unwrap();
+        assert_eq!(rows(&connection), 0);
+
+        // Run again on what is up to date: nothing happens.
+        migrate(&mut connection).unwrap();
+        assert_eq!(version(&connection), MIGRATIONS.len());
     }
 }
