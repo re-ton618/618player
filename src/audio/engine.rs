@@ -599,6 +599,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
         }
         self.hand_over();
         self.tell_clock();
+        crate::diagnostics::audio_tick();
 
         if let (Some(at), Some(output)) = (self.rest_at, &self.output)
             && at <= Instant::now()
@@ -1332,7 +1333,9 @@ impl Session {
                             Converter::new(from, format)
                         };
                         self.converter = converter
-                            .inspect_err(|error| eprintln!("Playback stopped: {error}"))
+                            .inspect_err(|error| {
+                                crate::platform::report_error(&format!("Playback stopped: {error}"));
+                            })
                             .ok();
                         converted = self.converter.is_some();
                     }
@@ -1360,7 +1363,7 @@ impl Session {
                         self.lacked = true;
                         return;
                     }
-                    eprintln!("Playback stopped: {error}");
+                    crate::platform::report_error(&format!("Playback stopped: {error}"));
                     true
                 }
             };

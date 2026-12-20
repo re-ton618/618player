@@ -6,6 +6,7 @@ mod about;
 mod albums;
 mod appearance;
 mod artists;
+mod debug;
 mod library;
 mod lists;
 #[cfg(not(target_os = "android"))]
@@ -73,6 +74,7 @@ pub(in crate::app) fn category_page(store: Store, category: Category) -> View {
         Category::Artists => artists::page(store),
         Category::Appearance => appearance::page(store),
         Category::About => about::page(store),
+        Category::Debug => debug::page(),
     }
 }
 

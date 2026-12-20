@@ -10,7 +10,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, Sample, SampleFormat, SizedSample};
 
 use super::equalizer::{self, Curve};
-use super::{Format, tap};
+use super::{tap, Format};
 
 /// What the ring holds, in seconds: the room decoding has to fall behind.
 const RING_SECONDS: usize = 2;
@@ -48,6 +48,8 @@ struct Shared {
     /// The feed that replaces the callback's, set aside until it runs.
     incoming: Mutex<Option<Source>>,
     has_incoming: AtomicBool,
+    /// The stream was started just now: its next callback follows none.
+    fresh: AtomicBool,
 }
 
 impl Shared {
@@ -59,6 +61,7 @@ impl Shared {
             failed: AtomicBool::new(false),
             incoming: Mutex::new(None),
             has_incoming: AtomicBool::new(false),
+            fresh: AtomicBool::new(true),
         }
     }
 
@@ -271,6 +274,7 @@ impl Output {
             other => return Err(format!("audio output: unsupported sample format {other}")),
         }
         .map_err(|error| format!("audio output: {error}"))?;
+        crate::diagnostics::output_opened(format.rate, format.channels, &sample_format.to_string());
         // Some hosts start a stream as it is built.
         let _ = stream.pause();
 
@@ -307,10 +311,11 @@ impl Output {
         if !playing || self.running.get() {
             return;
         }
+        self.shared.fresh.store(true, Ordering::Relaxed);
         match self.stream.play() {
             Ok(()) => self.running.set(true),
             Err(error) => {
-                eprintln!("Audio output failed to start: {error}");
+                crate::platform::report_error(&format!("Audio output failed to start: {error}"));
                 self.shared.failed.store(true, Ordering::Relaxed);
             }
         }
@@ -356,9 +361,10 @@ where
         move |error: cpal::Error| match error.kind() {
             // The stream goes on: it moved to the new default device, or
             // it glitched.
-            ErrorKind::DeviceChanged | ErrorKind::Xrun | ErrorKind::RealtimeDenied => {}
+            ErrorKind::Xrun => crate::diagnostics::xrun(),
+            ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied => {}
             _ => {
-                eprintln!("Audio output failed: {error}");
+                crate::platform::report_error(&format!("Audio output failed: {error}"));
                 shared.failed.store(true, Ordering::Relaxed);
             }
         },
@@ -385,6 +391,9 @@ struct Renderer {
     called: Option<Instant>,
     /// That time, in seconds, evened out over the callbacks.
     delay: Option<f64>,
+    /// When the callback before this one was called, and the seconds of
+    /// sound it was asked for: when this one is due.
+    last: Option<(Instant, f64)>,
 }
 
 impl Renderer {
@@ -401,6 +410,7 @@ impl Renderer {
             rate: f64::from(format.rate),
             called: None,
             delay: None,
+            last: None,
         }
     }
 
@@ -408,7 +418,19 @@ impl Renderer {
     /// to have what it is given heard.
     fn stamp(&mut self, delay: Duration) {
         let told = delay.min(MOST_DELAY).as_secs_f64();
-        self.called = Some(Instant::now());
+        let now = Instant::now();
+        // How much later than the one before asked for it this one comes:
+        // an output that is kept waiting runs dry, which is heard.
+        let last = self.last.take();
+        if !self.shared.fresh.swap(false, Ordering::Relaxed)
+            && self.shared.playing.load(Ordering::Relaxed)
+            && let Some((at, asked)) = last
+            && let Ok(late) =
+                Duration::try_from_secs_f64(now.duration_since(at).as_secs_f64() - asked)
+        {
+            crate::diagnostics::callback_late(late);
+        }
+        self.called = Some(now);
         self.delay = Some(match self.delay {
             Some(delay) => delay + (told - delay) * DELAY_SHARE,
             None => told,
@@ -433,9 +455,11 @@ impl Renderer {
         let playing = self.shared.playing.load(Ordering::Relaxed);
         let volume = f32::from_bits(self.shared.gain.load(Ordering::Relaxed));
         // When the first frame of `data` is heard.
-        let first = self.called.take().unwrap_or_else(Instant::now)
-            + Duration::from_secs_f64(self.delay.unwrap_or(0.0));
+        let called = self.called.take();
         let whole = data.len();
+        self.last = called.map(|at| (at, (whole / self.channels) as f64 / self.rate));
+        let first = called.unwrap_or_else(Instant::now)
+            + Duration::from_secs_f64(self.delay.unwrap_or(0.0));
 
         let mut rest = data;
         while !rest.is_empty() {
@@ -556,11 +580,9 @@ mod tests {
         assert_eq!(feed.played_frames(), 4_800);
         assert!(largest_step(&out) <= 0.5 * renderer.ramp_step + 1e-6);
         // Past the fade, the samples are the feed's own.
-        assert!(
-            out[1_200 * FORMAT.channels..]
-                .iter()
-                .all(|&sample| sample == 0.5)
-        );
+        assert!(out[1_200 * FORMAT.channels..]
+            .iter()
+            .all(|&sample| sample == 0.5));
     }
 
     #[test]
@@ -626,11 +648,18 @@ mod tests {
         assert_eq!(taken.frame, 4_800 + 4_096);
         let heard = taken.heard.duration_since(called);
         let expected = Duration::from_millis(30) + Duration::from_secs_f64(4_096.0 / 48_000.0);
-        assert!(heard.abs_diff(expected) < Duration::from_millis(2), "{heard:?}");
+        assert!(
+            heard.abs_diff(expected) < Duration::from_millis(2),
+            "{heard:?}"
+        );
         // Between two callbacks the frame that is heard moves with the clock.
-        let frame = feed.heard_at(taken.heard + Duration::from_millis(10)).unwrap();
+        let frame = feed
+            .heard_at(taken.heard + Duration::from_millis(10))
+            .unwrap();
         assert!((frame - (taken.frame as f64 + 480.0)).abs() < 1e-6);
-        let frame = feed.heard_at(taken.heard - Duration::from_millis(10)).unwrap();
+        let frame = feed
+            .heard_at(taken.heard - Duration::from_millis(10))
+            .unwrap();
         assert!((frame - (taken.frame as f64 - 480.0)).abs() < 1e-6);
         // Long after the last callback, nothing is known.
         assert_eq!(feed.heard_at(taken.heard + Duration::from_secs(1)), None);

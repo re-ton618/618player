@@ -40,9 +40,11 @@ pub(crate) fn export_dir() -> Option<PathBuf> {
         .or_else(dirs::home_dir)
 }
 
-/// Tells stderr what failed.
+/// Tells stderr what failed, and the report the user may copy
+/// ([`crate::diagnostics`]).
 pub(crate) fn report_error(said: &str) {
     eprintln!("{said}");
+    crate::diagnostics::note(said);
 }
 
 /// Nothing to ask: the desktop lets the app read the user's files.

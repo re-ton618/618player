@@ -22,11 +22,14 @@ pub(super) enum Category {
     Appearance,
     /// The app's version, and its updates.
     About,
+    /// Debug information, collected once the user turns it on, to copy
+    /// into a bug report.
+    Debug,
 }
 
 impl Category {
     /// Every category, in the order the list shows them.
-    pub(super) const ALL: [Self; 7] = [
+    pub(super) const ALL: [Self; 8] = [
         Self::Library,
         Self::Playback,
         Self::Lists,
@@ -34,6 +37,7 @@ impl Category {
         Self::Artists,
         Self::Appearance,
         Self::About,
+        Self::Debug,
     ];
 
     pub(super) const fn label(self) -> &'static str {
@@ -45,6 +49,7 @@ impl Category {
             Self::Artists => "Artists",
             Self::Appearance => "Appearance",
             Self::About => "About",
+            Self::Debug => "Debug",
         }
     }
 
@@ -62,6 +67,7 @@ impl Category {
             Self::Appearance if cfg!(target_os = "android") => "The theme the app is drawn in.",
             Self::Appearance => "The theme, and how the playback bar shows the volume.",
             Self::About => "The version that runs, and updates.",
+            Self::Debug => "Debug information to copy into a bug report.",
         }
     }
 }

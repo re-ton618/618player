@@ -46,6 +46,7 @@ pub(crate) use store::Store;
 /// views and the phone's share the store, and nothing else.
 pub(crate) fn root() -> impl nsh_core::prelude::IntoElement {
     use nsh_core::prelude::IntoElement as _;
+    crate::diagnostics::watch_window();
     match Layout::current() {
         Layout::Desktop => view::root().into_element(),
         Layout::Mobile => mobile::root().into_element(),
@@ -914,7 +915,7 @@ impl Model {
                     };
                 }
                 playback::Report::Failed(error) => {
-                    eprintln!("Playback failed: {error}");
+                    crate::platform::report_error(&format!("Playback failed: {error}"));
                     // A track that was only loaded (as at launch) starts
                     // nothing else by failing.
                     if self.playback.transport() == playback::Transport::Paused {

@@ -36,9 +36,11 @@ const DATABASE_FILES: [&str; 3] = [
     "library.sqlite3-shm",
 ];
 
-/// Tells the log what failed: Android drops stderr.
+/// Tells the log what failed (Android drops stderr), and the report the
+/// user may copy ([`crate::diagnostics`]).
 pub(crate) fn report_error(said: &str) {
     log::error!("{said}");
+    crate::diagnostics::note(said);
 }
 
 /// Called by the root on the engine thread, before anything is read.

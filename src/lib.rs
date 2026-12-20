@@ -2,6 +2,7 @@
 
 mod app;
 mod audio;
+mod diagnostics;
 mod library;
 mod platform;
 mod settings;
@@ -24,6 +25,7 @@ fn native(registry: &mut Registry) {
 /// the main window that shows it.
 #[component]
 pub fn App() -> impl IntoElement {
+    diagnostics::start();
     platform::init();
     let store = app::Store::new();
     provide_context(store);
