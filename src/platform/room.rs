@@ -11,12 +11,30 @@
 //! file, only its length and its hash; where it is put is the guest's own
 //! word ([`Command::Join`]).
 //!
+//! A guest that has the song the room plays itself hears its own copy of
+//! it, and is sent no file ([`own`](self#a-guests-own-copies)).
+//!
 //! A guest its host lets ([`Command::Let`]) asks for tracks of its own to
 //! be queued in the room ([`Command::Request`]): a track, or a playlist.
 //! It tells what they are called and how long their files are; a file is
 //! sent only once the host took the request ([`Command::Reply`]) and
 //! fetches it ([`Command::Fetch`]), one file at a time, and where it is put
 //! is the host's own word.
+
+//!
+//! # A guest's own copies
+//!
+//! A host tells the link what song each file it carries is
+//! ([`Command::Name`]), and the link tells that to the guests whose
+//! players said they play their own copies ([`Command::Join`]), with the
+//! file's offer and nothing of the file itself ([`Heard::Named`]). Such a
+//! guest answers each ([`Command::Own`]): it has the song, in a file that
+//! is still as its library read it, and plays that; or it wants the
+//! host's file, which it may say at any time later as well, in the middle
+//! of the track too ([`Heard::Owned`]). A guest's word that it has a song
+//! keeps the host from sending that guest that file, and does nothing
+//! else. Between a host and a guest one of which is from before this,
+//! nothing of it is said, and every file is sent.
 
 mod link;
 mod wire;
@@ -29,6 +47,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use crate::audio::{Arriving, Clock, Timeline};
+use crate::library::TrackIdentity;
 
 /// What a written invite starts with: the room's mark, then the version of
 /// how one is written. An invite of another version is not read.
@@ -146,6 +165,48 @@ pub(crate) struct Programme {
 pub(crate) struct Requested {
     pub(crate) song: Song,
     pub(crate) size: u64,
+    /// What tells its recording, for a host that may have it already.
+    pub(crate) recording: Recording,
+}
+
+/// What tells the recording a track is of beyond its names, as far as the
+/// track says: for whoever is told to see whether it has the same one.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Recording {
+    pub(crate) isrc: Option<String>,
+    /// Its MusicBrainz recording id.
+    pub(crate) recording_id: Option<String>,
+    pub(crate) duration_ms: Option<u64>,
+}
+
+/// A file of this player's own library that is the song a room plays: as
+/// the library read it, by which it is told whether it changed since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Mine {
+    pub(crate) path: PathBuf,
+    pub(crate) size: u64,
+    /// When it was last written ([`crate::library::modified_ns`]).
+    pub(crate) modified_ns: i64,
+}
+
+impl Mine {
+    /// The file, to be read where the room's would be: none when it is
+    /// gone, cannot be read, or is no longer the file the library read.
+    fn open(&self) -> Option<Arriving> {
+        let source = Arriving::whole(self.path.clone()).ok().filter(|_| self.is_there())?;
+        (source.size() == self.size).then_some(source)
+    }
+
+    /// Whether the file is there as the library read it: as long, and
+    /// last written when it was then.
+    pub(crate) fn is_there(&self) -> bool {
+        std::fs::metadata(&self.path).is_ok_and(|metadata| {
+            metadata.is_file()
+                && self.size > 0
+                && metadata.len() == self.size
+                && crate::library::modified_ns(&metadata) == self.modified_ns
+        })
+    }
 }
 
 /// A host's word on what a guest asked it to queue.
@@ -177,12 +238,15 @@ pub(crate) enum Command {
     /// Shows the invite to its host, as `name`, and waits to be let in:
     /// what came of it comes back as [`Heard::Joined`]. The files the room
     /// sends are put in `folder`, which is this player's to make and to
-    /// empty.
+    /// empty. With `own`, the host is told that this player plays its own
+    /// copy of what the room plays when it has one: it is then told what
+    /// song each file is ([`Heard::Named`]).
     Join {
         session: u64,
         invite: Invite,
         name: String,
         folder: PathBuf,
+        own: bool,
     },
     /// The host's word on who asked: let in, or turned away.
     Answer { peer: u64, accepted: bool },
@@ -204,6 +268,19 @@ pub(crate) enum Command {
         playing: Option<PathBuf>,
         next: Option<PathBuf>,
     },
+    /// What songs the files this player's room carries from now on are,
+    /// each by where its file is: told, with the file's offer, to the
+    /// guests that may play their own copy of it. A file that is carried
+    /// already stays as it was told.
+    Name(Vec<(PathBuf, TrackIdentity)>),
+    /// This player's word on a track the room it is in named
+    /// ([`Heard::Named`]): it has the song in this file of its own (`mine`),
+    /// which is played when it is still the file the library read, the
+    /// host being told to send nothing of its own; or it has none, or
+    /// none that plays any more, and wants the host's file, which then
+    /// arrives as any other does, in the middle of the track too. What
+    /// came of it comes back as [`Heard::Owned`].
+    Own { track: u32, mine: Option<Mine> },
     /// Whether this player's guests may keep what plays, from now on.
     Keeping(bool),
     /// Whether the guest `peer` of this player's room may ask for tracks of
@@ -273,6 +350,16 @@ pub(crate) enum Heard {
         source: Arriving,
         next: bool,
     },
+    /// To a guest: what song the track is that is offered next, by the
+    /// host's word: nothing of its file comes until this player says
+    /// whether it has the song ([`Command::Own`]), or has said nothing
+    /// for a moment.
+    Named { track: u32, song: TrackIdentity },
+    /// To a guest: what came of its word on a named track
+    /// ([`Command::Own`]). Its own file of the song, all of it here, which
+    /// the host sends nothing of; or none, as it has none or its file is
+    /// not the one its library read, and the host's file is wanted.
+    Owned { track: u32, source: Option<Arriving> },
     /// To a guest: the file of a track is too long to be sent
     /// ([`MOST_TRACK`]): its bytes.
     Refused { track: u32, size: u64 },
@@ -558,6 +645,7 @@ mod tests {
             invite: Invite::read(&invite.to_string()).unwrap(),
             name: "Ada".to_owned(),
             folder: folder.path().join("arrived"),
+            own: true,
         });
         let peer = match heard(&host_hears) {
             Heard::Asked {
@@ -606,6 +694,224 @@ mod tests {
                 other => panic!("the room did not end: {other:?}"),
             }
         }
+    }
+
+    /// Two players as they run, each an engine on this computer's output
+    /// and a link on a thread of its own, met over the network by an
+    /// invite: the guest has the song the host plays, and plays its own
+    /// file of it in step with the host; that file is then cut short
+    /// under it, and it goes on with the host's, sent late.
+    /// `cargo test -- --ignored --nocapture smoke_a_guest_plays_its_own`.
+    #[test]
+    #[ignore = "needs an audio output, and the network: n0's lookup and its relays"]
+    fn smoke_a_guest_plays_its_own_file_in_step_and_the_hosts_when_its_own_breaks_off() {
+        use std::sync::mpsc::{channel, Receiver};
+        use std::time::{Duration, Instant};
+
+        use crate::audio::{self, Player};
+        use crate::library::{modified_ns, TrackIdentity};
+
+        /// Two minutes of a quiet tone of `pitch`, as a WAV file.
+        fn wav(path: &std::path::Path, pitch: f64) -> u64 {
+            let (rate, frames) = (44_100_u32, 44_100_u32 * 120);
+            let mut bytes = Vec::new();
+            bytes.extend(b"RIFF");
+            bytes.extend((36 + frames * 2).to_le_bytes());
+            bytes.extend(b"WAVEfmt ");
+            bytes.extend(16_u32.to_le_bytes());
+            bytes.extend(1_u16.to_le_bytes());
+            bytes.extend(1_u16.to_le_bytes());
+            bytes.extend(rate.to_le_bytes());
+            bytes.extend((rate * 2).to_le_bytes());
+            bytes.extend(2_u16.to_le_bytes());
+            bytes.extend(16_u16.to_le_bytes());
+            bytes.extend(b"data");
+            bytes.extend((frames * 2).to_le_bytes());
+            for frame in 0..frames {
+                let phase = f64::from(frame) * pitch * std::f64::consts::TAU / f64::from(rate);
+                bytes.extend(((phase.sin() * 600.0) as i16).to_le_bytes());
+            }
+            std::fs::write(path, &bytes).unwrap();
+            bytes.len() as u64
+        }
+        fn link(clock: Clock) -> (Link, Receiver<Event>) {
+            let (events, hears) = channel();
+            (Link::spawn(clock, move |event| events.send(event).is_ok()), hears)
+        }
+        fn player() -> (Player, Receiver<audio::Event>) {
+            let (events, hears) = channel();
+            let player = Player::spawn(move |event| events.send(event).is_ok());
+            player.send(audio::Command::Volume(0));
+            (player, hears)
+        }
+        let heard = |hears: &Receiver<Event>| {
+            let event = hears.recv_timeout(Duration::from_secs(60));
+            event.expect("told in time").heard
+        };
+
+        let folder = tempfile::tempdir().unwrap();
+        let (hosts, own) = (folder.path().join("hosts.wav"), folder.path().join("own.wav"));
+        let size = wav(&hosts, 440.0);
+        wav(&own, 330.0);
+        assert_ne!(std::fs::read(&hosts).unwrap(), std::fs::read(&own).unwrap());
+        let song = TrackIdentity {
+            title: "One".to_owned(),
+            artist: Some("Someone".to_owned()),
+            album: Some("Songs".to_owned()),
+            duration_ms: Some(120_000),
+            ..TrackIdentity::default()
+        };
+
+        // The host plays its file, and hosts a room that names it.
+        let (host_player, host_plays) = player();
+        host_player.send(audio::Command::Load {
+            ticket: 1,
+            path: hosts.clone(),
+        });
+        let started = |event: audio::Event| matches!(event, audio::Event::Started { .. });
+        assert!(started(host_plays.recv_timeout(Duration::from_secs(10)).unwrap()));
+        let clock = host_player.clock();
+        let (host, host_hears) = link(clock.clone());
+        host.send(Command::Open {
+            session: 1,
+            name: "Studio".to_owned(),
+            keeping: true,
+        });
+        let invite = match heard(&host_hears) {
+            Heard::Opened(Ok(invite)) => invite,
+            other => panic!("the room did not open: {other:?}"),
+        };
+        host.send(Command::Name(vec![(hosts.clone(), song.clone())]));
+        host.send(Command::Carry {
+            playing: Some(hosts.clone()),
+            next: None,
+        });
+        assert_eq!(heard(&host_hears), Heard::Carrying { size, sent: true });
+
+        // The guest joins, is told the song, and says it has it.
+        let (guest_player, guest_plays) = player();
+        let (guest, guest_hears) = link(Clock::default());
+        guest.send(Command::Join {
+            session: 5,
+            invite: Invite::read(&invite.to_string()).unwrap(),
+            name: "Ada".to_owned(),
+            folder: folder.path().join("arrived"),
+            own: true,
+        });
+        let peer = match heard(&host_hears) {
+            Heard::Asked { peer, .. } => peer,
+            other => panic!("Ada did not ask: {other:?}"),
+        };
+        host.send(Command::Answer {
+            peer,
+            accepted: true,
+        });
+        let (mut offered, mut played, mut timing) = (None, None, None);
+        while played.is_none() || timing.is_none() {
+            match heard(&guest_hears) {
+                Heard::Named { track: 1, song: told } => {
+                    assert_eq!(told, song);
+                    let metadata = std::fs::metadata(&own).unwrap();
+                    let mine = Mine {
+                        path: own.clone(),
+                        size: metadata.len(),
+                        modified_ns: modified_ns(&metadata),
+                    };
+                    guest.send(Command::Own {
+                        track: 1,
+                        mine: Some(mine),
+                    });
+                }
+                Heard::Offered { track: 1, source, .. } => offered = Some(source),
+                Heard::Owned { track: 1, source } => played = Some(source.expect("its own file")),
+                Heard::Timed(Some(timed)) => timing = Some(timed),
+                Heard::Joined(Ok(_)) | Heard::Keeping(_) | Heard::Told(_) | Heard::Shown(_) => {}
+                other => panic!("not what a guest is told: {other:?}"),
+            }
+        }
+        let (offered, played) = (offered.unwrap(), played.unwrap());
+        assert_eq!(played.path(), own);
+        guest_player.send(audio::Command::Stream {
+            ticket: 7,
+            source: played,
+            timeline: timing.unwrap().timeline,
+        });
+
+        // How far the guest's engine is from the host's, in milliseconds,
+        // by what each says it is at: the guest goes on being told where
+        // the host is, as its player follows it.
+        let apart = |ticket: u64, since: Instant, wait: Duration| {
+            let mut worst = 0.0_f64;
+            let mut told = 0;
+            while since.elapsed() < wait {
+                while let Ok(event) = guest_hears.try_recv() {
+                    if let Heard::Timed(Some(timed)) = event.heard {
+                        let timeline = timed.timeline;
+                        guest_player.send(audio::Command::Follow { ticket, timeline });
+                    }
+                }
+                match guest_plays.recv_timeout(Duration::from_millis(200)) {
+                    Ok(audio::Event::Position { ticket: of, position }) if of == ticket => {
+                        let hosts = clock.heard().expect("the host plays");
+                        let hosts = hosts.timeline.seconds_at(Instant::now());
+                        // Settled, some seconds in.
+                        if since.elapsed() > wait / 2 {
+                            worst = worst.max((position.as_secs_f64() - hosts).abs() * 1000.0);
+                            told += 1;
+                        }
+                    }
+                    Ok(audio::Event::Failed { error, .. }) => panic!("it failed: {error}"),
+                    _ => {}
+                }
+            }
+            assert!(told > 0, "the guest's engine said nothing of where it is");
+            worst
+        };
+        let own_apart = apart(7, Instant::now(), Duration::from_secs(12));
+        eprintln!("its own file: at most {own_apart:.0} ms from where the host says it is");
+        // Not a byte of the host's file came meanwhile.
+        assert_eq!(offered.gap(0), Some((0, size)));
+        assert!(own_apart < 1_000.0, "{own_apart}");
+
+        // Its own file is cut short under it: the engine says so, the
+        // host's file is wanted, late, and played where the room is.
+        let whole = std::fs::read(&own).unwrap();
+        std::fs::write(&own, &whole[..whole.len() / 4]).unwrap();
+        let cut = Instant::now();
+        loop {
+            match guest_plays.recv_timeout(Duration::from_secs(60)).expect("it is said") {
+                audio::Event::Failed { ticket: 7, error } => {
+                    eprintln!("its own file failed {:?} after it was cut: {error}", cut.elapsed());
+                    break;
+                }
+                audio::Event::Finished { .. } => panic!("it ended as if it were whole"),
+                _ => {}
+            }
+        }
+        guest.send(Command::Own { track: 1, mine: None });
+        let timeline = clock.heard().expect("the host plays").timeline;
+        guest_player.send(audio::Command::Stream {
+            ticket: 8,
+            source: offered.clone(),
+            timeline,
+        });
+        let wanted = Instant::now();
+        loop {
+            match heard(&guest_hears) {
+                Heard::Received { track: 1, whole } => {
+                    assert!(whole);
+                    break;
+                }
+                Heard::Owned { track: 1, source: None } | Heard::Timed(_) => {}
+                other => panic!("not what a guest is told: {other:?}"),
+            }
+        }
+        eprintln!("the host's file came whole {:?} after it was wanted", wanted.elapsed());
+        assert_eq!(std::fs::read(offered.path()).unwrap(), std::fs::read(&hosts).unwrap());
+        let hosts_apart = apart(8, Instant::now(), Duration::from_secs(10));
+        eprintln!("the host's file: at most {hosts_apart:.0} ms from where the host says it is");
+        assert!(hosts_apart < 1_000.0, "{hosts_apart}");
+        host.send(Command::Leave);
     }
 
     #[test]

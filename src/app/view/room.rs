@@ -888,6 +888,7 @@ fn played(store: Store) -> View {
             list.child(match cells.get(index).cloned().unwrap_or(Cell::None) {
                 Cell::None => shown,
                 Cell::Receiving => shown.child(label_cell("Receiving")),
+                Cell::Own => shown.child(label_cell("From your library")),
                 Cell::Keep(track) => shown.child(cell("Keep", true, keep(track))),
                 Cell::Keeping => shown.child(label_cell("Keeping")),
                 Cell::Kept => shown.child(label_cell("Kept")),

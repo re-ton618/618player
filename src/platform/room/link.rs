@@ -63,11 +63,12 @@ use tokio::time::{timeout, MissedTickBehavior};
 
 use super::wire::{self, Frame, Stand};
 use super::{
-    note, Carrying, Command, Entered, Event, Heard, Invite, Reply, Requested, Timing, COVER_SIDE,
-    HASH_LENGTH, KEY_LENGTH, MOST_ARRIVED, MOST_COVER, MOST_LISTED, MOST_REQUESTS, MOST_TRACK,
-    SECRET_LENGTH,
+    note, Carrying, Command, Entered, Event, Heard, Invite, Mine, Reply, Requested, Timing,
+    COVER_SIDE, HASH_LENGTH, KEY_LENGTH, MOST_ARRIVED, MOST_COVER, MOST_LISTED, MOST_REQUESTS,
+    MOST_TRACK, SECRET_LENGTH,
 };
 use crate::audio::{Arriving, Clock, Timeline};
+use crate::library::TrackIdentity;
 
 /// What the two ends of a room's connection agree to speak.
 const ALPN: &[u8] = b"618player/room/1";
@@ -133,6 +134,18 @@ const ONLINE_TIME: Duration = Duration::from_secs(20);
 const REASON_TIME: Duration = Duration::from_secs(1);
 /// How long a host that declined waits for its word to be read.
 const DECLINE_TIME: Duration = Duration::from_secs(5);
+/// How long a guest's link waits for its player's word on a track the host
+/// named ([`Command::Own`]) before it wants the host's file all the same;
+/// and the songs a host's link is told at once, at most: what plays, what
+/// follows, and what either was a moment ago.
+const OWN_TIME: Duration = Duration::from_secs(2);
+const MOST_NAMES: usize = 8;
+/// The songs a guest lets its host name at once, and how long it is until
+/// it lets it name one more: what a room names as it plays, a track and
+/// the one behind it, and not a list to hold against the guest's library.
+/// A song named beyond that is not looked for: its file is taken.
+const NAMED_AT_ONCE: u32 = 6;
+const NAMED_EVERY: Duration = Duration::from_secs(20);
 /// How long the link's runtime has to wind down once its room is left.
 const SHUTDOWN_TIME: Duration = Duration::from_secs(2);
 /// How often a host looks where what plays is; how far from where it last
@@ -276,7 +289,7 @@ async fn room(
             name,
             keeping,
         } => match until_left(commands, open()).await {
-            Err(next) => next,
+            Err(next) => next.map(|next| *next),
             Ok(Err(why)) => {
                 note(format_args!("the room did not open: {why}"));
                 emit(Event {
@@ -306,6 +319,7 @@ async fn room(
             invite,
             name,
             folder,
+            own,
         } => {
             let bound = until_left(commands, async {
                 let host = EndpointId::from_bytes(&invite.host).map_err(|_| WRONG.to_owned())?;
@@ -321,7 +335,7 @@ async fn room(
             })
             .await;
             match bound {
-                Err(next) => next,
+                Err(next) => next.map(|next| *next),
                 Ok(Err(why)) => {
                     emit(Event {
                         session,
@@ -336,6 +350,7 @@ async fn room(
                         name,
                         patience: CONNECT_TIME,
                         folder,
+                        own,
                     };
                     guest(endpoint, asking, session, commands, emit).await
                 }
@@ -346,6 +361,8 @@ async fn room(
         | Command::Tell(_)
         | Command::Show(_)
         | Command::Carry { .. }
+        | Command::Name(_)
+        | Command::Own { .. }
         | Command::Keeping(_)
         | Command::Let { .. }
         | Command::Request { .. }
@@ -360,7 +377,7 @@ async fn room(
 async fn until_left<T>(
     commands: &mut UnboundedReceiver<Command>,
     doing: impl Future<Output = T>,
-) -> Result<T, Option<Command>> {
+) -> Result<T, Option<Box<Command>>> {
     tokio::pin!(doing);
     loop {
         tokio::select! {
@@ -368,7 +385,7 @@ async fn until_left<T>(
             command = commands.recv() => match command {
                 None | Some(Command::Leave) => return Err(None),
                 Some(next @ (Command::Open { .. } | Command::Join { .. })) => {
-                    return Err(Some(next));
+                    return Err(Some(Box::new(next)));
                 }
                 // Asked of a room that is not there yet.
                 Some(
@@ -377,6 +394,8 @@ async fn until_left<T>(
                     | Command::Tell(_)
                     | Command::Show(_)
                     | Command::Carry { .. }
+                    | Command::Name(_)
+                    | Command::Own { .. }
                     | Command::Keeping(_)
                     | Command::Let { .. }
                     | Command::Request { .. }
@@ -527,11 +546,15 @@ struct Sent {
     file: File,
     /// Its hash, once it is reckoned.
     hash: watch::Receiver<Option<[u8; HASH_LENGTH]>>,
+    /// What song it is, when the host's player said: told to the guests
+    /// that may have it themselves.
+    song: Option<TrackIdentity>,
 }
 
 impl Sent {
-    /// The file at `path` as it is now, its hash being reckoned.
-    fn open(track: u32, path: PathBuf) -> io::Result<Arc<Self>> {
+    /// The file at `path` as it is now, its hash being reckoned; `song`
+    /// is what it is told to be.
+    fn open(track: u32, path: PathBuf, song: Option<TrackIdentity>) -> io::Result<Arc<Self>> {
         let file = File::open(&path)?;
         let size = file.metadata()?.len();
         let (reckoned, hash) = watch::channel(None);
@@ -541,6 +564,7 @@ impl Sent {
             size,
             file,
             hash,
+            song,
         };
         if sent.is_sent() {
             let path = sent.path.clone();
@@ -647,6 +671,8 @@ async fn host(
     let mut peers: HashMap<u64, Peer> = HashMap::new();
     let mut last_peer = 0;
     let mut last_track = 0;
+    // What songs the files the room carries are, as its player last said.
+    let mut names: Vec<(PathBuf, TrackIdentity)> = Vec::new();
     // Where what plays was last said to be, and when it was said: nothing
     // plays in a room just opened, which goes without saying.
     let mut stood = Some((None, opened));
@@ -685,6 +711,11 @@ async fn host(
                     let cover = Frame::Cover(cover).written().into();
                     say.send_modify(|said| said.cover = Some(cover));
                 }
+                Some(Command::Name(now)) => {
+                    // One that cannot be told as it is is not told.
+                    let told = now.into_iter().filter(|(_, song)| wire::tellable(song));
+                    names = told.take(MOST_NAMES).collect();
+                }
                 Some(Command::Carry { playing, next }) => {
                     let had = say.borrow().clone();
                     // The file of what follows is the same one once it plays.
@@ -695,7 +726,9 @@ async fn host(
                             return Some(Arc::clone(known));
                         }
                         last_track += 1;
-                        tokio::task::block_in_place(|| Sent::open(last_track, path))
+                        let song = names.iter().find(|(named, _)| *named == path);
+                        let song = song.map(|(_, song)| song.clone());
+                        tokio::task::block_in_place(|| Sent::open(last_track, path, song))
                             .inspect_err(|error| {
                                 note(format_args!("track {last_track} is not sent: {error}"));
                             })
@@ -715,6 +748,8 @@ async fn host(
                     });
                 }
                 Some(Command::Keeping(keeping)) => say.send_modify(|said| said.keeping = keeping),
+                // A guest's to be asked.
+                Some(Command::Own { .. }) => {}
                 // Who is gone is asked nothing: the app is told it left.
                 Some(Command::Let { peer, requests }) => {
                     if let Some(peer) = peers.get(&peer) {
@@ -881,12 +916,13 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
             return;
         }
     };
-    let (name, sound) = match Frame::read(&frame) {
+    let (name, sound, own) = match Frame::read(&frame) {
         Some(Frame::Ask {
             secret,
             name,
             sound,
-        }) if same(&secret, &door.secret) => (name, sound),
+            own,
+        }) if same(&secret, &door.secret) => (name, sound, own),
         _ => {
             note(format_args!(
                 "connection {peer} was turned away: it did not show the room's invite"
@@ -944,7 +980,7 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
             let Frame::Accepted { keeping, .. } = accepted else {
                 return;
             };
-            let room = (door.opened, keeping);
+            let room = (door.opened, keeping, own);
             let host = (orders, door.met.clone());
             serve(peer, &mut send, recv, door.said, &connection, room, host).await;
         }
@@ -957,7 +993,9 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
 /// last and whenever it says either anew, until the guest's connection
 /// ends or the room does. One whose player has sound (`recv`, what it
 /// says) is offered the files of what plays and what follows, sent the
-/// bytes of them it wants, and told where what plays is, what the host's
+/// bytes of them it wants (one that plays its own copies, `own`, is told
+/// what song each is, and sent no byte of a named one it does not want),
+/// and told where what plays is, what the host's
 /// clock reads (it started when the room `opened`), and whether what
 /// plays may be kept when that is no longer as it was let in with
 /// (`kept`). One the host lets (`orders`, what the host asks of this task)
@@ -970,7 +1008,7 @@ async fn serve(
     recv: Option<RecvStream>,
     mut said: watch::Receiver<Said>,
     connection: &Connection,
-    (opened, kept): (Instant, bool),
+    (opened, kept, own): (Instant, bool, bool),
     (mut orders, met): (UnboundedReceiver<Order>, UnboundedSender<Met>),
 ) {
     let sound = recv.is_some();
@@ -1045,6 +1083,13 @@ async fn serve(
                 }
                 offered.push(Arc::clone(sent));
                 let size = sent.size;
+                // A guest that may have the song itself is told what it
+                // is, and sent nothing of the file before it wants it.
+                let named = sent.song.as_ref().filter(|_| own && sent.is_sent());
+                if let Some(song) = named {
+                    let song = song.clone();
+                    frames.push(Frame::Named { track, song }.written().into());
+                }
                 frames.push(Frame::Offer { track, size, next }.written().into());
                 if !sent.is_sent() {
                     continue;
@@ -1058,7 +1103,7 @@ async fn serve(
                 });
                 // What plays is sent unasked; what follows when the guest
                 // has what plays, and asks.
-                if !next {
+                if !next && named.is_none() {
                     sending.insert(track, start(connection, sent, 0, whole_of(size)));
                 }
             }
@@ -1102,6 +1147,15 @@ async fn serve(
                             _ => note(format_args!(
                                 "guest {peer} wants what there is not of track {track}"
                             )),
+                        }
+                        None
+                    }
+                    // The guest's word, which is all it is: it is sent
+                    // nothing of that file until it wants some.
+                    Some(Frame::Own { track }) => {
+                        if offered.iter().any(|sent| sent.track == track) {
+                            sending.remove(&track);
+                            note(format_args!("guest {peer} plays its own copy of track {track}"));
                         }
                         None
                     }
@@ -1250,6 +1304,8 @@ async fn serve(
                                         asked: Instant::now(),
                                         hash: None,
                                         checking: false,
+                                        whose: Whose::Hosts,
+                                        named: false,
                                     },
                                 });
                                 // The streams the file comes on, and what
@@ -1499,6 +1555,9 @@ struct Asking {
     patience: Duration,
     /// Where the files the room sends are put.
     folder: PathBuf,
+    /// This player plays its own copy of what the room plays, when it
+    /// has one.
+    own: bool,
 }
 
 /// Asks the host to be let into its room and stays in it until it ends or
@@ -1512,7 +1571,8 @@ async fn guest(
 ) -> Option<Command> {
     let (heard, mut hears) = unbounded_channel();
     let (ask, asks) = unbounded_channel();
-    let visiting = tokio::spawn(visit(endpoint.clone(), asking, heard, asks));
+    let (own, owns) = unbounded_channel();
+    let visiting = tokio::spawn(visit(endpoint.clone(), asking, heard, (asks, owns)));
     let next = loop {
         tokio::select! {
             command = commands.recv() => match command {
@@ -1522,6 +1582,9 @@ async fn guest(
                 Some(Command::Request { request, list, tracks }) => {
                     let _ = ask.send((request, list, tracks));
                 }
+                Some(Command::Own { track, mine }) => {
+                    let _ = own.send((track, mine));
+                }
                 // A host's to be asked.
                 Some(
                     Command::Answer { .. }
@@ -1529,6 +1592,7 @@ async fn guest(
                     | Command::Tell(_)
                     | Command::Show(_)
                     | Command::Carry { .. }
+                    | Command::Name(_)
                     | Command::Keeping(_)
                     | Command::Let { .. }
                     | Command::Reply { .. }
@@ -1556,14 +1620,19 @@ async fn guest(
 /// each with where its file is.
 type Asks = (u32, Option<String>, Vec<(Requested, PathBuf)>);
 
+/// A guest's word on a track its host named, as its link is given it: the
+/// track, and its own file of the song when it has one.
+type Owns = (u32, Option<Mine>);
+
 /// A guest's side of its connection: what came of asking, then what the
 /// host tells, then why it ended. What the guest asks its host to queue
-/// meanwhile comes in on `asks`.
+/// meanwhile comes in on `asks`, and its word on the tracks the host
+/// names on `owns`.
 async fn visit(
     endpoint: Endpoint,
     mut asking: Asking,
     heard: UnboundedSender<Heard>,
-    asks: UnboundedReceiver<Asks>,
+    (asks, owns): (UnboundedReceiver<Asks>, UnboundedReceiver<Owns>),
 ) {
     let folder = std::mem::take(&mut asking.folder);
     let (connection, send, mut recv, entered) = match enter(&endpoint, asking).await {
@@ -1583,7 +1652,7 @@ async fn visit(
         return;
     }
     if sound {
-        listen(&connection, send, recv, folder, &heard, asks).await;
+        listen(&connection, send, recv, folder, &heard, (asks, owns)).await;
     } else {
         // A host from before rooms had sound tells what plays, no more.
         while let Some(frame) = read(&mut recv, wire::MOST_FRAME).await {
@@ -1643,6 +1712,59 @@ struct Taking {
     hash: Option<[u8; HASH_LENGTH]>,
     /// Whole, its own hash is being reckoned or was.
     checking: bool,
+    whose: Whose,
+    /// The host said what song it is, and this player looked for it: only
+    /// of such a track does it play a file of its own.
+    named: bool,
+}
+
+/// How many more of something are let: so many at once, and one more
+/// whenever so much time has passed, up to as many again.
+#[derive(Debug, Clone, Copy)]
+struct Allowance {
+    left: u32,
+    most: u32,
+    every: Duration,
+    since: Instant,
+}
+
+impl Allowance {
+    fn new(most: u32, every: Duration, now: Instant) -> Self {
+        Self {
+            left: most,
+            most,
+            every,
+            since: now,
+        }
+    }
+
+    /// Whether one more is let at `now`; it is taken when it is.
+    fn take(&mut self, now: Instant) -> bool {
+        let passed = now.saturating_duration_since(self.since);
+        let more = u32::try_from(passed.as_nanos() / self.every.as_nanos().max(1)).unwrap_or(u32::MAX);
+        if self.left.saturating_add(more) >= self.most {
+            self.left = self.most;
+            self.since = now;
+        } else {
+            self.left += more;
+            self.since += self.every * more;
+        }
+        let let_ = self.left > 0;
+        self.left -= u32::from(let_);
+        let_
+    }
+}
+
+/// Whose file of a track a guest plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    /// The host's: its bytes are wanted.
+    Hosts,
+    /// The host named the song, and this player has not said, since
+    /// then, whether it has it: nothing is wanted yet.
+    Asked(Instant),
+    /// This player's own: nothing of the host's is wanted.
+    Own,
 }
 
 /// The files a guest is being sent, by the track each is of, where the
@@ -1710,13 +1832,18 @@ fn timing(stand: Stand, ahead: i64, entered: Instant) -> Option<Timing> {
 /// read against the host's; until the host's stream ends. Let by its host,
 /// it asks for tracks of its own to be queued (`asks`), and sends the file
 /// of one when the host fetches it: none it did not ask to have queued.
+///
+/// A track the host names is one this player may have itself: nothing of
+/// its file is wanted until the player said it has none (`owns`), or said
+/// nothing for a moment ([`OWN_TIME`]). The host is told when it has one,
+/// and from then on the file is wanted only once the player says so.
 async fn listen(
     connection: &Connection,
     mut send: SendStream,
     recv: RecvStream,
     folder: PathBuf,
     heard: &UnboundedSender<Heard>,
-    mut asks: UnboundedReceiver<Asks>,
+    (mut asks, mut owns): (UnboundedReceiver<Asks>, UnboundedReceiver<Owns>),
 ) {
     connection.set_max_concurrent_uni_streams(VarInt::from_u32(MOST_STREAMS));
     let entered = Instant::now();
@@ -1740,6 +1867,10 @@ async fn listen(
     // that plays, and the one last offered as what follows.
     let mut arrived: VecDeque<u32> = VecDeque::new();
     let mut following = None;
+    // The song the host said the file it offers next is, and how many
+    // more it may name.
+    let mut named: Option<(u32, TrackIdentity)> = None;
+    let mut naming = Allowance::new(NAMED_AT_ONCE, NAMED_EVERY, Instant::now());
     let mut stand: Option<Stand> = None;
     let mut offsets = Offsets::default();
     let mut reckoned = None;
@@ -1758,7 +1889,9 @@ async fn listen(
     // `from`, or before it when none are after: on a stream of their
     // own, in place of what was coming.
     let want = |tracks: &mut HashMap<u32, Taking>, track: u32, from: u64| {
-        let Some(taking) = tracks.get_mut(&track) else {
+        // Nothing of a file this player has, or may have, itself.
+        let Some(taking) = tracks.get_mut(&track).filter(|taking| taking.whose == Whose::Hosts)
+        else {
             return;
         };
         let gap = taking.source.gap(from).or_else(|| taking.source.gap(0));
@@ -1782,10 +1915,17 @@ async fn listen(
                 let Some(frame) = frame else {
                     break;
                 };
+                // A song is told right before the offer of its file: told
+                // before anything else, it is the song of nothing.
+                let song = named.take();
                 let told = match Frame::read(&frame) {
                     Some(Frame::Told(programme)) => Some(Heard::Told(programme)),
                     Some(Frame::Cover(cover)) => Some(Heard::Shown(shown(cover))),
                     Some(Frame::Keeping(keeping)) => Some(Heard::Keeping(keeping)),
+                    Some(Frame::Named { track, song }) => {
+                        named = Some((track, song));
+                        None
+                    }
                     Some(Frame::Lets(now)) => {
                         lets = now;
                         Some(Heard::Lets(now))
@@ -1810,7 +1950,7 @@ async fn listen(
                             .cloned();
                         // The file as it was told, or none.
                         let sent = file.and_then(|(size, path)| {
-                            let sent = tokio::task::block_in_place(|| Sent::open(track, path)).ok()?;
+                            let sent = tokio::task::block_in_place(|| Sent::open(track, path, None)).ok()?;
                             (sent.size == size && sent.is_sent()).then_some(sent)
                         });
                         match sent {
@@ -1854,8 +1994,11 @@ async fn listen(
                             // The files that arrived first make way: for
                             // its bytes, and for one file more than a
                             // guest holds, however short each is.
+                            // Of one it plays its own copy of, it holds
+                            // nothing.
                             let held = |tracks: &HashMap<u32, Taking>| -> u64 {
-                                tracks.values().map(|taking| taking.source.size()).sum()
+                                let sent = tracks.values().filter(|taking| taking.whose != Whose::Own);
+                                sent.map(|taking| taking.source.size()).sum()
                             };
                             let playing = stand.map(|stand| stand.track);
                             while held(&tracks).saturating_add(size) > MOST_ARRIVED
@@ -1886,15 +2029,29 @@ async fn listen(
                                         .unwrap_or_else(PoisonError::into_inner)
                                         .insert(track, source.clone());
                                     arrived.push_back(track);
+                                    // Named, nothing of it comes unasked,
+                                    // whether or not it is looked for.
+                                    let song = song.filter(|(of, _)| *of == track);
+                                    let named = song.is_some();
+                                    let song = song.filter(|_| naming.take(Instant::now()));
                                     tracks.insert(track, Taking {
                                         source: source.clone(),
                                         stream: 0,
-                                        // What plays is sent unasked.
-                                        coming: !next,
+                                        // What plays is sent unasked,
+                                        // unless it was named.
+                                        coming: !next && !named,
                                         asked: Instant::now(),
                                         hash: None,
                                         checking: false,
+                                        whose: match song {
+                                            Some(_) => Whose::Asked(Instant::now()),
+                                            None => Whose::Hosts,
+                                        },
+                                        named: song.is_some(),
                                     });
+                                    if let Some((_, song)) = song {
+                                        let _ = heard.send(Heard::Named { track, song });
+                                    }
                                     Some(Heard::Offered { track, source, next })
                                 }
                                 Err(error) => {
@@ -1913,9 +2070,10 @@ async fn listen(
                     }
                     Some(Frame::Gone { track }) => {
                         // What is whole stays: it played, and may be kept.
-                        let partial = tracks
-                            .get(&track)
-                            .is_some_and(|taking| !taking.source.is_whole());
+                        // So does what this player played of its own.
+                        let partial = tracks.get(&track).is_some_and(|taking| {
+                            !taking.source.is_whole() && taking.whose != Whose::Own
+                        });
                         if partial {
                             arrived.retain(|&had| had != track);
                             drop_file(&mut tracks, &files, track);
@@ -2032,7 +2190,46 @@ async fn listen(
                     }
                 }
             }
+            Some((track, mine)) = owns.recv() => {
+                // Of a track that is not offered any more, it has none.
+                let Some(taking) = tracks.get_mut(&track) else {
+                    if heard.send(Heard::Owned { track, source: None }).is_err() {
+                        break;
+                    }
+                    continue;
+                };
+                // Its own file, when that is still the one its library
+                // read: the host is told to send nothing of its own.
+                let mine = mine.filter(|_| taking.named);
+                let source = mine.and_then(|mine| tokio::task::block_in_place(|| mine.open()));
+                match &source {
+                    Some(_) => {
+                        note(format_args!("track {track} is played from this player's own library"));
+                        taking.whose = Whose::Own;
+                        // What was coming of it is not waited for.
+                        taking.stream += 1;
+                        taking.coming = false;
+                        let _ = say.try_send(Frame::Own { track });
+                    }
+                    None => {
+                        if taking.whose == Whose::Own {
+                            note(format_args!("track {track} is wanted from the host after all"));
+                        }
+                        taking.whose = Whose::Hosts;
+                    }
+                }
+                if heard.send(Heard::Owned { track, source }).is_err() {
+                    break;
+                }
+            }
             _ = ping.tick() => {
+                // A named track its player said nothing of is wanted.
+                for (&track, taking) in &mut tracks {
+                    if matches!(taking.whose, Whose::Asked(since) if since.elapsed() >= OWN_TIME) {
+                        taking.whose = Whose::Hosts;
+                        let _ = heard.send(Heard::Owned { track, source: None });
+                    }
+                }
                 pings += 1;
                 if pings == FIRST_PINGS {
                     ping = tokio::time::interval(PING_TIME);
@@ -2043,7 +2240,8 @@ async fn listen(
                 // What plays and stopped coming is asked for again.
                 if let Some(track) = stand.map(|stand| stand.track)
                     && tracks.get(&track).is_some_and(|taking| {
-                        !taking.source.is_whole()
+                        taking.whose == Whose::Hosts
+                            && !taking.source.is_whole()
                             && taking.asked.elapsed() >= STALL_TIME
                             && taking.source.idle() >= STALL_TIME
                     })
@@ -2056,11 +2254,14 @@ async fn listen(
         // follows, once what plays is here.
         let waits = |track: u32| {
             let taking = tracks.get(&track);
-            taking.is_some_and(|taking| !taking.coming && !taking.source.is_whole())
+            taking.is_some_and(|taking| {
+                taking.whose == Whose::Hosts && !taking.coming && !taking.source.is_whole()
+            })
         };
+        // Its own copy is as good as here.
         let here = |track: u32| {
             let taking = tracks.get(&track);
-            taking.is_none_or(|taking| taking.source.is_whole())
+            taking.is_none_or(|taking| taking.source.is_whole() || taking.whose == Whose::Own)
         };
         if let Some(playing) = stand.map(|stand| stand.track) {
             if waits(playing) {
@@ -2188,6 +2389,7 @@ async fn enter(
         name,
         patience,
         folder: _,
+        own,
     } = asking;
     let reaching = async {
         loop {
@@ -2213,6 +2415,7 @@ async fn enter(
         secret,
         name,
         sound: true,
+        own,
     }
     .written();
     send.write_all(&ask).await.map_err(|error| {
@@ -2365,6 +2568,18 @@ mod tests {
         name: &str,
         folder: PathBuf,
     ) -> Side {
+        visiting_as(host, secret, name, folder, true).await
+    }
+
+    /// As `visiting_with`, by a guest that plays its own copies (`own`)
+    /// or takes every file.
+    async fn visiting_as(
+        host: &EndpointAddr,
+        secret: [u8; SECRET_LENGTH],
+        name: &str,
+        folder: PathBuf,
+        own: bool,
+    ) -> Side {
         let endpoint = local(false).await;
         let (commands, mut asked) = unbounded_channel();
         let (tell, events) = unbounded_channel();
@@ -2374,6 +2589,7 @@ mod tests {
             name: name.to_owned(),
             patience: Duration::from_secs(2),
             folder,
+            own,
         };
         let left = tokio::spawn(async move {
             let mut emit = |event| tell.send(event).is_ok();
@@ -2994,7 +3210,7 @@ mod tests {
                 year: Some(1997),
             };
             let size = size as u64;
-            (Requested { song, size }, path.to_path_buf())
+            (Requested { song, size, recording: super::super::Recording::default() }, path.to_path_buf())
         };
         let told = |asked: &[(Requested, PathBuf)]| -> Vec<Requested> {
             asked.iter().map(|(track, _)| track.clone()).collect()
@@ -3125,5 +3341,347 @@ mod tests {
         assert!(same(&SECRET, &other));
         other[SECRET_LENGTH - 1] ^= 1;
         assert!(!same(&SECRET, &other));
+    }
+
+    /// The song the test's files are told to be.
+    fn song(title: &str) -> TrackIdentity {
+        TrackIdentity {
+            isrc: Some("USRC17607839".to_owned()),
+            title: title.to_owned(),
+            artist: Some("Someone".to_owned()),
+            duration_ms: Some(215_000),
+            ..TrackIdentity::default()
+        }
+    }
+
+    /// The file at `path` as a library that read it just now has it.
+    fn mine(path: &Path) -> Mine {
+        let metadata = std::fs::metadata(path).unwrap();
+        Mine {
+            path: path.to_path_buf(),
+            size: metadata.len(),
+            modified_ns: crate::library::modified_ns(&metadata),
+        }
+    }
+
+    /// A room that plays the file `one`, told to be the song "One", with
+    /// Ada in it: who was told the song and offered the file, which this
+    /// gives, and has not said yet whether she has it.
+    async fn room_that_names(one: &Path, arrived: PathBuf) -> (Side, Side, EndpointAddr, Arriving) {
+        let clock = Clock::default();
+        hears(&clock, one, true);
+        let endpoint = local(true).await;
+        let address = endpoint.addr();
+        let invite = Invite {
+            host: *endpoint.id().as_bytes(),
+            secret: SECRET,
+        };
+        let mut host = hosting_by(endpoint, invite.clone(), clock);
+        assert_eq!(host.heard().await, Heard::Opened(Ok(invite)));
+        host.send(Command::Name(vec![(one.to_path_buf(), song("One"))]));
+        host.send(Command::Carry {
+            playing: Some(one.to_path_buf()),
+            next: None,
+        });
+        assert!(matches!(host.heard().await, Heard::Carrying { sent: true, .. }));
+        let mut ada = visiting_with(&address, SECRET, "Ada", arrived).await;
+        let peer = host.asked("Ada").await;
+        host.send(Command::Answer {
+            peer,
+            accepted: true,
+        });
+        assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
+        // The song is told before its file is offered.
+        let (mut named, mut offered) = (false, None);
+        while offered.is_none() {
+            match ada.heard().await {
+                Heard::Named { track: 1, song: told } => {
+                    assert_eq!(told, song("One"));
+                    named = true;
+                }
+                Heard::Offered { track: 1, source, next: false } => {
+                    assert!(named, "the file was offered before its song was told");
+                    offered = Some(source);
+                }
+                Heard::Timed(_) => {}
+                other => panic!("not what a guest is told: {other:?}"),
+            }
+        }
+        (host, ada, address, offered.unwrap())
+    }
+
+    /// What `side` hears next that is not where the track is.
+    async fn heard_of_files(side: &mut Side) -> Heard {
+        loop {
+            match side.heard().await {
+                Heard::Timed(_) => {}
+                heard => break heard,
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_that_has_the_song_is_sent_no_byte_of_it_until_it_wants_the_file_after_all() {
+        let folder = tempfile::tempdir().unwrap();
+        let (one, one_bytes) = file(folder.path(), "one.flac", 700_001);
+        // Ada's own file of the song is not the host's, byte for byte.
+        let (own, own_bytes) = file(folder.path(), "ada-own.flac", 650_000);
+        let arrived = folder.path().join("arrived");
+        let (mut host, mut ada, address, source) = room_that_names(&one, arrived).await;
+
+        // She has it: her own file is what she plays, and nothing of the
+        // host's comes, however long she listens.
+        ada.send(Command::Own {
+            track: 1,
+            mine: Some(mine(&own)),
+        });
+        let Heard::Owned { track: 1, source: Some(played) } = heard_of_files(&mut ada).await else {
+            panic!("her own file is not played");
+        };
+        assert!(played.was_here() && played.is_whole());
+        assert_eq!(played.path(), own);
+        let heard = timeout(Duration::from_millis(1500), heard_of_files(&mut ada)).await;
+        assert!(heard.is_err(), "something came of a file she has: {heard:?}");
+        assert_eq!(source.gap(0), Some((0, 700_001)));
+
+        // Another guest, in the same room at the same time, has it not,
+        // and is sent it as ever.
+        let theirs = folder.path().join("bo");
+        let mut bo = visiting_with(&address, SECRET, "Bo", theirs).await;
+        let peer = host.asked("Bo").await;
+        host.send(Command::Answer {
+            peer,
+            accepted: true,
+        });
+        assert_eq!(bo.heard().await, Heard::Joined(Ok(entered())));
+        let mut sent = None;
+        loop {
+            match heard_of_files(&mut bo).await {
+                Heard::Named { track: 1, .. } => bo.send(Command::Own { track: 1, mine: None }),
+                Heard::Offered { track: 1, source, .. } => sent = Some(source),
+                Heard::Owned { track: 1, source: None } => {}
+                Heard::Received { track: 1, whole } => {
+                    assert!(whole);
+                    break;
+                }
+                other => panic!("not what a guest is told: {other:?}"),
+            }
+        }
+        assert_eq!(std::fs::read(sent.unwrap().path()).unwrap(), one_bytes);
+        // Which was nothing to Ada.
+        assert_eq!(source.gap(0), Some((0, 700_001)));
+
+        // Her own file fails her in the middle of the track: she wants
+        // the host's, and is sent all of it, late as it is.
+        ada.send(Command::Own { track: 1, mine: None });
+        assert_eq!(heard_of_files(&mut ada).await, Heard::Owned { track: 1, source: None });
+        let received = Heard::Received { track: 1, whole: true };
+        assert_eq!(heard_of_files(&mut ada).await, received);
+        assert_eq!(std::fs::read(source.path()).unwrap(), one_bytes);
+        // And her own file is as it was: it is hers, not the room's.
+        assert_eq!(std::fs::read(&own).unwrap(), own_bytes);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_whose_own_file_is_gone_or_changed_since_its_library_read_it_takes_the_hosts() {
+        for change in ["gone", "longer", "written again", "none said"] {
+            let folder = tempfile::tempdir().unwrap();
+            let (one, one_bytes) = file(folder.path(), "one.flac", 300_001);
+            let (own, _) = file(folder.path(), "ada-own.flac", 250_000);
+            let arrived = folder.path().join("arrived");
+            let (_host, mut ada, _, source) = room_that_names(&one, arrived).await;
+
+            // As her library read it, a while ago.
+            let mut read = mine(&own);
+            match change {
+                "gone" => std::fs::remove_file(&own).unwrap(),
+                "longer" => std::fs::write(&own, vec![7; 250_001]).unwrap(),
+                // As long as it was, and written since.
+                "written again" => read.modified_ns -= 1_000_000_000,
+                // Its player says nothing: the file comes by itself.
+                _ => {}
+            }
+            if change != "none said" {
+                ada.send(Command::Own {
+                    track: 1,
+                    mine: Some(read),
+                });
+            }
+            let owned = Heard::Owned { track: 1, source: None };
+            assert_eq!(heard_of_files(&mut ada).await, owned, "{change}");
+            let received = Heard::Received { track: 1, whole: true };
+            assert_eq!(heard_of_files(&mut ada).await, received, "{change}");
+            assert_eq!(std::fs::read(source.path()).unwrap(), one_bytes, "{change}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_from_before_own_copies_is_told_no_song_and_sent_the_file_as_ever() {
+        let folder = tempfile::tempdir().unwrap();
+        let (one, one_bytes) = file(folder.path(), "one.flac", 100_000);
+        let arrived = folder.path().join("arrived");
+        let (mut host, _ada, address, _) = room_that_names(&one, arrived).await;
+
+        // A player of 0.1.14, by what it says: it asks with sound, and
+        // says nothing of own copies.
+        let old = local(false).await;
+        let connection = old.connect(address, ALPN).await.unwrap();
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        let ask = format!(
+            r#"{{"is":"ask","secret":"{}","name":"Old","sound":1}}"#,
+            SECRET.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+        );
+        let mut written = u32::try_from(ask.len()).unwrap().to_be_bytes().to_vec();
+        written.extend_from_slice(ask.as_bytes());
+        send.write_all(&written).await.unwrap();
+        let peer = host.asked("Old").await;
+        host.send(Command::Answer {
+            peer,
+            accepted: true,
+        });
+
+        // Its file comes unasked, whole, on a stream of its own; and no
+        // frame it is sent tells a song, up to the file's sum.
+        let (frames, file) = tokio::join!(
+            async {
+                let mut kinds = Vec::new();
+                loop {
+                    let frame = read(&mut recv, wire::MOST_FRAME).await.unwrap();
+                    let said: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+                    let kind = said["is"].as_str().unwrap().to_owned();
+                    let done = kind == "sum";
+                    kinds.push(kind);
+                    if done {
+                        break kinds;
+                    }
+                }
+            },
+            async {
+                let mut stream = connection.accept_uni().await.unwrap();
+                let mut head = [0; wire::STREAM_HEAD];
+                stream.read_exact(&mut head).await.unwrap();
+                assert_eq!(wire::read_stream_head(head), (1, 0));
+                let mut bytes = vec![0; 100_000];
+                let mut got = 0;
+                while got < bytes.len() {
+                    let mut head = [0; wire::RECORD_HEAD];
+                    stream.read_exact(&mut head).await.unwrap();
+                    let (offset, length) = wire::read_record(head, 100_000).unwrap();
+                    let offset = usize::try_from(offset).unwrap();
+                    stream.read_exact(&mut bytes[offset..offset + length]).await.unwrap();
+                    got += length;
+                }
+                bytes
+            }
+        );
+        assert!(frames.contains(&"offer".to_owned()), "{frames:?}");
+        assert!(!frames.contains(&"named".to_owned()), "{frames:?}");
+        assert_eq!(file, one_bytes);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_learns_of_a_guests_library_only_by_the_tracks_it_offers_and_of_few_at_once() {
+        let endpoint = local(true).await;
+        let address = endpoint.addr();
+        let folder = tempfile::tempdir().unwrap();
+        let (own, _) = file(folder.path(), "ada-own.flac", 1_000);
+        let room = folder.path().join("room");
+        let mut ada = visiting_with(&address, SECRET, "Ada", room).await;
+
+        // A host that is no player, and names what it likes.
+        let connection = endpoint.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+        let ask = read(&mut recv, MOST_ASK).await.unwrap();
+        assert!(matches!(Frame::read(&ask), Some(Frame::Ask { own: true, .. })));
+        let accepted = Frame::Accepted {
+            host: "Studio".to_owned(),
+            sound: true,
+            keeping: true,
+        };
+        send.write_all(&accepted.written()).await.unwrap();
+        assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
+
+        let named = |track: u32| Frame::Named {
+            track,
+            song: song(&format!("Song {track}")),
+        };
+        let offer = |track: u32| Frame::Offer {
+            track,
+            size: 1,
+            next: true,
+        };
+        // A song with no file offered behind it, and one whose file is
+        // another's: neither is a song to look for.
+        send.write_all(&named(50).written()).await.unwrap();
+        send.write_all(&Frame::Told(programme("One")).written()).await.unwrap();
+        send.write_all(&named(51).written()).await.unwrap();
+        send.write_all(&offer(52).written()).await.unwrap();
+        // And a list of songs, each with a file offered as a room would.
+        for track in 1..=40 {
+            send.write_all(&named(track).written()).await.unwrap();
+            send.write_all(&offer(track).written()).await.unwrap();
+        }
+        send.write_all(&Frame::Told(programme("End")).written()).await.unwrap();
+
+        let (mut looked, mut offered) = (Vec::new(), 0);
+        loop {
+            match ada.heard().await {
+                Heard::Named { track, .. } => looked.push(track),
+                Heard::Offered { .. } => offered += 1,
+                Heard::Told(told) if told == programme("End") => break,
+                Heard::Told(_) => {}
+                other => panic!("not what a guest is told: {other:?}"),
+            }
+        }
+        // Every file is taken; only the first few songs are looked for.
+        assert_eq!(offered, 41);
+        assert_eq!(looked, (1..=NAMED_AT_ONCE).collect::<Vec<_>>());
+
+        // Whatever its player says of a track that was not looked for, or
+        // of one that is not offered, it plays no file of its own for it
+        // and says nothing of it to the host.
+        for track in [NAMED_AT_ONCE + 1, 52, 900] {
+            ada.send(Command::Own {
+                track,
+                mine: Some(mine(&own)),
+            });
+            assert_eq!(ada.heard().await, Heard::Owned { track, source: None });
+        }
+        // Of one that was, the host is told that much: it has the song.
+        ada.send(Command::Own {
+            track: 2,
+            mine: Some(mine(&own)),
+        });
+        assert!(matches!(ada.heard().await, Heard::Owned { track: 2, source: Some(_) }));
+        let mut owns = Vec::new();
+        let listening = async {
+            loop {
+                let frame = read(&mut recv, MOST_ASK).await.unwrap();
+                match Frame::read(&frame) {
+                    Some(Frame::Own { track }) => owns.push(track),
+                    Some(Frame::Ping { .. } | Frame::Want { .. }) => {}
+                    other => panic!("not what a guest says: {other:?}"),
+                }
+            }
+        };
+        let _ = timeout(Duration::from_millis(800), listening).await;
+        assert_eq!(owns, [2]);
+    }
+
+    #[test]
+    fn so_many_are_let_at_once_and_one_more_as_time_passes() {
+        let start = Instant::now();
+        let every = Duration::from_secs(20);
+        let mut naming = Allowance::new(3, every, start);
+        assert!((0..3).all(|_| naming.take(start)));
+        assert!(!naming.take(start));
+        assert!(!naming.take(start + every - Duration::from_millis(1)));
+        // One more, and no more than that.
+        assert!(naming.take(start + every));
+        assert!(!naming.take(start + every));
+        // However long nothing was named, no more than at first.
+        let later = start + every * 1000;
+        assert!((0..3).all(|_| naming.take(later)));
+        assert!(!naming.take(later));
     }
 }

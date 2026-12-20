@@ -586,6 +586,9 @@ enum Effect {
     /// Keeps whether the guests of this player's rooms may keep what
     /// plays for the next launch.
     SaveRoomKeeping(bool),
+    /// Keeps whether this player plays its own copy of what a room plays
+    /// for the next launch.
+    SaveRoomOwn(bool),
     /// Keeps how late this device's output is taken to be, in
     /// milliseconds, for the next launch.
     SaveRoomDelay(i32),
@@ -1123,7 +1126,10 @@ impl Model {
                     room::Message::PlaylistPicked(playlist) => {
                         room::request_playlist(self, playlist)
                     }
-                    message => self.room.update(message),
+                    message => {
+                        room::look(self, &message);
+                        self.room.update(message)
+                    }
                 };
                 // What a guest picks a track from is listed anew when it
                 // opens, closes or is searched.
@@ -3456,6 +3462,7 @@ mod tests {
                 year: None,
             },
             size: 9,
+            recording: crate::platform::room::Recording::default(),
         };
         let reply = |request, reply| Command::Reply {
             peer: 1,
@@ -3656,6 +3663,7 @@ mod tests {
                     year: None,
                 },
                 size: 1,
+                recording: crate::platform::room::Recording::default(),
             };
             (requested, track_path(id))
         };
@@ -3875,6 +3883,298 @@ mod tests {
         ));
         assert_eq!(app.playback.transport(), playback::Transport::Paused);
         assert_eq!(room::showing(&app), None);
+    }
+
+    #[test]
+    fn a_host_names_the_songs_it_sends_and_a_guest_answers_from_its_library() {
+        use crate::audio::{Arriving, Timeline};
+        use crate::library::TrackIdentity;
+        use crate::platform::room::{
+            test_invite, Command, Entered, Event, Heard, Mine, Programme, Song, Timing,
+        };
+
+        let linked = |heard| Message::Room(room::Message::Linked(Event { session: 1, heard }));
+        // A library whose tracks say who they are by and how long they
+        // are; the third has not been read since the update.
+        let library = || {
+            let mut tracks: Vec<Track> = (1..=3).map(album_track).collect();
+            for track in &mut tracks {
+                track.artist = Some("Someone".to_owned());
+                track.duration_ms = Some(200_000 + 1_000 * u64::try_from(track.id).unwrap());
+            }
+            tracks[2].metadata_state = crate::library::MetadataState::Pending;
+            tracks
+        };
+        let with_library = || {
+            let mut app = Model::default();
+            let _ = app.set_tracks(library());
+            app.sync_listings();
+            app
+        };
+        let names = |effects: &[Effect]| {
+            room_commands(effects).into_iter().find_map(|command| match command {
+                Command::Name(songs) => Some(songs),
+                _ => None,
+            })
+        };
+
+        // The host: what plays and what follows are named, before their
+        // files are given to send, and again only when they changed.
+        let mut host = with_library();
+        let _ = update(&mut host, Message::TrackPressed(Listing::Library, 1));
+        let _ = update(&mut host, Message::Room(room::Message::CreatePressed));
+        let effects = update(&mut host, linked(Heard::Opened(Ok(test_invite()))));
+        let named = names(&effects).expect("what plays is named");
+        let song = |id: i64| TrackIdentity::of(&library()[usize::try_from(id).unwrap() - 1]);
+        assert_eq!(named.first(), Some(&(track_path(1), song(1))));
+        let commands_of = room_commands(&effects);
+        let at = |wanted: fn(&Command) -> bool| commands_of.iter().position(wanted);
+        let name = at(|command| matches!(command, Command::Name(_)));
+        let carry = at(|command| matches!(command, Command::Carry { .. }));
+        assert!(name < carry && name.is_some(), "{commands_of:?}");
+        assert_eq!(names(&update(&mut host, Message::VolumeChanged(40))), None);
+        // A track whose tags are still to be read is not named: its file
+        // is sent to everyone.
+        let effects = update(&mut host, Message::TrackPressed(Listing::Library, 3));
+        let named = names(&effects).unwrap_or_default();
+        assert!(named.iter().all(|(path, _)| *path != track_path(3)), "{named:?}");
+        assert!(room_commands(&effects)
+            .iter()
+            .any(|command| matches!(command, Command::Carry { playing: Some(path), .. } if *path == track_path(3))));
+
+        // The guest: told the song of a file it is offered, it looks its
+        // library through, and says which file of its own it plays.
+        let folder = tempfile::tempdir().unwrap();
+        let files = std::cell::Cell::new(0);
+        let offered = |track: u32| {
+            files.set(files.get() + 1);
+            let path = folder.path().join(format!("arriving-{}", files.get()));
+            Heard::Offered {
+                track,
+                source: Arriving::create(path, 1_000).unwrap(),
+                next: track > 1,
+            }
+        };
+        let named = |track, song| Heard::Named { track, song };
+        let owns = |effects: &[Effect]| {
+            let owns = |command| match command {
+                Command::Own { track, mine } => Some((track, mine)),
+                _ => None,
+            };
+            room_commands(effects).into_iter().filter_map(owns).collect::<Vec<_>>()
+        };
+        let joined = |own: bool| {
+            let mut app = with_library();
+            if !own {
+                let _ = update(&mut app, Message::Room(room::Message::OwnChosen(false)));
+            }
+            let pasted = room::Message::JoinPressed(test_invite().to_string());
+            let _ = update(&mut app, Message::Room(pasted));
+            let _ = update(&mut app, linked(Heard::Joined(Ok(Entered::test("Studio")))));
+            app
+        };
+        let mut guest = joined(true);
+        // Not before the file is offered: a song is the song of a file.
+        assert_eq!(owns(&update(&mut guest, linked(named(1, song(2))))), []);
+        let mine = Mine {
+            path: track_path(2),
+            size: 1,
+            modified_ns: 1,
+        };
+        assert_eq!(owns(&update(&mut guest, linked(offered(1)))), [(1, Some(mine))]);
+        // Answered once.
+        assert_eq!(owns(&update(&mut guest, Message::VolumeChanged(40))), []);
+
+        // A song it has not, one two seconds longer than its own, and one
+        // whose own track is still to be read: it says it has none, and
+        // the host's file comes.
+        let mut other = song(2);
+        other.title = "Another".to_owned();
+        let mut longer = song(1);
+        longer.duration_ms = Some(203_000);
+        for (track, song) in [(2, other), (3, longer), (4, song(3))] {
+            let _ = update(&mut guest, linked(named(track, song)));
+            assert_eq!(owns(&update(&mut guest, linked(offered(track)))), [(track, None)]);
+        }
+
+        // One that chose to always play the host's file says so of all.
+        let mut guest = joined(false);
+        let _ = update(&mut guest, linked(named(1, song(2))));
+        assert_eq!(owns(&update(&mut guest, linked(offered(1)))), [(1, None)]);
+
+        // Played from its own library, a room's track is the room's: it
+        // is counted as no play of the library's track, as none is.
+        let mut guest = joined(true);
+        let told = Heard::Told(Programme {
+            playing: Some(Song {
+                title: "Track 002".to_owned(),
+                artist: "Someone".to_owned(),
+                album: "album".to_owned(),
+                year: None,
+            }),
+            people: Vec::new(),
+        });
+        let _ = update(&mut guest, linked(told));
+        let _ = update(&mut guest, linked(named(1, song(2))));
+        let _ = update(&mut guest, linked(offered(1)));
+        let own = folder.path().join("own.flac");
+        std::fs::write(&own, [7; 64]).unwrap();
+        let owned = Heard::Owned {
+            track: 1,
+            source: Some(Arriving::whole(own.clone()).unwrap()),
+        };
+        let _ = update(&mut guest, linked(owned));
+        let timed = Heard::Timed(Some(Timing {
+            track: 1,
+            timeline: Timeline {
+                position: std::time::Duration::ZERO,
+                at: std::time::Instant::now(),
+                playing: true,
+            },
+        }));
+        let effects = update(&mut guest, linked(timed));
+        let [audio::Command::Stream { ticket, source, .. }] = commands(&effects)[..] else {
+            panic!("its own file is not loaded: {effects:?}");
+        };
+        assert_eq!(source.path(), own);
+        let ticket = *ticket;
+        let seconds = std::time::Duration::from_secs;
+        let mut effects = Vec::new();
+        for event in [
+            audio::Event::Started { ticket, duration: Some(seconds(202)) },
+            audio::Event::Position { ticket, position: seconds(150) },
+            audio::Event::Position { ticket, position: seconds(202) },
+            audio::Event::Finished { ticket },
+        ] {
+            effects.extend(update(&mut guest, Message::Player(event)));
+        }
+        let listens = |effect: &Effect| {
+            matches!(effect, Effect::Library(LibraryCommand::RecordListen(_)))
+        };
+        assert!(!effects.iter().any(listens), "{effects:?}");
+        assert!(guest.tracks.iter().all(|track| track.play_count == 0));
+        // And it is shown as the room's, said to be from the library.
+        let details = view::current_details(&guest).expect("something plays");
+        assert_eq!(&*details.title, "Track 002");
+        assert_eq!(details.field("ROOM", "File"), Some("From your library"));
+    }
+
+    #[test]
+    fn what_a_guest_asks_for_and_the_host_has_is_queued_from_the_hosts_library() {
+        use crate::platform::room::{
+            test_invite, Command, Event, Heard, Recording, Reply, Requested, Song,
+        };
+
+        let linked = |heard| Message::Room(room::Message::Linked(Event { session: 1, heard }));
+        let asked = |title: &str, duration_ms| Requested {
+            song: Song {
+                title: title.to_owned(),
+                artist: "Someone".to_owned(),
+                album: "album".to_owned(),
+                year: None,
+            },
+            size: 9,
+            recording: Recording {
+                duration_ms,
+                ..Recording::default()
+            },
+        };
+        let requested = |request, tracks| Heard::Requested {
+            peer: 1,
+            request,
+            list: None,
+            tracks,
+        };
+        let reply = |request, reply| Command::Reply {
+            peer: 1,
+            request,
+            reply,
+        };
+        let fetches = |effects: &[Effect]| {
+            let fetch = |command: &Command| matches!(command, Command::Fetch { .. });
+            room_commands(effects).iter().filter(|command| fetch(command)).count()
+        };
+
+        // A host whose library has two songs by Someone, their files
+        // there as it read them, and no folder to take a file in.
+        let folder = tempfile::tempdir().unwrap();
+        let tracks: Vec<Track> = (1..=2)
+            .map(|id| {
+                let path = folder.path().join(format!("{id}.flac"));
+                std::fs::write(&path, [7; 64]).unwrap();
+                let metadata = std::fs::metadata(&path).unwrap();
+                let mut track = test_track(id, path, Some("album"));
+                track.artist = Some("Someone".to_owned());
+                track.duration_ms = Some(200_000);
+                track.size = metadata.len();
+                track.modified_ns = crate::library::modified_ns(&metadata);
+                track
+            })
+            .collect();
+        let gone = tracks[1].path.clone();
+        let mut app = Model::default();
+        let _ = app.set_tracks(tracks);
+        app.sync_listings();
+        let _ = update(&mut app, Message::Room(room::Message::CreatePressed));
+        let _ = update(&mut app, linked(Heard::Opened(Ok(test_invite()))));
+        let ada = Heard::Asked {
+            peer: 1,
+            name: "Ada".to_owned(),
+            sound: true,
+        };
+        let _ = update(&mut app, linked(ada));
+        let _ = update(&mut app, Message::Room(room::Message::AcceptPressed(1)));
+        let all = room::Message::QueueingChosen(1, room::Queueing::All);
+        let _ = update(&mut app, Message::Room(all));
+
+        // The song it has, about as long: queued from its own library at
+        // once, with nothing fetched from the guest, who is told so.
+        let effects = update(&mut app, linked(requested(4, vec![asked("Track 001", Some(201_000))])));
+        assert_eq!(fetches(&effects), 0, "{effects:?}");
+        assert_eq!(room_commands(&effects), [reply(4, Reply::Accepted), reply(4, Reply::Queued)]);
+        assert_eq!(queued_ids(&app), [1]);
+        assert!(!app.room.has_requests());
+
+        // Asked first, as a guest the host answers itself, and its file
+        // gone by the time it is taken: there is none to queue, and the
+        // guest's is fetched after all, into the library's folder.
+        let folders = |folders| Message::LibraryEvent(LibraryEvent::Folders(folders));
+        let music = vec![Folder {
+            id: 1,
+            path: folder.path().to_path_buf(),
+            available: true,
+        }];
+        let _ = update(&mut app, folders(music));
+        let asks = room::Message::QueueingChosen(1, room::Queueing::Asks);
+        let _ = update(&mut app, Message::Room(asks));
+        let effects = update(&mut app, linked(requested(5, vec![asked("Track 002", Some(200_000))])));
+        assert!(room_commands(&effects).is_empty());
+        let key = app.room.requests()[0].key;
+        std::fs::remove_file(&gone).unwrap();
+        let mut absent = app.tracks[app.track_positions[&2]].clone();
+        absent.present = false;
+        let _ = update(&mut app, Message::LibraryEvent(LibraryEvent::Changed(vec![absent])));
+        let effects = update(&mut app, Message::Room(room::Message::RequestAccepted(key)));
+        assert_eq!(room_commands(&effects).first(), Some(&reply(5, Reply::Accepted)));
+        assert_eq!(fetches(&effects), 1, "{effects:?}");
+        assert!(!room_commands(&effects).contains(&reply(5, Reply::Queued)));
+        assert_eq!(queued_ids(&app), [1]);
+
+        // A song it has not, or another take of one it has: fetched, as
+        // ever.
+        let _ = update(&mut app, Message::Room(all_again()));
+        let gone = Heard::Left(1);
+        for (request, track) in [(6, asked("Unknown", Some(200_000))), (7, asked("Track 001", Some(260_000)))] {
+            let effects = update(&mut app, linked(requested(request, vec![track])));
+            assert!(room_commands(&effects).contains(&reply(request, Reply::Accepted)));
+            assert!(!room_commands(&effects).contains(&reply(request, Reply::Queued)));
+        }
+        assert_eq!(queued_ids(&app), [1]);
+        let _ = update(&mut app, linked(gone));
+
+        fn all_again() -> room::Message {
+            room::Message::QueueingChosen(1, room::Queueing::All)
+        }
     }
 
     #[test]

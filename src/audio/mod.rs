@@ -444,6 +444,90 @@ mod tests {
         );
     }
 
+    /// A room's track played from a file of this player's own, which is
+    /// cut short under the engine as it plays: said to have failed, where
+    /// an arriving file would be waited for, so that the room's file is
+    /// asked for. `cargo test -- --ignored smoke_an_own_file`.
+    #[test]
+    #[ignore = "needs an audio output"]
+    fn smoke_an_own_file_of_a_rooms_track_that_breaks_off_is_said_to_have_failed() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("own.wav");
+        // A minute of quiet, as a WAV file.
+        let (rate, frames) = (44_100_u32, 44_100_u32 * 60);
+        let mut bytes = Vec::new();
+        bytes.extend(b"RIFF");
+        bytes.extend((36 + frames * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16_u32.to_le_bytes());
+        bytes.extend(1_u16.to_le_bytes());
+        bytes.extend(1_u16.to_le_bytes());
+        bytes.extend(rate.to_le_bytes());
+        bytes.extend((rate * 2).to_le_bytes());
+        bytes.extend(2_u16.to_le_bytes());
+        bytes.extend(16_u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend((frames * 2).to_le_bytes());
+        bytes.resize(bytes.len() + frames as usize * 2, 0);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let (sender, events) = mpsc::channel();
+        let player = Player::spawn(move |event| sender.send(event).is_ok());
+        player.send(Command::Volume(0));
+        // The room is ten seconds into the track.
+        let timeline = Timeline {
+            position: Duration::from_secs(10),
+            at: Instant::now(),
+            playing: true,
+        };
+        player.send(Command::Stream {
+            ticket: 1,
+            source: Arriving::whole(path.clone()).unwrap(),
+            timeline,
+        });
+        let position = expect(&events, "progress", |event| match event {
+            Event::Position { ticket: 1, position } => Some(*position),
+            _ => None,
+        });
+        assert!(position >= Duration::from_secs(9), "{position:?}");
+
+        // Cut to a third of itself, well ahead of where it plays.
+        std::fs::write(&path, &bytes[..bytes.len() / 3]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let failed = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match events.recv_timeout(left).expect("it is said in time") {
+                Event::Failed { ticket: 1, error } => break error,
+                Event::Finished { .. } => panic!("it ended as if it were whole"),
+                Event::Waiting { waiting: true, .. } => panic!("it waits for what never comes"),
+                _ => {}
+            }
+        };
+        assert!(!failed.is_empty());
+    }
+
+    #[test]
+    fn an_own_file_of_a_rooms_track_that_is_no_sound_fails_and_is_not_waited_for() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("own.flac");
+        std::fs::write(&path, vec![7; 8_192]).unwrap();
+        let (sender, events) = mpsc::channel();
+        let player = Player::spawn(move |event| sender.send(event).is_ok());
+        let timeline = Timeline {
+            position: Duration::from_secs(10),
+            at: Instant::now(),
+            playing: true,
+        };
+        // What plays, and what is queued behind a track there is none of.
+        player.send(Command::Stream {
+            ticket: 1,
+            source: Arriving::whole(path).unwrap(),
+            timeline,
+        });
+        let failed = events.recv_timeout(PATIENCE).expect("the stream is answered");
+        assert!(matches!(failed, Event::Failed { ticket: 1, .. }), "{failed:?}");
+    }
+
     #[test]
     fn a_missing_file_fails_without_ending_the_engine() {
         let (sender, events) = mpsc::channel();
