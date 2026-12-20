@@ -22,6 +22,7 @@ mod mesh;
 mod nebula;
 mod scope;
 mod studio;
+mod topo;
 
 /// What a style is drawn by.
 pub(super) struct Design {
@@ -73,5 +74,6 @@ pub(super) fn design(style: Style) -> &'static Design {
         Style::Studio => &studio::DESIGN,
         Style::Meadow => &meadow::DESIGN,
         Style::Bloom => &bloom::DESIGN,
+        Style::Topo => &topo::DESIGN,
     }
 }

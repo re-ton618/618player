@@ -23,19 +23,24 @@ pub(crate) enum Style {
     /// The spectrum's past painted as a studio's spectrogram.
     Studio,
     /// A field of barley in ASCII, every sudden rise in the sound a gust
-    /// that turns its strands, which swing back and settle. The one the
-    /// app starts with.
-    #[default]
+    /// that turns its strands, which swing back and settle.
     Meadow,
     /// Nebula's cloud as thin smoke, every sudden rise in the sound a
     /// bloom of a color of its own that unfurls along its folds and fades.
     Bloom,
+    /// A topographic map changing in place, its contours answering how
+    /// loud it is: more of them the louder it has been, pushed downhill
+    /// with each beat, a hill rising for every strong rise in the sound,
+    /// lit as high up the land as the beats reach and along each height by
+    /// its pitch. The one the app starts with.
+    #[default]
+    Topo,
 }
 
 const STYLE_HEADER: &str = "618player-visualizer-v1";
 
 impl Style {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::Nebula,
         Self::Halo,
         Self::Scope,
@@ -44,6 +49,7 @@ impl Style {
         Self::Studio,
         Self::Meadow,
         Self::Bloom,
+        Self::Topo,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -56,6 +62,7 @@ impl Style {
             Self::Studio => "Studio",
             Self::Meadow => "Meadow",
             Self::Bloom => "Bloom",
+            Self::Topo => "Topo",
         }
     }
 
@@ -69,6 +76,7 @@ impl Style {
             Self::Studio => "studio",
             Self::Meadow => "meadow",
             Self::Bloom => "bloom",
+            Self::Topo => "topo",
         }
     }
 
@@ -144,14 +152,15 @@ mod tests {
 
     #[test]
     fn scrolling_goes_round_the_styles() {
-        assert_eq!(Style::default(), Style::Meadow);
+        assert_eq!(Style::default(), Style::Topo);
         assert_eq!(Style::Nebula.step(1), Style::Halo);
         assert_eq!(Style::Scope.step(1), Style::Bars);
         assert_eq!(Style::Studio.step(1), Style::Meadow);
         assert_eq!(Style::Meadow.step(1), Style::Bloom);
-        assert_eq!(Style::Bloom.step(1), Style::Nebula);
-        assert_eq!(Style::Nebula.step(-1), Style::Bloom);
-        assert_eq!(Style::Halo.step(-9), Style::Nebula);
+        assert_eq!(Style::Bloom.step(1), Style::Topo);
+        assert_eq!(Style::Topo.step(1), Style::Nebula);
+        assert_eq!(Style::Nebula.step(-1), Style::Topo);
+        assert_eq!(Style::Halo.step(-10), Style::Nebula);
     }
 
     #[test]
