@@ -4305,6 +4305,46 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "player618"
+version = "0.1.14"
+dependencies = [
+ "chrono",
+ "cpal",
+ "dirs",
+ "env_logger",
+ "getrandom 0.3.4",
+ "gio",
+ "image",
+ "iroh",
+ "lofty",
+ "log",
+ "ndk-context",
+ "notify",
+ "nsh-base",
+ "nsh-core",
+ "nsh-extra",
+ "nsh-platform-android",
+ "nsh-platform-linux",
+ "nsh-platform-macos",
+ "nsh-platform-windows",
+ "nsh-updater",
+ "realfft",
+ "rtrb",
+ "rubato",
+ "rusqlite",
+ "rustls",
+ "serde_json",
+ "sha2",
+ "symphonia",
+ "symphonia-opus",
+ "tempfile",
+ "tokio",
+ "walkdir",
+ "winapi-util",
+ "windows",
+]
+
+[[package]]
 name = "plist"
 version = "1.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4881,46 +4921,6 @@ dependencies = [
  "siphasher",
  "toml 0.8.23",
  "triomphe",
-]
-
-[[package]]
-name = "rust-music-poc"
-version = "0.1.14"
-dependencies = [
- "chrono",
- "cpal",
- "dirs",
- "env_logger",
- "getrandom 0.3.4",
- "gio",
- "image",
- "iroh",
- "lofty",
- "log",
- "ndk-context",
- "notify",
- "nsh-base",
- "nsh-core",
- "nsh-extra",
- "nsh-platform-android",
- "nsh-platform-linux",
- "nsh-platform-macos",
- "nsh-platform-windows",
- "nsh-updater",
- "realfft",
- "rtrb",
- "rubato",
- "rusqlite",
- "rustls",
- "serde_json",
- "sha2",
- "symphonia",
- "symphonia-opus",
- "tempfile",
- "tokio",
- "walkdir",
- "winapi-util",
- "windows",
 ]
 
 [[package]]
