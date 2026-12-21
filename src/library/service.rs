@@ -22,7 +22,8 @@ use super::mixes::{self, Mixes};
 use super::scanner::{self, is_within};
 use super::stats::{self, Period, Report};
 use super::watcher::{Change, Dirty, Pending, Watcher};
-use super::{Folder, LibraryCommand, LibraryEvent, TrackUpdate};
+use super::tag_writer::{self, Outcome, WriteError};
+use super::{Folder, LibraryCommand, LibraryEvent, TagEdit, TagsWritten, TrackUpdate};
 use crate::audio::analysis;
 
 const METADATA_BATCH_SIZE: usize = 64;
@@ -307,6 +308,7 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
                     analyser.force();
                 }
             }
+            LibraryCommand::WriteTags(edits) => self.write_tags(edits),
         }
     }
 
@@ -396,6 +398,45 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
         self.analyser = Some(Analyser::spawn(&database, paused, move |progress| {
             let _ = told.send(Input::Analysis(progress));
         }));
+    }
+
+    /// Writes each of `edits` into its track's file, and takes the files
+    /// that were written as they are now: the tracks they were, their tags
+    /// due to be read. On this thread, so that no scan sees a file half
+    /// done; the watcher tells of the same files later, and finds nothing
+    /// new.
+    fn write_tags(&mut self, edits: Vec<TagEdit>) {
+        let mut written = Vec::with_capacity(edits.len());
+        let mut folders: Vec<PathBuf> = Vec::new();
+        for TagEdit { track, edit } in edits {
+            let path = self
+                .cache
+                .track(track)
+                .filter(|track| track.present)
+                .map(|track| track.path.clone());
+            let result = match &path {
+                Some(path) => tag_writer::write(path, &edit),
+                None => Err(WriteError::Failed(
+                    "The library has no such file any more.".to_owned(),
+                )),
+            };
+            if result == Ok(Outcome::Written)
+                && let Some(folder) = path.as_deref().and_then(Path::parent)
+                && !folders.iter().any(|known| known == folder)
+            {
+                folders.push(folder.to_path_buf());
+            }
+            written.push(TagsWritten {
+                track,
+                path: path.unwrap_or_default(),
+                result,
+                cover_changed: edit.changes_cover(),
+            });
+        }
+        if !folders.is_empty() {
+            self.rescan(Dirty::Directories(folders));
+        }
+        self.emit(LibraryEvent::TagsWritten(written));
     }
 
     /// The listening stats of `period`, up to now.
@@ -699,6 +740,8 @@ mod tests {
         /// The duplicates it told last, and what came of the last merge.
         duplicates: Option<crate::library::Duplicates>,
         merged: Option<Merged>,
+        /// What it told of the tags it was asked to write.
+        written: Vec<TagsWritten>,
     }
 
     impl Following {
@@ -725,6 +768,7 @@ mod tests {
                 read: 0,
                 duplicates: None,
                 merged: None,
+                written: Vec::new(),
             }
         }
 
@@ -784,6 +828,7 @@ mod tests {
                 LibraryEvent::Playlists(playlists) => self.playlists = playlists,
                 LibraryEvent::Duplicates(found) => self.duplicates = Some(*found),
                 LibraryEvent::DuplicatesMerged(merged) => self.merged = Some(*merged),
+                LibraryEvent::TagsWritten(written) => self.written.extend(written),
                 LibraryEvent::Complete
                 | LibraryEvent::Stats(_)
                 | LibraryEvent::Exported(_)
@@ -969,6 +1014,179 @@ mod tests {
         let csv = fs::read_to_string(&exported).unwrap();
         assert_eq!(csv.lines().count(), 2);
         assert!(csv.lines().nth(1).unwrap().contains(",60000,1,finished,"));
+        library.stop();
+    }
+
+    /// The tagged file of the tag writer's tests, as `name` in `folder`.
+    fn tagged(folder: &Path, name: &str) -> PathBuf {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/library/tag_writer/fixtures/tagged.flac");
+        let path = folder.join(name);
+        fs::copy(fixture, &path).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_track_whose_tags_are_written_is_the_track_it_was() {
+        use crate::library::tag_writer::{Change, Edit};
+        use crate::library::{Listen, ListenEnd, Moment, Period};
+
+        let (home, music) = music();
+        let path = tagged(&music.join("first"), "song.flac");
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| library.present().len() == 5);
+        let track = library.named("song.flac").unwrap().clone();
+        assert_eq!(
+            (track.title.as_str(), track.album.as_deref(), track.artist.as_deref()),
+            ("Old Title", Some("Old Album"), Some("Old Artist"))
+        );
+        let id = track.id;
+        // It was heard, and is in a playlist.
+        library.send(LibraryCommand::RecordListen(Listen {
+            track_id: id,
+            started: Moment::now().earlier(60_000),
+            heard_ms: 60_000,
+            counted: true,
+            end: Some(ListenEnd::Finished),
+        }));
+        library.send(LibraryCommand::CreatePlaylist {
+            name: "Mix".into(),
+            tracks: vec![id],
+        });
+        library.until_playlists("made", &[("Mix", vec![id])]);
+
+        // Another album of another artist: the track moves to it.
+        let edit = Edit {
+            title: Change::Set("New Title".into()),
+            artist: Change::Set("New Artist".into()),
+            album: Change::Set("New Album".into()),
+            album_artist: Change::Clear,
+            ..Edit::default()
+        };
+        library.send(LibraryCommand::WriteTags(vec![TagEdit { track: id, edit }]));
+        // No rescan is asked for, and none is waited for: the library
+        // tells the new tags with its answer.
+        library.until("the tags written", |library| {
+            !library.written.is_empty()
+                && library.tracks[&id].metadata_state == MetadataState::Ready
+                && library.tracks[&id].title == "New Title"
+        });
+
+        assert_eq!(
+            library.written,
+            [TagsWritten {
+                track: id,
+                path: path.clone(),
+                result: Ok(Outcome::Written),
+                cover_changed: false,
+            }]
+        );
+        let now = library.tracks[&id].clone();
+        assert_eq!(
+            (now.album.as_deref(), now.artist.as_deref(), now.album_artist.as_deref()),
+            (Some("New Album"), Some("New Artist"), None)
+        );
+        assert_ne!(now.album_identity(), track.album_identity());
+        assert_eq!(now.path, path);
+        assert_eq!(now.play_count, 1);
+        assert!(!now.matches_fingerprint(track.size, track.modified_ns));
+        assert_eq!(library.present().len(), 5);
+        // What a later look at the folder finds is nothing new.
+        library.send(LibraryCommand::Rescan);
+        library.send(LibraryCommand::Stats(Period::Week));
+        let deadline = Instant::now() + PATIENCE;
+        let report = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match library.events.recv_timeout(left) {
+                Ok(LibraryEvent::Stats(report)) => break report,
+                Ok(LibraryEvent::Changed(tracks)) => panic!("changed again: {tracks:?}"),
+                Ok(LibraryEvent::Failed(error)) => panic!("stats: {error}"),
+                Ok(_) => {}
+                Err(_) => panic!("stats: not in time"),
+            }
+        };
+        assert_eq!((report.plays, report.listens), (1, 1));
+        assert_eq!(report.top_tracks[0].track_id, Some(id));
+        assert_eq!(report.top_tracks[0].name, "New Title");
+        assert_eq!(library.playlists[0].tracks, [id]);
+
+        // And on the next run.
+        library.stop();
+        let mut library = Following::start(home.path(), &music);
+        library.until("the next run", |library| library.present().len() == 5);
+        let kept = library.named("song.flac").unwrap();
+        assert_eq!((kept.id, kept.title.as_str(), kept.play_count), (id, "New Title", 1));
+        assert_eq!(kept.album.as_deref(), Some("New Album"));
+        library.until_playlists("the next run", &[("Mix", vec![id])]);
+        library.stop();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_written_stops_none_of_the_others() {
+        use crate::library::tag_writer::{Change, Edit};
+
+        let (home, music) = music();
+        let folder = music.join("first");
+        let paths = ["a.flac", "b.flac", "c.flac"].map(|name| tagged(&folder, name));
+        let mut permissions = fs::metadata(&paths[1]).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&paths[1], permissions).unwrap();
+        let untouched = fs::read(&paths[1]).unwrap();
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| library.present().len() == 7);
+        let ids = ["a.flac", "b.flac", "c.flac"].map(|name| library.named(name).unwrap().id);
+
+        let edit = Edit {
+            album: Change::Set("New Album".into()),
+            ..Edit::default()
+        };
+        let edits = ids
+            .iter()
+            .chain(&[i64::MAX])
+            .map(|&track| TagEdit {
+                track,
+                edit: edit.clone(),
+            })
+            .collect();
+        library.send(LibraryCommand::WriteTags(edits));
+        library.until("the tags written", |library| {
+            !library.written.is_empty()
+                && library
+                    .tracks
+                    .values()
+                    .all(|track| track.metadata_state == MetadataState::Ready)
+        });
+
+        let results: Vec<_> = library
+            .written
+            .iter()
+            .map(|written| (written.track, written.path.clone(), written.result.clone()))
+            .collect();
+        assert_eq!(
+            results,
+            [
+                (ids[0], paths[0].clone(), Ok(Outcome::Written)),
+                (
+                    ids[1],
+                    paths[1].clone(),
+                    Err(WriteError::Unwritable("The file is read-only.".to_owned()))
+                ),
+                (ids[2], paths[2].clone(), Ok(Outcome::Written)),
+                (
+                    i64::MAX,
+                    PathBuf::new(),
+                    Err(WriteError::Failed(
+                        "The library has no such file any more.".to_owned()
+                    ))
+                ),
+            ]
+        );
+        let album = |id: i64| library.tracks[&id].album.clone().unwrap();
+        assert_eq!(
+            ids.map(album),
+            ["New Album", "Old Album", "New Album"].map(str::to_owned)
+        );
+        assert_eq!(fs::read(&paths[1]).unwrap(), untouched);
         library.stop();
     }
 

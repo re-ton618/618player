@@ -12,7 +12,7 @@ use super::track_list::track_list;
 use crate::app::listing::Listing;
 use crate::app::playlists::Summary;
 use crate::app::store::{store, Store};
-use crate::app::Message;
+use crate::app::{tag_editor, Message};
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{caption, chrome_button, menu_row, strip, subject_menu, Icon, Tone};
 
@@ -238,6 +238,11 @@ fn playlist_row(store: Store, entry: Entry) -> impl IntoElement {
         .child(menu_row("Rename\u{2026}", move || {
             store.dispatch(Message::RenamePlaylistPressed(id));
         }))
+        .when(tag_editor::OFFERED, |menu| {
+            menu.child(menu_row("Edit Tags of Its Tracks\u{2026}", move || {
+                store.dispatch(Message::TagEditor(tag_editor::Message::PlaylistPressed(id)));
+            }))
+        })
         .child(menu_row("Delete\u{2026}", move || {
             confirm_delete(store, id, name.clone(), || ());
         }))

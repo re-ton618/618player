@@ -20,6 +20,7 @@ mod sleep_timer;
 mod song_information;
 mod stats;
 mod tab_strip;
+mod tag_editor;
 mod top_bar;
 mod track_list;
 mod track_rows;
@@ -41,6 +42,7 @@ pub(super) use playlists::{confirm_delete, track_count, year_span};
 pub(super) use room_pick::{pick_playlist, pick_song};
 pub(super) use settings::category_page;
 pub(super) use sleep_timer::{sleep_timer_armed, sleep_timer_cell};
+pub(super) use tag_editor::tag_editor;
 pub(super) use song_information::{current_artwork, current_details, Details};
 pub(super) use top_bar::room_cell;
 pub(super) use track_list::track_list;
@@ -92,6 +94,7 @@ pub(crate) fn root() -> impl IntoElement {
         .child(mixes::mix_view())
         .child(room_pick::pick_song())
         .child(room_pick::pick_playlist())
+        .child(tag_editor::tag_editor())
         .child(playlist_prompt::playlist_prompt())
         .child(update_prompt::update_prompt())
 }

@@ -74,6 +74,8 @@ struct Controls {
     /// The file whose artwork shows, and the artwork once it is read (none
     /// while it is, or when the file has none).
     art: Option<(PathBuf, Option<RandomAccessStreamReference>)>,
+    /// When that file was last changed, as the library had it then.
+    modified_ns: i64,
 }
 
 impl Controls {
@@ -116,6 +118,7 @@ impl Controls {
             smtc,
             shown: None,
             art: None,
+            modified_ns: 0,
         })
     }
 
@@ -136,7 +139,10 @@ impl Controls {
             artist: now.artist.clone(),
             album: now.album.clone(),
         };
-        let new_file = self.art.as_ref().is_none_or(|(path, _)| *path != now.path);
+        // A file written while it is shown has its artwork read again.
+        let new_file = self.art.as_ref().is_none_or(|(path, _)| *path != now.path)
+            || self.modified_ns != now.modified_ns;
+        self.modified_ns = now.modified_ns;
         if new_file {
             self.art = Some((now.path.clone(), None));
             read_artwork(now.path.clone());

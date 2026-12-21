@@ -2878,6 +2878,18 @@ pub(super) fn save_delay(delay_ms: i32) {
 /// How far a press moves the delay of this device's output.
 pub(super) const DELAY_STEP: i32 = delay::STEP;
 
+/// Where the files rooms send are, this run's and any other's.
+#[cfg(test)]
+pub(super) fn files_root() -> PathBuf {
+    files::root()
+}
+
+/// Whether the file at `path` is one a room sent here: it goes when the
+/// room does, and is nobody's to change.
+pub(super) fn holds_file(path: &std::path::Path) -> bool {
+    path.starts_with(files::root())
+}
+
 /// Removes what the runs before this one left of their rooms' files.
 pub(super) fn sweep_files() {
     files::sweep();

@@ -84,6 +84,7 @@ static SHOWN: Mutex<Shown> = Mutex::new(Shown {
     at: None,
     track: 0,
     art: None,
+    art_read: 0,
 });
 
 struct Shown {
@@ -95,6 +96,9 @@ struct Shown {
     /// The file whose artwork shows, and the artwork's `file://` URL once it
     /// is written (none while it is, or when the file has none).
     art: Option<(PathBuf, Option<String>)>,
+    /// The number in the artwork's file name; a new one for every read,
+    /// so that a file written while it plays shows the cover it has now.
+    art_read: u64,
 }
 
 impl Shown {
@@ -199,13 +203,24 @@ pub(crate) fn show(now: Option<&NowPlaying>) {
     let new_file = shown.art.as_ref().is_none_or(|(path, _)| *path != now.path);
     let reckoned = shown.position_ms();
     let seeked = !new_file && reckoned.abs_diff(now.position_ms) > SEEKED_MS;
+    // The same file, written since: it is the track it was, and its
+    // cover may be another.
+    let rewritten = !new_file
+        && shown
+            .now
+            .as_ref()
+            .is_some_and(|last| last.modified_ns != now.modified_ns);
     if new_file {
         shown.track += 1;
+    }
+    if new_file || rewritten {
+        shown.art_read += 1;
         shown.art = Some((now.path.clone(), None));
-        write_artwork(now.path.clone(), shown.track);
+        write_artwork(now.path.clone(), shown.art_read);
     }
     let retold = shown.now.as_ref().is_none_or(|last| {
         new_file
+            || rewritten
             || last.title != now.title
             || last.artist != now.artist
             || last.album != now.album
@@ -392,11 +407,11 @@ fn properties_changed(shown: &Shown, names: &[&str]) {
 
 /// Writes the artwork embedded in `path` where the controls read it, off the
 /// UI thread, and shows it if the file still plays by then.
-fn write_artwork(path: PathBuf, track: u64) {
+fn write_artwork(path: PathBuf, read: u64) {
     let spawned = std::thread::Builder::new()
         .name("media-artwork".to_owned())
         .spawn(move || {
-            let url = match artwork(&path, track) {
+            let url = match artwork(&path, read) {
                 Ok(Some(url)) => url,
                 Ok(None) => return,
                 Err(error) => {
@@ -405,7 +420,7 @@ fn write_artwork(path: PathBuf, track: u64) {
                 }
             };
             let mut shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
-            if shown.track != track {
+            if shown.art_read != read {
                 return;
             }
             let Some((_, slot)) = shown.art.as_mut() else {
@@ -420,10 +435,10 @@ fn write_artwork(path: PathBuf, track: u64) {
 }
 
 /// The embedded cover of `path`, written to the cache as a file of its own
-/// (a name per track, so that nothing that reads it shows a cached one), as
+/// (a name per read, so that nothing that reads it shows a cached one), as
 /// a `file://` URL. This process's earlier ones go, and those of copies
 /// that ended.
-fn artwork(path: &Path, track: u64) -> Result<Option<String>, String> {
+fn artwork(path: &Path, read: u64) -> Result<Option<String>, String> {
     let Some(bytes) =
         crate::library::load_embedded_picture(path).map_err(|error| error.to_string())?
     else {
@@ -453,7 +468,7 @@ fn artwork(path: &Path, track: u64) -> Result<Option<String>, String> {
             }
         }
     }
-    let file = dir.join(format!("{prefix}{track}.{extension}"));
+    let file = dir.join(format!("{prefix}{read}.{extension}"));
     std::fs::write(&file, &bytes).map_err(|error| error.to_string())?;
     Ok(Some(gio::File::for_path(&file).uri().to_string()))
 }

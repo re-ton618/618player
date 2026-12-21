@@ -26,6 +26,7 @@ mod stats_tab;
 mod store;
 mod tab_store;
 mod tabs;
+mod tag_editor;
 mod thumbnails;
 mod view;
 mod visualizer;
@@ -148,6 +149,8 @@ pub(crate) struct Model {
     saved: Saved,
     /// The user's playlists, and what the Playlists tab shows of them.
     playlists: playlists::State,
+    /// The tag editor, while it is open.
+    tag_editor: tag_editor::State,
     /// What the Albums tab shows, and the album open over the window.
     albums: albums::State,
     /// What the Artists tab shows, and the artist open over the window.
@@ -216,6 +219,7 @@ impl Default for Model {
             resume_at: None,
             saved: Saved::default(),
             playlists: playlists::State::default(),
+            tag_editor: tag_editor::State::default(),
             albums: albums::State::default(),
             artists: artists::State::default(),
             lyrics: lyrics::State::default(),
@@ -549,6 +553,9 @@ enum Message {
     },
     /// The sleep timer was set or called off, or is to look at the clock.
     SleepTimer(sleep_timer::Message),
+    /// The tag editor was asked for or used, or what it asked for came
+    /// back.
+    TagEditor(tag_editor::Message),
     /// The window is about to close.
     Closing,
 }
@@ -569,6 +576,13 @@ enum Effect {
     /// [`Message::FolderPicked`].
     PickFolder,
     Library(LibraryCommand),
+    /// Reads the tags of files as they have them, for the tag editor.
+    InspectTags(tag_editor::Reading),
+    /// Shows the system's file dialog for a picture; the one picked comes
+    /// back read, as [`tag_editor::Message::CoverPicked`] of this request.
+    PickCover(u64),
+    /// The covers the lists keep are read again: a file's was written.
+    ForgetCovers,
     /// Keeps the workspace, as its file holds it, for the next launch.
     SaveWorkspace(String),
     /// Saves the session for the next launch, soon and off the UI thread.
@@ -868,6 +882,9 @@ impl Model {
                 LibraryEvent::Duplicates(found) => duplicates::found(self, found),
                 LibraryEvent::DuplicatesMerged(merged) => {
                     return duplicates::merged(self, *merged);
+                }
+                LibraryEvent::TagsWritten(written) => {
+                    return tag_editor::written(self, written);
                 }
                 LibraryEvent::Failed(error) => crate::platform::report_error(&format!("Library failed: {error}")),
             },
@@ -1554,6 +1571,7 @@ impl Model {
             }
             Message::FileDeleted(track_id) => return self.file_deleted(track_id),
             Message::Duplicates(message) => return duplicates::update(self, message),
+            Message::TagEditor(message) => return tag_editor::update(self, message),
             // The session is given out by `update`, which also waits for
             // the room to be left.
             Message::Closing => return self.room.close(),

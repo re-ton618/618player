@@ -30,6 +30,7 @@ mod scale;
 mod scanner;
 mod service;
 mod stats;
+pub(crate) mod tag_writer;
 mod track;
 mod watcher;
 
@@ -145,6 +146,30 @@ pub(crate) enum LibraryCommand {
     /// Analyses though the device would rather not (a phone that is not
     /// charging), until the app closes.
     AnalyseNow,
+    /// Writes tags into the files of these tracks, one after another, each
+    /// whatever became of the one before; told back as
+    /// [`LibraryEvent::TagsWritten`], after the tracks that were written
+    /// are told as changed. Their tags are read again at once.
+    WriteTags(Vec<TagEdit>),
+}
+
+/// What to change of the tags of one track's file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TagEdit {
+    pub(crate) track: i64,
+    pub(crate) edit: tag_writer::Edit,
+}
+
+/// What became of one [`TagEdit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TagsWritten {
+    pub(crate) track: i64,
+    /// The file, as the library has it; empty when it has none.
+    pub(crate) path: PathBuf,
+    pub(crate) result: Result<tag_writer::Outcome, tag_writer::WriteError>,
+    /// The edit named the cover: a cover that is kept of this file may be
+    /// another now.
+    pub(crate) cover_changed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -174,6 +199,9 @@ pub(crate) enum LibraryEvent {
     Analysis(Progress),
     /// The mixes of the day that was asked for.
     Mixes(Box<Mixes>),
+    /// What became of every edit of a [`LibraryCommand::WriteTags`], in
+    /// the order they were asked.
+    TagsWritten(Vec<TagsWritten>),
     Failed(String),
 }
 

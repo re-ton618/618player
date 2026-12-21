@@ -25,6 +25,9 @@ pub(crate) struct NowPlaying {
     pub(crate) album: Option<String>,
     /// The file, whose embedded artwork the controls show.
     pub(crate) path: PathBuf,
+    /// When the file was last changed, as the library has it: the artwork
+    /// is read again when the file is written while it plays.
+    pub(crate) modified_ns: i64,
     pub(crate) duration_ms: Option<u64>,
     /// Where it is now: the system moves on from here while it plays.
     pub(crate) position_ms: u64,

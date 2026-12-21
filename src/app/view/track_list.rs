@@ -14,7 +14,7 @@ use crate::app::listing::Listing;
 use crate::app::lists::{Column, List};
 use crate::app::store::{store, Store};
 use crate::app::thumbnails::Source;
-use crate::app::Message;
+use crate::app::{tag_editor, Message};
 use crate::library::{SortDirection, Track};
 use crate::ui::{
     caption, menu_divider, menu_row, menu_submenu, subject_menu, Icon, SHOW_IN_FOLDER,
@@ -299,6 +299,20 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
                 ask(&Message::ShowTrackInFolderPressed)
             }))
         });
+    // Not for a file that is gone or one a room put here, and not on a
+    // phone, whose music this player cannot write.
+    let menu = menu.when(tag_editor::OFFERED, |menu| {
+        let editable = store.select(move |model| {
+            model
+                .listed_track(listing, at.index())
+                .is_some_and(tag_editor::offered)
+        });
+        menu.child(when(editable, move || {
+            menu_row("Edit Tags\u{2026}", move || {
+                ask(&|id| Message::TagEditor(tag_editor::Message::TrackPressed(id)))
+            })
+        }))
+    });
     // Last, as it is the one that cannot be taken back; a phone deletes
     // no files. Its label follows the choice in Settings.
     #[cfg(not(target_os = "android"))]

@@ -163,6 +163,12 @@ impl State {
         })
     }
 
+    /// The artwork shown may be another now (its file was written): it is
+    /// read again when it is next asked for.
+    pub(super) fn forget_art(&mut self) {
+        self.art_path = None;
+    }
+
     /// A read came back; one asked before the last is of a file no longer
     /// shown.
     pub(super) fn art_loaded(

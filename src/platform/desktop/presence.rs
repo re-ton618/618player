@@ -622,6 +622,7 @@ mod tests {
                 artist: Some("Artist".into()),
                 album: Some("Album".into()),
                 path: PathBuf::from("song.flac"),
+                modified_ns: 0,
                 duration_ms: Some(200_000),
                 position_ms: 0,
                 playing: matches!(clock, Clock::Started(_)),

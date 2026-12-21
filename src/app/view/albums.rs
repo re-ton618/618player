@@ -17,7 +17,7 @@ use crate::app::albums::{Size, Summary, Tile};
 use crate::app::listing::Listing;
 use crate::app::store::{store, Store};
 use crate::app::thumbnails::Source;
-use crate::app::Message;
+use crate::app::{tag_editor, Message};
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
     caption, chrome_button, menu_divider, menu_row, strip, subject_menu, Icon, Tone, SHOW_IN_FOLDER,
@@ -248,6 +248,13 @@ fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl
         .when_some(SHOW_IN_FOLDER, |menu, label| {
             menu.child(menu_divider()).child(menu_row(label, move || {
                 ask(&Message::ShowAlbumInFolderPressed)
+            }))
+        })
+        // The tags its tracks share: no list selects several tracks, so
+        // an album or a playlist is what several are edited by.
+        .when(tag_editor::OFFERED, |menu| {
+            menu.child(menu_row("Edit Tags\u{2026}", move || {
+                ask(&|album| Message::TagEditor(tag_editor::Message::AlbumPressed(album)))
             }))
         })
 }

@@ -1,0 +1,404 @@
+//! Writes tags into the user's files: the one place the library changes a
+//! file it did not make. UI-free, and of no use to the editor alone: what
+//! finds duplicates or looks tags up says what to change with an [`Edit`]
+//! as the editor does.
+//!
+//! An [`Edit`] names each field once, and says of it that it stays, is set
+//! or is cleared ([`Change`]): a field nobody named cannot be written by
+//! mistake, and clearing one is not leaving it alone.
+//!
+//! [`write`] never writes into the file it is given. It copies the file
+//! beside itself, has the tags written into the copy, reads the copy back
+//! (its tags are to be what was meant and nothing else, and its sound what
+//! it was), and only then puts the copy in the file's place, in one step
+//! of the file system. Whatever fails before that step leaves the file as
+//! it was; so does a crash, which leaves only a copy the library takes for
+//! no track of its own (`.618tag`).
+//!
+//! The tags are changed in the form the file has them (`formats`): no tag
+//! is turned into one of another kind or version, and what this knows
+//! nothing of is written back as it was read. A file whose tags cannot be
+//! written back whole is not written at all ([`WriteError::Unwritable`]),
+//! and [`inspect`] says so before anyone types.
+
+mod audio;
+mod formats;
+mod replace;
+#[cfg(test)]
+mod tests;
+
+use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::sync::Arc;
+
+/// The bytes of a cover that is embedded, at most: what a FLAC picture
+/// block holds, less what else is in one.
+const MOST_COVER: usize = 16 * 1024 * 1024 - 4096;
+
+/// What becomes of one field.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum Change<T> {
+    /// It stays as the file has it, whatever that is.
+    #[default]
+    Keep,
+    Set(T),
+    /// The file is to have none.
+    Clear,
+}
+
+impl<T> Change<T> {
+    pub(crate) fn is_keep(&self) -> bool {
+        matches!(self, Self::Keep)
+    }
+}
+
+impl Change<String> {
+    /// `text` as the value of a field: cleared when it is blank.
+    pub(crate) fn text(text: &str) -> Self {
+        match text.trim() {
+            "" => Self::Clear,
+            text => Self::Set(text.to_owned()),
+        }
+    }
+}
+
+/// When a track was released: a year, or a month or a day of one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Date {
+    year: u16,
+    month: Option<u8>,
+    day: Option<u8>,
+}
+
+impl Date {
+    /// `2001`, `2001-02` or `2001-02-03`; none of anything else.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.trim().split('-');
+        let digits = |part: &str, length: usize| {
+            (part.len() == length && part.bytes().all(|byte| byte.is_ascii_digit())).then_some(())
+        };
+        let year = parts.next()?;
+        digits(year, 4)?;
+        let year: u16 = year.parse().ok().filter(|&year| year > 0)?;
+        let mut small = |most: u8| -> Option<Option<u8>> {
+            match parts.next() {
+                None => Some(None),
+                Some(part) => {
+                    digits(part, 2)?;
+                    let number: u8 = part.parse().ok()?;
+                    (1..=most).contains(&number).then_some(Some(number))
+                }
+            }
+        };
+        let month = small(12)?;
+        let day = small(31)?;
+        parts.next().is_none().then_some(Self { year, month, day })
+    }
+}
+
+impl fmt::Display for Date {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:04}", self.year)?;
+        if let Some(month) = self.month {
+            write!(f, "-{month:02}")?;
+            if let Some(day) = self.day {
+                write!(f, "-{day:02}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What kind of picture a [`Cover`] is: the two every tag takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CoverKind {
+    Png,
+    Jpeg,
+}
+
+/// A picture to embed as a track's cover: a PNG or a JPEG that reads as
+/// one, as its file has it. It is not scaled or coded again.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Cover {
+    kind: CoverKind,
+    data: Arc<[u8]>,
+}
+
+impl Cover {
+    /// The picture these bytes are; or why they are none to embed.
+    pub(crate) fn from_bytes(data: Vec<u8>) -> Result<Self, String> {
+        let kind = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+            CoverKind::Png
+        } else if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            CoverKind::Jpeg
+        } else {
+            return Err("It is neither a PNG nor a JPEG picture.".to_owned());
+        };
+        if data.len() > MOST_COVER {
+            return Err("It is larger than a tag holds (16 MB).".to_owned());
+        }
+        let said = image::ImageReader::new(std::io::Cursor::new(&data[..]))
+            .with_guessed_format()
+            .map_err(|error| error.to_string())
+            .and_then(|reader| reader.into_dimensions().map_err(|error| error.to_string()));
+        match said {
+            Ok((width, height)) if width > 0 && height > 0 => Ok(Self {
+                kind,
+                data: data.into(),
+            }),
+            Ok(_) => Err("It is a picture with no pixels.".to_owned()),
+            Err(error) => Err(format!("It does not read as a picture: {error}")),
+        }
+    }
+
+    /// The picture in the file at `path`.
+    pub(crate) fn read(path: &Path) -> Result<Self, String> {
+        let size = std::fs::metadata(path)
+            .map_err(|error| error.to_string())?
+            .len();
+        if size > MOST_COVER as u64 {
+            return Err("It is larger than a tag holds (16 MB).".to_owned());
+        }
+        Self::from_bytes(std::fs::read(path).map_err(|error| error.to_string())?)
+    }
+
+    pub(crate) fn kind(&self) -> CoverKind {
+        self.kind
+    }
+
+    pub(crate) fn data(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl fmt::Debug for Cover {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Cover({:?}, {} bytes)", self.kind, self.data.len())
+    }
+}
+
+/// What to change of a file's tags: every field of it stays unless it
+/// says otherwise.
+///
+/// Setting the cover puts the picture in the place of the one the player
+/// shows (the front cover, else the first picture) and keeps any other;
+/// clearing it takes every embedded picture out, since the player shows
+/// whichever is left.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Edit {
+    pub(crate) title: Change<String>,
+    pub(crate) artist: Change<String>,
+    pub(crate) album: Change<String>,
+    pub(crate) album_artist: Change<String>,
+    pub(crate) genre: Change<String>,
+    pub(crate) composer: Change<String>,
+    pub(crate) date: Change<Date>,
+    pub(crate) track_number: Change<u32>,
+    pub(crate) track_total: Change<u32>,
+    pub(crate) disc_number: Change<u32>,
+    pub(crate) disc_total: Change<u32>,
+    pub(crate) cover: Change<Cover>,
+}
+
+impl Edit {
+    /// Whether it changes nothing, whatever the file.
+    pub(crate) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether it changes the cover.
+    pub(crate) fn changes_cover(&self) -> bool {
+        !self.cover.is_keep()
+    }
+
+    /// The same edit with blank text cleared rather than set: a tag of
+    /// nothing is no tag.
+    fn tidied(&self) -> Self {
+        let tidy = |change: &Change<String>| match change {
+            Change::Set(text) => Change::text(text),
+            other => other.clone(),
+        };
+        Self {
+            title: tidy(&self.title),
+            artist: tidy(&self.artist),
+            album: tidy(&self.album),
+            album_artist: tidy(&self.album_artist),
+            genre: tidy(&self.genre),
+            composer: tidy(&self.composer),
+            ..self.clone()
+        }
+    }
+}
+
+/// What a file's tags say in the fields an [`Edit`] names, as they are
+/// written in it: a date whole, a number with the zeros it has, and every
+/// value of a field that has several (`; ` between them).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Tags {
+    pub(crate) title: Option<String>,
+    pub(crate) artist: Option<String>,
+    pub(crate) album: Option<String>,
+    pub(crate) album_artist: Option<String>,
+    pub(crate) genre: Option<String>,
+    pub(crate) composer: Option<String>,
+    pub(crate) date: Option<String>,
+    pub(crate) track_number: Option<String>,
+    pub(crate) track_total: Option<String>,
+    pub(crate) disc_number: Option<String>,
+    pub(crate) disc_total: Option<String>,
+    /// It has a picture embedded.
+    pub(crate) cover: bool,
+}
+
+/// A file as [`inspect`] found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Inspected {
+    pub(crate) tags: Tags,
+    /// Why [`write`] would refuse it, when it would.
+    pub(crate) unwritable: Option<String>,
+}
+
+/// What [`write`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// The file has the new tags.
+    Written,
+    /// The file said all of it already, and was not touched.
+    Unchanged,
+}
+
+/// Why a file was not written. Its file is as it was in every case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WriteError {
+    /// The file takes no tags from this: it or its folder is read-only,
+    /// its kind is one whose tags cannot be written, or its tags could not
+    /// be written back whole. Known before anything was tried.
+    Unwritable(String),
+    /// The edit asks what the file's tags cannot say.
+    Invalid(String),
+    /// The write was tried and did not come through.
+    Failed(String),
+}
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unwritable(why) | Self::Invalid(why) | Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for WriteError {}
+
+/// What the file at `path` says in the fields an [`Edit`] names, and
+/// whether it can be written; or why it cannot even be read. Writes
+/// nothing to the file; it does try its folder, by making a file there
+/// and taking it away.
+pub(crate) fn inspect(path: &Path) -> Result<Inspected, String> {
+    guarded(|| {
+        let real = std::fs::canonicalize(path).map_err(|error| error.to_string())?;
+        let kind = formats::kind(&real)?;
+        let (loaded, lossy) = formats::load(&real, kind)?;
+        let unwritable = replace::unwritable(&real).or(lossy);
+        Ok(Inspected {
+            tags: loaded.tags(),
+            unwritable,
+        })
+    })
+    .unwrap_or_else(|| Err("Its tags cannot be read.".to_owned()))
+}
+
+/// Changes the tags of the file at `path` as `edit` says, and nothing
+/// else of it. The file is replaced whole or not at all.
+pub(crate) fn write(path: &Path, edit: &Edit) -> Result<Outcome, WriteError> {
+    write_with(path, edit, || (), |from, to| std::fs::rename(from, to))
+}
+
+/// [`write`], with what a test has happen or fail given: `meanwhile` runs
+/// once the copy is written and checked, before the file is looked at a
+/// last time, and `put` is the step that puts the copy in the file's
+/// place.
+fn write_with(
+    path: &Path,
+    edit: &Edit,
+    meanwhile: impl FnOnce(),
+    put: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<Outcome, WriteError> {
+    guarded(|| written(path, edit, meanwhile, put)).unwrap_or_else(|| {
+        Err(WriteError::Failed(
+            "Its tags could not be worked out.".to_owned(),
+        ))
+    })
+}
+
+fn written(
+    path: &Path,
+    edit: &Edit,
+    meanwhile: impl FnOnce(),
+    put: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<Outcome, WriteError> {
+    let failed = |error: std::io::Error| WriteError::Failed(error.to_string());
+    let edit = edit.tidied();
+    if edit.is_empty() {
+        return Ok(Outcome::Unchanged);
+    }
+    // A link is followed: the file it names is the one replaced.
+    let real = std::fs::canonicalize(path).map_err(failed)?;
+    let before = std::fs::metadata(&real).map_err(failed)?;
+    let kind = formats::kind(&real).map_err(WriteError::Unwritable)?;
+    let (mut loaded, lossy) = formats::load(&real, kind).map_err(WriteError::Unwritable)?;
+    if let Some(why) = lossy {
+        return Err(WriteError::Unwritable(why));
+    }
+    let was = loaded.snapshot();
+    loaded.apply(&edit).map_err(WriteError::Invalid)?;
+    let wanted = loaded.snapshot();
+    if wanted == was {
+        return Ok(Outcome::Unchanged);
+    }
+    if let Some(why) = replace::unwritable(&real) {
+        return Err(WriteError::Unwritable(why));
+    }
+
+    let mut scratch = replace::Scratch::copy_of(&real).map_err(failed)?;
+    loaded
+        .save(scratch.file())
+        .map_err(|error| WriteError::Failed(error.to_string()))?;
+    scratch.settle().map_err(failed)?;
+
+    // The copy is read as any file is: it is to say what was meant, and
+    // sound as the file does.
+    let (read_back, lossy) = formats::load(scratch.path(), kind).map_err(|error| {
+        WriteError::Failed(format!("What was written does not read back: {error}"))
+    })?;
+    if lossy.is_some() || read_back.snapshot() != wanted {
+        return Err(WriteError::Unwritable(
+            "Its tags cannot be written back as they are: other tags of it would change."
+                .to_owned(),
+        ));
+    }
+    let extension = real.extension().and_then(|extension| extension.to_str());
+    if audio::digest(&real, extension) != audio::digest(scratch.path(), extension) {
+        return Err(WriteError::Failed(
+            "What was written does not sound as the file does.".to_owned(),
+        ));
+    }
+    meanwhile();
+    // Another program may have written the file since it was read: what
+    // it wrote is not this copy's to replace.
+    let now = std::fs::metadata(&real).map_err(failed)?;
+    if now.len() != before.len() || now.modified().ok() != before.modified().ok() {
+        return Err(WriteError::Failed(
+            "The file changed while its tags were written.".to_owned(),
+        ));
+    }
+    scratch.replace(&real, &before, put).map_err(failed)?;
+    Ok(Outcome::Written)
+}
+
+/// Runs `doing`; none when it gave up (a panic of a reader): a file that
+/// cannot be read takes nothing with it.
+fn guarded<T>(doing: impl FnOnce() -> T) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(doing)).ok()
+}

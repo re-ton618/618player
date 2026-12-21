@@ -27,7 +27,7 @@ static NAME: OnceLock<String> = OnceLock::new();
 static HELD: OnceLock<Option<File>> = OnceLock::new();
 
 /// Where every run's folder is.
-fn root() -> PathBuf {
+pub(super) fn root() -> PathBuf {
     crate::platform::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("618player/room")

@@ -13,11 +13,11 @@ use super::thumbnails::{self, Limits, Thumbnails};
 use super::waveform::Waveforms;
 use super::{
     Effect, Listing, Message, Model, albums, artists, backup, deletion, lyrics, playback, playlists,
-    session, update,
+    session, tag_editor, update,
 };
 use crate::audio;
 use crate::audio::waveform::Shape;
-use crate::library::{self, Library};
+use crate::library::{self, Library, tag_writer};
 use crate::platform::mornye;
 use crate::platform::room::Link;
 
@@ -350,6 +350,12 @@ impl Store {
                 Effect::SaveListenPercent(percent) => super::listening::save(percent),
                 Effect::SaveEqualizer(equalizer) => super::equalizer::save(&equalizer),
                 Effect::PickFilters => self.pick_filters(),
+                Effect::InspectTags(reading) => self.inspect_tags(reading),
+                Effect::PickCover(request) => self.pick_cover(request),
+                Effect::ForgetCovers => {
+                    self.thumbnails.forget();
+                    self.album_covers.forget();
+                }
                 Effect::ChooseDiscordPresence(shown) => crate::platform::presence::choose(shown),
                 Effect::PairWithMornye { address, pin } => self.ask_mornye(
                     false,
@@ -938,6 +944,67 @@ impl Store {
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()));
             store.dispatch(Message::EqualizerFiltersRead { name, text });
+        });
+    }
+}
+
+impl Store {
+    /// Reads the tags of the files the tag editor opens on, off the UI
+    /// thread and as the files have them: what of each can be edited, and
+    /// whether it can be written at all.
+    fn inspect_tags(&self, reading: tag_editor::Reading) {
+        let store = *self;
+        let tag_editor::Reading { request, paths } = reading;
+        spawn(async move {
+            let asked = paths.len();
+            let files = blocking(move || {
+                paths
+                    .iter()
+                    .map(|path| tag_writer::inspect(path))
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_else(|error| vec![Err(error.to_string()); asked]);
+            store.dispatch(Message::TagEditor(tag_editor::Message::Inspected {
+                request,
+                files,
+            }));
+        });
+    }
+
+    /// Asks the user for a picture, in the system's dialog, and reads it
+    /// off the UI thread for the tag editor: a cover, or why it is none.
+    fn pick_cover(&self, request: u64) {
+        let store = *self;
+        let dialog = OpenDialog::files()
+            .filter(FileFilter::new("Picture", ["png", "jpg", "jpeg"]))
+            .title("Choose a cover")
+            .button_label("Choose");
+        spawn(async move {
+            let path = match pick_paths(dialog).await {
+                Ok(picked) => picked.into_iter().flatten().next(),
+                Err(error) => {
+                    eprintln!("Cover dialog failed: {error}");
+                    None
+                }
+            };
+            let picked = match path {
+                Some(path) => {
+                    let name = path.file_name().map_or_else(
+                        || path.display().to_string(),
+                        |name| name.to_string_lossy().into_owned(),
+                    );
+                    let cover = blocking(move || tag_writer::Cover::read(&path))
+                        .await
+                        .unwrap_or_else(|error| Err(error.to_string()));
+                    Some(cover.map(|cover| tag_editor::Picked { name, cover }))
+                }
+                None => None,
+            };
+            store.dispatch(Message::TagEditor(tag_editor::Message::CoverPicked {
+                request,
+                picked,
+            }));
         });
     }
 }

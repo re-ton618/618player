@@ -558,4 +558,46 @@ mod tests {
         let failed = (0..10_000).find_map(|_| decoder.next().err());
         assert_eq!(failed.as_deref(), Some(UNREADABLE));
     }
+
+    /// What the tag editor does to a file that plays: where a file is
+    /// replaced by a rename (not on Windows, where the editor refuses),
+    /// who has the old one open reads it to its end.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_whose_tags_are_written_while_it_plays_plays_to_its_end() {
+        use crate::library::tag_writer::{self, Change, Edit, Outcome};
+
+        /// The samples left in `decoder`.
+        fn rest(decoder: &mut Decoder) -> usize {
+            let mut samples = 0;
+            while let Some((_, frames)) = decoder.next().unwrap() {
+                samples += frames.len();
+            }
+            samples
+        }
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Song.wav");
+        // More than is read ahead at once.
+        std::fs::write(&path, wav(4_000_000)).unwrap();
+        let whole = rest(&mut Decoder::open(&path).unwrap());
+        assert!(whole > 1_000_000);
+
+        let mut playing = Decoder::open(&path).unwrap();
+        let (_, first) = playing.next().unwrap().unwrap();
+        let heard = first.len();
+        let edit = Edit {
+            title: Change::Set("New Song".to_owned()),
+            ..Edit::default()
+        };
+        assert_eq!(tag_writer::write(&path, &edit), Ok(Outcome::Written));
+
+        assert_eq!(heard + rest(&mut playing), whole);
+        // Opened again, it is the file with its tags, and sounds the same.
+        assert_eq!(rest(&mut Decoder::open(&path).unwrap()), whole);
+        assert_eq!(
+            tag_writer::inspect(&path).unwrap().tags.title.as_deref(),
+            Some("New Song")
+        );
+    }
 }

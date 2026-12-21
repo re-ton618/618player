@@ -1,0 +1,846 @@
+//! A file's tags in the form the file has them, and an [`Edit`] applied to
+//! that form: ID3v2 frames (MP3, AAC, WAV, AIFF), Vorbis comments (FLAC,
+//! Ogg Vorbis, Opus) and MP4 atoms (M4A). Nothing passes through a tag of
+//! another kind, so what this names no field of comes back as it was read.
+//!
+//! The tag edited is the one the player reads (`metadata.rs`): the file's
+//! main one. An older tag beside it (ID3v1, a RIFF INFO list, AIFF text
+//! chunks) is not written; where it is all a file has, the ID3v2 tag this
+//! makes starts with what that one says, so that nothing the player
+//! showed is lost to it.
+
+use std::borrow::Cow;
+use std::fs::File;
+use std::io::{BufReader, Seek};
+use std::path::Path;
+
+use lofty::aac::AacFile;
+use lofty::config::{ParseOptions, ParsingMode, WriteOptions};
+use lofty::error::LoftyError;
+use lofty::file::{AudioFile, FileType};
+use lofty::flac::FlacFile;
+use lofty::id3::v2::{
+    AttachedPictureFrame, Frame, FrameId, Id3v2Tag, Id3v2Version, TextInformationFrame,
+    TimestampFrame,
+};
+use lofty::iff::aiff::AiffFile;
+use lofty::iff::wav::WavFile;
+use lofty::mp4::{Atom, AtomData, AtomIdent, DataType, Ilst, Mp4File};
+use lofty::mpeg::MpegFile;
+use lofty::ogg::{OggPictureStorage, OpusFile, VorbisComments, VorbisFile};
+use lofty::picture::{MimeType, Picture, PictureInformation, PictureType};
+use lofty::probe::Probe;
+use lofty::tag::items::Timestamp;
+use lofty::tag::{Tag, TagExt};
+use lofty::TextEncoding;
+use sha2::{Digest, Sha256};
+
+use super::{Change, Cover, CoverKind, Edit, Tags};
+
+/// Between the values of a field that has several, as they are shown.
+const BETWEEN_VALUES: &str = "; ";
+/// The ID3v2.4 frames an ID3v2.3 tag is written without.
+const NOT_IN_V3: [&str; 14] = [
+    "ASPI", "EQU2", "RVA2", "SEEK", "SIGN", "TDEN", "TDRL", "TDTG", "TMOO", "TPRO", "TSOA", "TSOP",
+    "TSOT", "TSST",
+];
+
+/// The kinds of file whose tags are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Mpeg,
+    Aac,
+    Wav,
+    Aiff,
+    Flac,
+    Vorbis,
+    Opus,
+    Mp4,
+}
+
+/// What kind of file is at `path`, by its bytes, else by its name; or
+/// why it is none whose tags are written.
+pub(super) fn kind(path: &Path) -> Result<Kind, String> {
+    let file = File::open(path).map_err(|error| format!("The file cannot be read: {error}"))?;
+    let told = Probe::new(BufReader::new(file))
+        .guess_file_type()
+        .ok()
+        .and_then(|probe| probe.file_type())
+        .or_else(|| FileType::from_path(path));
+    match told {
+        Some(FileType::Mpeg) => Ok(Kind::Mpeg),
+        Some(FileType::Aac) => Ok(Kind::Aac),
+        Some(FileType::Wav) => Ok(Kind::Wav),
+        Some(FileType::Aiff) => Ok(Kind::Aiff),
+        Some(FileType::Flac) => Ok(Kind::Flac),
+        Some(FileType::Vorbis) => Ok(Kind::Vorbis),
+        Some(FileType::Opus) => Ok(Kind::Opus),
+        Some(FileType::Mp4) => Ok(Kind::Mp4),
+        Some(_) | None => Err("Tags cannot be written to this kind of file.".to_owned()),
+    }
+}
+
+/// A file's tags, as [`load`] read them.
+pub(super) enum Loaded {
+    /// An ID3v2 tag, and what the older tags beside it say.
+    Id3 { tag: Id3v2Tag, beside: String },
+    Flac(Box<FlacFile>),
+    Ogg(VorbisComments),
+    Mp4(Ilst),
+}
+
+/// Reads the tags of the file at `path`, pictures and all. With them, why
+/// they cannot be written back whole, when they cannot: what is read
+/// leniently leaves out what it does not understand, and writing that back
+/// would lose it.
+pub(super) fn load(path: &Path, kind: Kind) -> Result<(Loaded, Option<String>), String> {
+    match read(path, kind, ParsingMode::Strict) {
+        Ok(loaded) => {
+            let lossy = loaded.lossy();
+            Ok((loaded, lossy))
+        }
+        Err(strict) => match read(path, kind, ParsingMode::BestAttempt) {
+            Ok(loaded) => Ok((
+                loaded,
+                Some(format!(
+                    "Its tags are damaged, and writing them back would lose part of them \
+                     ({strict})."
+                )),
+            )),
+            Err(error) => Err(format!("Its tags cannot be read: {error}")),
+        },
+    }
+}
+
+fn read(path: &Path, kind: Kind, mode: ParsingMode) -> Result<Loaded, LoftyError> {
+    let options = ParseOptions::new()
+        .read_cover_art(true)
+        .read_properties(false)
+        .parsing_mode(mode);
+    let mut reader = BufReader::new(File::open(path)?);
+    Ok(match kind {
+        Kind::Mpeg => {
+            let file = MpegFile::read_from(&mut reader, options)?;
+            let beside = format!("{:?} {:?}", file.id3v1(), file.ape());
+            let seed = file.id3v1().cloned().map(Tag::from);
+            id3(file.id3v2().cloned(), seed, beside)
+        }
+        Kind::Aac => {
+            let file = AacFile::read_from(&mut reader, options)?;
+            let beside = format!("{:?}", file.id3v1());
+            let seed = file.id3v1().cloned().map(Tag::from);
+            id3(file.id3v2().cloned(), seed, beside)
+        }
+        Kind::Wav => {
+            let file = WavFile::read_from(&mut reader, options)?;
+            let beside = format!("{:?}", file.riff_info());
+            let seed = file.riff_info().cloned().map(Tag::from);
+            id3(file.id3v2().cloned(), seed, beside)
+        }
+        Kind::Aiff => {
+            let file = AiffFile::read_from(&mut reader, options)?;
+            let beside = format!("{:?}", file.text_chunks());
+            let seed = file.text_chunks().cloned().map(Tag::from);
+            id3(file.id3v2().cloned(), seed, beside)
+        }
+        Kind::Flac => Loaded::Flac(Box::new(FlacFile::read_from(&mut reader, options)?)),
+        Kind::Vorbis => {
+            Loaded::Ogg(VorbisFile::read_from(&mut reader, options)?.vorbis_comments().clone())
+        }
+        Kind::Opus => {
+            Loaded::Ogg(OpusFile::read_from(&mut reader, options)?.vorbis_comments().clone())
+        }
+        Kind::Mp4 => Loaded::Mp4(
+            Mp4File::read_from(&mut reader, options)?
+                .ilst()
+                .cloned()
+                .unwrap_or_default(),
+        ),
+    })
+}
+
+/// The ID3v2 tag of a file: the one it has, else a new one that starts
+/// with what its older tag says, which stays in the file as it is.
+fn id3(tag: Option<Id3v2Tag>, older: Option<Tag>, beside: String) -> Loaded {
+    let tag = tag.unwrap_or_else(|| older.map(Id3v2Tag::from).unwrap_or_default());
+    Loaded::Id3 { tag, beside }
+}
+
+impl Loaded {
+    /// Why writing these tags back would not give what was read, when
+    /// that is known from them alone.
+    fn lossy(&self) -> Option<String> {
+        match self {
+            Self::Id3 { tag, .. } => match tag.original_version() {
+                Id3v2Version::V2 => Some(
+                    "Its tags are ID3v2.2, which this player reads but does not write.".to_owned(),
+                ),
+                Id3v2Version::V3 => {
+                    let lost: Vec<&str> = tag
+                        .into_iter()
+                        .map(Frame::id_str)
+                        .filter(|id| NOT_IN_V3.contains(id))
+                        .collect();
+                    (!lost.is_empty()).then(|| {
+                        format!(
+                            "Its ID3v2.3 tag has frames of ID3v2.4 ({}) that writing it would \
+                             lose.",
+                            lost.join(", ")
+                        )
+                    })
+                }
+                _ => None,
+            },
+            Self::Flac(file) => file.id3v2().is_some().then(|| {
+                "It is a FLAC file with an ID3v2 tag before it, which this player does not write."
+                    .to_owned()
+            }),
+            Self::Ogg(_) | Self::Mp4(_) => None,
+        }
+    }
+
+    /// Everything the tags say, in a form two readings of the same tags
+    /// agree on whatever order and text encoding they are written in.
+    pub(super) fn snapshot(&self) -> Vec<String> {
+        let mut said = match self {
+            Self::Id3 { tag, beside } => {
+                let mut said = vec![format!("flags {:?}", tag.flags()), format!("beside {beside}")];
+                said.extend(tag.into_iter().map(frame_said));
+                said
+            }
+            Self::Flac(file) => {
+                let mut said = Vec::new();
+                // A FLAC file is written no block of comments that hold
+                // nothing: the name of what made it, which is all such a
+                // block says, is no tag.
+                if let Some(comments) = file.vorbis_comments()
+                    && comments.items().next().is_some()
+                {
+                    said.extend(comments_said(comments));
+                } else if let Some(comments) = file.vorbis_comments() {
+                    said.extend(comments.pictures().iter().map(picture_said));
+                }
+                said.extend(file.pictures().iter().map(picture_said));
+                said
+            }
+            Self::Ogg(comments) => comments_said(comments),
+            Self::Mp4(ilst) => ilst
+                .into_iter()
+                .map(|atom| {
+                    let pictures: Vec<String> = atom
+                        .data()
+                        .filter_map(|data| match data {
+                            AtomData::Picture(picture) => Some(hash(picture.data())),
+                            _ => None,
+                        })
+                        .collect();
+                    format!("{atom:?} {pictures:?}")
+                })
+                .collect(),
+        };
+        said.sort();
+        said
+    }
+
+    /// What the tags say in the fields an edit names.
+    pub(super) fn tags(&self) -> Tags {
+        match self {
+            Self::Id3 { tag, .. } => {
+                let (track_number, track_total) = pair_of(tag, "TRCK");
+                let (disc_number, disc_total) = pair_of(tag, "TPOS");
+                Tags {
+                    title: text_of(tag, "TIT2"),
+                    artist: text_of(tag, "TPE1"),
+                    album: text_of(tag, "TALB"),
+                    album_artist: text_of(tag, "TPE2"),
+                    genre: tag
+                        .genres()
+                        .map(|genres| genres.collect::<Vec<_>>().join(BETWEEN_VALUES))
+                        .and_then(shown),
+                    composer: text_of(tag, "TCOM"),
+                    date: match tag.get(&frame_id("TDRC")) {
+                        Some(Frame::Timestamp(frame)) => Some(date_of(&frame.timestamp)),
+                        Some(Frame::Text(frame)) => shown(frame.value.clone()),
+                        _ => None,
+                    },
+                    track_number,
+                    track_total,
+                    disc_number,
+                    disc_total,
+                    cover: tag.into_iter().any(|frame| matches!(frame, Frame::Picture(_))),
+                }
+            }
+            Self::Flac(file) => {
+                let comments = file.vorbis_comments();
+                let mut tags = comments.map(comment_tags).unwrap_or_default();
+                tags.cover |= !file.pictures().is_empty();
+                tags
+            }
+            Self::Ogg(comments) => comment_tags(comments),
+            Self::Mp4(ilst) => {
+                let text = |ident: &[u8; 4]| {
+                    let values: Vec<&str> = ilst
+                        .get(&AtomIdent::Fourcc(*ident))?
+                        .data()
+                        .filter_map(|data| match data {
+                            AtomData::UTF8(text) | AtomData::UTF16(text) => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    shown(values.join(BETWEEN_VALUES))
+                };
+                let (track_number, track_total) = atom_pair(ilst, b"trkn");
+                let (disc_number, disc_total) = atom_pair(ilst, b"disk");
+                let number = |number: Option<u16>| number.map(|number| number.to_string());
+                Tags {
+                    title: text(b"\xa9nam"),
+                    artist: text(b"\xa9ART"),
+                    album: text(b"\xa9alb"),
+                    album_artist: text(b"aART"),
+                    genre: text(b"\xa9gen"),
+                    composer: text(b"\xa9wrt"),
+                    date: text(b"\xa9day"),
+                    track_number: number(track_number),
+                    track_total: number(track_total),
+                    disc_number: number(disc_number),
+                    disc_total: number(disc_total),
+                    cover: ilst.pictures().is_some_and(|mut pictures| pictures.next().is_some()),
+                }
+            }
+        }
+    }
+
+    /// Changes the tags as `edit` says; or why they cannot say that.
+    pub(super) fn apply(&mut self, edit: &Edit) -> Result<(), String> {
+        for number in [
+            &edit.track_number,
+            &edit.track_total,
+            &edit.disc_number,
+            &edit.disc_total,
+        ] {
+            if matches!(number, Change::Set(0)) {
+                return Err("A number or a total is 1 at least.".to_owned());
+            }
+        }
+        match self {
+            Self::Id3 { tag, .. } => apply_id3(tag, edit),
+            Self::Flac(file) => {
+                if file.vorbis_comments().is_none() {
+                    file.set_vorbis_comments(VorbisComments::default());
+                }
+                let comments = file.vorbis_comments_mut().expect("the file has comments now");
+                apply_comments(comments, edit);
+                match &edit.cover {
+                    Change::Keep => {}
+                    Change::Clear => {
+                        comments.remove_pictures();
+                        file.remove_pictures();
+                    }
+                    Change::Set(cover) => {
+                        let (picture, information) = picture_of(cover, PictureType::CoverFront);
+                        // The picture blocks of the file come first, as
+                        // the player reads them.
+                        if let Some(index) = shown_picture(file.pictures()) {
+                            file.set_picture(index, picture, information);
+                        } else {
+                            let comments =
+                                file.vorbis_comments_mut().expect("the file has comments now");
+                            match shown_picture(comments.pictures()) {
+                                Some(index) => comments.set_picture(index, picture, information),
+                                None => file.set_picture(usize::MAX, picture, information),
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Self::Ogg(comments) => {
+                apply_comments(comments, edit);
+                match &edit.cover {
+                    Change::Keep => {}
+                    Change::Clear => {
+                        comments.remove_pictures();
+                    }
+                    Change::Set(cover) => {
+                        let (picture, information) = picture_of(cover, PictureType::CoverFront);
+                        let index = shown_picture(comments.pictures()).unwrap_or(usize::MAX);
+                        comments.set_picture(index, picture, information);
+                    }
+                }
+                Ok(())
+            }
+            Self::Mp4(ilst) => apply_mp4(ilst, edit),
+        }
+    }
+
+    /// Writes the tags into `file`, a copy of the file they were read
+    /// from.
+    pub(super) fn save(&self, file: &mut File) -> Result<(), LoftyError> {
+        file.rewind()?;
+        let options = WriteOptions::default();
+        match self {
+            Self::Id3 { tag, .. } => {
+                let mut options = options;
+                let options = options.use_id3v23(tag.original_version() == Id3v2Version::V3);
+                tag.save_to(file, options)
+            }
+            Self::Flac(flac) => flac.save_to(file, options),
+            Self::Ogg(comments) => comments.save_to(file, options),
+            Self::Mp4(ilst) => ilst.save_to(file, options),
+        }
+    }
+}
+
+fn hash(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// `text` as a field shows it: none when it is blank.
+fn shown(text: String) -> Option<String> {
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn date_of(timestamp: &Timestamp) -> String {
+    let mut date = format!("{:04}", timestamp.year);
+    if let Some(month) = timestamp.month {
+        date.push_str(&format!("-{month:02}"));
+        if let Some(day) = timestamp.day {
+            date.push_str(&format!("-{day:02}"));
+        }
+    }
+    date
+}
+
+/// The picture of `pictures` the player shows: the front cover, else the
+/// first.
+fn shown_picture(pictures: &[(Picture, PictureInformation)]) -> Option<usize> {
+    pictures
+        .iter()
+        .position(|(picture, _)| picture.pic_type() == PictureType::CoverFront)
+        .or(if pictures.is_empty() { None } else { Some(0) })
+}
+
+fn picture_of(cover: &Cover, kind: PictureType) -> (Picture, PictureInformation) {
+    let mime = match cover.kind() {
+        CoverKind::Png => MimeType::Png,
+        CoverKind::Jpeg => MimeType::Jpeg,
+    };
+    let picture = Picture::new_unchecked(kind, Some(mime), None, cover.data().to_vec());
+    // What a picture block says of its picture; nothing where the picture
+    // is laid out as this reader does not follow.
+    let information = PictureInformation::from_picture(&picture).unwrap_or_default();
+    (picture, information)
+}
+
+fn picture_said((picture, information): &(Picture, PictureInformation)) -> String {
+    format!("{picture:?} {information:?} {}", hash(picture.data()))
+}
+
+// ID3v2.
+
+fn frame_id(id: &'static str) -> FrameId<'static> {
+    FrameId::Valid(Cow::Borrowed(id))
+}
+
+/// A frame as a snapshot has it: whole, but for the encoding its text is
+/// written in, which a tag of another version changes and no reader shows.
+fn frame_said(frame: &Frame<'static>) -> String {
+    let mut frame = frame.clone();
+    let utf8 = TextEncoding::UTF8;
+    let mut picture = String::new();
+    match &mut frame {
+        Frame::Text(frame) => frame.encoding = utf8,
+        Frame::UserText(frame) => frame.encoding = utf8,
+        Frame::UserUrl(frame) => frame.encoding = utf8,
+        Frame::Comment(frame) => frame.encoding = utf8,
+        Frame::UnsynchronizedText(frame) => frame.encoding = utf8,
+        Frame::KeyValue(frame) => frame.encoding = utf8,
+        Frame::Timestamp(frame) => frame.encoding = utf8,
+        Frame::Picture(frame) => {
+            frame.encoding = utf8;
+            picture = hash(frame.picture.data());
+        }
+        _ => {}
+    }
+    format!("{frame:?} {picture}")
+}
+
+fn text_of(tag: &Id3v2Tag, id: &'static str) -> Option<String> {
+    match tag.get(&frame_id(id)) {
+        Some(Frame::Text(frame)) => shown(frame.value.replace('\0', BETWEEN_VALUES)),
+        _ => None,
+    }
+}
+
+/// The number and the total of a `number/total` frame, as written; a
+/// number of nothing but zeros is none.
+fn pair_of(tag: &Id3v2Tag, id: &'static str) -> (Option<String>, Option<String>) {
+    let Some(Frame::Text(frame)) = tag.get(&frame_id(id)) else {
+        return (None, None);
+    };
+    let mut parts = frame.value.splitn(2, ['/', '\0']);
+    let mut part = || {
+        parts
+            .next()
+            .map(str::trim)
+            .filter(|part| !part.is_empty() && part.bytes().any(|byte| byte != b'0'))
+            .map(str::to_owned)
+    };
+    (part(), part())
+}
+
+/// The text encoding a new frame of `tag` is written in.
+fn encoding(tag: &Id3v2Tag) -> TextEncoding {
+    if tag.original_version() == Id3v2Version::V3 {
+        TextEncoding::UTF16
+    } else {
+        TextEncoding::UTF8
+    }
+}
+
+fn set_text(tag: &mut Id3v2Tag, id: &'static str, value: Option<String>) {
+    let encoding = encoding(tag);
+    tag.remove(&frame_id(id)).for_each(drop);
+    if let Some(value) = value {
+        let frame = TextInformationFrame::new(frame_id(id), encoding, value);
+        tag.insert(Frame::Text(frame));
+    }
+}
+
+fn set_timestamp(tag: &mut Id3v2Tag, timestamp: Option<Timestamp>) {
+    let encoding = encoding(tag);
+    // What an ID3v2.3 tag has in its place, were it left unread.
+    for id in ["TDRC", "TYER", "TDAT", "TIME"] {
+        tag.remove(&frame_id(id)).for_each(drop);
+    }
+    if let Some(timestamp) = timestamp {
+        let frame = TimestampFrame::new(frame_id("TDRC"), encoding, timestamp);
+        tag.insert(Frame::Timestamp(frame));
+    }
+}
+
+fn apply_id3(tag: &mut Id3v2Tag, edit: &Edit) -> Result<(), String> {
+    let texts = [
+        ("TIT2", &edit.title),
+        ("TPE1", &edit.artist),
+        ("TALB", &edit.album),
+        ("TPE2", &edit.album_artist),
+        ("TCON", &edit.genre),
+        ("TCOM", &edit.composer),
+    ];
+    for (id, change) in texts {
+        match change {
+            Change::Keep => {}
+            Change::Set(value) => set_text(tag, id, Some(value.clone())),
+            Change::Clear => set_text(tag, id, None),
+        }
+    }
+    match edit.date {
+        Change::Keep => {}
+        Change::Clear => set_timestamp(tag, None),
+        Change::Set(date) => {
+            if tag.original_version() == Id3v2Version::V3 && date.month.is_some() != date.day.is_some()
+            {
+                return Err(
+                    "Its ID3v2.3 tag holds a year or a whole date, not a month alone.".to_owned(),
+                );
+            }
+            set_timestamp(
+                tag,
+                Some(Timestamp {
+                    year: date.year,
+                    month: date.month,
+                    day: date.day,
+                    ..Timestamp::default()
+                }),
+            );
+        }
+    }
+    let pairs = [
+        ("TRCK", &edit.track_number, &edit.track_total),
+        ("TPOS", &edit.disc_number, &edit.disc_total),
+    ];
+    for (id, number, total) in pairs {
+        if number.is_keep() && total.is_keep() {
+            continue;
+        }
+        let (had_number, had_total) = pair_of(tag, id);
+        let now = |change: &Change<u32>, had: Option<String>| match change {
+            Change::Keep => had,
+            Change::Set(number) => Some(number.to_string()),
+            Change::Clear => None,
+        };
+        let value = match (now(number, had_number), now(total, had_total)) {
+            (None, None) => None,
+            (Some(number), None) => Some(number),
+            // A total alone still stands behind a number: none.
+            (number, Some(total)) => Some(format!("{}/{total}", number.as_deref().unwrap_or("0"))),
+        };
+        set_text(tag, id, value);
+    }
+    match &edit.cover {
+        Change::Keep => {}
+        Change::Clear => tag.retain(|frame| !matches!(frame, Frame::Picture(_))),
+        Change::Set(cover) => {
+            // The picture the player shows gives way; any other stays.
+            let kinds: Vec<PictureType> = (&*tag)
+                .into_iter()
+                .filter_map(|frame| match frame {
+                    Frame::Picture(frame) => Some(frame.picture.pic_type()),
+                    _ => None,
+                })
+                .collect();
+            let shown = kinds
+                .iter()
+                .position(|kind| *kind == PictureType::CoverFront)
+                .or(if kinds.is_empty() { None } else { Some(0) });
+            let mut at = 0;
+            tag.retain(|frame| {
+                if !matches!(frame, Frame::Picture(_)) {
+                    return true;
+                }
+                at += 1;
+                Some(at - 1) != shown
+            });
+            let (picture, _) = picture_of(cover, PictureType::CoverFront);
+            let frame = AttachedPictureFrame::new(TextEncoding::Latin1, picture);
+            tag.insert(Frame::Picture(frame));
+        }
+    }
+    Ok(())
+}
+
+// Vorbis comments.
+
+fn comments_said(comments: &VorbisComments) -> Vec<String> {
+    let mut said = vec![format!("vendor {}", comments.vendor())];
+    said.extend(comments.items().map(|(key, value)| format!("{key}={value}")));
+    said.extend(comments.pictures().iter().map(picture_said));
+    said
+}
+
+/// The keys a total goes by, the one this writes first.
+const TRACK_TOTALS: [&str; 2] = ["TRACKTOTAL", "TOTALTRACKS"];
+const DISC_TOTALS: [&str; 2] = ["DISCTOTAL", "TOTALDISCS"];
+/// The date; a year alone is what the player reads first.
+const DATES: [&str; 2] = ["DATE", "YEAR"];
+
+/// The number and the total a pair of comments says: the total under a
+/// key of its own, else behind the number (`3/12`), as some write it.
+fn comment_pair(
+    comments: &VorbisComments,
+    number: &str,
+    totals: &[&str],
+) -> (Option<String>, Option<String>) {
+    let said = |key: &str| comments.get(key).map(str::trim).filter(|said| !said.is_empty());
+    let whole = said(number);
+    let (first, behind) = match whole.and_then(|whole| whole.split_once('/')) {
+        Some((first, behind)) => (Some(first.trim()), Some(behind.trim())),
+        None => (whole, None),
+    };
+    let total = totals.iter().find_map(|key| said(key)).or(behind);
+    let kept = |part: Option<&str>| part.filter(|part| !part.is_empty()).map(str::to_owned);
+    (kept(first), kept(total))
+}
+
+fn comment_tags(comments: &VorbisComments) -> Tags {
+    let text = |keys: &[&str]| {
+        keys.iter().find_map(|key| {
+            shown(comments.get_all(key).collect::<Vec<_>>().join(BETWEEN_VALUES))
+        })
+    };
+    let (track_number, track_total) = comment_pair(comments, "TRACKNUMBER", &TRACK_TOTALS);
+    let (disc_number, disc_total) = comment_pair(comments, "DISCNUMBER", &DISC_TOTALS);
+    Tags {
+        title: text(&["TITLE"]),
+        artist: text(&["ARTIST"]),
+        album: text(&["ALBUM"]),
+        album_artist: text(&["ALBUMARTIST"]),
+        genre: text(&["GENRE"]),
+        composer: text(&["COMPOSER"]),
+        date: text(&["YEAR"]).or_else(|| text(&["DATE"])),
+        track_number,
+        track_total,
+        disc_number,
+        disc_total,
+        cover: !comments.pictures().is_empty(),
+    }
+}
+
+/// Has `comments` say `value`, or nothing, under the one of `keys` they
+/// used first, else the first; no other of them is left to say otherwise.
+fn set_comment(comments: &mut VorbisComments, keys: &[&str], value: Option<String>) {
+    // The key as the file spells it, which may be in small letters.
+    let used = comments
+        .items()
+        .map(|(key, _)| key)
+        .find(|used| keys.iter().any(|key| key.eq_ignore_ascii_case(used)))
+        .unwrap_or(keys[0])
+        .to_owned();
+    for key in keys {
+        comments.remove(key).for_each(drop);
+    }
+    if let Some(value) = value {
+        comments.push(used, value);
+    }
+}
+
+fn apply_comments(comments: &mut VorbisComments, edit: &Edit) {
+    let texts: [(&[&str], &Change<String>); 6] = [
+        (&["TITLE"], &edit.title),
+        (&["ARTIST"], &edit.artist),
+        (&["ALBUM"], &edit.album),
+        (&["ALBUMARTIST"], &edit.album_artist),
+        (&["GENRE"], &edit.genre),
+        (&["COMPOSER"], &edit.composer),
+    ];
+    for (keys, change) in texts {
+        match change {
+            Change::Keep => {}
+            Change::Set(value) => set_comment(comments, keys, Some(value.clone())),
+            Change::Clear => set_comment(comments, keys, None),
+        }
+    }
+    match edit.date {
+        Change::Keep => {}
+        // A date is a DATE, whatever said the year before: spelled as
+        // the file spells it.
+        Change::Set(date) => {
+            let used = comments
+                .items()
+                .map(|(key, _)| key)
+                .find(|used| used.eq_ignore_ascii_case(DATES[0]))
+                .unwrap_or(DATES[0])
+                .to_owned();
+            set_comment(comments, &DATES, None);
+            comments.push(used, date.to_string());
+        }
+        Change::Clear => set_comment(comments, &DATES, None),
+    }
+    let pairs: [CommentPair<'_>; 2] = [
+        ("TRACKNUMBER", &TRACK_TOTALS, &edit.track_number, &edit.track_total),
+        ("DISCNUMBER", &DISC_TOTALS, &edit.disc_number, &edit.disc_total),
+    ];
+    for (key, totals, number, total) in pairs {
+        if number.is_keep() && total.is_keep() {
+            continue;
+        }
+        // Both are written anew, each under its own key: a total that
+        // stood behind the number is neither lost nor said twice.
+        let (had_number, had_total) = comment_pair(comments, key, totals);
+        let now = |change: &Change<u32>, had: Option<String>| match change {
+            Change::Keep => had,
+            Change::Set(number) => Some(number.to_string()),
+            Change::Clear => None,
+        };
+        set_comment(comments, &[key], now(number, had_number));
+        set_comment(comments, totals, now(total, had_total));
+    }
+}
+
+// MP4.
+
+/// The number and the total of a `trkn` or `disk` atom; zero is none.
+fn atom_pair(ilst: &Ilst, ident: &[u8; 4]) -> (Option<u16>, Option<u16>) {
+    let data = ilst
+        .get(&AtomIdent::Fourcc(*ident))
+        .and_then(|atom| match atom.data().next() {
+            Some(AtomData::Unknown { data, .. }) if data.len() >= 6 => Some(data.clone()),
+            _ => None,
+        });
+    let Some(data) = data else {
+        return (None, None);
+    };
+    let read = |at: usize| Some(u16::from_be_bytes([data[at], data[at + 1]])).filter(|&n| n > 0);
+    (read(2), read(4))
+}
+
+fn apply_mp4(ilst: &mut Ilst, edit: &Edit) -> Result<(), String> {
+    let texts: [(&[u8; 4], Change<String>); 7] = [
+        (b"\xa9nam", edit.title.clone()),
+        (b"\xa9ART", edit.artist.clone()),
+        (b"\xa9alb", edit.album.clone()),
+        (b"aART", edit.album_artist.clone()),
+        (b"\xa9gen", edit.genre.clone()),
+        (b"\xa9wrt", edit.composer.clone()),
+        (
+            b"\xa9day",
+            match edit.date {
+                Change::Keep => Change::Keep,
+                Change::Set(date) => Change::Set(date.to_string()),
+                Change::Clear => Change::Clear,
+            },
+        ),
+    ];
+    for (ident, change) in texts {
+        let ident = AtomIdent::Fourcc(*ident);
+        match change {
+            Change::Keep => {}
+            Change::Set(value) => ilst.replace_atom(Atom::new(ident, AtomData::UTF8(value))),
+            Change::Clear => ilst.remove(&ident).for_each(drop),
+        }
+    }
+    let pairs: [AtomPair<'_>; 2] = [
+        (b"trkn", 8, &edit.track_number, &edit.track_total),
+        (b"disk", 6, &edit.disc_number, &edit.disc_total),
+    ];
+    for (ident, length, number, total) in pairs {
+        if number.is_keep() && total.is_keep() {
+            continue;
+        }
+        let (had_number, had_total) = atom_pair(ilst, ident);
+        let now = |change: &Change<u32>, had: Option<u16>| match change {
+            Change::Keep => Ok(had.unwrap_or(0)),
+            Change::Clear => Ok(0),
+            Change::Set(number) => u16::try_from(*number)
+                .map_err(|_| "An M4A file holds numbers up to 65535.".to_owned()),
+        };
+        let (number, total) = (now(number, had_number)?, now(total, had_total)?);
+        let ident = AtomIdent::Fourcc(*ident);
+        // The atom as long as it was, with what else it holds.
+        let mut data = match ilst.get(&ident).and_then(|atom| atom.data().next()) {
+            Some(AtomData::Unknown { data, .. }) if data.len() >= 6 => data.clone(),
+            _ => vec![0; length],
+        };
+        ilst.remove(&ident).for_each(drop);
+        if number == 0 && total == 0 {
+            continue;
+        }
+        data[2..4].copy_from_slice(&number.to_be_bytes());
+        data[4..6].copy_from_slice(&total.to_be_bytes());
+        let data = AtomData::Unknown {
+            code: DataType::Reserved,
+            data,
+        };
+        ilst.replace_atom(Atom::new(ident, data));
+    }
+    match &edit.cover {
+        Change::Keep => {}
+        Change::Clear => ilst.remove_pictures(),
+        Change::Set(cover) => {
+            // The first picture is the one shown: the new one takes its
+            // place, ahead of the rest.
+            let rest: Vec<Picture> = ilst
+                .pictures()
+                .map(|pictures| pictures.skip(1).cloned().collect())
+                .unwrap_or_default();
+            ilst.remove_pictures();
+            ilst.insert_picture(picture_of(cover, PictureType::Other).0);
+            for picture in rest {
+                ilst.insert_picture(picture);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A number and its total in Vorbis comments: the number's key, the keys
+/// a total goes by, and what is to become of each.
+type CommentPair<'a> = (&'a str, &'a [&'a str], &'a Change<u32>, &'a Change<u32>);
+
+/// A number and its total in an MP4 atom: the atom, how long a new one
+/// is, and what is to become of each.
+type AtomPair<'a> = (&'a [u8; 4], usize, &'a Change<u32>, &'a Change<u32>);

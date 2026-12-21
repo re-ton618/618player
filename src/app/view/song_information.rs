@@ -6,11 +6,11 @@ use nsh_core::prelude::*;
 
 use super::format::{file_size, length, timestamp};
 use crate::app::store::store;
-use crate::app::{dates, room, Model};
+use crate::app::{dates, room, tag_editor, Message, Model};
 use crate::library::{MetadataState, Track};
 use crate::platform::room::Song;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
-use crate::ui::{caption, hint, strip, warning_strip};
+use crate::ui::{caption, chrome_text_button, hint, strip, warning_strip};
 
 /// The card on the left: the artwork as a square across its width, its
 /// right line outside.
@@ -27,6 +27,8 @@ const BYLINE_TEXT_SIZE: f32 = 12.0;
 const TAG_TEXT_SIZE: f32 = 9.0;
 const TAG_LETTER_SPACING: f32 = 0.8;
 const PLACEHOLDER_TEXT_SIZE: f32 = 10.0;
+/// The cell under the card that opens the tag editor, over its line.
+const EDIT_HEIGHT: f32 = 32.0;
 /// A section title: 28 and its bottom line, as the library's column
 /// titles are.
 const HEADER_HEIGHT: f32 = 29.0;
@@ -447,8 +449,31 @@ fn body(details: Details, artwork: Memo<SharedString>) -> View {
         .flex_1()
         .min_h(px(0.0))
         .flex_row()
-        .child(card(&details, artwork))
+        .child(card(&details, artwork).child(edit_tags()))
         .child(sections)
+}
+
+/// The cell under the card that opens the tag editor on the track shown:
+/// there for the user's own track, never for the track of a room this
+/// player is a guest of, and not on a phone.
+fn edit_tags() -> impl IntoElement {
+    let store = store();
+    let offered = store.select(tag_editor::offered_for_current);
+    when(offered, move || {
+        view()
+            .w_full()
+            .h(px(EDIT_HEIGHT + CHROME_BORDER_WIDTH))
+            .flex_shrink_0()
+            .flex_row()
+            .border_b_1()
+            .border_color(move || theme().border)
+            .child(
+                chrome_text_button("Edit Tags\u{2026}", move || {
+                    store.dispatch(Message::TagEditor(tag_editor::Message::CurrentPressed));
+                })
+                .flex_1(),
+            )
+    })
 }
 
 /// The current track as the Now Playing tab shows it beside the lyrics: the

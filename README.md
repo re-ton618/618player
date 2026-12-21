@@ -32,7 +32,7 @@ Accuracy matters more than looking good, so the gaps stay in the table.
 | Crossfade | **No** | Plug-in | Yes | Yes (desktop) |
 | Equalizer | Graphic 5–31 bands, parametric, AutoEq import | 18-band graphic, DSP chain | 10/15-band, DSP plug-ins | 10-band |
 | Output device choice / exclusive mode | **No** (system default) | Yes / WASAPI | Yes / WASAPI, ASIO | Not listed |
-| Tag editing | **No** | Yes | Yes | Not listed |
+| Tag editing | Yes on Windows and Linux (one track, or an album's or a playlist's shared tags); **No** on Android | Yes | Yes | Not listed |
 | CUE sheets | **No** | Yes | Yes | Not listed |
 | M3U import / export | **No** | Yes | Yes | Not listed |
 | Smart playlists | **No** (Recently Added and Most Played views only) | Autoplaylists | Auto playlists | Not listed |
