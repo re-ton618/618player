@@ -9,9 +9,8 @@ use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
 use super::albums::{
-    columns_in, overlay, side_in, tag, ARTISTS_TEXT_SIZE, ARTIST_TEXT_SIZE, CLOSE_CELL_SIZE,
-    HEADER_HEIGHT, HEADER_PADDING_X, HEADER_PADDING_Y, INFO_GAP, INFO_PADDING, NAME_TEXT_SIZE,
-    TITLE_TEXT_SIZE,
+    columns_in, overlay, side_in, tag, ARTISTS_TEXT_SIZE, HEADER_HEIGHT, HEADER_PADDING_X,
+    INFO_GAP, INFO_PADDING, NAME_TEXT_SIZE, TITLE_TEXT_SIZE,
 };
 use super::BAR_ICON_SIZE;
 use crate::app::listing::Listing;
@@ -36,10 +35,8 @@ const TILE_EXTRA: f32 = INFO_HEIGHT + CHROME_BORDER_WIDTH;
 const COVERS: usize = 4;
 /// The line of the analysis: inset 10 across, as a row's cells are.
 const PROGRESS_PADDING_X: f32 = 10.0;
-/// What is done with the open mix: a row of cells this tall at the foot of
-/// its header, each with its line.
-const ACTION_HEIGHT: f32 = 26.0;
-const ACTION_GAP: f32 = 6.0;
+/// Each of the two rows beside the open mix's covers: as high as a cover.
+const HEADER_ROW_HEIGHT: f32 = HEADER_HEIGHT / 2.0;
 /// A line of what the tab waits for.
 const AWAITED_TEXT_SIZE: f32 = 11.0;
 const AWAITED_HEIGHT: f32 = 29.0;
@@ -390,72 +387,79 @@ pub(in crate::app) fn mix_view() -> impl IntoElement {
 }
 
 /// What the open mix tells of itself, on `card` with its bottom line: its
-/// covers; its name over what it is made of and how much of it there is;
-/// the cells that play it, shuffle it, queue it and keep it as a playlist;
-/// and at its end the cell that closes it.
+/// covers, two rows of two, and beside them two rows as high as the
+/// covers'. The upper has its name and, at its end, the cell that closes
+/// it; the lower is the cells that play it, shuffle it, queue it and keep
+/// it as a playlist, sharing the row's width.
 fn header(store: Store, close: impl Fn() + Copy + 'static) -> View {
     let border = move || theme().border;
     let opened = store.select(|model| model.mixes.opened().cloned());
-    let read = move |of: fn(&Tile) -> SharedString| {
-        move || opened.with(|mix| mix.as_ref().map(of).unwrap_or_default())
-    };
+    let title =
+        move || opened.with(|mix| mix.as_ref().map(|mix| mix.title.clone()).unwrap_or_default());
     let ask = move |message: &dyn Fn(Rule) -> Message| {
         let rule = opened.with_untracked(|mix| mix.as_ref().map(|mix| mix.rule.clone()));
         if let Some(rule) = rule {
             store.dispatch(message(rule));
         }
     };
-    let action = move |cell: ButtonElement| {
-        cell.h(px(ACTION_HEIGHT))
-            .border_1()
-            .border_color(border)
-    };
+    let action = move |cell: ButtonElement| cell.flex_1().min_w(px(0.0)).h_full().justify_center();
+    let after = move |cell: ButtonElement| action(cell).border_l_1().border_color(border);
 
     let identity = view()
-        .w_full()
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .px(px(HEADER_PADDING_X))
+        .justify_center()
         .gap(px(4.0))
         .child(tag("MIX OF THE DAY"))
         .child(
-            text(read(|mix| mix.title.clone()))
+            text(title)
                 .text_size(px(NAME_TEXT_SIZE))
                 .font_weight(FontWeight::SEMIBOLD)
                 .number_of_lines(1)
                 .text_color(move || theme().foreground),
-        )
+        );
+    let named = view()
+        .w_full()
+        .h(px(HEADER_ROW_HEIGHT))
+        .flex_shrink_0()
+        .flex_row()
+        .border_b_1()
+        .border_color(border)
+        .child(identity)
         .child(
-            text(read(|mix| {
-                SharedString::from(format!("{} \u{b7} {}", mix.about, mix.detail))
-            }))
-            .text_size(px(ARTIST_TEXT_SIZE))
-            .number_of_lines(1)
-            .text_color(move || theme().muted_foreground),
+            chrome_button(Icon::Close, BAR_ICON_SIZE, "Close mix", Tone::Danger, close)
+                .w(px(HEADER_ROW_HEIGHT))
+                .h_full()
+                .flex_shrink_0()
+                .border_l_1()
+                .border_color(border),
         );
     let actions = view()
         .w_full()
+        .flex_1()
+        .min_h(px(0.0))
         .flex_row()
-        .flex_wrap()
-        .overflow_hidden()
-        .h(px(ACTION_HEIGHT))
-        .gap(px(ACTION_GAP))
         .child(action(ui::accent_button("Play", move || {
             ask(&|rule| Message::MixPlayPressed {
                 rule,
                 shuffled: false,
             });
         })))
-        .child(action(ui::button("Shuffle", move || {
+        .child(after(ui::button("Shuffle", move || {
             ask(&|rule| Message::MixPlayPressed {
                 rule,
                 shuffled: true,
             });
         })))
-        .child(action(ui::button("Play Next", move || {
+        .child(after(ui::button("Play Next", move || {
             ask(&|rule| Message::MixQueuePressed { rule, next: true });
         })))
-        .child(action(ui::button("Add to Queue", move || {
+        .child(after(ui::button("Add to Queue", move || {
             ask(&|rule| Message::MixQueuePressed { rule, next: false });
         })))
-        .child(action(ui::button("Save as Playlist", move || {
+        .child(after(ui::button("Save as Playlist", move || {
             ask(&Message::MixSavePressed);
         })));
 
@@ -487,24 +491,7 @@ fn header(store: Store, close: impl Fn() + Copy + 'static) -> View {
                 .flex_1()
                 .min_w(px(0.0))
                 .h_full()
-                .px(px(HEADER_PADDING_X))
-                .py(px(HEADER_PADDING_Y))
-                .justify_between()
-                .child(identity)
+                .child(named)
                 .child(actions),
-        )
-        .child(
-            chrome_button(
-                Icon::Close,
-                BAR_ICON_SIZE,
-                "Close mix",
-                Tone::Danger,
-                close,
-            )
-            .w(px(CLOSE_CELL_SIZE))
-            .h(px(CLOSE_CELL_SIZE + CHROME_BORDER_WIDTH))
-            .border_l_1()
-            .border_b_1()
-            .border_color(border),
         )
 }
