@@ -7,7 +7,8 @@
 //! of their own and are never waited on. What it has done is in the
 //! database, a row a track ([`super::features`]): it picks up where it
 //! was when the app starts again, and a track is analysed once, until
-//! its file changes or the analysis does.
+//! its file changes or the analysis does; one it failed on is tried
+//! again a day later ([`features::FAILED_FOR`]), not before.
 //!
 //! It stops between two packets of a file when it is paused, when the
 //! device may not be worked on ([`crate::platform::may_analyse`]) or when
@@ -231,7 +232,7 @@ impl<T: FnMut(Progress)> Worker<T> {
                 self.wait((held == Activity::Waiting).then_some(ALLOWED_CHECK));
                 continue;
             }
-            let jobs = features::due(&connection, analysis::VERSION, BATCH)?;
+            let jobs = features::due(&connection, analysis::VERSION, features::now(), BATCH)?;
             if jobs.is_empty() {
                 self.tell(&connection, Activity::Done, true)?;
                 self.wait(None);
@@ -279,7 +280,7 @@ impl<T: FnMut(Progress)> Worker<T> {
         if !due {
             return Ok(());
         }
-        let (total, left) = features::counts(connection, analysis::VERSION)?;
+        let (total, left) = features::counts(connection, analysis::VERSION, features::now())?;
         let progress = Progress {
             total,
             analysed: total - left.min(total),
@@ -393,7 +394,27 @@ mod tests {
         let end = awaited(&told, |progress| done(progress) && progress.total == 3);
         assert_eq!(end.analysed, 3);
         drop(analyser);
-        assert!(features::due(cache.connection(), analysis::VERSION, 10)?.is_empty());
+        let due = features::due(cache.connection(), analysis::VERSION, features::now(), 10)?;
+        assert!(due.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_fails_is_tried_once_and_counted_as_analysed() -> CacheResult<()> {
+        static ANALYSED: AtomicUsize = AtomicUsize::new(0);
+        fn failing(_: &Path, _: &dyn Fn() -> bool) -> Result<Features, String> {
+            ANALYSED.fetch_add(1, Ordering::Relaxed);
+            Err("drive away".to_owned())
+        }
+        let (directory, _cache, _) = library(&["a.flac", "b.flac"])?;
+        let database = directory.path().join("library.sqlite3");
+        let (analyser, told) = started(&database, false, failing, always);
+
+        let end = awaited(&told, done);
+        assert_eq!((end.total, end.analysed), (2, 2));
+        drop(analyser);
+        assert_eq!(ANALYSED.load(Ordering::Relaxed), 2);
+        assert_eq!(rows(&database), 2);
         Ok(())
     }
 
