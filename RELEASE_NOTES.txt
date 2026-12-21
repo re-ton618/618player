@@ -1,12 +1,18 @@
-Listen Together: guests can ask the host to queue songs and playlists.
+Daily mixes, a tag editor, a duplicate finder, a sleep timer, a waveform seek bar, and updates from inside the app.
 
-- Listen Together: a host can let a guest queue music, from that guest's row in Room participants. Pick Allow queueing (you accept or deny each request), Auto queue singles, or Queue all
-- Listen Together: a guest who is allowed gets two buttons, Queue a song and Share a playlist, and picks from their own library
-- Listen Together: the host sees each request under the room and accepts or denies it. An accepted song is sent over, saved to the host's library and plays next
-- Listen Together: a shared playlist is added to the host's playlists too
-- Listen Together: the guest sees if a request was queued or denied, and the note goes away after 5 seconds
-- Listen Together: Now Playing and Song Information show the room's track, cover and lyrics while you are in a room
-- Settings: a simpler theme switcher, and four volume styles for the playback bar
-- The Settings button is now on the right of the top bar
-- Fixed long setting names being cut off
-- Good to know: both people need this version to queue music; a song larger than 256 MB cannot be sent; a shared playlist sends up to 500 songs
+- Mixes: a new Mixes tab of playlists made for you, the same all day and new the next: On Repeat, More Like Lately, Dig Up, Fresh In, two genre mixes, Calm, Energy, Running, Focus, a decade and Unheard. A mix shows once it has songs enough, and the tab says what each still waits for
+- Mixes: your tracks are analysed once in the background (tempo, loudness, brightness, energy, key) for the mixes by sound. It works slowly, carries on across restarts and can be paused; on Android it runs only while charging unless you start it
+- Tag editor: Edit Tags in a track's menu, an album's menu and Song Information changes a track's title, artist, album, album artist, genre, date, track and disc numbers, composer and cover. An album or a playlist is edited by the tags its tracks share. Nothing is written before Save (Windows and Linux; not on Android)
+- Duplicates: a new Duplicates tab (also in Settings > Library) groups the copies of one song, each with its format, quality, size, length, album and folder. Sure matches come first with the best copy suggested to keep; possible ones are apart and never chosen for you
+- Duplicates: removing asks once, saying how many files go, how much room they free and whether they go to the Trash or are deleted for good. The removed copy's places in playlists, its listens and its plays go to the copy that stays
+- Sleep timer: a new Sleep Timer tab pauses after so many minutes or at a time on the clock, or pauses and closes the app (pause only on Android). The volume fades out over the last eight seconds, and a crescent shows in the top bar while a timer is set
+- Seek bar: Settings > Appearance > Playback bar > Seek bar offers Waveform, the track's loudness from start to end, beside Line as before
+- Themes: Match album art (Settings > Appearance) draws the theme whose colors suit the cover of what plays, as light or dark as the one you chose
+- Visualizer: a new Topo style, a topographic map that moves with the music, is the style the app starts with; a note under the style's name says to scroll for the others
+- Updates: Settings > About checks for a new version, shows its changelog, downloads it and restarts into it. Check automatically: Off, 1 h, 6 h, 12 h or 24 h (1 h at first)
+- Settings: back up your settings, share them and import them from Settings > About
+- Settings > Debug: collect debug information (off at first) and copy it into a bug report. Nothing is noted while it is off, and nothing is written out
+- Listen Together: a guest whose library has the room's track plays its own copy in step with the room, and nothing is sent for it (Settings > Playback > Play my own copy of a room's track). A host that already has the song a guest asks to queue plays its own
+- Listen Together: a sound plays for the host when someone asks to join and when a guest leaves
+- Fixed a listen that was sometimes not recorded while the library was busy
+- Good to know: a room between this version and 0.1.14 works as before, with every file sent; a file longer than six hours keeps the line seek bar
