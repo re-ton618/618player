@@ -8,7 +8,9 @@
 //! database, a row a track ([`super::features`]): it picks up where it
 //! was when the app starts again, and a track is analysed once, until
 //! its file changes or the analysis does; one it failed on is tried
-//! again a day later ([`features::FAILED_FOR`]), not before.
+//! again a day later ([`features::FAILED_FOR`]), not before: with
+//! nothing due it looks again now and then ([`LOOK_AGAIN`]), since no
+//! waking comes when a failure is old enough.
 //!
 //! It leaves the file it is in between two packets when it is paused or
 //! when the library goes. That the device may no longer be worked on
@@ -41,6 +43,10 @@ const TOLD_EVERY: Duration = Duration::from_secs(1);
 const ALLOWED_CHECK: Duration = Duration::from_secs(30);
 /// How long it waits before it tries a database that failed again.
 const RETRY: Duration = Duration::from_secs(30);
+/// How often it looks whether something is due when nothing was: a
+/// track it failed on becomes due by time alone, and nothing wakes it
+/// then.
+const LOOK_AGAIN: Duration = Duration::from_secs(60 * 60);
 
 /// What the analysis is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -107,6 +113,7 @@ impl Analyser {
             paused,
             analysis::analyse_file,
             crate::platform::may_analyse,
+            LOOK_AGAIN,
             tell,
         )
     }
@@ -116,6 +123,7 @@ impl Analyser {
         paused: bool,
         analyse: Analyse,
         allowed: fn() -> bool,
+        look_again: Duration,
         tell: impl FnMut(Progress) + Send + 'static,
     ) -> Self {
         let control = Arc::new(Control {
@@ -135,6 +143,7 @@ impl Analyser {
                         woken,
                         analyse,
                         allowed,
+                        look_again,
                         tell,
                         told: None,
                     };
@@ -187,6 +196,8 @@ struct Worker<T> {
     woken: Receiver<()>,
     analyse: Analyse,
     allowed: fn() -> bool,
+    /// How long it waits with nothing due before it looks again.
+    look_again: Duration,
     tell: T,
     /// What was told last, and when.
     told: Option<(Progress, Instant)>,
@@ -268,7 +279,7 @@ impl<T: FnMut(Progress)> Worker<T> {
             let jobs = features::due(&connection, analysis::VERSION, now, BATCH)?;
             if jobs.is_empty() {
                 self.tell(counts, Activity::Done, true);
-                self.wait(None);
+                self.wait(Some(self.look_again));
                 continue;
             }
             for job in jobs {
@@ -335,6 +346,8 @@ mod tests {
 
     /// How long a test waits for the thread before it fails.
     const PATIENCE: Duration = Duration::from_secs(20);
+    /// How often the analysis of a test looks again with nothing due.
+    const LOOKS_AGAIN: Duration = Duration::from_millis(20);
 
     fn ready(_: &Path, _: &dyn Fn() -> bool) -> Result<Features, Failure> {
         Ok(told(120.0))
@@ -356,9 +369,16 @@ mod tests {
         allowed: fn() -> bool,
     ) -> (Analyser, Receiver<Progress>) {
         let (tell, told) = mpsc::channel();
-        let analyser = Analyser::spawn_with(database, paused, analyse, allowed, move |progress| {
-            let _ = tell.send(progress);
-        });
+        let analyser = Analyser::spawn_with(
+            database,
+            paused,
+            analyse,
+            allowed,
+            LOOKS_AGAIN,
+            move |progress| {
+                let _ = tell.send(progress);
+            },
+        );
         (analyser, told)
     }
 
@@ -446,6 +466,32 @@ mod tests {
         drop(analyser);
         assert_eq!(ANALYSED.load(Ordering::Relaxed), 2);
         assert_eq!(rows(&database), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failure_that_is_old_enough_is_tried_again_though_nothing_wakes_the_analysis(
+    ) -> CacheResult<()> {
+        static ANALYSED: AtomicUsize = AtomicUsize::new(0);
+        fn failing(_: &Path, _: &dyn Fn() -> bool) -> Result<Features, Failure> {
+            ANALYSED.fetch_add(1, Ordering::Relaxed);
+            Err(Failure::Failed("drive away".to_owned()))
+        }
+        let (directory, cache, _) = library(&["a.flac"])?;
+        let database = directory.path().join("library.sqlite3");
+        let (_analyser, told) = started(&database, false, failing, always);
+        awaited(&told, done);
+        assert_eq!(ANALYSED.load(Ordering::Relaxed), 1);
+
+        // More than a day passes, as the row tells it; the analysis is
+        // told nothing.
+        cache.connection().execute(
+            "UPDATE track_features SET analysed_at = analysed_at - ?1",
+            [features::FAILED_FOR + 60],
+        )?;
+        awaited(&told, |progress| progress.activity == Activity::Working);
+        awaited(&told, done);
+        assert_eq!(ANALYSED.load(Ordering::Relaxed), 2);
         Ok(())
     }
 
