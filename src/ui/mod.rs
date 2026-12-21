@@ -22,7 +22,8 @@ pub(crate) use menus::{
 pub(crate) use panel::{window_panel, PanelFit};
 pub(crate) use progress::{progress_fill, progress_line};
 pub(crate) use rows::{
-    accent_button, button, choice, label_column_row, section_title, LABEL_COLUMN_WIDTH, ROW_HEIGHT,
+    accent_button, button, choice, field, label_column_row, section_title, Field,
+    LABEL_COLUMN_WIDTH, ROW_HEIGHT,
 };
 pub(crate) use scrollbar::use_app_scrollbars;
 

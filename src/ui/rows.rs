@@ -4,7 +4,7 @@
 use nsh_base::{theme, ButtonElement};
 use nsh_core::prelude::*;
 
-use crate::theme::CHROME_BORDER_WIDTH;
+use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 
 /// A form row, and a single-line field in one.
 pub(crate) const ROW_HEIGHT: f32 = 36.0;
@@ -133,6 +133,75 @@ pub(crate) fn label_column_row(name: &'static str) -> View {
                         .text_color(move || theme().muted_foreground),
                 ),
         )
+}
+
+/// What tells the text field of one row from another's.
+pub(crate) struct Field<P> {
+    /// What it holds: what is typed is put in it.
+    pub(crate) typed: Signal<String>,
+    /// What it shows while it is empty.
+    pub(crate) placeholder: P,
+    /// The most characters it takes.
+    pub(crate) most: u32,
+    /// It has the focus when it appears.
+    pub(crate) auto_focus: bool,
+    /// Its whole text is selected when it takes the focus.
+    pub(crate) select_on_focus: bool,
+    /// It has a left edge, as the cells of a [`label_column_row`] have.
+    pub(crate) edged: bool,
+}
+
+/// A text field cell of a row on `card`: it fills what the row has left,
+/// on `background` while it is typed in. `on_change` is told what was
+/// typed, which `typed` then holds; `on_submit` is told of Enter.
+pub(crate) fn field<P: IntoReactive<String>>(
+    of: Field<P>,
+    on_change: impl Fn(&str) + 'static,
+    on_submit: impl Fn() + 'static,
+) -> View {
+    let typed = of.typed;
+    let input = nsh_base::input()
+        .value(typed)
+        .on_change(move |text: &str| {
+            typed.set(text.to_owned());
+            on_change(text);
+        })
+        .on_submit(move |_: &str| on_submit());
+    let input = if of.auto_focus {
+        input.auto_focus(true)
+    } else {
+        input
+    };
+    let input = if of.select_on_focus {
+        input.select_text_on_focus(true)
+    } else {
+        input
+    };
+    let input = input
+        .max_length(of.most)
+        .placeholder(of.placeholder)
+        .placeholder_color(|| color(tokens::text_faint()))
+        .caret_color(|| color(theme().primary))
+        .selection_color(|| color(theme().card).blend(color(theme().primary.opacity(0.35))))
+        .flex_1()
+        .min_w(px(0.0))
+        .text_size(px(CELL_TEXT_SIZE))
+        .text_color(move || theme().foreground);
+
+    let cell = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .flex_row()
+        .items_center()
+        .px(px(CELL_PADDING));
+    let cell = if of.edged {
+        cell.border_l_1().border_color(move || theme().border)
+    } else {
+        cell
+    };
+    cell.focus_within(|s| s.bg(move || theme().background))
+        .child(input)
 }
 
 /// The title of a section of a page: 28 and its bottom line on `card`, a
