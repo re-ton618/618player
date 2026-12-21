@@ -314,6 +314,7 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
                 }
                 self.emit(LibraryEvent::DuplicatesMerged(Box::new(merged)));
             }
+            LibraryCommand::DuplicatesLeft(tracks) => self.cache.duplicates_left(&tracks),
             LibraryCommand::FindHeld { ticket, songs } => self.find_held(ticket, &songs),
             LibraryCommand::Mixes(day) => match self.mixes(day) {
                 Ok(mixes) => self.emit(LibraryEvent::Mixes(Box::new(mixes))),

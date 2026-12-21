@@ -73,7 +73,8 @@ pub(super) enum Message {
     /// The user is sure.
     Confirmed(Vec<Merge>),
     /// The files of these tracks were removed, and those of the others
-    /// were not, each with why.
+    /// were not, each with why: the library is told of those, which are
+    /// tracks of their own again.
     FilesRemoved {
         gone: Vec<i64>,
         left: Vec<(i64, String)>,
@@ -495,7 +496,14 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
             model.duplicates.removing = true;
             return vec![Effect::Library(LibraryCommand::MergeDuplicates(merges))];
         }
-        Message::FilesRemoved { gone, left } => return files_removed(model, gone, left),
+        Message::FilesRemoved { gone, left } => {
+            let stayed: Vec<i64> = left.iter().map(|(track, _)| *track).collect();
+            let mut effects = files_removed(model, gone, left, None);
+            if !stayed.is_empty() {
+                effects.push(Effect::Library(LibraryCommand::DuplicatesLeft(stayed)));
+            }
+            return effects;
+        }
     }
     Vec::new()
 }
@@ -533,10 +541,7 @@ pub(super) fn merged(model: &mut Model, merged: Merged) -> Vec<Effect> {
     }
     model.duplicates.refused = refused;
     if removals.is_empty() {
-        let left = failed
-            .map(|error| vec![(0, format!("the library did not take it ({error})"))])
-            .unwrap_or_default();
-        effects.extend(files_removed(model, Vec::new(), left));
+        effects.extend(files_removed(model, Vec::new(), Vec::new(), failed));
         return effects;
     }
     model.mark_stale(super::Listing::MostPlayed);
@@ -571,28 +576,9 @@ fn play_kept_copy(model: &mut Model) -> Vec<Effect> {
     effects
 }
 
-/// The removal ended: the tracks whose files are gone go absent, as one
-/// deleted from its menu does, and what came of it all is said.
-fn files_removed(model: &mut Model, gone: Vec<i64>, left: Vec<(i64, String)>) -> Vec<Effect> {
-    let freed: u64 = gone.iter().map(|&id| size_of(model)(id)).sum();
-    let mut effects = Vec::new();
-    for &track in &gone {
-        effects.extend(model.file_deleted(track));
-    }
-    let refused = std::mem::take(&mut model.duplicates.refused);
-    let mut said = match gone.len() {
-        0 => "No copy was removed.".to_owned(),
-        count => format!(
-            "Removed {}, freeing {}. What was theirs in playlists, play counts and listening \
-             history is now with the copies that stayed.",
-            copies(count),
-            super::view::file_size(freed)
-        ),
-    };
-    let reasons = refused
-        .iter()
-        .map(|(_, why)| why.said().to_owned())
-        .chain(left.into_iter().map(|(_, why)| why));
+/// " 2 copies left where they are: {reason}." for each reason there is,
+/// in the order they first come.
+fn say_left(said: &mut String, reasons: impl Iterator<Item = String>) {
     let mut counted: Vec<(String, usize)> = Vec::new();
     for reason in reasons {
         match counted.iter_mut().find(|(known, _)| *known == reason) {
@@ -603,6 +589,46 @@ fn files_removed(model: &mut Model, gone: Vec<i64>, left: Vec<(i64, String)>) ->
     for (reason, count) in counted {
         said.push_str(&format!(" {} left {}: {reason}.", copies(count), where_left(count)));
     }
+}
+
+/// The removal ended: the tracks whose files are gone go absent, as one
+/// deleted from its menu does, and what came of it all is said. The
+/// copies `left` were merged and their files stayed; with `failed`, why
+/// the library merged nothing.
+fn files_removed(
+    model: &mut Model,
+    gone: Vec<i64>,
+    left: Vec<(i64, String)>,
+    failed: Option<String>,
+) -> Vec<Effect> {
+    let freed: u64 = gone.iter().map(|&id| size_of(model)(id)).sum();
+    let mut effects = Vec::new();
+    for &track in &gone {
+        effects.extend(model.file_deleted(track));
+    }
+    let refused = std::mem::take(&mut model.duplicates.refused);
+    let mut said = match (gone.len(), failed) {
+        (0, None) => "No copy was removed.".to_owned(),
+        (0, Some(error)) => {
+            format!("No copy was removed: the library did not take it ({error}).")
+        }
+        (count, _) => format!(
+            "Removed {}, freeing {}. What was theirs in playlists, play counts and listening \
+             history is now with the copies that stayed.",
+            copies(count),
+            super::view::file_size(freed)
+        ),
+    };
+    // Those left by the disk were merged before, those the library
+    // refused were not: they are told apart.
+    if !left.is_empty() {
+        say_left(&mut said, left.into_iter().map(|(_, why)| why));
+        said.push_str(
+            " What was theirs in playlists, play counts and listening history is with the \
+             copies that stayed all the same.",
+        );
+    }
+    say_left(&mut said, refused.iter().map(|(_, why)| why.said().to_owned()));
     let state = &mut model.duplicates;
     state.said = Some(said);
     state.removing = false;
@@ -957,7 +983,63 @@ mod tests {
         assert!(app.tracks[1].present);
         assert_eq!(
             app.duplicates.said(),
-            Some("No copy was removed. 1 copy left where it is: the system has no trash here.")
+            Some(
+                "No copy was removed. 1 copy left where it is: the system has no trash here. \
+                 What was theirs in playlists, play counts and listening history is with the \
+                 copies that stayed all the same."
+            )
+        );
+    }
+
+    #[test]
+    fn the_library_is_told_of_exactly_the_copies_whose_files_were_left() {
+        let mut app = app();
+        tell(&mut app, vec![group(MatchLevel::Strong, &[1, 2, 3])], Vec::new());
+        let told = |effects: Vec<Effect>| -> Vec<Vec<i64>> {
+            effects
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    Effect::Library(LibraryCommand::DuplicatesLeft(tracks)) => Some(tracks),
+                    _ => None,
+                })
+                .collect()
+        };
+        let done = Message::FilesRemoved {
+            gone: vec![2],
+            left: vec![(3, "the system has no trash here".to_owned())],
+        };
+        assert_eq!(told(press(&mut app, done)), [vec![3]]);
+        // Where their history went is said right after them.
+        let said = app.duplicates.said().unwrap();
+        assert!(
+            said.ends_with(
+                "1 copy left where it is: the system has no trash here. What was theirs in \
+                 playlists, play counts and listening history is with the copies that stayed \
+                 all the same."
+            ),
+            "{said}"
+        );
+
+        // With none left the library is told nothing, nor is it of the
+        // copies it refused itself, which it never merged.
+        let done = Message::FilesRemoved {
+            gone: vec![3],
+            left: Vec::new(),
+        };
+        assert!(told(press(&mut app, done)).is_empty());
+        let merged = Merged {
+            refused: vec![(2, Refusal::Changed)],
+            failed: Some("disk full".to_owned()),
+            ..Merged::default()
+        };
+        let event = LibraryEvent::DuplicatesMerged(Box::new(merged));
+        assert!(told(app_update(&mut app, AppMessage::LibraryEvent(event))).is_empty());
+        assert_eq!(
+            app.duplicates.said(),
+            Some(
+                "No copy was removed: the library did not take it (disk full). 1 copy left \
+                 where it is: its file changed since it was scanned."
+            )
         );
     }
 
