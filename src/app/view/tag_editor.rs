@@ -12,7 +12,7 @@ use nsh_base::{input, theme};
 use nsh_core::prelude::*;
 
 use crate::app::store::{store, Store};
-use crate::app::tag_editor::{Editor, Field, Line, Message as EditorMessage, Stage, Status};
+use crate::app::tag_editor::{Editor, Field, Line, Message as EditorMessage, Stage};
 use crate::app::Message;
 use super::BAR_ICON_SIZE;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
@@ -99,7 +99,13 @@ fn editor(store: Store) -> impl IntoElement {
         Shown::Form => form(store).into_element(),
         Shown::Report => report(store).into_element(),
     });
+    // The line is made again when there comes to be one, or it turns to
+    // or from a warning; what it says meanwhile, it follows.
     let status = of(store, None, Editor::status);
+    let warning = computed(move || status.with(|status| status.as_ref().map(|status| status.warning)));
+    let said = computed(move || {
+        status.with(|status| status.as_ref().map(|status| status.said.clone()).unwrap_or_default())
+    });
     // The row of Save is there once there is something to save.
     let changed = of(store, false, |editor| {
         matches!(editor.stage(), Stage::Editing | Stage::Saving) && editor.changes() > 0
@@ -193,7 +199,7 @@ fn editor(store: Store) -> impl IntoElement {
                     .child(body),
             )
             .child(dynamic(move || {
-                status.get().map(|Status { said, warning }| {
+                warning.get().map(|warning| {
                     let line = if warning {
                         warning_strip(said)
                     } else {
