@@ -581,8 +581,9 @@ enum Effect {
     /// Shows the system's file dialog for a picture; the one picked comes
     /// back read, as [`tag_editor::Message::CoverPicked`] of this request.
     PickCover(u64),
-    /// The covers the lists keep are read again: a file's was written.
-    ForgetCovers,
+    /// The covers the lists keep of these are read again: their files'
+    /// were written. Every other cover is kept.
+    ForgetCovers(thumbnails::Written),
     /// Keeps the workspace, as its file holds it, for the next launch.
     SaveWorkspace(String),
     /// Saves the session for the next launch, soon and off the UI thread.

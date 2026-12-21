@@ -12,7 +12,7 @@ use nsh_base::{button, dialog, input, theme};
 use nsh_core::prelude::*;
 
 use crate::app::store::{store, Store};
-use crate::app::tag_editor::{Editor, Field, Line, Message as EditorMessage, Stage};
+use crate::app::tag_editor::{Editor, Field, Line, Message as EditorMessage, Stage, Status};
 use crate::app::Message;
 use super::BAR_ICON_SIZE;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
@@ -128,10 +128,7 @@ fn editor(store: Store) -> impl IntoElement {
         Shown::Form => form(store).into_element(),
         Shown::Report => report(store).into_element(),
     });
-    let status = of(store, (String::new(), false), Editor::status);
-    let said = computed(move || SharedString::from(status.get().0));
-    let wrong = computed(move || status.get().1);
-    let told = computed(move || status.with(|(said, _)| !said.is_empty()));
+    let status = of(store, None, Editor::status);
     // The row of Save is there once there is something to save.
     let changed = of(store, false, |editor| {
         matches!(editor.stage(), Stage::Editing | Stage::Saving) && editor.changes() > 0
@@ -223,14 +220,14 @@ fn editor(store: Store) -> impl IntoElement {
                 .min_h(px(0.0))
                 .child(body),
         )
-        .child(when(told, move || {
-            dynamic(move || {
-                let line = if wrong.get() {
+        .child(dynamic(move || {
+            status.get().map(|Status { said, warning }| {
+                let line = if warning {
                     warning_strip(said)
                 } else {
                     strip(said)
                 };
-                line.border_b_1().border_color(border).into_element()
+                line.border_b_1().border_color(border)
             })
         }))
         .child(when(changed, save));

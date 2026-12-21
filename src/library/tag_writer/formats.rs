@@ -341,12 +341,12 @@ impl Loaded {
                         let (picture, information) = picture_of(cover, PictureType::CoverFront);
                         // The picture blocks of the file come first, as
                         // the player reads them.
-                        if let Some(index) = shown_picture(file.pictures()) {
+                        if let Some(index) = shown_picture(file.pictures().iter().map(block)) {
                             file.set_picture(index, picture, information);
                         } else {
                             let comments =
                                 file.vorbis_comments_mut().expect("the file has comments now");
-                            match shown_picture(comments.pictures()) {
+                            match shown_picture(comments.pictures().iter().map(block)) {
                                 Some(index) => comments.set_picture(index, picture, information),
                                 None => file.set_picture(usize::MAX, picture, information),
                             }
@@ -364,7 +364,8 @@ impl Loaded {
                     }
                     Change::Set(cover) => {
                         let (picture, information) = picture_of(cover, PictureType::CoverFront);
-                        let index = shown_picture(comments.pictures()).unwrap_or(usize::MAX);
+                        let index = shown_picture(comments.pictures().iter().map(block))
+                            .unwrap_or(usize::MAX);
                         comments.set_picture(index, picture, information);
                     }
                 }
@@ -417,11 +418,17 @@ fn date_of(timestamp: &Timestamp) -> String {
 
 /// The picture of `pictures` the player shows: the front cover, else the
 /// first.
-fn shown_picture(pictures: &[(Picture, PictureInformation)]) -> Option<usize> {
+fn shown_picture<'a>(pictures: impl IntoIterator<Item = &'a Picture>) -> Option<usize> {
+    let mut pictures = pictures.into_iter().peekable();
+    let first = pictures.peek().map(|_| 0);
     pictures
-        .iter()
-        .position(|(picture, _)| picture.pic_type() == PictureType::CoverFront)
-        .or(if pictures.is_empty() { None } else { Some(0) })
+        .position(|picture| picture.pic_type() == PictureType::CoverFront)
+        .or(first)
+}
+
+/// The picture of a picture block.
+fn block((picture, _): &(Picture, PictureInformation)) -> &Picture {
+    picture
 }
 
 fn picture_of(cover: &Cover, kind: PictureType) -> (Picture, PictureInformation) {
@@ -448,10 +455,24 @@ fn frame_id(id: &'static str) -> FrameId<'static> {
 
 /// A frame as a snapshot has it: whole, but for the encoding its text is
 /// written in, which a tag of another version changes and no reader shows.
-fn frame_said(frame: &Frame<'static>) -> String {
-    let mut frame = frame.clone();
+pub(super) fn frame_said(frame: &Frame<'static>) -> String {
     let utf8 = TextEncoding::UTF8;
-    let mut picture = String::new();
+    // A picture is megabytes, and is not copied to say this of it: its
+    // line is made of all the frame holds but that encoding.
+    if let Frame::Picture(frame) = frame {
+        let picture = &frame.picture;
+        return format!(
+            "Picture {:?} {:?} {:?} {:?} {:?} {} bytes {}",
+            frame.id(),
+            frame.flags(),
+            picture.pic_type(),
+            picture.mime_type(),
+            picture.description(),
+            picture.data().len(),
+            hash(picture.data())
+        );
+    }
+    let mut frame = frame.clone();
     match &mut frame {
         Frame::Text(frame) => frame.encoding = utf8,
         Frame::UserText(frame) => frame.encoding = utf8,
@@ -460,13 +481,9 @@ fn frame_said(frame: &Frame<'static>) -> String {
         Frame::UnsynchronizedText(frame) => frame.encoding = utf8,
         Frame::KeyValue(frame) => frame.encoding = utf8,
         Frame::Timestamp(frame) => frame.encoding = utf8,
-        Frame::Picture(frame) => {
-            frame.encoding = utf8;
-            picture = hash(frame.picture.data());
-        }
         _ => {}
     }
-    format!("{frame:?} {picture}")
+    format!("{frame:?} ")
 }
 
 fn text_of(tag: &Id3v2Tag, id: &'static str) -> Option<String> {
@@ -569,12 +586,11 @@ fn apply_id3(tag: &mut Id3v2Tag, edit: &Edit) -> Result<(), String> {
             continue;
         }
         let (had_number, had_total) = pair_of(tag, id);
-        let now = |change: &Change<u32>, had: Option<String>| match change {
-            Change::Keep => had,
-            Change::Set(number) => Some(number.to_string()),
-            Change::Clear => None,
-        };
-        let value = match (now(number, had_number), now(total, had_total)) {
+        let now = (
+            number.resolve(had_number, u32::to_string),
+            total.resolve(had_total, u32::to_string),
+        );
+        let value = match now {
             (None, None) => None,
             (Some(number), None) => Some(number),
             // A total alone still stands behind a number: none.
@@ -587,17 +603,10 @@ fn apply_id3(tag: &mut Id3v2Tag, edit: &Edit) -> Result<(), String> {
         Change::Clear => tag.retain(|frame| !matches!(frame, Frame::Picture(_))),
         Change::Set(cover) => {
             // The picture the player shows gives way; any other stays.
-            let kinds: Vec<PictureType> = (&*tag)
-                .into_iter()
-                .filter_map(|frame| match frame {
-                    Frame::Picture(frame) => Some(frame.picture.pic_type()),
-                    _ => None,
-                })
-                .collect();
-            let shown = kinds
-                .iter()
-                .position(|kind| *kind == PictureType::CoverFront)
-                .or(if kinds.is_empty() { None } else { Some(0) });
+            let shown = shown_picture((&*tag).into_iter().filter_map(|frame| match frame {
+                Frame::Picture(frame) => Some(&frame.picture),
+                _ => None,
+            }));
             let mut at = 0;
             tag.retain(|frame| {
                 if !matches!(frame, Frame::Picture(_)) {
@@ -732,13 +741,8 @@ fn apply_comments(comments: &mut VorbisComments, edit: &Edit) {
         // Both are written anew, each under its own key: a total that
         // stood behind the number is neither lost nor said twice.
         let (had_number, had_total) = comment_pair(comments, key, totals);
-        let now = |change: &Change<u32>, had: Option<String>| match change {
-            Change::Keep => had,
-            Change::Set(number) => Some(number.to_string()),
-            Change::Clear => None,
-        };
-        set_comment(comments, &[key], now(number, had_number));
-        set_comment(comments, totals, now(total, had_total));
+        set_comment(comments, &[key], number.resolve(had_number, u32::to_string));
+        set_comment(comments, totals, total.resolve(had_total, u32::to_string));
     }
 }
 
@@ -793,11 +797,12 @@ fn apply_mp4(ilst: &mut Ilst, edit: &Edit) -> Result<(), String> {
             continue;
         }
         let (had_number, had_total) = atom_pair(ilst, ident);
-        let now = |change: &Change<u32>, had: Option<u16>| match change {
-            Change::Keep => Ok(had.unwrap_or(0)),
-            Change::Clear => Ok(0),
-            Change::Set(number) => u16::try_from(*number)
-                .map_err(|_| "An M4A file holds numbers up to 65535.".to_owned()),
+        let fits = |number: &u32| {
+            u16::try_from(*number).map_err(|_| "An M4A file holds numbers up to 65535.".to_owned())
+        };
+        // Zero is how the atom says none.
+        let now = |change: &Change<u32>, had: Option<u16>| {
+            change.resolve(had.map(Ok), fits).unwrap_or(Ok(0))
         };
         let (number, total) = (now(number, had_number)?, now(total, had_total)?);
         let ident = AtomIdent::Fourcc(*ident);

@@ -372,9 +372,9 @@ impl Store {
                 Effect::PickFilters => self.pick_filters(),
                 Effect::InspectTags(reading) => self.inspect_tags(reading),
                 Effect::PickCover(request) => self.pick_cover(request),
-                Effect::ForgetCovers => {
-                    self.thumbnails.forget();
-                    self.album_covers.forget();
+                Effect::ForgetCovers(written) => {
+                    self.thumbnails.forget(&written);
+                    self.album_covers.forget(&written);
                 }
                 Effect::ChooseDiscordPresence(shown) => crate::platform::presence::choose(shown),
                 Effect::PairWithMornye { address, pin } => self.ask_mornye(
@@ -946,24 +946,10 @@ impl Store {
             .title("Import filters")
             .button_label("Import");
         spawn(async move {
-            let path = match pick_paths(dialog).await {
-                Ok(picked) => picked.into_iter().flatten().next(),
-                Err(error) => {
-                    eprintln!("Filter list dialog failed: {error}");
-                    None
-                }
-            };
-            let Some(path) = path else {
-                return;
-            };
-            let name = path.file_name().map_or_else(
-                || path.display().to_string(),
-                |name| name.to_string_lossy().into_owned(),
-            );
-            let text = blocking(move || read_filter_list(&path))
-                .await
-                .unwrap_or_else(|error| Err(error.to_string()));
-            store.dispatch(Message::EqualizerFiltersRead { name, text });
+            if let Some((name, text)) = pick_and_read(dialog, "Filter list", read_filter_list).await
+            {
+                store.dispatch(Message::EqualizerFiltersRead { name, text });
+            }
         });
     }
 }
@@ -996,32 +982,38 @@ impl Store {
             .title("Choose a cover")
             .button_label("Choose");
         spawn(async move {
-            let path = match pick_paths(dialog).await {
-                Ok(picked) => picked.into_iter().flatten().next(),
-                Err(error) => {
-                    eprintln!("Cover dialog failed: {error}");
-                    None
-                }
-            };
-            let picked = match path {
-                Some(path) => {
-                    let name = path.file_name().map_or_else(
-                        || path.display().to_string(),
-                        |name| name.to_string_lossy().into_owned(),
-                    );
-                    let cover = blocking(move || tag_writer::Cover::read(&path))
-                        .await
-                        .unwrap_or_else(|error| Err(error.to_string()));
-                    Some(cover.map(|cover| tag_editor::Picked { name, cover }))
-                }
-                None => None,
-            };
+            let picked = pick_and_read(dialog, "Cover", tag_writer::Cover::read)
+                .await
+                .map(|(name, cover)| cover.map(|cover| tag_editor::Picked { name, cover }));
             store.dispatch(Message::TagEditor(tag_editor::Message::CoverPicked {
                 request,
                 picked,
             }));
         });
     }
+}
+
+/// Asks the user for one file, in the system's `dialog`, and reads it off
+/// the UI thread: the name it is shown by, and what `read` made of it.
+/// None when the user chose none, or the dialog failed (`what` names it
+/// then).
+async fn pick_and_read<T: Send + 'static>(
+    dialog: OpenDialog,
+    what: &'static str,
+    read: impl FnOnce(&std::path::Path) -> Result<T, String> + Send + 'static,
+) -> Option<(String, Result<T, String>)> {
+    let path = match pick_paths(dialog).await {
+        Ok(picked) => picked.into_iter().flatten().next(),
+        Err(error) => {
+            eprintln!("{what} dialog failed: {error}");
+            None
+        }
+    }?;
+    let name = tag_editor::file_name(&path);
+    let read = blocking(move || read(&path))
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()));
+    Some((name, read))
 }
 
 /// The text of the filter list at `path`: at most

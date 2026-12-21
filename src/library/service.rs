@@ -19,7 +19,7 @@ use super::features;
 use super::listens::{self, Moment};
 use super::metadata::{self, MetadataJob};
 use super::mixes::{self, Mixes};
-use super::scanner::{self, is_within};
+use super::scanner::{self, DiscoveredTrack, is_within};
 use super::stats::{self, Period, Report};
 use super::watcher::{Change, Dirty, Pending, Watcher};
 use super::tag_writer::{self, Outcome, WriteError};
@@ -218,8 +218,8 @@ struct Writing {
     left: std::vec::IntoIter<TagEdit>,
     /// What became of those that are done, in the order they were asked.
     written: Vec<TagsWritten>,
-    /// The folders of the files that were written, to look at again.
-    folders: Vec<PathBuf>,
+    /// The tracks whose files were written, to take up as they are now.
+    taken_up: Vec<i64>,
 }
 
 impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
@@ -335,7 +335,7 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
             LibraryCommand::WriteTags(edits) => self.writes.push_back(Writing {
                 written: Vec::with_capacity(edits.len()),
                 left: edits.into_iter(),
-                folders: Vec::new(),
+                taken_up: Vec::new(),
             }),
         }
     }
@@ -455,33 +455,31 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
     /// their tags due to be read) and tells what became of every edit.
     /// One file a pass, so that whatever else is asked is not kept
     /// waiting; on this thread, so that no scan sees a file half done. A
-    /// scan between two files finds those already written, and the look
-    /// at the end, like the watcher's later, finds nothing new of them.
+    /// scan between two files finds those already written, and the
+    /// watcher's look later finds nothing new of them. No folder is
+    /// walked for it: what else changed beside them is the watcher's to
+    /// find.
     fn write_next(&mut self) {
         let Some(writing) = self.writes.front_mut() else {
             return;
         };
         if let Some(TagEdit { track, edit }) = writing.left.next() {
-            let path = self
-                .cache
-                .track(track)
-                .filter(|track| track.present)
-                .map(|track| track.path.clone());
+            let known = self.cache.track(track).filter(|track| track.present);
+            let album = known.map_or_else(String::new, |track| track.album_identity().to_owned());
+            let path = known.map(|track| track.path.clone());
             let result = match &path {
                 Some(path) => tag_writer::write(path, &edit),
                 None => Err(WriteError::Failed(
                     "The library has no such file any more.".to_owned(),
                 )),
             };
-            if result == Ok(Outcome::Written)
-                && let Some(folder) = path.as_deref().and_then(Path::parent)
-                && !writing.folders.iter().any(|known| known == folder)
-            {
-                writing.folders.push(folder.to_path_buf());
+            if result == Ok(Outcome::Written) {
+                writing.taken_up.push(track);
             }
             writing.written.push(TagsWritten {
                 track,
-                path: path.unwrap_or_default(),
+                path,
+                album,
                 result,
                 cover_changed: edit.changes_cover(),
             });
@@ -490,12 +488,58 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
             self.emit(LibraryEvent::TagsWriting { done, total });
         }
         if self.writes.front().is_some_and(|writing| writing.left.len() == 0)
-            && let Some(Writing { written, folders, .. }) = self.writes.pop_front()
+            && let Some(Writing { written, taken_up, .. }) = self.writes.pop_front()
         {
-            if !folders.is_empty() {
-                self.rescan(Dirty::Directories(folders));
-            }
+            self.take_up(taken_up);
             self.emit(LibraryEvent::TagsWritten(written));
+        }
+    }
+
+    /// Takes the files of `tracks`, which were written, as they are now:
+    /// each stays the track it was, with its new size and time, and its
+    /// tags due to be read. A write puts another file in the old one's
+    /// place, so what names the file itself is asked again too. Only
+    /// these files are looked at, each in the folder the library has it
+    /// in.
+    fn take_up(&mut self, mut tracks: Vec<i64>) {
+        // A track that was written twice is taken up once.
+        tracks.sort_unstable();
+        tracks.dedup();
+        let folders: Vec<i64> = self.folders.iter().map(|folder| folder.id).collect();
+        for folder in folders {
+            let mut paths = Vec::new();
+            let mut found = Vec::new();
+            let written = tracks
+                .iter()
+                .filter_map(|&id| self.cache.track(id))
+                .filter(|track| track.present && track.folder_id == Some(folder));
+            for track in written {
+                paths.push(track.path.clone());
+                // One that is gone since goes absent, as a scan has it.
+                let Some(metadata) = std::fs::symlink_metadata(&track.path)
+                    .ok()
+                    .filter(std::fs::Metadata::is_file)
+                else {
+                    continue;
+                };
+                found.push(DiscoveredTrack {
+                    path: track.path.clone(),
+                    relative_path: track.relative_path.clone(),
+                    size: metadata.len(),
+                    modified_ns: scanner::modified_ns(&metadata),
+                    file_identity: scanner::file_identity(&track.path, &metadata),
+                });
+            }
+            if paths.is_empty() {
+                continue;
+            }
+            match self.cache.reconcile(folder, &paths, found) {
+                Ok(reconciled) => {
+                    self.jobs.extend(reconciled.jobs);
+                    self.changed(reconciled.changed);
+                }
+                Err(error) => self.fail(error),
+            }
         }
     }
 
@@ -1144,7 +1188,8 @@ mod tests {
             library.written,
             [TagsWritten {
                 track: id,
-                path: path.clone(),
+                path: Some(path.clone()),
+                album: track.album_identity().to_owned(),
                 result: Ok(Outcome::Written),
                 cover_changed: false,
             }]
@@ -1186,6 +1231,42 @@ mod tests {
         assert_eq!((kept.id, kept.title.as_str(), kept.play_count), (id, "New Title", 1));
         assert_eq!(kept.album.as_deref(), Some("New Album"));
         library.until_playlists("the next run", &[("Mix", vec![id])]);
+        library.stop();
+    }
+
+    #[test]
+    fn a_written_file_is_taken_up_alone_and_what_is_new_beside_it_is_left_to_the_watcher() {
+        use crate::library::tag_writer::{Change, Edit};
+
+        let (home, music) = music();
+        // At the library's root: its folder is the whole library.
+        let path = tagged(&music, "song.flac");
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| library.present().len() == 5);
+        let track = library.named("song.flac").unwrap().clone();
+
+        write_wav(&music.join("new.wav"), 44_100, 4_410);
+        let edit = Edit {
+            title: Change::Set("New Title".into()),
+            ..Edit::default()
+        };
+        library.send(LibraryCommand::WriteTags(vec![TagEdit {
+            track: track.id,
+            edit,
+        }]));
+        library.until_told("the tags written", |library| !library.written.is_empty());
+
+        assert_eq!(library.written[0].result, Ok(Outcome::Written));
+        // The written file is told as it is now, and nothing else is.
+        let now = &library.tracks[&track.id];
+        assert_eq!(now.path, path);
+        assert!(!now.matches_fingerprint(track.size, track.modified_ns));
+        assert!(library.named("new.wav").is_none());
+
+        library.until("the watcher's look", |library| {
+            library.named("new.wav").is_some() && library.tracks[&track.id].title == "New Title"
+        });
+        assert_eq!(library.present().len(), 6);
         library.stop();
     }
 
@@ -1233,16 +1314,16 @@ mod tests {
         assert_eq!(
             results,
             [
-                (ids[0], paths[0].clone(), Ok(Outcome::Written)),
+                (ids[0], Some(paths[0].clone()), Ok(Outcome::Written)),
                 (
                     ids[1],
-                    paths[1].clone(),
+                    Some(paths[1].clone()),
                     Err(WriteError::Unwritable("The file is read-only.".to_owned()))
                 ),
-                (ids[2], paths[2].clone(), Ok(Outcome::Written)),
+                (ids[2], Some(paths[2].clone()), Ok(Outcome::Written)),
                 (
                     i64::MAX,
-                    PathBuf::new(),
+                    None,
                     Err(WriteError::Failed(
                         "The library has no such file any more.".to_owned()
                     ))

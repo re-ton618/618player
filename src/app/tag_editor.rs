@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use nsh_core::prelude::SharedString;
 
 use super::playback::Transport;
-use super::{Effect, Model, room};
+use super::{Effect, Model, room, thumbnails};
 use crate::library::tag_writer::{
     Change, Cover, CoverKind, Date, Edit, Inspected, Outcome, Tags, WriteError,
 };
@@ -192,7 +192,9 @@ impl Target {
     }
 }
 
-fn file_name(path: &Path) -> String {
+/// The name the file at `path` is shown by: its own, else all of the
+/// path.
+pub(super) fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(
         || path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
@@ -217,6 +219,14 @@ pub(crate) struct Line {
     pub(crate) written: bool,
     /// What was done, or why nothing was.
     pub(crate) said: SharedString,
+}
+
+/// What the line under the fields says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Status {
+    pub(crate) said: SharedString,
+    /// Something is wrong: it is shown as a warning.
+    pub(crate) warning: bool,
 }
 
 /// How far the library is with the files a save sent it.
@@ -576,17 +586,26 @@ pub(super) fn writing(model: &mut Model, done: usize, total: usize) {
 }
 
 /// The library wrote tags, for the editor or for whoever else asked: the
-/// covers that are kept are read again when one was written, and the
-/// editor closes when all it sent was written, else says what was not.
-/// The tracks themselves come as every change of the library does.
+/// covers that are kept of the files a cover was written into are read
+/// again, and the editor closes when all it sent was written, else says
+/// what was not. The tracks themselves come as every change of the
+/// library does.
 pub(super) fn written(model: &mut Model, written: Vec<TagsWritten>) -> Vec<Effect> {
-    let covers = written
-        .iter()
-        .any(|file| file.cover_changed && file.result == Ok(Outcome::Written));
+    let mut covers = thumbnails::Written::default();
+    for file in &written {
+        if file.cover_changed && file.result == Ok(Outcome::Written) {
+            covers.note(file.track, &file.album);
+            // Its tags may have been read again already, and say another
+            // album: its cover is asked for under that one now.
+            if let Some(&position) = model.track_positions.get(&file.track) {
+                covers.note(file.track, model.tracks[position].album_identity());
+            }
+        }
+    }
     let mut effects = Vec::new();
-    if covers {
+    if !covers.is_empty() {
         model.playlists.forget_art();
-        effects.push(Effect::ForgetCovers);
+        effects.push(Effect::ForgetCovers(covers));
     }
     let Some(editor) = model.tag_editor.editor.as_mut() else {
         return effects;
@@ -604,9 +623,11 @@ pub(super) fn written(model: &mut Model, written: Vec<TagsWritten>) -> Vec<Effec
     }
     let mut report = std::mem::take(&mut editor.skipped);
     report.extend(written.iter().map(|file| {
-        let name = targets
-            .get(&file.track)
-            .map_or_else(|| file_name(&file.path), |target| target.name());
+        let name = match (targets.get(&file.track), &file.path) {
+            (Some(target), _) => target.name(),
+            (None, Some(path)) => file_name(path),
+            (None, None) => String::new(),
+        };
         let (written, said) = match &file.result {
             Ok(Outcome::Written) => (true, "Written.".to_owned()),
             Ok(Outcome::Unchanged) => (true, "It said all of it already.".to_owned()),
@@ -914,19 +935,18 @@ impl Editor {
         format!("Save {changes} to {to}")
     }
 
-    /// What the line under the fields says, and whether it is a warning:
-    /// that the files are read or written, what became of a save, or what
-    /// is wrong with what was typed or picked. Empty when there is
-    /// nothing to say.
-    pub(crate) fn status(&self) -> (String, bool) {
-        match self.stage {
-            Stage::Reading => return ("Reading the tags\u{2026}".to_owned(), false),
+    /// What the line under the fields says, when there is something to
+    /// say: that the files are read or written, what became of a save, or
+    /// what is wrong with what was typed or picked.
+    pub(crate) fn status(&self) -> Option<Status> {
+        let (said, warning) = match self.stage {
+            Stage::Reading => ("Reading the tags\u{2026}".to_owned(), false),
             Stage::Saving => {
                 let said = match self.progress {
                     Progress { done: 0, .. } => "Writing\u{2026}".to_owned(),
                     Progress { done, total } => format!("Writing {done} of {total}\u{2026}"),
                 };
-                return (said, false);
+                (said, false)
             }
             Stage::Done => {
                 let written = self.report.iter().filter(|line| line.written).count();
@@ -937,17 +957,18 @@ impl Editor {
                         "{written} of {all} files were written. The others are as they were."
                     ),
                 };
-                return (said, true);
+                (said, true)
             }
-            Stage::Editing => {}
-        }
-        if let Some(why) = &self.cover_refused {
-            return (format!("That picture is no cover. {why}"), true);
-        }
-        match self.made {
-            Err((field, why)) => (format!("{} {why}", field.label()), true),
-            Ok(_) => (String::new(), false),
-        }
+            Stage::Editing => match (&self.cover_refused, self.made) {
+                (Some(why), _) => (format!("That picture is no cover. {why}"), true),
+                (None, Err((field, why))) => (format!("{} {why}", field.label()), true),
+                (None, Ok(_)) => return None,
+            },
+        };
+        Some(Status {
+            said: said.into(),
+            warning,
+        })
     }
 
     /// Whether Save has something to write, and can.
@@ -1062,10 +1083,19 @@ mod tests {
     fn written(track: i64, result: Result<Outcome, WriteError>) -> TagsWritten {
         TagsWritten {
             track,
-            path: PathBuf::from(format!("/music/album/{track}.flac")),
+            path: Some(PathBuf::from(format!("/music/album/{track}.flac"))),
+            album: String::new(),
             result,
             cover_changed: false,
         }
+    }
+
+    /// What the line under the fields is to say.
+    fn status(said: &str, warning: bool) -> Option<Status> {
+        Some(Status {
+            said: said.to_owned().into(),
+            warning,
+        })
     }
 
     fn told(app: &mut Model, files: Vec<TagsWritten>) -> Vec<Effect> {
@@ -1086,18 +1116,18 @@ mod tests {
         );
         // Nothing is being written yet: nothing is said of it.
         told_writing(&mut app, 1, 3);
-        assert_eq!(editor(&app).status(), (String::new(), false));
+        assert_eq!(editor(&app).status(), None);
 
         type_in(&mut app, Field::Album, "New Album");
         assert_eq!(sent(&send(&mut app, Message::SavePressed)).len(), 3);
-        assert_eq!(editor(&app).status(), ("Writing\u{2026}".to_owned(), false));
+        assert_eq!(editor(&app).status(), status("Writing\u{2026}", false));
         told_writing(&mut app, 1, 3);
-        assert_eq!(editor(&app).status(), ("Writing 1 of 3\u{2026}".to_owned(), false));
+        assert_eq!(editor(&app).status(), status("Writing 1 of 3\u{2026}", false));
         // A write of other files than these is not this save's.
         told_writing(&mut app, 4, 5);
-        assert_eq!(editor(&app).status(), ("Writing 1 of 3\u{2026}".to_owned(), false));
+        assert_eq!(editor(&app).status(), status("Writing 1 of 3\u{2026}", false));
         told_writing(&mut app, 3, 3);
-        assert_eq!(editor(&app).status(), ("Writing 3 of 3\u{2026}".to_owned(), false));
+        assert_eq!(editor(&app).status(), status("Writing 3 of 3\u{2026}", false));
     }
 
     #[test]
@@ -1133,7 +1163,7 @@ mod tests {
         assert_eq!(shown.text(Field::TrackNumber), "03");
         assert_eq!(shown.text(Field::Composer), "");
         assert!(!shown.savable());
-        assert_eq!(shown.status(), (String::new(), false));
+        assert_eq!(shown.status(), None);
         assert_eq!(shown.changes(), 0);
 
         // Typing writes nothing.
@@ -1200,7 +1230,7 @@ mod tests {
             type_in(&mut app, field, text);
             let shown = editor(&app);
             assert_eq!(shown.invalid(), Some(field));
-            assert_eq!(shown.status(), (said.to_owned(), true));
+            assert_eq!(shown.status(), status(said, true));
             assert!(!shown.savable());
             assert!(sent(&send(&mut app, Message::SavePressed)).is_empty());
             assert_eq!(editor(&app).stage(), Stage::Editing);
@@ -1383,7 +1413,7 @@ mod tests {
         // What is shared is what the files that are written share.
         assert_eq!(shown.text(Field::Artist), "Singer");
         type_in(&mut app, Field::Album, "New Album");
-        assert_eq!(editor(&app).status(), (String::new(), false));
+        assert_eq!(editor(&app).status(), None);
         assert_eq!(editor(&app).save_said(), "Save 1 change to 2 tracks");
         let edits = sent(&send(&mut app, Message::SavePressed));
         assert_eq!(edits.iter().map(|edit| edit.track).collect::<Vec<_>>(), [1, 3]);
@@ -1396,7 +1426,7 @@ mod tests {
         assert_eq!(shown.stage(), Stage::Done);
         assert_eq!(
             shown.status(),
-            ("1 of 3 files were written. The others are as they were.".to_owned(), true)
+            status("1 of 3 files were written. The others are as they were.", true)
         );
         let report: Vec<(String, bool, String)> = shown
             .report()
@@ -1433,7 +1463,7 @@ mod tests {
         assert_eq!(shown.stage(), Stage::Done);
         assert_eq!(
             shown.status(),
-            ("The file was not written. It is as it was.".to_owned(), true)
+            status("The file was not written. It is as it was.", true)
         );
         assert_eq!(shown.report()[0].name, "1.flac");
         assert_eq!(shown.report()[0].said, "The file is read-only.");
@@ -1572,8 +1602,8 @@ mod tests {
         let _ = send(&mut app, Message::CoverPicked { request, picked });
         assert_eq!(
             editor(&app).status(),
-            (
-                "That picture is no cover. It is neither a PNG nor a JPEG picture.".to_owned(),
+            status(
+                "That picture is no cover. It is neither a PNG nor a JPEG picture.",
                 true
             )
         );
@@ -1602,13 +1632,19 @@ mod tests {
         let effects = told(
             &mut app,
             vec![TagsWritten {
+                album: "another".to_owned(),
                 cover_changed: true,
                 ..written(1, Ok(Outcome::Written))
             }],
         );
-        assert!(effects.contains(&Effect::ForgetCovers));
+        // Those of its track alone: under the album it was of, and the
+        // one it is of now.
+        let mut covers = thumbnails::Written::default();
+        covers.note(1, "another");
+        covers.note(1, app.tracks[app.track_positions[&1]].album_identity());
+        assert!(effects.contains(&Effect::ForgetCovers(covers)));
         let effects = told(&mut app, vec![written(1, Ok(Outcome::Written))]);
-        assert!(!effects.contains(&Effect::ForgetCovers));
+        assert!(!effects.iter().any(|effect| matches!(effect, Effect::ForgetCovers(_))));
     }
 
     #[test]

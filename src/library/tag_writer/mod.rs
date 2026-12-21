@@ -57,6 +57,17 @@ impl<T> Change<T> {
     pub(crate) fn is_keep(&self) -> bool {
         matches!(self, Self::Keep)
     }
+
+    /// What a field holds once this is done to it: what it `had`, what
+    /// this sets, as `written` writes it in the field's own form, or
+    /// nothing.
+    fn resolve<U>(&self, had: Option<U>, written: impl FnOnce(&T) -> U) -> Option<U> {
+        match self {
+            Self::Keep => had,
+            Self::Set(value) => Some(written(value)),
+            Self::Clear => None,
+        }
+    }
 }
 
 impl Change<String> {
@@ -278,8 +289,10 @@ pub(crate) enum Outcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WriteError {
     /// The file takes no tags from this: it or its folder is read-only,
-    /// its kind is one whose tags cannot be written, or its tags could not
-    /// be written back whole. Known before anything was tried.
+    /// its kind is one whose tags cannot be written, or its tags cannot
+    /// be written back whole. Known from the file and its folder where
+    /// they tell, and else from the copy, whose tags did not read back as
+    /// meant.
     Unwritable(String),
     /// The edit asks what the file's tags cannot say.
     Invalid(String),

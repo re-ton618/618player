@@ -4,10 +4,11 @@
 //! row asks for the one it shows ([`Thumbnails::cover`]), and nothing else
 //! knows of them. Each size has a cache of its own ([`Limits`]).
 //!
-//! A cover is read once, and kept until the tag editor writes a cover:
-//! every one is forgotten then ([`Thumbnails::forget`]) and read again as
-//! it is asked for. A file another program tags while the app runs keeps
-//! the cover it had until the next launch.
+//! A cover is read once, and kept until the tag editor writes a cover
+//! into a file: those the file was shown under are forgotten then
+//! ([`Thumbnails::forget`]) and read again as they are asked for. A file
+//! another program tags while the app runs keeps the cover it had until
+//! the next launch.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -60,6 +61,41 @@ enum Key {
     Track(i64),
 }
 
+impl Key {
+    /// What names the cover of `track`, whose album is of the identity
+    /// `album`.
+    fn of(track: i64, album: &str) -> Self {
+        if album.is_empty() {
+            Self::Track(track)
+        } else {
+            Self::Album(album.to_owned())
+        }
+    }
+}
+
+/// The covers that are no longer what their files hold: those of the
+/// tracks a cover was written into.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct Written {
+    keys: Vec<Key>,
+}
+
+impl Written {
+    /// Takes note that a cover was written into the file of `track`,
+    /// which is or was shown with the album of the identity `album`
+    /// ([`Track::album_identity`]).
+    pub(super) fn note(&mut self, track: i64, album: &str) {
+        let key = Key::of(track, album);
+        if !self.keys.contains(&key) {
+            self.keys.push(key);
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+}
+
 /// The cover of a track, and the file it is read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Source {
@@ -69,13 +105,8 @@ pub(super) struct Source {
 
 impl Source {
     pub(super) fn of(track: &Track) -> Self {
-        let album = track.album_identity();
         Self {
-            key: if album.is_empty() {
-                Key::Track(track.id)
-            } else {
-                Key::Album(album.to_owned())
-            },
+            key: Key::of(track.id, track.album_identity()),
             path: track.path.clone(),
         }
     }
@@ -95,6 +126,9 @@ struct Entry {
     used: u64,
     /// Read ahead, and asked for by no row yet.
     ahead: bool,
+    /// How many times covers had been forgotten when it was asked for: a
+    /// read that began before then is of its file as it no longer is.
+    since: u64,
 }
 
 struct Cache {
@@ -112,8 +146,7 @@ struct Cache {
     /// for it again then ([`Self::shown`]), so the covers stamped later are
     /// the ones on screen.
     ended: u64,
-    /// How many times everything was forgotten: a read that began before
-    /// the last time is of a file as it no longer is.
+    /// How many times covers were forgotten ([`Entry::since`]).
     forgotten: u64,
 }
 
@@ -131,12 +164,14 @@ impl Cache {
         }
     }
 
-    /// Lets go of every cover, kept or waited for: each is read again
-    /// when it is next wanted.
-    fn forget(&mut self) {
-        self.entries.clear();
-        self.waiting.clear();
-        self.ahead.clear();
+    /// Lets go of the covers of `keys`, kept or waited for: each is read
+    /// again when it is next wanted. Every other stays.
+    fn forget(&mut self, keys: &[Key]) {
+        for key in keys {
+            self.entries.remove(key);
+        }
+        self.waiting.retain(|source| !keys.contains(&source.key));
+        self.ahead.retain(|source| !keys.contains(&source.key));
         self.forgotten += 1;
     }
 
@@ -156,6 +191,7 @@ impl Cache {
                 cover: Cover::Pending,
                 used: self.clock,
                 ahead: false,
+                since: self.forgotten,
             },
         );
         self.waiting.push(source.clone());
@@ -205,6 +241,7 @@ impl Cache {
                         cover: Cover::Pending,
                         used: self.clock,
                         ahead: true,
+                        since: self.forgotten,
                     },
                 );
                 source
@@ -215,17 +252,18 @@ impl Cache {
         Some(source)
     }
 
-    /// The read of `key`, which began when everything had been forgotten
+    /// The read of `key`, which began when covers had been forgotten
     /// `begun` times, ended with `cover` (none: the file has none); one
-    /// that began before the last time is dropped. A cover read ahead lets
-    /// go of none on screen: of itself, when every other one kept is.
+    /// that began before `key` was forgotten and asked for again is
+    /// dropped. A cover read ahead lets go of none on screen: of itself,
+    /// when every other one kept is.
     fn finish(&mut self, key: Key, cover: Option<ImageSrc>, begun: u64) {
         self.reading = self.reading.saturating_sub(1);
-        if begun != self.forgotten {
-            return;
-        }
         let mut ahead = false;
         if let Some(entry) = self.entries.get_mut(&key) {
+            if begun < entry.since {
+                return;
+            }
             entry.cover = cover.map_or(Cover::Missing, Cover::Ready);
             ahead = entry.ahead;
         }
@@ -265,8 +303,8 @@ pub(super) struct Thumbnails {
     cache: Stored<Cache>,
     /// Counts the reads that ended: what shows a cover reads it again.
     read: Signal<u64>,
-    /// Counts the times everything was forgotten: what shows a cover
-    /// asks for it again.
+    /// Counts the times covers were forgotten: what shows a cover asks
+    /// for it again.
     forgotten: Signal<u64>,
     /// What the reads run under: they outlive the row that asked.
     owner: Owner,
@@ -314,12 +352,15 @@ impl Thumbnails {
         }
     }
 
-    /// Lets go of every cover: the files they were read from may hold
-    /// others now. Those on screen are asked for again at once.
-    pub(super) fn forget(self) {
-        self.cache.with(Cache::forget);
-        self.forgotten.update(|count| *count += 1);
-        self.read.update(|count| *count += 1);
+    /// Lets go of the covers `written` names: the files they were read
+    /// from hold others now. Those of them on screen are asked for again
+    /// at once, and every other cover stays as it is.
+    pub(super) fn forget(self, written: &Written) {
+        self.cache.with(|cache| cache.forget(&written.keys));
+        batch(|| {
+            self.forgotten.update(|count| *count += 1);
+            self.read.update(|count| *count += 1);
+        });
     }
 
     /// Starts as many of the waiting reads as may run now.
@@ -541,7 +582,7 @@ mod tests {
         // The read of the first is under way when a cover is written.
         assert_eq!(cache.next(), Some(source(1)));
 
-        cache.forget();
+        cache.forget(&[Key::Track(1), Key::Track(2)]);
 
         assert!(cache.shown(&Key::Track(2)).is_none());
         // What it read is the file as it was: asked for again, it is
@@ -553,5 +594,35 @@ mod tests {
         cache.finish(Key::Track(1), Some(image()), 1);
         assert!(cache.shown(&Key::Track(1)).is_some());
         assert!(cache.want(&source(2)));
+    }
+
+    #[test]
+    fn a_cover_written_for_one_track_leaves_the_cover_of_another_in_place() {
+        let mut cache = rows();
+        assert!(cache.want(&source(1)));
+        assert!(cache.want(&source(2)));
+        assert!(cache.want(&source(3)));
+        assert_eq!(cache.next(), Some(source(3)));
+        cache.finish(Key::Track(3), Some(image()), 0);
+        assert_eq!(cache.next(), Some(source(2)));
+        cache.finish(Key::Track(2), Some(image()), 0);
+        // The read of the first is under way when the third's is written.
+        assert_eq!(cache.next(), Some(source(1)));
+
+        let mut written = Written::default();
+        written.note(3, "");
+        cache.forget(&written.keys);
+
+        // The second's is kept and not asked for again; the first's read
+        // began before, of a file nobody wrote, and is kept as it ends.
+        assert!(cache.shown(&Key::Track(2)).is_some());
+        assert!(!cache.want(&source(2)));
+        cache.finish(Key::Track(1), Some(image()), 0);
+        assert!(cache.shown(&Key::Track(1)).is_some());
+        // The third's alone is read again.
+        assert!(cache.shown(&Key::Track(3)).is_none());
+        assert!(cache.want(&source(3)));
+        assert_eq!(cache.next(), Some(source(3)));
+        assert_eq!(cache.next(), None);
     }
 }

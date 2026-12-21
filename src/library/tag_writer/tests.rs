@@ -488,6 +488,87 @@ fn a_cover_is_set_replaced_and_removed() {
 }
 
 #[test]
+fn a_picture_frame_is_told_apart_by_all_it_holds_but_its_text_encoding() {
+    use lofty::TextEncoding;
+    use lofty::id3::v2::{AttachedPictureFrame, Frame, FrameFlags};
+    use lofty::picture::{MimeType, Picture, PictureType};
+
+    #[derive(Clone)]
+    struct Made {
+        kind: PictureType,
+        mime: Option<MimeType>,
+        description: Option<&'static str>,
+        data: &'static [u8],
+        flags: FrameFlags,
+        encoding: TextEncoding,
+    }
+    let said = |made: Made| {
+        let description = made.description.map(str::to_owned);
+        let picture =
+            Picture::new_unchecked(made.kind, made.mime, description, made.data.to_vec());
+        let mut frame = AttachedPictureFrame::new(made.encoding, picture);
+        frame.set_flags(made.flags);
+        formats::frame_said(&Frame::Picture(frame))
+    };
+    let one = Made {
+        kind: PictureType::CoverFront,
+        mime: Some(MimeType::Png),
+        description: Some("Front"),
+        data: &[1, 2, 3],
+        flags: FrameFlags::default(),
+        encoding: TextEncoding::UTF8,
+    };
+    let others = [
+        Made {
+            kind: PictureType::CoverBack,
+            ..one.clone()
+        },
+        Made {
+            mime: Some(MimeType::Jpeg),
+            ..one.clone()
+        },
+        Made {
+            mime: None,
+            ..one.clone()
+        },
+        Made {
+            description: Some("Back"),
+            ..one.clone()
+        },
+        Made {
+            description: None,
+            ..one.clone()
+        },
+        // As long, and other bytes; then the same bytes, and one more.
+        Made {
+            data: &[1, 2, 4],
+            ..one.clone()
+        },
+        Made {
+            data: &[1, 2, 3, 0],
+            ..one.clone()
+        },
+        Made {
+            flags: FrameFlags {
+                read_only: true,
+                ..FrameFlags::default()
+            },
+            ..one.clone()
+        },
+    ];
+    let same = Made {
+        encoding: TextEncoding::UTF16,
+        ..one.clone()
+    };
+
+    let line = said(one);
+    for other in others {
+        assert_ne!(said(other), line);
+    }
+    assert_eq!(said(same), line);
+}
+
+#[test]
 fn a_picture_that_is_none_is_no_cover() {
     assert!(Cover::from_bytes(b"GIF89a....".to_vec()).is_err());
     assert!(Cover::from_bytes(b"\x89PNG\r\n\x1a\nnot a picture".to_vec()).is_err());
@@ -782,6 +863,32 @@ fn a_written_file_keeps_its_permissions_and_a_link_to_it_stays_a_link() {
 
     assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
     assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+    assert_eq!(tags(&path), whole_tags());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_written_file_keeps_its_group() {
+    use std::os::unix::fs::{MetadataExt as _, chown};
+
+    let (_folder, path) = copy("tagged.flac");
+    // A new file is of the group its user is in first (or its folder's):
+    // another of the user's groups is one only keeping it leaves.
+    let made_with = fs::metadata(&path).unwrap().gid();
+    let groups = std::process::Command::new("id").arg("-G").output().unwrap();
+    let other = String::from_utf8_lossy(&groups.stdout)
+        .split_whitespace()
+        .filter_map(|group| group.parse::<u32>().ok())
+        .find(|&group| group != made_with);
+    let Some(other) = other else {
+        eprintln!("skipped: this user is in one group only, and has no other to give a file");
+        return;
+    };
+    chown(&path, None, Some(other)).unwrap();
+
+    assert_eq!(write(&path, &whole()), Ok(Outcome::Written));
+
+    assert_eq!(fs::metadata(&path).unwrap().gid(), other);
     assert_eq!(tags(&path), whole_tags());
 }
 
