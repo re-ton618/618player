@@ -13,6 +13,7 @@
 //! twice [`BUCKETS`] sums.
 
 use std::path::Path;
+use std::time::Duration;
 
 use super::decoder::Decoder;
 
@@ -52,6 +53,14 @@ impl Shape {
 /// slowed, and once it says no the read ends with no shape (`Ok(None)`).
 pub(crate) fn read(path: &Path, mut go_on: impl FnMut() -> bool) -> Result<Option<Shape>, String> {
     let mut decoder = Decoder::open(path)?;
+    // A file whose container tells it is too long is not decoded at all;
+    // one that tells a wrong length is still caught by its frames.
+    if decoder
+        .duration()
+        .is_some_and(|length| length > Duration::from_secs(LONGEST_SECONDS))
+    {
+        return Err(TOO_LONG.to_owned());
+    }
     let mut folding = Folding::new();
     let mut most = None;
     loop {
@@ -287,6 +296,26 @@ mod tests {
             asked < 2
         });
         assert_eq!(stopped, Ok(None));
+    }
+
+    #[test]
+    fn a_file_that_tells_it_is_too_long_is_not_decoded() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("long.wav");
+        // A second of sound whose header tells seven hours of it.
+        let mut bytes = wav(&[1_000; 8_000]);
+        let told = 7 * 60 * 60 * 8_000 * 2_u32;
+        bytes[4..8].copy_from_slice(&(36 + told).to_le_bytes());
+        bytes[40..44].copy_from_slice(&told.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+
+        let mut asked = 0;
+        let read = read(&path, || {
+            asked += 1;
+            true
+        });
+        assert_eq!(read, Err(TOO_LONG.to_owned()));
+        assert_eq!(asked, 0);
     }
 
     #[test]

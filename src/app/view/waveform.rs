@@ -71,6 +71,18 @@ pub(super) fn wave(
                 .map_or_else(Vec::new, |shape| bars(shape.levels(), bars_in(width)))
         })
     });
+    let step = BAR_WIDTH + BAR_GAP;
+    // How many bars are played: those whose middle is before the time.
+    // A bar lasts many reports of the time and many moves of a drag, and
+    // the bars are drawn again only when this changes.
+    let split = computed(move || {
+        let (width, _) = room.get();
+        let until = played().clamp(0.0, 1.0) * width;
+        let count = heights.with(Vec::len);
+        (0..count)
+            .take_while(|&bar| bar as f32 * step + BAR_WIDTH / 2.0 < until)
+            .count()
+    });
     view()
         .absolute()
         .top(px(0.0))
@@ -89,20 +101,14 @@ pub(super) fn wave(
                     a: UNPLAYED_ALPHA,
                     ..resolved(theme().muted_foreground)
                 };
-                let (width, height) = room.get();
-                let until = played().clamp(0.0, 1.0) * width;
+                let (_, height) = room.get();
                 heights.with(|heights| {
                     let mut painter = Painter::new();
                     if heights.is_empty() || height <= 0.0 {
                         return painter;
                     }
+                    let split = split.get().min(heights.len());
                     // The played bars, then the rest: two changes of color.
-                    let step = BAR_WIDTH + BAR_GAP;
-                    let split = heights
-                        .iter()
-                        .enumerate()
-                        .take_while(|(bar, _)| *bar as f32 * step + BAR_WIDTH / 2.0 < until)
-                        .count();
                     for (color, bars) in [(accent, 0..split), (rest, split..heights.len())] {
                         if bars.is_empty() {
                             continue;

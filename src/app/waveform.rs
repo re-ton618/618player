@@ -295,6 +295,7 @@ impl Reader {
         });
         let shared = desk.clone();
         let run = move || {
+            let mut kept = cache::count(&folder);
             loop {
                 let (ticket, source) = {
                     let mut next = shared.next.lock().unwrap_or_else(PoisonError::into_inner);
@@ -309,7 +310,7 @@ impl Reader {
                     }
                 };
                 let wanted = || shared.latest.load(Ordering::Acquire) == ticket;
-                let Some(shape) = shape_of(&folder, &source, wanted) else {
+                let Some(shape) = shape_of(&folder, &mut kept, &source, wanted) else {
                     continue;
                 };
                 if wanted() && !emit(source, shape) {
@@ -340,10 +341,16 @@ impl Reader {
     }
 }
 
-/// The shape of `source`: the one kept in `folder`, else read of its file
-/// and then kept. `Some(None)` for a file that has none; `None` when
-/// `wanted` said, while it was read, that it no longer is.
-fn shape_of(folder: &Path, source: &Source, wanted: impl Fn() -> bool) -> Option<Option<Shape>> {
+/// The shape of `source`: the one kept in `folder`, which `kept` shapes
+/// were counted in, else read of its file and then kept. `Some(None)` for
+/// a file that has none; `None` when `wanted` said, while it was read,
+/// that it no longer is.
+fn shape_of(
+    folder: &Path,
+    kept: &mut usize,
+    source: &Source,
+    wanted: impl Fn() -> bool,
+) -> Option<Option<Shape>> {
     if let Some(shape) = cache::load(folder, source) {
         return Some(Some(shape));
     }
@@ -358,7 +365,7 @@ fn shape_of(folder: &Path, source: &Source, wanted: impl Fn() -> bool) -> Option
     });
     match read {
         Ok(Some(shape)) => {
-            if let Err(error) = cache::save(folder, source, &shape) {
+            if let Err(error) = cache::save(folder, source, &shape, kept) {
                 eprintln!("Waveform cache write failed: {error}");
             }
             Some(Some(shape))
@@ -615,7 +622,10 @@ mod tests {
         let folder = directory.path().join("waveforms");
         let song = sound(directory.path(), "song.wav", 8_000, i16::MAX / 2);
 
-        let read = shape_of(&folder, &song, || true).unwrap().unwrap();
+        let mut kept = 0;
+        let read = shape_of(&folder, &mut kept, &song, || true)
+            .unwrap()
+            .unwrap();
         let half = i32::from(u16::MAX) / 2;
         assert!(
             read.levels()
@@ -625,21 +635,31 @@ mod tests {
 
         // The file is gone: what is read now is what was kept.
         fs::remove_file(&song.path).unwrap();
-        assert_eq!(shape_of(&folder, &song, || true), Some(Some(read)));
+        assert_eq!(
+            shape_of(&folder, &mut kept, &song, || true),
+            Some(Some(read))
+        );
         // Of the file as it was before it was written again, nothing is.
         let again = Source {
             modified_ns: 2,
             ..song
         };
-        assert_eq!(shape_of(&folder, &again, || true), Some(None));
+        assert_eq!(shape_of(&folder, &mut kept, &again, || true), Some(None));
     }
 
     #[test]
     fn a_read_that_is_no_longer_wanted_keeps_nothing() {
         let directory = tempdir().unwrap();
         let folder = directory.path().join("waveforms");
-        let song = sound(directory.path(), "song.wav", 8_000, 1_000);
-        assert_eq!(shape_of(&folder, &song, || false), None);
+        // Ten seconds: many packets, of which a few are read.
+        let song = sound(directory.path(), "song.wav", 80_000, 1_000);
+        let asked = std::cell::Cell::new(0);
+        let wanted = || {
+            asked.set(asked.get() + 1);
+            asked.get() <= 3
+        };
+        assert_eq!(shape_of(&folder, &mut 0, &song, wanted), None);
+        assert_eq!(asked.get(), 4);
         assert!(!folder.exists());
     }
 
@@ -668,11 +688,5 @@ mod tests {
 
         reader.ask(Some(missing.clone()));
         assert_eq!(reports.recv_timeout(wait).unwrap(), (missing, None));
-
-        // Asked for nothing: the long one is given up, and nothing comes.
-        reader.ask(Some(long.clone()));
-        reader.ask(None);
-        assert!(reports.recv_timeout(Duration::from_millis(300)).is_err());
-        assert!(cache::load(&folder, &long).is_none());
     }
 }
