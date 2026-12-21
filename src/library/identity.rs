@@ -8,6 +8,8 @@
 //! what they were told. [`TrackIdentity::compare`] grades two of them, and
 //! an [`IdentityIndex`] answers for a whole library, by lookup
 //! ([`IdentityIndex::matches`]) or as sets ([`IdentityIndex::groups`]).
+//! Folding is most of the work of a comparison: whoever compares one song
+//! with many folds each once ([`Folded`]).
 //!
 //! # The levels
 //!
@@ -89,7 +91,7 @@ use std::collections::HashMap;
 
 use icu_normalizer::DecomposingNormalizerBorrowed;
 
-use super::track::{Track, VARIOUS_ARTISTS};
+use super::track::{MetadataState, Track, VARIOUS_ARTISTS};
 
 /// Durations no further apart than this speak for a match: the padding of
 /// two encoders, and the silence two masterings leave around a song.
@@ -226,13 +228,9 @@ impl TrackIdentity {
         self.folded().compare(&other.folded())
     }
 
-    /// The folded artist and title the song is matched by, on two lines;
-    /// nothing for a song that can only be matched by its identifiers.
-    pub(crate) fn match_key(&self) -> Option<String> {
-        match_key(self.artist.as_deref(), &self.title)
-    }
-
-    fn folded(&self) -> Folded {
+    /// The song ready to be compared, with many others for the work of
+    /// folding it once.
+    pub(crate) fn folded(&self) -> Folded {
         Folded::new(
             self.isrc.as_deref(),
             self.recording_id.as_deref(),
@@ -242,6 +240,25 @@ impl TrackIdentity {
             self.duration_ms,
         )
     }
+
+    /// The folded artist and title the song is matched by, on two lines;
+    /// nothing for a song that can only be matched by its identifiers.
+    pub(crate) fn match_key(&self) -> Option<String> {
+        match_key(self.artist.as_deref(), &self.title)
+    }
+}
+
+/// How long a track is, as far as it says: a file that tells no length
+/// says 0, which is no length.
+pub(crate) fn known_ms(duration_ms: Option<u64>) -> Option<u64> {
+    duration_ms.filter(|&duration| duration > 0)
+}
+
+/// Whether `track` is one to stand in for another player's file of its
+/// song at all: its file was there at the last scan, and its tags are
+/// read.
+pub(crate) fn stands_in(track: &Track) -> bool {
+    track.present && track.size > 0 && track.metadata_state == MetadataState::Ready
 }
 
 /// A track of the library that matches what was asked for.
@@ -318,6 +335,38 @@ impl IdentityIndex {
     /// of its own tracks, that track is among them.
     pub(crate) fn matches(&self, identity: &TrackIdentity) -> Vec<TrackMatch> {
         self.matching(&identity.folded(), None)
+    }
+
+    /// The track of the library, whose `tracks` these are, that a host
+    /// queues in place of the file a guest would send for `asked`, the
+    /// song it asked for: one that is surely that song
+    /// ([`MatchLevel::Strong`] at least) and may stand in for a file
+    /// ([`stands_in`]), whose file `there` says is as the library read
+    /// it. Of several the surest, then the one known longest.
+    ///
+    /// Far from as long ([`DURATION_SUPPORT_MS`]), it is another take,
+    /// whatever it is called; and where either does not say how long it
+    /// is, only what `asked` has of identifiers tells.
+    pub(crate) fn held(
+        &self,
+        asked: &TrackIdentity,
+        tracks: &HashMap<i64, Track>,
+        there: impl Fn(&Track) -> bool,
+    ) -> Option<i64> {
+        let length = known_ms(asked.duration_ms);
+        let identified = asked.isrc.is_some() || asked.recording_id.is_some();
+        let near = |track: &Track| match (known_ms(track.duration_ms), length) {
+            (Some(own), Some(asked)) => own.abs_diff(asked) <= DURATION_SUPPORT_MS,
+            _ => identified,
+        };
+        // The surest first, and of those the lowest id: the first that
+        // will do is the one.
+        self.matches(asked)
+            .into_iter()
+            .take_while(|found| found.level >= MatchLevel::Strong)
+            .filter_map(|found| tracks.get(&found.track_id))
+            .find(|track| stands_in(track) && near(track) && there(track))
+            .map(|track| track.id)
     }
 
     /// The other tracks of the library that are the song of its track
@@ -410,14 +459,7 @@ impl IdentityIndex {
         if !track.present {
             return;
         }
-        let folded = Folded::new(
-            track.isrc.as_deref(),
-            track.recording_id.as_deref(),
-            credited_artist(track),
-            &track.title,
-            track.album.as_deref(),
-            track.duration_ms,
-        );
+        let folded = Folded::of(track);
         if folded.isrc.is_none() && folded.recording_id.is_none() && folded.key.is_none() {
             return;
         }
@@ -496,9 +538,11 @@ impl Sets {
 }
 
 /// An identity ready to be compared: its identifiers as they are
-/// written, its key and its album folded.
+/// written, its key and its album folded. Made once of a song
+/// ([`TrackIdentity::folded`]) or of a track ([`Self::of`]), it is
+/// compared with as many others as there are for no more work.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Folded {
+pub(crate) struct Folded {
     isrc: Option<String>,
     recording_id: Option<String>,
     key: Option<String>,
@@ -507,6 +551,19 @@ struct Folded {
 }
 
 impl Folded {
+    /// What `track` is, as a song, ready to be compared:
+    /// [`TrackIdentity::of`] it, folded.
+    pub(crate) fn of(track: &Track) -> Self {
+        Self::new(
+            track.isrc.as_deref(),
+            track.recording_id.as_deref(),
+            credited_artist(track),
+            &track.title,
+            track.album.as_deref(),
+            track.duration_ms,
+        )
+    }
+
     fn new(
         track_isrc: Option<&str>,
         track_recording_id: Option<&str>,
@@ -520,12 +577,13 @@ impl Folded {
             recording_id: track_recording_id.and_then(recording_id),
             key: match_key(artist, title),
             album: album.and_then(album_key),
-            // A file that tells no length says 0.
-            duration_ms: duration_ms.filter(|&duration| duration > 0),
+            duration_ms: known_ms(duration_ms),
         }
     }
 
-    fn compare(&self, other: &Self) -> Option<MatchLevel> {
+    /// How surely this and `other` are the same song, as
+    /// [`TrackIdentity::compare`] tells.
+    pub(crate) fn compare(&self, other: &Self) -> Option<MatchLevel> {
         let same = |left: &Option<String>, right: &Option<String>| left.is_some() && left == right;
         let differ = |left: &Option<String>, right: &Option<String>| matches!((left, right), (Some(left), Some(right)) if left != right);
         if same(&self.isrc, &other.isrc) || same(&self.recording_id, &other.recording_id) {
@@ -1621,6 +1679,89 @@ mod tests {
         assert_eq!(ids(&index.matches_of(7)), []);
         assert_eq!(ids(&index.matches_of(10)), []);
         assert_eq!(ids(&index.matches_of(99)), []);
+    }
+
+    #[test]
+    fn a_host_holds_what_is_asked_for_when_a_sure_copy_of_it_is_there_as_read() {
+        let by_id = |tracks: &[Track]| -> HashMap<i64, Track> {
+            tracks.iter().map(|track| (track.id, track.clone())).collect()
+        };
+        let held = |tracks: &[Track], asked: &TrackIdentity| {
+            IdentityIndex::of(tracks).held(asked, &by_id(tracks), |_| true)
+        };
+        let own = track(2, |tags| {
+            tags.album = Some("Album".into());
+            tags.duration_ms = Some(202_000);
+        });
+        let asked = timed("Artist", "Song", Some("Album"), 200);
+        let unsaid = TrackIdentity {
+            duration_ms: None,
+            ..asked.clone()
+        };
+        let coded = |identity: &TrackIdentity| TrackIdentity {
+            isrc: Some("USRC17607839".into()),
+            ..identity.clone()
+        };
+
+        // The same song about as long is enough: its file is what the
+        // room hears.
+        assert_eq!(held(std::slice::from_ref(&own), &asked), Some(2));
+        // Not another take of it, far from as long, though it is the
+        // same recording by its identifier.
+        let far = timed("Artist", "Song", Some("Album"), 206);
+        assert_eq!(held(std::slice::from_ref(&own), &far), None);
+        let mut same = own.clone();
+        same.isrc = Some("USRC17607839".into());
+        assert_eq!(held(std::slice::from_ref(&same), &coded(&far)), None);
+        // Nor by its names alone when either does not say how long it
+        // is, be it with a 0: only by a recording's identifier.
+        let zero = TrackIdentity {
+            duration_ms: Some(0),
+            ..asked.clone()
+        };
+        for asked in [&unsaid, &zero] {
+            assert_eq!(held(std::slice::from_ref(&own), asked), None);
+            assert_eq!(held(std::slice::from_ref(&same), &coded(asked)), Some(2));
+        }
+        let mut unmeasured = same.clone();
+        unmeasured.duration_ms = Some(0);
+        assert_eq!(held(std::slice::from_ref(&unmeasured), &asked), None);
+        assert_eq!(held(std::slice::from_ref(&unmeasured), &coded(&asked)), Some(2));
+        // An identifier the library's track does not share tells nothing.
+        assert_eq!(held(std::slice::from_ref(&own), &coded(&unsaid)), None);
+
+        // A compilation's copy is weak, one not read yet is not relied
+        // on, and one with no file is none.
+        let mut compiled = own.clone();
+        compiled.album = Some("Greatest Hits".into());
+        assert_eq!(held(&[compiled], &asked), None);
+        for state in [MetadataState::Pending, MetadataState::Fallback, MetadataState::Failed] {
+            let mut unread = own.clone();
+            unread.metadata_state = state;
+            assert_eq!(held(&[unread], &asked), None, "{state:?}");
+        }
+        let mut empty = own.clone();
+        empty.size = 0;
+        assert_eq!(held(&[empty], &asked), None);
+        let mut absent = own.clone();
+        absent.present = false;
+        assert_eq!(held(&[absent], &asked), None);
+
+        // Of several the surest, then the one known longest, among those
+        // whose files are there as the library read them.
+        let mut later = own.clone();
+        later.id = 5;
+        let mut surest = same.clone();
+        surest.id = 9;
+        let tracks = [later, own.clone(), surest];
+        let index = IdentityIndex::of(&tracks);
+        let there = |gone: &'static [i64]| move |track: &Track| !gone.contains(&track.id);
+        let of = |asked: &TrackIdentity, gone| index.held(asked, &by_id(&tracks), there(gone));
+        assert_eq!(of(&asked, &[]), Some(2));
+        assert_eq!(of(&coded(&asked), &[]), Some(9));
+        assert_eq!(of(&coded(&asked), &[9]), Some(2));
+        assert_eq!(of(&asked, &[2]), Some(5));
+        assert_eq!(of(&asked, &[2, 5, 9]), None);
     }
 
     #[test]
