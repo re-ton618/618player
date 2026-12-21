@@ -709,23 +709,13 @@ mod tests {
         /// Two minutes of a quiet tone of `pitch`, as a WAV file.
         fn wav(path: &std::path::Path, pitch: f64) -> u64 {
             let (rate, frames) = (44_100_u32, 44_100_u32 * 120);
-            let mut bytes = Vec::new();
-            bytes.extend(b"RIFF");
-            bytes.extend((36 + frames * 2).to_le_bytes());
-            bytes.extend(b"WAVEfmt ");
-            bytes.extend(16_u32.to_le_bytes());
-            bytes.extend(1_u16.to_le_bytes());
-            bytes.extend(1_u16.to_le_bytes());
-            bytes.extend(rate.to_le_bytes());
-            bytes.extend((rate * 2).to_le_bytes());
-            bytes.extend(2_u16.to_le_bytes());
-            bytes.extend(16_u16.to_le_bytes());
-            bytes.extend(b"data");
-            bytes.extend((frames * 2).to_le_bytes());
-            for frame in 0..frames {
-                let phase = f64::from(frame) * pitch * std::f64::consts::TAU / f64::from(rate);
-                bytes.extend(((phase.sin() * 600.0) as i16).to_le_bytes());
-            }
+            let samples: Vec<i16> = (0..frames)
+                .map(|frame| {
+                    let phase = f64::from(frame) * pitch * std::f64::consts::TAU / f64::from(rate);
+                    (phase.sin() * 600.0) as i16
+                })
+                .collect();
+            let bytes = audio::test_wav(rate, &samples);
             std::fs::write(path, &bytes).unwrap();
             bytes.len() as u64
         }

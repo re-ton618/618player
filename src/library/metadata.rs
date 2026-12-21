@@ -162,21 +162,7 @@ pub(super) mod tests {
 
     /// Writes a mono 16-bit WAV file of `frames` silent frames.
     pub(in crate::library) fn write_wav(path: &Path, rate: u32, frames: u32) {
-        let size = frames * 2;
-        let mut bytes = Vec::new();
-        bytes.extend(b"RIFF");
-        bytes.extend((36 + size).to_le_bytes());
-        bytes.extend(b"WAVEfmt ");
-        bytes.extend(16_u32.to_le_bytes());
-        bytes.extend(1_u16.to_le_bytes());
-        bytes.extend(1_u16.to_le_bytes());
-        bytes.extend(rate.to_le_bytes());
-        bytes.extend((rate * 2).to_le_bytes());
-        bytes.extend(2_u16.to_le_bytes());
-        bytes.extend(16_u16.to_le_bytes());
-        bytes.extend(b"data");
-        bytes.extend(size.to_le_bytes());
-        bytes.resize(bytes.len() + size as usize, 0);
+        let bytes = crate::audio::test_wav(rate, &vec![0_i16; frames as usize]);
         std::fs::write(path, bytes).unwrap();
     }
 

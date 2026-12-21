@@ -199,23 +199,7 @@ mod tests {
 
     /// A mono 16-bit WAV at 8 kHz of `samples`.
     fn wav(samples: &[i16]) -> Vec<u8> {
-        let (rate, size) = (8_000_u32, samples.len() as u32 * 2);
-        let mut bytes = b"RIFF".to_vec();
-        bytes.extend((36 + size).to_le_bytes());
-        bytes.extend(b"WAVEfmt ");
-        bytes.extend(16_u32.to_le_bytes());
-        bytes.extend(1_u16.to_le_bytes());
-        bytes.extend(1_u16.to_le_bytes());
-        bytes.extend(rate.to_le_bytes());
-        bytes.extend((rate * 2).to_le_bytes());
-        bytes.extend(2_u16.to_le_bytes());
-        bytes.extend(16_u16.to_le_bytes());
-        bytes.extend(b"data");
-        bytes.extend(size.to_le_bytes());
-        for sample in samples {
-            bytes.extend(sample.to_le_bytes());
-        }
-        bytes
+        crate::audio::test_wav(8_000, samples)
     }
 
     #[test]
