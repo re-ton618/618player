@@ -14,7 +14,7 @@ use crate::app::room::{Message as RoomMessage, Picking};
 use crate::app::store::{store, Store};
 use crate::app::Message;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
-use crate::ui::{caption, chrome_button, strip, window_panel, Icon, PanelFit, Tone};
+use crate::ui::{caption, chrome_button, selection, strip, window_panel, Icon, PanelFit, Tone};
 
 const SONG_TITLE: &str = "Choose a song to have the host queue";
 const PLAYLIST_TITLE: &str = "Choose a playlist to share with the host";
@@ -79,7 +79,7 @@ fn songs(store: Store) -> impl IntoElement {
             .placeholder("Search tracks, artists, albums")
             .placeholder_color(|| color(tokens::text_faint()))
             .caret_color(|| color(theme().primary))
-            .selection_color(|| color(theme().popover).blend(color(theme().primary.opacity(0.35))))
+            .selection_color(|| selection(theme().popover))
             .flex_1()
             .min_w(px(0.0))
             .text_size(px(SEARCH_TEXT_SIZE))

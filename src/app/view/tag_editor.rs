@@ -18,7 +18,7 @@ use super::BAR_ICON_SIZE;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
     Icon, PanelFit, Tone, caption, chrome_accent_button, chrome_button, chrome_text_button, hint,
-    strip, warning_strip, window_panel,
+    selection, strip, warning_strip, window_panel,
 };
 
 const LABEL: &str = "Edit tags";
@@ -292,7 +292,7 @@ fn field_row(
         .placeholder(placeholder)
         .placeholder_color(|| color(tokens::text_faint()))
         .caret_color(|| color(theme().primary))
-        .selection_color(|| color(theme().popover).blend(color(theme().primary.opacity(0.35))))
+        .selection_color(|| selection(theme().popover))
         .label(field.label())
         .flex_1()
         .min_w(px(0.0))

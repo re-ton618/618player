@@ -38,6 +38,8 @@ const STRIP_PADDING_Y: f32 = 5.0;
 const LABEL_CELL_PADDING: f32 = 12.0;
 /// The tint of a meaningful strip: 10% of its color.
 const STRIP_TINT: f32 = 0.1;
+/// The tint of a text field's selection: 35% of the accent.
+const SELECTION_TINT: f32 = 0.35;
 /// A tooltip: at most 420 wide, inset 6 across and 4 down, 10pt.
 const HINT_MAX_WIDTH: f32 = 420.0;
 const HINT_PADDING_X: f32 = 6.0;
@@ -174,6 +176,12 @@ pub(crate) fn caption(value: impl IntoReactive<SharedString>, size: f32) -> Text
         .text_size(px(size))
         .font_weight(FontWeight::SEMIBOLD)
         .number_of_lines(1)
+}
+
+/// The color of a text field's selection: a tint of the accent over
+/// `over`, the background the field is on.
+pub(crate) fn selection(over: AdaptiveColor) -> Hsla {
+    color(over).blend(color(theme().primary.opacity(SELECTION_TINT)))
 }
 
 /// A plain message strip: a full-width block that says one thing, in

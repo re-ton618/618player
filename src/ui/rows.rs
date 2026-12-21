@@ -182,7 +182,7 @@ pub(crate) fn field<P: IntoReactive<String>>(
         .placeholder(of.placeholder)
         .placeholder_color(|| color(tokens::text_faint()))
         .caret_color(|| color(theme().primary))
-        .selection_color(|| color(theme().card).blend(color(theme().primary.opacity(0.35))))
+        .selection_color(|| super::selection(theme().card))
         .flex_1()
         .min_w(px(0.0))
         .text_size(px(CELL_TEXT_SIZE))

@@ -9,7 +9,7 @@ use crate::app::playlists::Prompt;
 use crate::app::store::{store, Store};
 use crate::app::Message;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
-use crate::ui::{caption, chrome_text_button};
+use crate::ui::{caption, chrome_text_button, selection};
 
 const PANEL_WIDTH: f32 = 340.0;
 /// The title, 28 and its bottom line, as section titles are.
@@ -73,7 +73,7 @@ fn prompt(store: Store) -> impl IntoElement {
         .placeholder("Playlist name")
         .placeholder_color(|| color(tokens::text_faint()))
         .caret_color(|| color(theme().primary))
-        .selection_color(|| color(theme().popover).blend(color(theme().primary.opacity(0.35))))
+        .selection_color(|| selection(theme().popover))
         .flex_1()
         .min_w(px(0.0))
         .text_size(px(FIELD_TEXT_SIZE))
