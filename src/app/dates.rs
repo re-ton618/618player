@@ -57,6 +57,19 @@ impl Hours {
             Self::TwentyFour => "24",
         }
     }
+
+    /// `time`, a time on the clock on the wall here: "10:13 PM", "22:13".
+    pub(super) fn write(self, time: impl Timelike) -> String {
+        let minute = time.minute();
+        match self {
+            Self::Twelve => {
+                let (afternoon, hour) = time.hour12();
+                let half = if afternoon { "PM" } else { "AM" };
+                format!("{hour}:{minute:02} {half}")
+            }
+            Self::TwentyFour => format!("{:02}:{minute:02}", time.hour()),
+        }
+    }
 }
 
 /// How a date is written: the day, and after it the time of day when the
@@ -82,15 +95,7 @@ impl Format {
         if !self.time {
             return date;
         }
-        let minute = moment.minute();
-        match self.hours {
-            Hours::Twelve => {
-                let (afternoon, hour) = moment.hour12();
-                let half = if afternoon { "PM" } else { "AM" };
-                format!("{date} {hour}:{minute:02} {half}")
-            }
-            Hours::TwentyFour => format!("{date} {:02}:{minute:02}", moment.hour()),
-        }
+        format!("{date} {}", self.hours.write(moment))
     }
 
     /// The most characters it writes a date in: what a column of dates is

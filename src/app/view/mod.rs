@@ -33,7 +33,7 @@ mod workspace;
 
 pub(super) use albums::album_view;
 pub(super) use artists::artist_view;
-pub(super) use format::{file_size, total_duration};
+pub(super) use format::{file_size, time_left, total_duration};
 pub(super) use mixes::mix_view;
 pub(super) use playback::progress;
 pub(super) use playlist_prompt::playlist_prompt;

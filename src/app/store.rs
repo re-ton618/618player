@@ -303,6 +303,20 @@ impl Store {
         self.dispatch(Message::Closing);
     }
 
+    /// Closes the app as its window's close button does: what closing
+    /// saves is saved first (the session, the queue, what was listened
+    /// to), and a room is left. Where the app has no window of its own to
+    /// close (a phone), nothing closes.
+    fn quit(&self) {
+        let store = *self;
+        // Once the update that asked is carried out whole: what it saves is
+        // then written before what closing does, which is the last word.
+        spawn(async move {
+            store.closing();
+            nsh_core::element::desktop::quit();
+        });
+    }
+
     pub(super) fn dispatch(&self, message: Message) {
         let mut effects = Vec::new();
         self.model.update(|model| effects = update(model, message));
@@ -534,7 +548,7 @@ impl Store {
                 Effect::PickBackup => self.pick_backup(),
                 Effect::CopyPreferences(folders) => self.copy_preferences(folders),
                 Effect::PastePreferences => self.paste_preferences(),
-                Effect::Quit => super::sleep_timer::quit(*self),
+                Effect::Quit => self.quit(),
                 Effect::CheckForUpdates => {
                     use crate::platform::updates::{Feed, Origin};
                     Feed::App.check(Origin::User)

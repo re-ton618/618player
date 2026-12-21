@@ -28,12 +28,13 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::offset::LocalResult;
-use chrono::{DateTime, Local, NaiveTime, TimeZone, Timelike};
+use chrono::{DateTime, Local, NaiveTime, TimeZone};
 use nsh_core::prelude::*;
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::dates::Hours;
 use super::store::Store;
+use super::view::time_left;
 use super::{Effect, Model, room};
 use crate::audio;
 
@@ -372,34 +373,7 @@ fn says(action: Action, due: NaiveTime, hours: Hours, left_s: u64) -> String {
         Action::Pause => "Pausing",
         Action::Close => "Pausing and closing",
     };
-    let minute = due.minute();
-    let at = match hours {
-        Hours::Twelve => {
-            let (afternoon, hour) = due.hour12();
-            let half = if afternoon { "PM" } else { "AM" };
-            format!("{hour}:{minute:02} {half}")
-        }
-        Hours::TwentyFour => format!("{:02}:{minute:02}", due.hour()),
-    };
-    format!("{doing} at {at} (in {})", left(left_s))
-}
-
-/// How long `seconds` is, in words: seconds under a minute, else minutes
-/// under their hours.
-fn left(seconds: u64) -> String {
-    let count = |many: u64, one: &str| {
-        let plural = if many == 1 { "" } else { "s" };
-        format!("{many} {one}{plural}")
-    };
-    if seconds < 60 {
-        return count(seconds, "second");
-    }
-    let minutes = seconds / 60;
-    match (minutes / 60, minutes % 60) {
-        (0, minutes) => count(minutes, "minute"),
-        (hours, 0) => count(hours, "hour"),
-        (hours, minutes) => format!("{} {}", count(hours, "hour"), count(minutes, "minute")),
-    }
+    format!("{doing} at {} (in {})", hours.write(due), time_left(left_s))
 }
 
 /// What tells the timer to look at the clock, from a thread of its own: at
@@ -474,22 +448,9 @@ pub(super) fn bind(store: Store) {
     });
 }
 
-/// Closes the app as its window's close button does: what closing saves
-/// is saved first (the session, the queue, what was listened to), and a
-/// room is left. Where the app has no window of its own to close (a
-/// phone), nothing closes; the tab does not offer it there.
-pub(super) fn quit(store: Store) {
-    // Once the update that asked is carried out whole: what it saves is
-    // then written before what closing does, which is the last word.
-    spawn(async move {
-        store.closing();
-        nsh_core::element::desktop::quit();
-    });
-}
-
 #[cfg(test)]
 mod tests {
-    use chrono::{FixedOffset, NaiveDate, NaiveDateTime};
+    use chrono::{FixedOffset, NaiveDate, NaiveDateTime, Timelike};
 
     use super::*;
 
@@ -1045,7 +1006,7 @@ mod tests {
             "Pausing and closing at 11:30 PM (in 1 hour 5 minutes)"
         );
         // A started minute is a whole one; under one, seconds.
-        let left = |left_ms| left(said_seconds(left_ms));
+        let left = |left_ms| time_left(said_seconds(left_ms));
         assert_eq!(left(41 * 60_000 + 1), "42 minutes");
         assert_eq!(left(60_000), "1 minute");
         assert_eq!(left(59_001), "1 minute");
