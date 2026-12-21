@@ -240,7 +240,7 @@ pub(super) fn kept_mixes(connection: &Connection, day: NaiveDate) -> CacheResult
                 .map(|id| id.parse().ok())
                 .collect::<Option<Vec<i64>>>()?;
             Some(Mix {
-                rule: Rule::from_slug(rule)?,
+                rule: Rule::from_slug(&unescaped(rule))?,
                 tracks,
                 cover: Vec::new(),
             })
@@ -253,9 +253,46 @@ pub(super) fn keep_mixes(connection: &Connection, day: NaiveDate, mixes: &[Mix])
     let mut kept = day.to_string();
     for mix in mixes {
         let tracks: Vec<String> = mix.tracks.iter().map(i64::to_string).collect();
-        kept.push_str(&format!("\n{}\t{}", mix.rule.slug(), tracks.join(",")));
+        kept.push('\n');
+        escape(&mut kept, &mix.rule.slug());
+        kept.push('\t');
+        kept.push_str(&tracks.join(","));
     }
     set(connection, MIXES, &kept)
+}
+
+/// Adds `slug` to `kept` with the tab and the new line the kept mixes
+/// are told apart by written as `\t` and `\n`, and a backslash as two: a
+/// genre is spelled as its tags spell it, and may have any of them.
+fn escape(kept: &mut String, slug: &str) {
+    for character in slug.chars() {
+        match character {
+            '\\' => kept.push_str("\\\\"),
+            '\t' => kept.push_str("\\t"),
+            '\n' => kept.push_str("\\n"),
+            other => kept.push(other),
+        }
+    }
+}
+
+/// The slug that was kept as `kept` ([`escape`]). A backslash before
+/// anything else is itself, as it was kept before slugs were escaped.
+fn unescaped(kept: &str) -> String {
+    let mut slug = String::with_capacity(kept.len());
+    let mut characters = kept.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            slug.push(character);
+            continue;
+        }
+        match characters.next() {
+            Some('t') => slug.push('\t'),
+            Some('n') => slug.push('\n'),
+            Some('\\') | None => slug.push('\\'),
+            Some(other) => slug.extend(['\\', other]),
+        }
+    }
+    slug
 }
 
 fn setting(connection: &Connection, key: &str) -> CacheResult<Option<String>> {
@@ -529,6 +566,43 @@ pub(super) mod tests {
         assert_eq!(kept_mixes(connection, day)?, mixes);
         // They are that day's, and no other's.
         assert_eq!(kept_mixes(connection, day.succ_opt().unwrap())?, []);
+        Ok(())
+    }
+
+    #[test]
+    fn a_genre_with_a_tab_a_new_line_or_a_backslash_in_it_is_kept_as_it_is() -> CacheResult<()> {
+        let (_directory, cache, _) = library(&[])?;
+        let connection = cache.connection();
+        let day = NaiveDate::from_ymd_opt(2024, 6, 15).unwrap();
+        let mixes: Vec<Mix> = ["Hip\tHop", "Rock\nPop\r\n", "AC\\DC", "a\\tb\\", "\\\\n\t\\"]
+            .iter()
+            .zip(1..)
+            .map(|(genre, track)| Mix {
+                rule: Rule::Genre((*genre).to_owned()),
+                tracks: vec![track, track + 10],
+                cover: Vec::new(),
+            })
+            .collect();
+
+        keep_mixes(connection, day, &mixes)?;
+
+        assert_eq!(kept_mixes(connection, day)?, mixes);
+        Ok(())
+    }
+
+    #[test]
+    fn mixes_kept_before_their_genres_were_escaped_are_still_read() -> CacheResult<()> {
+        let (_directory, cache, _) = library(&[])?;
+        let connection = cache.connection();
+        let day = NaiveDate::from_ymd_opt(2024, 6, 15).unwrap();
+        set(connection, MIXES, "2024-06-15\ngenre:AC\\DC\t3,1\ndecade:1990\t7")?;
+
+        let kept = kept_mixes(connection, day)?;
+
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].rule, Rule::Genre("AC\\DC".to_owned()));
+        assert_eq!(kept[0].tracks, [3, 1]);
+        assert_eq!(kept[1].rule, Rule::Decade(1990));
         Ok(())
     }
 }
