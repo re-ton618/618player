@@ -7,11 +7,13 @@
 //! or is cleared ([`Change`]): a field nobody named cannot be written by
 //! mistake, and clearing one is not leaving it alone.
 //!
-//! [`write`] never writes into the file it is given. It reads the file,
-//! once, has what it read written beside the file with its new tags (the
-//! copy, written once), reads the copy back (its tags are to be what was
-//! meant and nothing else, and its sound what was read), and only then
-//! puts the copy in the file's place, in one step of the file system.
+//! [`write`] never writes into the file it is given. It reads the tags
+//! from the file, then reads the file whole, once, for the copy and the
+//! comparison: what it read is written beside the file with its new tags
+//! (the copy, written once), the copy is read back (its tags are to be
+//! what was meant and nothing else, and its sound what was read), and
+//! only then is the copy put in the file's place, in one step of the
+//! file system.
 //! The file is in memory meanwhile, and a second time while what writes
 //! its tags (Lofty) has it. Whatever fails before that step leaves the
 //! file as it was; so does a crash, which leaves only a copy the library
@@ -450,8 +452,9 @@ fn written(
             None => failed(error),
         }
     })?;
-    // The file is read this once: the copy is written from what was read,
-    // and is to sound as what was read does.
+    // The tags were read from the file above. Here it is read whole,
+    // once: the copy is written from what was read, and is to sound as
+    // what was read does.
     let original = std::fs::read(&real).map_err(failed)?;
     let mut copy = scratch.holding(&original);
     loaded
