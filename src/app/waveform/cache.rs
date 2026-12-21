@@ -82,7 +82,7 @@ pub(super) fn load(folder: &Path, source: &Source) -> Option<Shape> {
 
 /// How many shapes `folder` keeps, once the least lately shown beyond
 /// [`MOST_KEPT`] and what runs that ended left half written are gone.
-/// Listed when the reader starts: [`save`] keeps the count after.
+/// Listed by the first read: [`save`] keeps the count after.
 pub(super) fn count(folder: &Path) -> usize {
     match prune(folder, MOST_KEPT, SLACK) {
         Ok(kept) => kept,
