@@ -347,7 +347,8 @@ type Pool = Vec<(usize, f32)>;
 /// `kept` are mixes already made for this day. A full one stays as it
 /// is, so that an analysis going on through the day adds mixes without
 /// changing the ones on show; one that is short, or lost a track, is
-/// made again of what there is by now.
+/// made again of what there is by now. The genres and the decade they
+/// are of stay the day's, whatever a scan brings in meanwhile.
 pub(crate) fn build<'a>(
     tracks: impl IntoIterator<Item = &'a Track>,
     heard: &HashMap<i64, Heard>,
@@ -374,7 +375,7 @@ pub(crate) fn build<'a>(
 
     let mut mixes: Vec<Mix> = Vec::new();
     let mut awaited = Vec::new();
-    let rules = rules(&songs, day);
+    let rules = rules(&songs, day, kept);
     // What the mixes that stay have is theirs: a mix made beside them
     // now, as more is analysed, leaves it to them.
     let mut used: HashSet<i64> = kept
@@ -447,8 +448,9 @@ fn stays(mix: &Mix, least: usize, places: &HashMap<i64, usize>) -> bool {
 }
 
 /// Every rule that could make a mix of `songs` on `day`, in the order
-/// the mixes are made in: its kind, its minimum and its songs.
-fn rules(songs: &[Song<'_>], day: NaiveDate) -> Vec<(Rule, usize, Pool)> {
+/// the mixes are made in: its kind, its minimum and its songs. The
+/// genres and the decade are those of `kept`, where it has them.
+fn rules(songs: &[Song<'_>], day: NaiveDate, kept: &[Mix]) -> Vec<(Rule, usize, Pool)> {
     let today = start_ms(day);
     // The song at `place`, wanted this much but for its skips.
     let weighed = |place: usize, wanted: f32| {
@@ -499,7 +501,7 @@ fn rules(songs: &[Song<'_>], day: NaiveDate) -> Vec<(Rule, usize, Pool)> {
             fresh.then_some(if song.heard.plays == 0 { 2.0 } else { 1.0 })
         }),
     ));
-    for (genre, places) in genres(songs) {
+    for (genre, places) in genres(songs, kept) {
         rules.push((
             Rule::Genre(genre.to_owned()),
             LEAST_OF_A_GENRE,
@@ -547,7 +549,7 @@ fn rules(songs: &[Song<'_>], day: NaiveDate) -> Vec<(Rule, usize, Pool)> {
                 .then_some(1.0)
         }),
     ));
-    if let Some(decade) = decade(songs, day) {
+    if let Some(decade) = decade(songs, day, kept) {
         rules.push((
             Rule::Decade(decade),
             LEAST_OF_A_DECADE,
@@ -574,7 +576,11 @@ fn decade_of(track: &Track) -> Option<u32> {
 /// songs enough, the most played first and then the largest, as the tags
 /// of their first track spell them. A song's genre is put in lower case
 /// here, once, and nowhere else.
-fn genres<'a>(songs: &[Song<'a>]) -> Vec<(&'a str, Vec<usize>)> {
+///
+/// The genres the mixes of `kept` are of come before any other while
+/// they have songs enough, as those mixes spell them: a genre that a
+/// scan brings in during the day takes the place of none on show.
+fn genres<'a>(songs: &[Song<'a>], kept: &'a [Mix]) -> Vec<(&'a str, Vec<usize>)> {
     /// What the songs of one genre come to.
     struct Genre<'a> {
         name: &'a str,
@@ -596,6 +602,16 @@ fn genres<'a>(songs: &[Song<'a>]) -> Vec<(&'a str, Vec<usize>)> {
         genre.songs.push(place);
         genre.plays += song.heard.plays;
     }
+    let mut chosen = Vec::with_capacity(GENRE_MIXES);
+    for mix in kept {
+        if let Rule::Genre(name) = &mix.rule
+            && let Some(genre) = found.remove(&name.to_lowercase())
+            && genre.songs.len() >= LEAST_OF_A_GENRE
+        {
+            chosen.push((name.as_str(), genre.songs));
+        }
+    }
+    chosen.truncate(GENRE_MIXES);
     let mut ranked: Vec<(String, Genre<'a>)> = found
         .into_iter()
         .filter(|(_, genre)| genre.songs.len() >= LEAST_OF_A_GENRE)
@@ -607,16 +623,16 @@ fn genres<'a>(songs: &[Song<'a>]) -> Vec<(&'a str, Vec<usize>)> {
             .then(other_genre.songs.len().cmp(&genre.songs.len()))
             .then(one.cmp(other))
     });
-    ranked
-        .into_iter()
-        .take(GENRE_MIXES)
-        .map(|(_, genre)| (genre.name, genre.songs))
-        .collect()
+    let ranked = ranked.into_iter().map(|(_, genre)| (genre.name, genre.songs));
+    chosen.extend(ranked.take(GENRE_MIXES - chosen.len()));
+    chosen
 }
 
 /// The decade of `day`: one of those with songs enough, another each
-/// day. None when no decade has.
-fn decade(songs: &[Song<'_>], day: NaiveDate) -> Option<u32> {
+/// day. None when no decade has. The decade a mix of `kept` is of stays
+/// the day's while it has songs enough: one more decade with songs
+/// enough, brought in by a scan, would give the turn to another.
+fn decade(songs: &[Song<'_>], day: NaiveDate, kept: &[Mix]) -> Option<u32> {
     let mut counts: HashMap<u32, usize> = HashMap::new();
     for song in songs {
         if let Some(decade) = decade_of(song.track) {
@@ -629,8 +645,12 @@ fn decade(songs: &[Song<'_>], day: NaiveDate) -> Option<u32> {
         .map(|(decade, _)| decade)
         .collect();
     decades.sort_unstable();
-    if decades.is_empty() {
-        return None;
+    let held = kept.iter().find_map(|mix| match mix.rule {
+        Rule::Decade(decade) => decades.contains(&decade).then_some(decade),
+        _ => None,
+    });
+    if held.is_some() || decades.is_empty() {
+        return held;
     }
     // One after the other, so that none comes twice before the rest.
     let turn = day.num_days_from_ce().unsigned_abs() as usize % decades.len();

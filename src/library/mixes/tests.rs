@@ -437,6 +437,57 @@ fn a_mix_on_show_stays_as_it_is_while_more_is_analysed() {
 }
 
 #[test]
+fn a_decade_a_scan_brings_in_during_the_day_leaves_the_days_decade_mix() {
+    // Three decades of a hundred songs each: the seventies have the turn.
+    let mut tracks = library(300);
+    for track in &mut tracks {
+        track.year = Some(1970 + track.id as u32 % 30);
+    }
+    let of_a_decade = |mixes: &Mixes| {
+        let decade = |mix: &&Mix| matches!(mix.rule, Rule::Decade(_));
+        mixes.mixes.iter().find(decade).cloned()
+    };
+    let before = made(&tracks, &[], &HashMap::new());
+    let kept = of_a_decade(&before).expect("a decade");
+    assert_eq!(kept.rule, Rule::Decade(1970));
+
+    // The sixties come in: of four decades, another would have the turn.
+    tracks.extend((301..=320).map(|id| {
+        let mut track = track(id);
+        track.year = Some(1965);
+        track
+    }));
+    let anew = made(&tracks, &[], &HashMap::new());
+    assert_ne!(of_a_decade(&anew).map(|mix| mix.rule), Some(Rule::Decade(1970)));
+    let after = build(&tracks, &HashMap::new(), &HashMap::new(), day(), &before.mixes);
+    assert_eq!(of_a_decade(&after), Some(kept));
+}
+
+#[test]
+fn a_genre_a_scan_brings_in_during_the_day_leaves_the_days_genre_mixes() {
+    let mut tracks = library(300);
+    let of_genres = |mixes: &Mixes| -> Vec<Mix> {
+        let genre = |mix: &&Mix| matches!(mix.rule, Rule::Genre(_));
+        mixes.mixes.iter().filter(genre).cloned().collect()
+    };
+    let before = made(&tracks, &[], &HashMap::new());
+    let kept = of_genres(&before);
+    assert_eq!(kept.len(), GENRE_MIXES);
+
+    // More Blues comes in than there is of any genre: it would be the
+    // first of them.
+    tracks.extend((301..=370).map(|id| {
+        let mut track = track(id);
+        track.genre = Some("Blues".to_owned());
+        track
+    }));
+    let anew = made(&tracks, &[], &HashMap::new());
+    assert_eq!(of_genres(&anew)[0].rule, Rule::Genre("Blues".to_owned()));
+    let after = build(&tracks, &HashMap::new(), &HashMap::new(), day(), &before.mixes);
+    assert_eq!(of_genres(&after), kept);
+}
+
+#[test]
 fn what_was_heard_is_counted_up_to_the_day() {
     let listens = [
         listen(1, 1, true),
