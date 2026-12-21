@@ -14,7 +14,7 @@ use chrono::NaiveDate;
 use super::analyser::{Analyser, Progress};
 use super::cache::{Cache, CacheResult};
 use super::duplicates::{self, Merge, Merged, Removal};
-use super::identity::IdentityIndex;
+use super::identity::{IdentityIndex, TrackIdentity};
 use super::features;
 use super::listens::{self, Moment};
 use super::metadata::{self, MetadataJob};
@@ -196,8 +196,9 @@ struct Service<E> {
     /// else is asked: what each [`LibraryCommand::WriteTags`] asked, in
     /// the order they came.
     writes: VecDeque<Writing>,
-    /// What tells the songs of the library apart, from when its
-    /// duplicates are first asked for, and kept true from then on: made
+    /// What tells the songs of the library apart, from when it is first
+    /// asked by them (for its duplicates, or for what it holds of the
+    /// songs a room's guest names), and kept true from then on: made
     /// once, here, off the UI thread.
     identity: Option<IdentityIndex>,
     /// Something changed since the library was last said to be complete.
@@ -240,9 +241,10 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
 
     fn handle(&mut self, command: LibraryCommand) {
         match command {
-            LibraryCommand::AddFolder(path) => match self.cache.add_folder(&path) {
-                Ok(Some(id)) => {
+            LibraryCommand::AddFolder(path) => match self.cache.add_folder_telling(&path) {
+                Ok(Some((id, absent))) => {
                     self.refresh_folders();
+                    self.changed(absent);
                     self.scan(id, &path, std::slice::from_ref(&path));
                 }
                 // A folder of the library holds it already.
@@ -312,6 +314,7 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
                 }
                 self.emit(LibraryEvent::DuplicatesMerged(Box::new(merged)));
             }
+            LibraryCommand::FindHeld { ticket, songs } => self.find_held(ticket, &songs),
             LibraryCommand::Mixes(day) => match self.mixes(day) {
                 Ok(mixes) => self.emit(LibraryEvent::Mixes(Box::new(mixes))),
                 Err(error) => self.fail(error),
@@ -349,6 +352,27 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
             .get_or_insert_with(|| IdentityIndex::of(tracks.values()));
         let found = duplicates::find(index, tracks, &dismissed);
         self.emit(LibraryEvent::Duplicates(Box::new(found)));
+    }
+
+    /// Tells the app which of its tracks the library holds of `songs`,
+    /// each with its file there as it was scanned, read from the disk
+    /// now.
+    fn find_held(&mut self, ticket: u64, songs: &[TrackIdentity]) {
+        let tracks = self.cache.by_id();
+        let index = self
+            .identity
+            .get_or_insert_with(|| IdentityIndex::of(tracks.values()));
+        let there = |track: &super::Track| {
+            scanner::fingerprint(&track.path) == Some((track.size, track.modified_ns))
+        };
+        let held = songs
+            .iter()
+            .map(|song| index.held(song, tracks, there))
+            .collect();
+        self.emit(LibraryEvent::Held {
+            ticket,
+            tracks: held,
+        });
     }
 
     /// Checks `merges` against the database and the disk, and gives what
@@ -776,6 +800,8 @@ mod tests {
         /// The duplicates it told last, and what came of the last merge.
         duplicates: Option<crate::library::Duplicates>,
         merged: Option<Merged>,
+        /// What it last told it holds of the songs it was asked for.
+        held: Option<(u64, Vec<Option<i64>>)>,
         /// What it told of the tags it was asked to write.
         written: Vec<TagsWritten>,
         /// How far it told the writing was: how many done, of how many.
@@ -806,6 +832,7 @@ mod tests {
                 read: 0,
                 duplicates: None,
                 merged: None,
+                held: None,
                 written: Vec::new(),
                 writing: Vec::new(),
             }
@@ -867,6 +894,7 @@ mod tests {
                 LibraryEvent::Playlists(playlists) => self.playlists = playlists,
                 LibraryEvent::Duplicates(found) => self.duplicates = Some(*found),
                 LibraryEvent::DuplicatesMerged(merged) => self.merged = Some(*merged),
+                LibraryEvent::Held { ticket, tracks } => self.held = Some((ticket, tracks)),
                 LibraryEvent::TagsWritten(written) => self.written.extend(written),
                 LibraryEvent::TagsWriting { done, total } => self.writing.push((done, total)),
                 LibraryEvent::Complete
@@ -1340,7 +1368,7 @@ mod tests {
         use lofty::config::WriteOptions;
         use lofty::tag::{ItemKey, Tag, TagExt, TagType};
 
-        use crate::library::{IdentityIndex, MatchLevel, TrackIdentity};
+        use crate::library::MatchLevel;
 
         let (home, music) = music();
         // One recording in two folders, told by its ISRC alone.
@@ -1807,6 +1835,246 @@ mod tests {
         library.send(LibraryCommand::RestoreDismissedDuplicates);
         library.until_told("the restoring", |library| library.duplicates.is_some());
         assert_eq!(library.duplicates.take().unwrap().sure.len(), 1);
+        library.stop();
+    }
+
+    #[test]
+    fn what_another_player_asks_for_is_held_when_a_sure_copy_of_it_is_on_the_disk() {
+        use lofty::config::WriteOptions;
+        use lofty::tag::{ItemKey, Tag, TagExt, TagType};
+
+        use crate::library::TrackIdentity;
+
+        // Two files of "Song" from "Album", a second long and told one
+        // recording by their ISRC, and one of it from a compilation.
+        let (home, music) = music();
+        let paths = ["first/song.wav", "second/song.wav", "second/hit.wav"].map(|at| music.join(at));
+        for (path, album) in paths.iter().zip(["Album", "Album", "Greatest Hits"]) {
+            write_wav(path, 44_100, 44_100);
+            let mut tag = Tag::new(TagType::Id3v2);
+            tag.insert_text(ItemKey::TrackTitle, "Song".to_owned());
+            tag.insert_text(ItemKey::TrackArtist, "Artist".to_owned());
+            tag.insert_text(ItemKey::AlbumTitle, album.to_owned());
+            if album == "Album" {
+                tag.insert_text(ItemKey::Isrc, "USRC17607839".to_owned());
+            }
+            tag.save_to_path(path, WriteOptions::default()).unwrap();
+        }
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| all_read(library, 7));
+        let id = |library: &Following, path: &Path| {
+            library.tracks.values().find(|track| track.path == path).unwrap().id
+        };
+        let [first, second, compiled] = [&paths[0], &paths[1], &paths[2]].map(|path| id(&library, path));
+        assert_eq!(library.tracks[&first].duration_ms, Some(1_000));
+        let mut ticket = 0;
+        let mut held = |library: &mut Following, songs: Vec<TrackIdentity>| {
+            ticket += 1;
+            library.held = None;
+            library.send(LibraryCommand::FindHeld { ticket, songs });
+            library.until_told("what it holds", |library| library.held.is_some());
+            let (told, tracks) = library.held.take().unwrap();
+            assert_eq!(told, ticket);
+            tracks
+        };
+        let song = |album: &str, duration_ms, isrc: Option<&str>| TrackIdentity {
+            isrc: isrc.map(str::to_owned),
+            recording_id: None,
+            title: "song".to_owned(),
+            artist: Some("ARTIST".to_owned()),
+            album: Some(album.to_owned()),
+            duration_ms,
+        };
+
+        // One answer for each song, in their order: of two sure copies
+        // the one known longest, the compilation's only for itself, and
+        // nothing that is not surely the song or far from as long.
+        let lower = first.min(second);
+        let asked = vec![
+            song("Album", Some(3_500), None),
+            song("Greatest Hits", Some(1_000), None),
+            song("Album", Some(4_500), None),
+            song("Album", Some(4_500), Some("USRC17607839")),
+            song("Album", None, None),
+            song("Album", None, Some("US-RC1-76-07839")),
+            song("Another Album", Some(1_000), None),
+            song("Another Album", Some(1_000), Some("USRC17607839")),
+            TrackIdentity {
+                title: "Unheard".to_owned(),
+                ..song("Album", Some(1_000), None)
+            },
+        ];
+        assert_eq!(
+            held(&mut library, asked),
+            [
+                Some(lower),
+                Some(compiled),
+                None,
+                None,
+                None,
+                Some(lower),
+                None,
+                Some(lower),
+                None
+            ]
+        );
+        assert_eq!(held(&mut library, Vec::new()), []);
+
+        // A file that went since it was scanned is not held, whether
+        // the library has seen it go or not: the next surest is.
+        let gone = if lower == first { &paths[0] } else { &paths[1] };
+        fs::remove_file(gone).unwrap();
+        let asked = vec![song("Album", Some(1_000), None)];
+        assert_eq!(held(&mut library, asked.clone()), [Some(first.max(second))]);
+        // And the index follows the library: gone absent, it is not
+        // looked at; none of the two left, there is none.
+        library.until("the copy gone", |library| all_read(library, 6));
+        assert_eq!(held(&mut library, asked.clone()), [Some(first.max(second))]);
+        fs::remove_file(if lower == first { &paths[1] } else { &paths[0] }).unwrap();
+        assert_eq!(held(&mut library, asked), [None]);
+        library.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_under_two_folders_is_no_duplicate_of_itself_and_is_never_removed_for_one() {
+        use crate::library::{Refusal, Seen};
+
+        let (home, music) = music();
+        let [best, second, third] = copies(&music);
+        // A second folder, which becomes a link to the first once the
+        // library has it: every file is there under two paths.
+        let linked = home.path().join("linked");
+        fs::create_dir(&linked).unwrap();
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| all_read(library, 7));
+        library.send(LibraryCommand::AddFolder(linked.clone()));
+        library.until_told("the second folder", |library| library.folders.len() == 2);
+        fs::remove_dir(&linked).unwrap();
+        std::os::unix::fs::symlink(&music, &linked).unwrap();
+        library.send(LibraryCommand::Rescan);
+        library.until("the files under both", |library| all_read(library, 14));
+        let track = |library: &Following, path: &Path| {
+            library.tracks.values().find(|track| track.path == path).unwrap().clone()
+        };
+        let (real, twin) = (
+            track(&library, &best),
+            track(&library, &linked.join("first/song.wav")),
+        );
+        assert_eq!(real.file_identity, twin.file_identity);
+        assert!(real.file_identity.is_some());
+
+        // The song has three files, not six, and no file is a copy of
+        // itself: not the tagged ones, nor the four that match nothing.
+        let told = found(&mut library);
+        assert_eq!(told.sure.len(), 1);
+        assert_eq!(told.sure[0].tracks.len(), 3);
+        let files: std::collections::HashSet<Option<String>> = told.sure[0]
+            .tracks
+            .iter()
+            .map(|id| library.tracks[id].file_identity.clone())
+            .collect();
+        assert_eq!(files.len(), 3);
+        assert!(told.possible.is_empty());
+
+        // Asked all the same to keep one path and remove the other,
+        // either way round: refused, and the file reads under both.
+        for (keep, remove) in [(&real, &twin), (&twin, &real)] {
+            let asked = vec![Merge {
+                keep: Seen::of(keep),
+                remove: vec![Seen::of(remove)],
+            }];
+            let merged = merge(&mut library, asked);
+            assert_eq!(merged.removals, []);
+            assert_eq!(merged.refused, [(remove.id, Refusal::SameFile)]);
+            // Nor would its file go, had the library let it through.
+            let file = |track: &Track| (track.path.clone(), track.size, track.modified_ns);
+            let removal = Removal {
+                track: remove.id,
+                into: keep.id,
+                file: file(remove),
+                kept_file: file(keep),
+            };
+            assert_eq!(removal.stale(), Some(Refusal::SameFile));
+        }
+        assert_eq!(fs::read(&real.path).unwrap(), fs::read(&twin.path).unwrap());
+        // A true copy of it still goes.
+        let lesser = track(&library, &second);
+        let asked = vec![Merge {
+            keep: Seen::of(&real),
+            remove: vec![Seen::of(&lesser)],
+        }];
+        let merged = merge(&mut library, asked);
+        assert_eq!(merged.refused, []);
+        assert_eq!(merged.removals.len(), 1);
+        assert_eq!(merged.removals[0].stale(), None);
+        assert!(third.is_file());
+        library.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_folder_taken_up_by_the_folder_it_leads_into_keeps_its_tracks() {
+        use crate::library::listens::{Listen, ListenEnd, Moment};
+
+        // A library of one folder, which is a link to an album of the
+        // music: its tracks are known under the link's path.
+        let (home, music) = music();
+        let linked = home.path().join("linked");
+        std::os::unix::fs::symlink(music.join("first"), &linked).unwrap();
+        let mut library = Following::start(home.path(), &linked);
+        library.until("the first scan", |library| all_read(library, 2));
+        let before = library
+            .tracks
+            .values()
+            .find(|track| track.path == linked.join("1.wav"))
+            .unwrap()
+            .clone();
+        // One of them was played, and is in a playlist.
+        library.send(LibraryCommand::RecordListen(Listen {
+            track_id: before.id,
+            started: Moment {
+                utc_ms: 1_000,
+                offset_min: 0,
+            },
+            heard_ms: 1_000,
+            counted: true,
+            end: Some(ListenEnd::Finished),
+        }));
+        library.send(LibraryCommand::CreatePlaylist {
+            name: "Kept".to_owned(),
+            tracks: vec![before.id],
+        });
+        library.until_playlists("the playlist", &[("Kept", vec![before.id])]);
+
+        // The music itself is added: it holds where the link leads, and
+        // takes the linked folder up.
+        library.send(LibraryCommand::AddFolder(music.clone()));
+        library.until("the music added", |library| {
+            library.folders.len() == 1 && library.folders[0].path == music && all_read(library, 4)
+        });
+
+        // Each file is the track it was, where it really is: once, with
+        // what was its.
+        let after = &library.tracks[&before.id];
+        assert!(after.present);
+        assert_eq!(after.path, music.join("first/1.wav"));
+        assert_eq!(after.play_count, 1);
+        assert_eq!(after.file_identity, before.file_identity);
+        let of_the_file = |track: &&Track| track.file_identity == before.file_identity;
+        assert_eq!(library.present().into_iter().filter(of_the_file).count(), 1);
+        assert!(library.present().iter().all(|track| track.path.starts_with(&music)));
+        assert_eq!(library.tracks.len(), 4);
+        assert_eq!(library.playlists[0].tracks, [before.id]);
+
+        // And so it is found by the next run.
+        library.stop();
+        let mut library = Following::start(home.path(), &music);
+        library.until("the second run", |library| all_read(library, 4));
+        let kept = &library.tracks[&before.id];
+        assert_eq!((kept.present, kept.play_count), (true, 1));
+        assert_eq!(kept.path, music.join("first/1.wav"));
+        assert_eq!(library.tracks.len(), 4);
         library.stop();
     }
 

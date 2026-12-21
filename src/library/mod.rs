@@ -13,10 +13,6 @@ mod catalog;
 mod duplicates;
 mod features;
 mod filter;
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "not every part of it has a caller yet")
-)]
 mod identity;
 mod listens;
 mod lyrics;
@@ -54,9 +50,7 @@ pub(crate) use filter::{
 pub(crate) use duplicates::{
     Found as Duplicates, Group as DuplicateGroup, Merge, Merged, Refusal, Removal, Seen,
 };
-pub(crate) use identity::{MatchLevel, TrackIdentity, DURATION_SUPPORT_MS};
-#[allow(unused_imports, reason = "not every part of it has a caller yet")]
-pub(crate) use identity::{IdentityIndex, MatchGroup, TrackMatch};
+pub(crate) use identity::{Folded, MatchLevel, TrackIdentity, known_ms, stands_in};
 pub(crate) use listens::{Listen, ListenEnd, Moment};
 pub(crate) use scanner::modified_ns;
 pub(crate) use mixes::{Awaited, Mix, Mixes, Rule};
@@ -138,6 +132,14 @@ pub(crate) enum LibraryCommand {
     /// is told back as [`LibraryEvent::DuplicatesMerged`]; removing their
     /// files is the app's.
     MergeDuplicates(Vec<Merge>),
+    /// Looks, for each of these songs another player names, for the track
+    /// of the library that is queued in its place
+    /// ([`identity::IdentityIndex::held`]); told back as [`LibraryEvent::Held`]
+    /// under the same ticket.
+    FindHeld {
+        ticket: u64,
+        songs: Vec<TrackIdentity>,
+    },
     /// Makes the mixes of this day, told back as [`LibraryEvent::Mixes`].
     Mixes(NaiveDate),
     /// Pauses the analysis of the tracks, or lets it go on; kept for the
@@ -196,6 +198,13 @@ pub(crate) enum LibraryEvent {
     Duplicates(Box<Duplicates>),
     /// What came of merging duplicates: the copies whose files may go.
     DuplicatesMerged(Box<Merged>),
+    /// What the library holds of the songs of a
+    /// [`LibraryCommand::FindHeld`]: for each, in the order they were
+    /// asked, its track of it whose file is there, or none.
+    Held {
+        ticket: u64,
+        tracks: Vec<Option<i64>>,
+    },
     /// How far the analysis of the tracks is.
     Analysis(Progress),
     /// The mixes of the day that was asked for.

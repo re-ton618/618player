@@ -3,7 +3,8 @@
 //!
 //! A guest whose library has the song a room plays is sent no file of it:
 //! it plays its own, where the host is in the track ([`copy`]). The host
-//! does the same with what a guest asks it to queue ([`held`]).
+//! does the same with what a guest asks it to queue ([`asked`]), which
+//! its library is looked through for on the library's own thread.
 //!
 //! # How sure a guest must be
 //!
@@ -37,7 +38,7 @@
 //!
 //! There the host's file is the one everybody hears, and nothing can be
 //! out of step: [`MatchLevel::Strong`] is enough, as the library grades
-//! it.
+//! it and finds it ([`crate::library::LibraryCommand::FindHeld`]).
 //!
 //! Whether a guest plays its own copies at all is its user's choice in
 //! Settings, kept beside the workspace as a line of text.
@@ -45,7 +46,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::library::{MatchLevel, MetadataState, Track, TrackIdentity};
+use crate::library::{known_ms, stands_in, Folded, MatchLevel, MetadataState, Track, TrackIdentity};
 use crate::platform::room::{Mine, Recording, Song};
 
 type StoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -84,48 +85,34 @@ pub(super) fn plays(level: MatchLevel, apart: Option<u64>) -> bool {
 /// which the host of its room named: the surest of those that may be
 /// ([`plays`]), and of those the nearest in length.
 pub(super) fn copy<'a>(tracks: &'a [Track], song: &TrackIdentity) -> Option<&'a Track> {
-    let apart = |track: &Track| Some(track.duration_ms?.abs_diff(song.duration_ms?));
+    let long = known_ms(song.duration_ms)?;
+    let apart = |track: &Track| Some(known_ms(track.duration_ms)?.abs_diff(long));
+    // Folded once, whatever the library has that is as long.
+    let song = song.folded();
     tracks
         .iter()
         // By its length first: the rest of the library is not looked at.
-        .filter(|track| usable(track) && apart(track).is_some_and(|apart| apart <= APART_MS))
+        .filter(|track| stands_in(track) && apart(track).is_some_and(|apart| apart <= APART_MS))
         .filter_map(|track| {
-            let level = TrackIdentity::of(track).compare(song)?;
+            let level = Folded::of(track).compare(&song)?;
             plays(level, apart(track)).then_some((level, track))
         })
         .max_by_key(|(level, track)| (*level, std::cmp::Reverse((apart(track), track.id))))
         .map(|(_, track)| track)
 }
 
-/// The track of `tracks` a host queues in place of the file a guest
-/// would send for what it asked for, `song` and `recording`: one it
-/// holds, whose file is there as the library read it.
-pub(super) fn held<'a>(tracks: &'a [Track], song: &Song, recording: &Recording) -> Option<&'a Track> {
+/// What a guest asks its host to queue, `song` and `recording`, as the
+/// host's library is asked whether it holds it.
+pub(super) fn asked(song: &Song, recording: &Recording) -> TrackIdentity {
     let named = |name: &str| Some(name.to_owned()).filter(|name| !name.trim().is_empty());
-    let asked = TrackIdentity {
+    TrackIdentity {
         isrc: recording.isrc.clone(),
         recording_id: recording.recording_id.clone(),
         title: song.title.clone(),
         artist: named(&song.artist),
         album: named(&song.album),
         duration_ms: recording.duration_ms,
-    };
-    // Far from as long, it is another take, whatever it is called; and
-    // without a length, only its identifiers tell.
-    let near = |track: &Track| match (track.duration_ms, asked.duration_ms) {
-        (Some(own), Some(asked)) => own.abs_diff(asked) <= crate::library::DURATION_SUPPORT_MS,
-        _ => asked.isrc.is_some() || asked.recording_id.is_some(),
-    };
-    tracks
-        .iter()
-        .filter(|track| usable(track) && near(track))
-        .filter_map(|track| {
-            let level = TrackIdentity::of(track).compare(&asked)?;
-            (level >= MatchLevel::Strong).then_some((level, track))
-        })
-        .filter(|(_, track)| mine(track).is_there())
-        .max_by_key(|(level, track)| (*level, std::cmp::Reverse(track.id)))
-        .map(|(_, track)| track)
+    }
 }
 
 /// The file of `track`, as the library read it.
@@ -135,12 +122,6 @@ pub(super) fn mine(track: &Track) -> Mine {
         size: track.size,
         modified_ns: track.modified_ns,
     }
-}
-
-/// Whether `track` is one to stand in for another player's file at all:
-/// its file was there at the last scan, and its tags are read.
-fn usable(track: &Track) -> bool {
-    track.present && track.size > 0 && track.metadata_state == MetadataState::Ready
 }
 
 /// What the user chose last; at first, that its own copies are played.
@@ -212,17 +193,6 @@ mod tests {
         track
     }
 
-    /// The track at a file that is there, as a library that read it
-    /// just now has it.
-    fn there(mut track: Track, folder: &Path) -> Track {
-        track.path = folder.join(format!("{}.flac", track.id));
-        fs::write(&track.path, [7; 64]).unwrap();
-        let metadata = fs::metadata(&track.path).unwrap();
-        track.size = metadata.len();
-        track.modified_ns = crate::library::modified_ns(&metadata);
-        track
-    }
-
     #[test]
     fn a_guest_plays_its_own_copy_of_the_same_song_only_when_it_is_as_long() {
         // The level alone: never a weak one, and never without both
@@ -274,6 +244,15 @@ mod tests {
         let mut unsaid = named.clone();
         unsaid.duration_ms = None;
         assert!(copy(&[one(2)], &unsaid).is_none());
+        // A length of 0 is none said: two files that tell none are not
+        // as long as each other, be they the same recording.
+        let mut zero = one(2);
+        zero.duration_ms = Some(0);
+        zero.isrc = coded.isrc.clone();
+        let mut unsaid = coded.clone();
+        unsaid.duration_ms = Some(0);
+        assert_eq!(zero.level(&unsaid), Some(MatchLevel::Exact));
+        assert!(copy(&[zero], &unsaid).is_none());
 
         // Another song.
         let mut other = one(2);
@@ -332,61 +311,30 @@ mod tests {
     }
 
     #[test]
-    fn a_host_queues_its_own_track_of_what_is_asked_when_its_file_is_there() {
-        let folder = tempfile::tempdir().unwrap();
+    fn what_a_guest_asks_for_is_told_to_the_library_as_the_guest_said_it() {
         let song = Song {
             title: "One".to_owned(),
             artist: "Someone".to_owned(),
-            album: "Songs".to_owned(),
-            year: None,
+            album: " ".to_owned(),
+            year: Some(1997),
         };
-        let long = |duration_ms| Recording {
-            duration_ms,
-            ..Recording::default()
+        let recording = Recording {
+            isrc: Some("USRC17607839".to_owned()),
+            recording_id: None,
+            duration_ms: Some(215_000),
         };
-        let held_of = |track: &Track, recording: &Recording| {
-            held(std::slice::from_ref(track), &song, recording).map(|track| track.id)
-        };
-
-        // Its file is what the room hears: the same song about as long is
-        // enough, here.
-        let mut own = there(one(2), folder.path());
-        own.duration_ms = Some(217_000);
-        assert_eq!(held_of(&own, &long(Some(215_000))), Some(2));
-        // Not another take of it, far from as long.
-        assert_eq!(held_of(&own, &long(Some(225_000))), None);
-        // Nor by its names alone when the guest does not say how long,
-        // as one of 0.1.14 does not: only by a recording's identifier.
-        assert_eq!(held_of(&own, &Recording::default()), None);
-        own.isrc = Some("USRC17607839".to_owned());
-        let coded = Recording {
-            isrc: own.isrc.clone(),
-            ..Recording::default()
-        };
-        assert_eq!(held_of(&own, &coded), Some(2));
-        own.isrc = None;
-
-        // A compilation's copy is weak: fetched.
-        let mut compiled = own.clone();
-        compiled.album = Some("Hits of the Year".to_owned());
-        assert_eq!(held_of(&compiled, &long(Some(217_000))), None);
-        // One not read yet: fetched.
-        let mut unread = own.clone();
-        unread.metadata_state = MetadataState::Pending;
-        assert_eq!(held_of(&unread, &long(Some(217_000))), None);
-
-        // And its file is there as the library read it: not changed
-        // since, and not gone.
-        assert!(mine(&own).is_there());
-        let mut changed = own.clone();
-        changed.modified_ns -= 1_000_000_000;
-        assert_eq!(held_of(&changed, &long(Some(217_000))), None);
-        let mut resized = own.clone();
-        resized.size += 1;
-        assert_eq!(held_of(&resized, &long(Some(217_000))), None);
-        fs::remove_file(&own.path).unwrap();
-        assert!(!mine(&own).is_there());
-        assert_eq!(held_of(&own, &long(Some(217_000))), None);
+        let told = asked(&song, &recording);
+        assert_eq!(told.isrc, recording.isrc);
+        assert_eq!((told.title.as_str(), told.artist.as_deref()), ("One", Some("Someone")));
+        assert_eq!(told.duration_ms, Some(215_000));
+        // A name that is not said is none, not an empty one that would
+        // differ from every other.
+        assert_eq!(told.album, None);
+        // It is the song its own track is, to a library that has it.
+        let mut own = one(2);
+        own.isrc = recording.isrc.clone();
+        assert_eq!(own.level(&told), Some(MatchLevel::Exact));
+        assert_eq!(own.level(&asked(&song, &Recording::default())), Some(MatchLevel::Weak));
     }
 
     #[test]

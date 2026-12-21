@@ -118,19 +118,61 @@ impl Cache {
     /// Adds `path` to the library and gives its id; nothing when a folder
     /// of the library holds it already. Folders it holds itself are taken
     /// up into it: their tracks are found again under it, as they were.
+    ///
+    /// One folder holds another by where they are once every link on the
+    /// way is followed, as well as by their paths as written: a folder
+    /// that is there a second time through a link or another mount would
+    /// have every file of it twice. One that is not there to be followed
+    /// (a drive that is unplugged) is told by its path alone. The path is
+    /// kept as it was given.
     pub(super) fn add_folder(&mut self, path: &Path) -> CacheResult<Option<i64>> {
-        let folders = self.folders()?;
-        if folders.iter().any(|(_, folder)| is_within(path, folder)) {
+        Ok(self.add_folder_telling(path)?.map(|(id, _)| id))
+    }
+
+    /// Adds `path` as [`Self::add_folder`] does, and gives with its id the
+    /// tracks that went absent for it, for whoever is to tell of them.
+    ///
+    /// A folder taken up only by where it really is has its files under
+    /// other paths than the new folder's scan finds them at. Its tracks
+    /// go absent, as those of a folder that is removed do, so that the
+    /// scan knows each file again as the track it was
+    /// ([`Self::reconcile`]) and it keeps its id, its plays and its
+    /// places in the playlists; left present, each would be taken for
+    /// another file and found a second time.
+    pub(super) fn add_folder_telling(
+        &mut self,
+        path: &Path,
+    ) -> CacheResult<Option<(i64, Vec<Track>)>> {
+        // A folder as it was given, and where it really is.
+        type Place = (PathBuf, Option<PathBuf>);
+        let place = |path: &Path| (path.to_path_buf(), std::fs::canonicalize(path).ok());
+        let holds = |outer: &Place, inner: &Place| {
+            is_within(&inner.0, &outer.0)
+                || matches!((&outer.1, &inner.1), (Some(outer), Some(inner)) if is_within(inner, outer))
+        };
+        let folders: Vec<(i64, Place)> = self
+            .folders()?
+            .into_iter()
+            .map(|(id, folder)| (id, place(&folder)))
+            .collect();
+        let added = place(path);
+        if folders.iter().any(|(_, folder)| holds(folder, &added)) {
             return Ok(None);
         }
+        // The folders taken up, each with whether its path as written is
+        // elsewhere: it is held by where it really is alone.
+        let taken: Vec<(i64, bool)> = folders
+            .iter()
+            .filter(|(_, folder)| holds(&added, folder))
+            .map(|(id, folder)| (*id, !is_within(&folder.0, path)))
+            .collect();
         let transaction = self.connection.transaction()?;
-        for (inner, _) in folders.iter().filter(|(_, folder)| is_within(folder, path)) {
-            transaction.execute("DELETE FROM folders WHERE id = ?1", [inner])?;
-            for track in self.tracks.values_mut() {
-                if track.folder_id == Some(*inner) {
-                    track.folder_id = None;
-                }
+        for (inner, elsewhere) in &taken {
+            if *elsewhere {
+                transaction
+                    .execute("UPDATE tracks SET present = 0 WHERE folder_id = ?1", [inner])?;
             }
+            transaction.execute("DELETE FROM folders WHERE id = ?1", [inner])?;
         }
         let id = transaction.query_row(
             "INSERT INTO folders (path) VALUES (?1) RETURNING id",
@@ -138,7 +180,21 @@ impl Cache {
             |row| row.get(0),
         )?;
         transaction.commit()?;
-        Ok(Some(id))
+
+        let mut absent = Vec::new();
+        for track in self.tracks.values_mut() {
+            let of = |(inner, _): &&(i64, bool)| track.folder_id == Some(*inner);
+            let Some(&(_, elsewhere)) = taken.iter().find(of) else {
+                continue;
+            };
+            track.folder_id = None;
+            if elsewhere && track.present {
+                track.present = false;
+                absent.push(track.clone());
+            }
+        }
+        absent.sort_unstable_by_key(|track| track.id);
+        Ok(Some((id, absent)))
     }
 
     /// Takes a folder out of the library. Its tracks stay in the database,
@@ -1824,6 +1880,53 @@ mod tests {
         cache.remove_folder(seeded)?;
         cache.seed(Some(root.to_path_buf()))?;
         assert!(cache.folders()?.is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_reached_through_a_link_is_the_folder_it_leads_to() -> CacheResult<()> {
+        use std::os::unix::fs::symlink;
+
+        let (directory, mut cache, folder) = library()?;
+        let root = directory.path();
+        std::fs::create_dir(root.join("inner"))?;
+        let elsewhere = tempdir()?;
+        let (link, into) = (elsewhere.path().join("link"), elsewhere.path().join("into"));
+        symlink(root, &link)?;
+        symlink(root.join("inner"), &into)?;
+        // The library's folder by another path, and a folder inside it:
+        // covered already, though no path says so.
+        assert_eq!(cache.add_folder(&link)?, None);
+        assert_eq!(cache.add_folder(&link.join("inner"))?, None);
+        assert_eq!(cache.add_folder(&into)?, None);
+        assert_eq!(cache.folders()?, [(folder, root.to_path_buf())]);
+
+        // Around one that is there, by where it leads: it takes that one
+        // up, and is kept as it was given. The tracks of the one taken up
+        // are under other paths now: absent, until the scan of the new
+        // folder finds each file again, as the track it was.
+        cache.remove_folder(folder)?;
+        let inner = cache.add_folder(&root.join("inner"))?.expect("the inner folder is new");
+        let song = file(&root.join("inner"), "song.mp3", 10, Some("volume:1"));
+        let known = scan(&mut cache, inner, &root.join("inner"), vec![song]).changed[0].id;
+        let (around, absent) = cache.add_folder_telling(&link)?.expect("the folder around it is new");
+        assert_eq!(cache.folders()?, [(around, link.clone())]);
+        assert_eq!(absent.iter().map(|track| (track.id, track.present)).collect::<Vec<_>>(), [(known, false)]);
+        let found = file(&link, "inner/song.mp3", 10, Some("volume:1"));
+        let again = scan(&mut cache, around, &link, vec![found]).changed;
+        assert_eq!(again.len(), 1);
+        assert_eq!((again[0].id, again[0].present), (known, true));
+        assert_eq!(again[0].path, link.join("inner/song.mp3"));
+        assert_eq!(cache.tracks().len(), 1);
+
+        // A link that leads nowhere, as a drive that is unplugged, is
+        // told by its path: another folder, and itself when added again.
+        let dangling = elsewhere.path().join("dangling");
+        symlink(elsewhere.path().join("unplugged"), &dangling)?;
+        let unplugged = cache.add_folder(&dangling)?.expect("a folder that is not there is new");
+        assert_eq!(cache.add_folder(&dangling.join("album"))?, None);
+        assert_eq!(cache.folders()?, [(around, link), (unplugged, dangling)]);
         Ok(())
     }
 

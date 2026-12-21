@@ -20,6 +20,11 @@
 //!
 //! Matches that are only possible ([`MatchLevel::Weak`]) are told apart
 //! from the sure ones and never mixed with them: [`Found::possible`].
+//!
+//! A file the library has under two paths (a folder that is also there
+//! through a link, a hard link) is one copy, whatever tracks it has: it
+//! is told once ([`find`]), and never removed for the sake of itself
+//! ([`checked`], [`Removal::stale`]), as that would remove the song.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -122,8 +127,21 @@ pub(crate) fn best_first(ids: &[i64], tracks: &HashMap<i64, Track>) -> Vec<i64> 
     copies.into_iter().map(|track| track.id).collect()
 }
 
+/// `ids`, which are in their order, with each file told once: of the
+/// tracks that are one file under several paths, the first. A track that
+/// does not say which file it is is a file of its own.
+fn files(ids: &[i64], tracks: &HashMap<i64, Track>) -> Vec<i64> {
+    let mut told: HashSet<&str> = HashSet::new();
+    let identity = |id: &i64| tracks.get(id)?.file_identity.as_deref();
+    ids.iter()
+        .copied()
+        .filter(|id| identity(id).is_none_or(|identity| told.insert(identity)))
+        .collect()
+}
+
 /// The duplicates among `tracks`, which `index` is the index of, without
-/// the groups that are `dismissed`.
+/// the groups that are `dismissed`. A song whose tracks are all one file
+/// has no duplicate.
 pub(crate) fn find(
     index: &IdentityIndex,
     tracks: &HashMap<i64, Track>,
@@ -141,11 +159,15 @@ pub(crate) fn find(
             if possible != (group.level == MatchLevel::Weak) {
                 continue;
             }
-            if dismissed.covers(&group.tracks) {
+            let files = files(&group.tracks, tracks);
+            if files.len() < 2 {
+                continue;
+            }
+            if dismissed.covers(&files) {
                 found.dismissed += 1;
                 continue;
             }
-            let copies = best_first(&group.tracks, tracks);
+            let copies = best_first(&files, tracks);
             if copies.len() > 1 {
                 kept.push(Group {
                     level: group.level,
@@ -211,6 +233,10 @@ pub(crate) enum Refusal {
     KeptChanged,
     /// It is the copy that is kept, of this song or of another.
     Kept,
+    /// It is the very file of the copy that was to be kept, found under
+    /// another path (through a link, or a folder that is there twice):
+    /// removing it would remove the only copy.
+    SameFile,
 }
 
 impl Refusal {
@@ -222,6 +248,7 @@ impl Refusal {
             Self::KeptGone => "the copy to keep is no longer there",
             Self::KeptChanged => "the copy to keep changed since it was scanned",
             Self::Kept => "it is the copy that is kept",
+            Self::SameFile => "it is the same file as the copy to keep",
         }
     }
 }
@@ -238,7 +265,8 @@ pub(crate) type Refused = Vec<(i64, Refusal)>;
 /// A copy goes only when its file and the file of the copy that stays
 /// are both there, and both as they were scanned and as the user saw
 /// them. No copy that stays is removed, whatever is asked: of the copies
-/// named in a merge one always stays.
+/// named in a merge one always stays. Nor is a copy whose file is the
+/// file of the copy that stays, under another path.
 pub(crate) fn checked(
     merges: &[Merge],
     tracks: &HashMap<i64, Track>,
@@ -260,6 +288,8 @@ pub(crate) fn checked(
             Some(_) => None,
         }
     };
+    // Which file a track is, as its scan told.
+    let file = |seen: &Seen| tracks.get(&seen.id)?.file_identity.as_deref();
     let kept: HashSet<i64> = merges.iter().map(|merge| merge.keep.id).collect();
     let mut removed: HashSet<i64> = HashSet::new();
     let (mut allowed, mut refused) = (Vec::new(), Vec::new());
@@ -273,6 +303,8 @@ pub(crate) fn checked(
                 refused.push((seen.id, Refusal::Kept));
             } else if let Some(why) = keep.or_else(|| wrong(seen)) {
                 refused.push((seen.id, why));
+            } else if file(seen).is_some_and(|seen| Some(seen) == file(&merge.keep)) {
+                refused.push((seen.id, Refusal::SameFile));
             } else if removed.insert(seen.id) {
                 allowed.push((seen.id, merge.keep.id));
             }
@@ -296,7 +328,8 @@ pub(crate) struct Removal {
 
 impl Removal {
     /// Why its file is not to be removed after all, read from the disk
-    /// right before it would be: either file went or changed meanwhile.
+    /// right before it would be: either file went or changed meanwhile,
+    /// or the two are one file, whatever the library took them for.
     pub(crate) fn stale(&self) -> Option<Refusal> {
         let wrong = |(path, size, modified_ns): &(PathBuf, u64, i64)| {
             match super::scanner::fingerprint(path) {
@@ -308,9 +341,26 @@ impl Removal {
         match wrong(&self.kept_file) {
             Some(Refusal::Changed) => Some(Refusal::KeptChanged),
             Some(_) => Some(Refusal::KeptGone),
-            None => wrong(&self.file),
+            None => wrong(&self.file).or_else(|| {
+                same_file(&self.file.0, &self.kept_file.0).then_some(Refusal::SameFile)
+            }),
         }
     }
+}
+
+/// Whether the two paths are one file on the disk, as it is now: one
+/// path once the links on the way are followed, or one file under two
+/// names, where the platform tells files apart.
+fn same_file(left: &Path, right: &Path) -> bool {
+    fn same<T: PartialEq>(left: Option<T>, right: Option<T>) -> bool {
+        left.is_some() && left == right
+    }
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    let identity = |path: &Path| {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        super::scanner::file_identity(path, &metadata)
+    };
+    same(real(left), real(right)) || same(identity(left), identity(right))
 }
 
 /// What came of merging duplicates ([`Merge`]).
@@ -603,6 +653,90 @@ mod tests {
         // Asked to go twice, it goes once.
         let asked = [merge(&tracks, 1, &[2, 2]), merge(&tracks, 3, &[2])];
         assert_eq!(checked(&asked, &tracks, disk(&tracks, &[])), (vec![(2, 1)], vec![]));
+    }
+
+    /// `tracks` with those of `ids` being one file, found under as many
+    /// paths.
+    fn one_file(tracks: &mut HashMap<i64, Track>, ids: &[i64]) {
+        for id in ids {
+            tracks.get_mut(id).unwrap().file_identity = Some(format!("device:{}", ids[0]));
+        }
+    }
+
+    #[test]
+    fn a_file_found_under_two_paths_is_one_copy_and_no_duplicate_of_itself() {
+        let mut tracks = library(vec![mp3(1, 320), mp3(2, 320), mp3(3, 128)]);
+        one_file(&mut tracks, &[1, 2]);
+        one_file(&mut tracks, &[3]);
+        // The file that is there twice is told once, beside its true copy.
+        let told = found(&tracks, &Dismissed::default());
+        assert_eq!(copies(&told.sure), [[1, 3]]);
+        assert!(told.possible.is_empty());
+        // What the user said of the group as it was shown still holds.
+        let dismissed = Dismissed::of([(7, 1), (7, 3)]);
+        assert_eq!(found(&tracks, &dismissed).dismissed, 1);
+
+        // Alone, it is a song the library has one file of.
+        tracks.remove(&3);
+        let told = found(&tracks, &Dismissed::default());
+        assert!(told.sure.is_empty() && told.possible.is_empty());
+        assert_eq!((told.files, told.dismissed), (2, 0));
+        // Files that do not say which they are are each their own.
+        for track in tracks.values_mut() {
+            track.file_identity = None;
+        }
+        assert_eq!(copies(&found(&tracks, &Dismissed::default()).sure), [[1, 2]]);
+    }
+
+    #[test]
+    fn the_file_of_the_copy_that_stays_is_not_removed_under_another_path() {
+        let mut tracks = library(vec![mp3(1, 320), mp3(2, 320), mp3(3, 128)]);
+        one_file(&mut tracks, &[1, 2]);
+        one_file(&mut tracks, &[3]);
+        // Both paths are there and as they were scanned: nothing but
+        // their being one file speaks against it.
+        assert_eq!(
+            checked(&[merge(&tracks, 1, &[2, 3])], &tracks, disk(&tracks, &[])),
+            (vec![(3, 1)], vec![(2, Refusal::SameFile)])
+        );
+        assert_eq!(
+            checked(&[merge(&tracks, 2, &[1])], &tracks, disk(&tracks, &[])),
+            (vec![], vec![(1, Refusal::SameFile)])
+        );
+        // A copy that does not say which file it is goes as ever.
+        tracks.get_mut(&2).unwrap().file_identity = None;
+        assert_eq!(
+            checked(&[merge(&tracks, 1, &[2])], &tracks, disk(&tracks, &[])),
+            (vec![(2, 1)], vec![])
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_hard_link_to_the_copy_that_stays_is_not_removed_whatever_the_library_knew() {
+        let folder = tempfile::tempdir().unwrap();
+        let [kept, link, copy] = ["kept.flac", "link.flac", "copy.flac"].map(|name| folder.path().join(name));
+        std::fs::write(&kept, [7; 64]).unwrap();
+        std::fs::hard_link(&kept, &link).unwrap();
+        std::fs::copy(&kept, &copy).unwrap();
+        let file = |path: &Path| {
+            let (size, modified_ns) = crate::library::scanner::fingerprint(path).unwrap();
+            (path.to_path_buf(), size, modified_ns)
+        };
+        let removal = |path: &Path| Removal {
+            track: 2,
+            into: 1,
+            file: file(path),
+            kept_file: file(&kept),
+        };
+
+        // Two names of one file: removing either leaves the other, but
+        // the library would have given the song up for a copy of it.
+        assert_eq!(removal(&link).stale(), Some(Refusal::SameFile));
+        assert_eq!(removal(&kept).stale(), Some(Refusal::SameFile));
+        // A file of its own that holds the same goes.
+        assert_eq!(removal(&copy).stale(), None);
+        assert_eq!(std::fs::read(&kept).unwrap(), std::fs::read(&link).unwrap());
     }
 
     #[test]

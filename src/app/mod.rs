@@ -883,6 +883,13 @@ impl Model {
                 LibraryEvent::DuplicatesMerged(merged) => {
                     return duplicates::merged(self, *merged);
                 }
+                // What the library holds of a guest's request is queued
+                // as the request is taken.
+                LibraryEvent::Held { ticket, tracks } => {
+                    let mut effects = self.room.held(ticket, tracks);
+                    effects.extend(room::take_in(self));
+                    return effects;
+                }
                 LibraryEvent::TagsWriting { done, total } => {
                     tag_editor::writing(self, done, total);
                 }
@@ -1230,10 +1237,7 @@ impl Model {
                     room::Message::PlaylistPicked(playlist) => {
                         room::request_playlist(self, playlist)
                     }
-                    message => {
-                        room::look(self, &message);
-                        self.room.update(message)
-                    }
+                    message => self.room.update(message),
                 };
                 // What a guest picks a track from is listed anew when it
                 // opens, closes or is searched.
@@ -3814,6 +3818,23 @@ mod tests {
             .collect()
     }
 
+    /// Tells `app`, which hosts a room, what a guest asks to have queued,
+    /// and then what its library answers it holds of that: `held`, its
+    /// own track of each track asked for. What comes of the answer.
+    fn answered(app: &mut Model, request: Message, held: Vec<Option<i64>>) -> Vec<Effect> {
+        let effects = update(app, request);
+        let [LibraryCommand::FindHeld { ticket, songs }] = library_commands(&effects)[..] else {
+            panic!("the library is not asked: {effects:?}");
+        };
+        assert_eq!(songs.len(), held.len());
+        assert!(room_commands(&effects).is_empty(), "{effects:?}");
+        let answer = LibraryEvent::Held {
+            ticket: *ticket,
+            tracks: held,
+        };
+        update(app, Message::LibraryEvent(answer))
+    }
+
     #[test]
     fn what_a_guest_asked_for_is_queued_once_its_file_is_a_track_of_the_library() {
         use crate::platform::room::{test_invite, Command, Event, Heard, Reply, Requested, Song};
@@ -3868,7 +3889,7 @@ mod tests {
             list: None,
             tracks: vec![asked("One")],
         };
-        assert!(room_commands(&update(&mut app, linked(requested))).is_empty());
+        assert!(room_commands(&answered(&mut app, linked(requested), vec![None])).is_empty());
         let key = app.room.requests()[0].key;
         let effects = update(&mut app, Message::Room(room::Message::RequestAccepted(key)));
         let [accepted, Command::Fetch { peer: 1, request: 4, index: 0, to }] =
@@ -3925,7 +3946,7 @@ mod tests {
             list: Some("Mix".to_owned()),
             tracks: vec![asked("Two")],
         };
-        let effects = update(&mut app, linked(requested));
+        let effects = answered(&mut app, linked(requested), vec![None]);
         assert_eq!(room_commands(&effects).first(), Some(&reply(5, Reply::Accepted)));
         let key = app.room.requests()[0].key;
         let fetched = Heard::Fetched {
@@ -3962,7 +3983,7 @@ mod tests {
             list: None,
             tracks: vec![asked("Three")],
         };
-        let _ = update(&mut app, linked(requested));
+        let _ = answered(&mut app, linked(requested), vec![None]);
         let key = app.room.requests()[0].key;
         let fetched = Heard::Fetched {
             peer: 1,
@@ -3991,7 +4012,7 @@ mod tests {
             list: None,
             tracks: vec![asked("Four")],
         };
-        let _ = update(&mut app, linked(requested));
+        let _ = answered(&mut app, linked(requested), vec![None]);
         let key = app.room.requests()[0].key;
         let fetched = Heard::Fetched {
             peer: 1,
@@ -4492,9 +4513,32 @@ mod tests {
         let all = room::Message::QueueingChosen(1, room::Queueing::All);
         let _ = update(&mut app, Message::Room(all));
 
-        // The song it has, about as long: queued from its own library at
-        // once, with nothing fetched from the guest, who is told so.
+        // What is asked for is the library's to look for, as the guest
+        // named it; until it answers, nothing comes of the request.
         let effects = update(&mut app, linked(requested(4, vec![asked("Track 001", Some(201_000))])));
+        let [LibraryCommand::FindHeld { ticket, songs }] = library_commands(&effects)[..] else {
+            panic!("the library is not asked: {effects:?}");
+        };
+        let named = crate::library::TrackIdentity {
+            isrc: None,
+            recording_id: None,
+            title: "Track 001".to_owned(),
+            artist: Some("Someone".to_owned()),
+            album: Some("album".to_owned()),
+            duration_ms: Some(201_000),
+        };
+        assert_eq!(*songs, [named]);
+        assert!(room_commands(&effects).is_empty());
+        assert!(queued_ids(&app).is_empty() && !app.room.has_requests());
+
+        // The song it has, about as long: queued from its own library as
+        // soon as that says so, with nothing fetched from the guest, who
+        // is told so.
+        let held = LibraryEvent::Held {
+            ticket: *ticket,
+            tracks: vec![Some(1)],
+        };
+        let effects = update(&mut app, Message::LibraryEvent(held));
         assert_eq!(fetches(&effects), 0, "{effects:?}");
         assert_eq!(room_commands(&effects), [reply(4, Reply::Accepted), reply(4, Reply::Queued)]);
         assert_eq!(queued_ids(&app), [1]);
@@ -4512,7 +4556,8 @@ mod tests {
         let _ = update(&mut app, folders(music));
         let asks = room::Message::QueueingChosen(1, room::Queueing::Asks);
         let _ = update(&mut app, Message::Room(asks));
-        let effects = update(&mut app, linked(requested(5, vec![asked("Track 002", Some(200_000))])));
+        let asks = linked(requested(5, vec![asked("Track 002", Some(200_000))]));
+        let effects = answered(&mut app, asks, vec![Some(2)]);
         assert!(room_commands(&effects).is_empty());
         let key = app.room.requests()[0].key;
         std::fs::remove_file(&gone).unwrap();
@@ -4525,12 +4570,12 @@ mod tests {
         assert!(!room_commands(&effects).contains(&reply(5, Reply::Queued)));
         assert_eq!(queued_ids(&app), [1]);
 
-        // A song it has not, or another take of one it has: fetched, as
-        // ever.
+        // A song it has not, or another take of one it has, which its
+        // library holds none of: fetched, as ever.
         let _ = update(&mut app, Message::Room(all_again()));
         let gone = Heard::Left(1);
         for (request, track) in [(6, asked("Unknown", Some(200_000))), (7, asked("Track 001", Some(260_000)))] {
-            let effects = update(&mut app, linked(requested(request, vec![track])));
+            let effects = answered(&mut app, linked(requested(request, vec![track])), vec![None]);
             assert!(room_commands(&effects).contains(&reply(request, Reply::Accepted)));
             assert!(!room_commands(&effects).contains(&reply(request, Reply::Queued)));
         }
