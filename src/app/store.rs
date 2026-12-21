@@ -957,14 +957,9 @@ impl Store {
         let tag_editor::Reading { request, paths } = reading;
         spawn(async move {
             let asked = paths.len();
-            let files = blocking(move || {
-                paths
-                    .iter()
-                    .map(|path| tag_writer::inspect(path))
-                    .collect::<Vec<_>>()
-            })
-            .await
-            .unwrap_or_else(|error| vec![Err(error.to_string()); asked]);
+            let files = blocking(move || tag_writer::inspect_all(&paths))
+                .await
+                .unwrap_or_else(|error| vec![Err(error.to_string()); asked]);
             store.dispatch(Message::TagEditor(tag_editor::Message::Inspected {
                 request,
                 files,

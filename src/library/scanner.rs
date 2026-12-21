@@ -5,6 +5,8 @@ use std::time::UNIX_EPOCH;
 
 use walkdir::WalkDir;
 
+use super::tag_writer;
+
 const SUPPORTED_EXTENSIONS: &[&str] = &[
     "aac", "aif", "aiff", "flac", "m4a", "mp3", "ogg", "opus", "wav", "wma",
 ];
@@ -37,6 +39,9 @@ const IDENTITY_COMES_WITH_THE_WALK: bool = cfg!(not(windows));
 /// knows it has its identity from an earlier scan. That gives up seeing
 /// another file put at a known path that is as large and as old to the
 /// 100 ns. It is taken for the file that was there until it changes.
+///
+/// The walk takes away what a tag writer that died left beside a file
+/// ([`tag_writer::remove_abandoned_copy`]), and nothing else.
 pub(super) fn scan(
     root: &Path,
     directory: &Path,
@@ -54,7 +59,11 @@ pub(super) fn scan(
                 continue;
             }
         };
-        if !entry.file_type().is_file() || !is_supported_audio(entry.path()) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if !is_supported_audio(entry.path()) {
+            tag_writer::remove_abandoned_copy(entry.path());
             continue;
         }
         // Links are not followed, so this is the entry's own: on Windows
@@ -186,6 +195,7 @@ fn compare_ascii_case_insensitive(left: &Path, right: &Path) -> Ordering {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::time::{Duration, SystemTime};
 
     use tempfile::tempdir;
 
@@ -350,6 +360,68 @@ mod tests {
                 told
             }
         );
+        Ok(())
+    }
+
+    /// Has the file at `path` last written `ago`.
+    fn written(path: &Path, ago: Duration) -> std::io::Result<()> {
+        fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(SystemTime::now() - ago)
+    }
+
+    const LONG_AGO: Duration = Duration::from_secs(60 * 60);
+
+    #[test]
+    fn a_copy_a_tag_writer_that_died_left_is_taken_away() -> std::io::Result<()> {
+        let root = tempdir()?;
+        let album = root.path().join("Album");
+        fs::create_dir(&album)?;
+        let song = album.join("song.flac");
+        fs::write(&song, [1, 2])?;
+        let other = std::process::id().wrapping_add(1);
+        let left = album.join(format!(".song.flac.{other}-4.618tag"));
+        fs::write(&left, [1, 2])?;
+        written(&left, LONG_AGO)?;
+
+        let tracks = scan(root.path(), root.path());
+
+        assert!(!left.exists());
+        let found: Vec<_> = tracks.iter().map(|track| track.path.clone()).collect();
+        assert_eq!(found, std::slice::from_ref(&song));
+        assert_eq!(fs::read(&song)?, [1, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn nothing_but_a_copy_long_left_by_another_process_is_taken_away() -> std::io::Result<()> {
+        let root = tempdir()?;
+        let (own, other) = (std::process::id(), std::process::id().wrapping_add(1));
+        let old = [
+            // Files of the user's, whatever their names end with.
+            "x.618tag".to_owned(),
+            ".x.618tag".to_owned(),
+            format!("song.flac.{other}-4.618tag"),
+            format!(".song.flac.{other}.618tag"),
+            format!(".song.flac.{other}-4.618tag.bak"),
+            // This process's own, which it may be writing.
+            format!(".song.flac.{own}-4.618tag"),
+        ];
+        for name in &old {
+            fs::write(root.path().join(name), [1])?;
+            written(&root.path().join(name), LONG_AGO)?;
+        }
+        // Another player's, which it may be writing still.
+        let fresh = format!(".song.flac.{other}-5.618tag");
+        fs::write(root.path().join(&fresh), [1])?;
+        written(&root.path().join(&fresh), Duration::from_secs(60))?;
+
+        assert!(scan(root.path(), root.path()).is_empty());
+
+        for name in old.iter().chain([&fresh]) {
+            assert!(root.path().join(name).exists(), "{name}");
+        }
         Ok(())
     }
 

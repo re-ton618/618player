@@ -1,15 +1,24 @@
-//! The copy a file's new tags are written into, and the step that puts it
-//! in the file's place: a rename within the file's own folder, which the
-//! file system does whole or not at all.
+//! The copy a file is written into with its new tags, and the step that
+//! puts it in the file's place: a rename within the file's own folder,
+//! which the file system does whole or not at all.
 
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use lofty::io::{Length, Truncate};
 
 /// What a copy's name ends with: no kind of file the library takes for a
 /// track, so that one a crash left is nobody's.
 pub(super) const SCRATCH_EXTENSION: &str = "618tag";
+/// The bytes of a file's own name that a copy's name keeps, at most.
+const MOST_KEPT: usize = 120;
+/// How long a copy of another process's making is left alone: whoever
+/// makes one writes it and puts it in its file's place well within this,
+/// so one not written for as long is one a crash left.
+const ABANDONED_AFTER: Duration = Duration::from_secs(15 * 60);
 
 static MADE: AtomicU64 = AtomicU64::new(0);
 
@@ -23,7 +32,7 @@ fn beside(target: &Path) -> PathBuf {
     // A name is 255 bytes at most where it is short: the file's own gives
     // way to what makes this one's unique.
     let mut kept = name.as_str();
-    while kept.len() > 120 {
+    while kept.len() > MOST_KEPT {
         let mut end = kept.len() - 1;
         while !kept.is_char_boundary(end) {
             end -= 1;
@@ -37,9 +46,54 @@ fn beside(target: &Path) -> PathBuf {
     ))
 }
 
-/// Why the file at `path` cannot be replaced, when that can be told
-/// without replacing it: the file says it is read-only, or its folder
-/// takes no new file (a read-only mount, a folder of another user's).
+/// The process that made the copy named `name`, when `name` is one
+/// [`beside`] gives; none of any other name, however close.
+pub(super) fn maker(name: &str) -> Option<u32> {
+    let rest = name
+        .strip_prefix('.')?
+        .strip_suffix(SCRATCH_EXTENSION)?
+        .strip_suffix('.')?;
+    let (kept, made) = rest.rsplit_once('.')?;
+    let (process, count) = made.split_once('-')?;
+    // A number as it is written out: digits, with no zero before them.
+    let written = |number: &str| {
+        number.bytes().all(|byte| byte.is_ascii_digit())
+            && (number.len() == 1 || !number.starts_with('0'))
+    };
+    if kept.len() > MOST_KEPT || !written(process) || !written(count) {
+        return None;
+    }
+    count.parse::<u64>().ok()?;
+    process.parse().ok()
+}
+
+/// Takes the file at `path` away when it is a copy a crash left beside a
+/// file: named as only [`beside`] names, by another process than this
+/// one, and not written since longer than a copy in the making ever is.
+/// Nothing else is taken away, and a copy that does not go stays.
+pub(crate) fn remove_abandoned_copy(path: &Path) {
+    let made_elsewhere = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(maker)
+        .is_some_and(|maker| maker != std::process::id());
+    if !made_elsewhere {
+        return;
+    }
+    // A time yet to come is no age: such a copy stays.
+    let abandoned = fs::symlink_metadata(path)
+        .ok()
+        .filter(Metadata::is_file)
+        .and_then(|metadata| metadata.modified().ok())
+        .and_then(|written| written.elapsed().ok())
+        .is_some_and(|age| age > ABANDONED_AFTER);
+    if abandoned {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Why the file at `path` cannot be replaced, when the file says so
+/// itself: it is read-only, or no file at all.
 pub(super) fn unwritable(path: &Path) -> Option<String> {
     if cfg!(target_os = "android") {
         return Some("This player cannot write to a phone's music.".to_owned());
@@ -54,7 +108,14 @@ pub(super) fn unwritable(path: &Path) -> Option<String> {
     if metadata.permissions().readonly() {
         return Some("The file is read-only.".to_owned());
     }
-    // Only making a file there tells whether one can be made.
+    None
+}
+
+/// Why no copy can be made beside the file at `path`, when none can: its
+/// folder takes no new file (a read-only mount, a folder of another
+/// user's). Only making a file there tells, so one is made and taken
+/// away again.
+pub(super) fn folder_unwritable(path: &Path) -> Option<String> {
     let probe = beside(path);
     match OpenOptions::new().write(true).create_new(true).open(&probe) {
         Ok(file) => {
@@ -62,8 +123,22 @@ pub(super) fn unwritable(path: &Path) -> Option<String> {
             let _ = fs::remove_file(&probe);
             None
         }
-        Err(error) => Some(format!("Its folder cannot be written to: {error}")),
+        Err(error) => Some(folder_said(&error)),
     }
+}
+
+/// Why a copy was not made, when the folder it was to be in is why: what
+/// [`folder_unwritable`] says of that folder, had it been asked.
+pub(super) fn refused_by_folder(error: &io::Error) -> Option<String> {
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    )
+    .then(|| folder_said(error))
+}
+
+fn folder_said(error: &io::Error) -> String {
+    format!("Its folder cannot be written to: {error}")
 }
 
 /// A copy of a file beside it, which goes when this does unless it was
@@ -74,22 +149,27 @@ pub(super) struct Scratch {
 }
 
 impl Scratch {
-    /// Copies `target` beside itself.
-    pub(super) fn copy_of(target: &Path) -> io::Result<Self> {
+    /// Makes the copy of `target` beside it, with nothing in it yet. From
+    /// here on it is taken away again, whatever fails.
+    pub(super) fn empty(target: &Path) -> io::Result<Self> {
         let path = beside(target);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(&path)?;
-        // From here on the copy is taken away again, whatever fails.
-        let mut scratch = Self {
+        Ok(Self {
             path,
             file: Some(file),
-        };
-        let mut from = File::open(target)?;
-        io::copy(&mut from, scratch.file())?;
-        io::Seek::rewind(scratch.file())?;
+        })
+    }
+
+    /// Copies `target` beside itself, whole: what a write that dies before
+    /// its last step leaves.
+    #[cfg(test)]
+    pub(super) fn copy_of(target: &Path) -> io::Result<Self> {
+        let mut scratch = Self::empty(target)?;
+        scratch.file().write_all(&fs::read(target)?)?;
         Ok(scratch)
     }
 
@@ -97,8 +177,19 @@ impl Scratch {
         &self.path
     }
 
-    pub(super) fn file(&mut self) -> &mut File {
+    fn file(&mut self) -> &mut File {
         self.file.as_mut().expect("the copy is open until it is settled")
+    }
+
+    /// The copy, still empty, as whoever writes tags into it is to find
+    /// it: holding `original`, what its file holds.
+    pub(super) fn holding<'a>(&'a mut self, original: &'a [u8]) -> Rewrite<'a> {
+        Rewrite {
+            original,
+            at: 0,
+            copy: self.file(),
+            begun: false,
+        }
     }
 
     /// Has the copy's bytes reach the disk, and closes it.
@@ -130,6 +221,140 @@ impl Scratch {
             let _ = folder.sync_all();
         }
         Ok(())
+    }
+}
+
+/// An empty copy that reads as the file it is a copy of, whose bytes are
+/// in memory, until it is written to; only then is anything put in it,
+/// and no more than is kept of the file as it was.
+///
+/// What writes tags (Lofty) reads a file whole, empties it or cuts it
+/// down to its first bytes, and writes it anew. Given this in the place
+/// of a copy made on disk beforehand, it writes the copy once, with its
+/// new tags. Whatever else it did would still find a file here that
+/// behaves as one: all that is at stake is how often the copy is written.
+pub(super) struct Rewrite<'a> {
+    original: &'a [u8],
+    /// Where it is read, as long as the copy holds nothing.
+    at: u64,
+    copy: &'a mut File,
+    /// The copy holds what this does, and is read and written itself.
+    begun: bool,
+}
+
+impl<'a> Rewrite<'a> {
+    /// What is left to read of the original.
+    fn rest(&self) -> &'a [u8] {
+        let original: &'a [u8] = self.original;
+        usize::try_from(self.at)
+            .ok()
+            .and_then(|at| original.get(at..))
+            .unwrap_or_default()
+    }
+
+    /// Has the copy hold the first `length` bytes of what this does, as
+    /// a file cut down to them would, and be read and written from here.
+    fn begin(&mut self, length: u64) -> io::Result<()> {
+        let kept = usize::try_from(length)
+            .ok()
+            .and_then(|length| self.original.get(..length))
+            .unwrap_or(self.original);
+        self.copy.write_all(kept)?;
+        if length > kept.len() as u64 {
+            self.copy.set_len(length)?;
+        }
+        self.copy.seek(SeekFrom::Start(self.at))?;
+        self.begun = true;
+        Ok(())
+    }
+
+    /// Has the copy hold what this does even where nothing was written
+    /// into it: a file left as it was is still a whole copy.
+    pub(super) fn end(mut self) -> io::Result<()> {
+        if self.begun {
+            return Ok(());
+        }
+        self.begin(self.original.len() as u64)
+    }
+}
+
+impl Read for Rewrite<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.begun {
+            return self.copy.read(buffer);
+        }
+        let rest = self.rest();
+        let count = rest.len().min(buffer.len());
+        buffer[..count].copy_from_slice(&rest[..count]);
+        self.at += count as u64;
+        Ok(count)
+    }
+
+    /// In one step, and into no more room than what is left takes: the
+    /// file is in memory twice while its tags are written, not more.
+    fn read_to_end(&mut self, buffer: &mut Vec<u8>) -> io::Result<usize> {
+        if self.begun {
+            return self.copy.read_to_end(buffer);
+        }
+        let rest = self.rest();
+        buffer
+            .try_reserve_exact(rest.len())
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        buffer.extend_from_slice(rest);
+        self.at += rest.len() as u64;
+        Ok(rest.len())
+    }
+}
+
+impl Seek for Rewrite<'_> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        if self.begun {
+            return self.copy.seek(to);
+        }
+        let at = match to {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::End(by) => (self.original.len() as u64).checked_add_signed(by),
+            SeekFrom::Current(by) => self.at.checked_add_signed(by),
+        };
+        self.at = at.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        Ok(self.at)
+    }
+}
+
+impl Write for Rewrite<'_> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if !self.begun {
+            self.begin(self.original.len() as u64)?;
+        }
+        self.copy.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.copy.flush()
+    }
+}
+
+impl Truncate for Rewrite<'_> {
+    type Error = io::Error;
+
+    fn truncate(&mut self, length: u64) -> io::Result<()> {
+        if self.begun {
+            self.copy.set_len(length)
+        } else {
+            self.begin(length)
+        }
+    }
+}
+
+impl Length for Rewrite<'_> {
+    type Error = io::Error;
+
+    fn len(&self) -> io::Result<u64> {
+        if self.begun {
+            self.copy.metadata().map(|metadata| metadata.len())
+        } else {
+            Ok(self.original.len() as u64)
+        }
     }
 }
 

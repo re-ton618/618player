@@ -7,19 +7,22 @@
 //! or is cleared ([`Change`]): a field nobody named cannot be written by
 //! mistake, and clearing one is not leaving it alone.
 //!
-//! [`write`] never writes into the file it is given. It copies the file
-//! beside itself, has the tags written into the copy, reads the copy back
-//! (its tags are to be what was meant and nothing else, and its sound what
-//! it was), and only then puts the copy in the file's place, in one step
-//! of the file system. Whatever fails before that step leaves the file as
-//! it was; so does a crash, which leaves only a copy the library takes for
-//! no track of its own (`.618tag`).
+//! [`write`] never writes into the file it is given. It reads the file,
+//! once, has what it read written beside the file with its new tags (the
+//! copy, written once), reads the copy back (its tags are to be what was
+//! meant and nothing else, and its sound what was read), and only then
+//! puts the copy in the file's place, in one step of the file system.
+//! The file is in memory meanwhile, and a second time while what writes
+//! its tags (Lofty) has it. Whatever fails before that step leaves the
+//! file as it was; so does a crash, which leaves only a copy the library
+//! takes for no track of its own (`.618tag`) and takes away at a later
+//! scan, once it is plainly nobody's ([`remove_abandoned_copy`]).
 //!
 //! The tags are changed in the form the file has them (`formats`): no tag
 //! is turned into one of another kind or version, and what this knows
 //! nothing of is written back as it was read. A file whose tags cannot be
 //! written back whole is not written at all ([`WriteError::Unwritable`]),
-//! and [`inspect`] says so before anyone types.
+//! and [`inspect_all`] says so before anyone types.
 
 mod audio;
 mod formats;
@@ -27,10 +30,13 @@ mod replace;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+pub(crate) use replace::remove_abandoned_copy;
 
 /// The bytes of a cover that is embedded, at most: what a FLAC picture
 /// block holds, less what else is in one.
@@ -251,7 +257,7 @@ pub(crate) struct Tags {
     pub(crate) cover: bool,
 }
 
-/// A file as [`inspect`] found it.
+/// A file as [`inspect_all`] found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Inspected {
     pub(crate) tags: Tags,
@@ -291,22 +297,72 @@ impl fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
-/// What the file at `path` says in the fields an [`Edit`] names, and
-/// whether it can be written; or why it cannot even be read. Writes
-/// nothing to the file; it does try its folder, by making a file there
-/// and taking it away.
+/// What each of the files at `paths` says in the fields an [`Edit`]
+/// names, and whether it can be written; or why it cannot even be read.
+/// Writes nothing to the files; it does try their folders, by making a
+/// file there and taking it away: each folder once, however many of the
+/// files are in it.
+pub(crate) fn inspect_all(paths: &[PathBuf]) -> Vec<Result<Inspected, String>> {
+    inspect_with(paths, replace::folder_unwritable)
+}
+
+/// [`inspect_all`] of one file.
+#[cfg(test)]
 pub(crate) fn inspect(path: &Path) -> Result<Inspected, String> {
+    inspected(path, &mut Folders::new(), &mut replace::folder_unwritable)
+}
+
+/// What the folders tried so far said: why each takes no file, when it
+/// takes none.
+type Folders = HashMap<PathBuf, Option<String>>;
+
+/// [`inspect_all`], with the trying of a folder given: `try_folder` is
+/// asked of a file whose folder was not tried yet.
+fn inspect_with(
+    paths: &[PathBuf],
+    mut try_folder: impl FnMut(&Path) -> Option<String>,
+) -> Vec<Result<Inspected, String>> {
+    let mut folders = Folders::new();
+    paths
+        .iter()
+        .map(|path| inspected(path, &mut folders, &mut try_folder))
+        .collect()
+}
+
+fn inspected(
+    path: &Path,
+    folders: &mut Folders,
+    try_folder: &mut impl FnMut(&Path) -> Option<String>,
+) -> Result<Inspected, String> {
     guarded(|| {
         let real = std::fs::canonicalize(path).map_err(|error| error.to_string())?;
         let kind = formats::kind(&real)?;
         let (loaded, lossy) = formats::load(&real, kind)?;
-        let unwritable = replace::unwritable(&real).or(lossy);
+        let unwritable = replace::unwritable(&real)
+            .or_else(|| {
+                let folder = real.parent().unwrap_or(&real);
+                folders
+                    .entry(folder.to_path_buf())
+                    .or_insert_with(|| try_folder(&real))
+                    .clone()
+            })
+            .or(lossy);
         Ok(Inspected {
             tags: loaded.tags(),
             unwritable,
         })
     })
     .unwrap_or_else(|| Err("Its tags cannot be read.".to_owned()))
+}
+
+/// Whether `path` is named as the copies [`write`] makes beside the files
+/// it writes, and [`inspect_all`] beside those it tries: what comes and
+/// goes under such a name is no track, and no folder of them.
+pub(crate) fn is_copy(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(replace::maker)
+        .is_some()
 }
 
 /// Changes the tags of the file at `path` as `edit` says, and nothing
@@ -325,7 +381,19 @@ fn write_with(
     meanwhile: impl FnOnce(),
     put: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<Outcome, WriteError> {
-    guarded(|| written(path, edit, meanwhile, put)).unwrap_or_else(|| {
+    write_through(path, edit, |_| (), meanwhile, put)
+}
+
+/// [`write_with`], and what a test has become of the copy: `copied` is
+/// given it once it is written, before it is read back.
+fn write_through(
+    path: &Path,
+    edit: &Edit,
+    copied: impl FnOnce(&Path),
+    meanwhile: impl FnOnce(),
+    put: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<Outcome, WriteError> {
+    guarded(|| written(path, edit, copied, meanwhile, put)).unwrap_or_else(|| {
         Err(WriteError::Failed(
             "Its tags could not be worked out.".to_owned(),
         ))
@@ -335,6 +403,7 @@ fn write_with(
 fn written(
     path: &Path,
     edit: &Edit,
+    copied: impl FnOnce(&Path),
     meanwhile: impl FnOnce(),
     put: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<Outcome, WriteError> {
@@ -361,11 +430,23 @@ fn written(
         return Err(WriteError::Unwritable(why));
     }
 
-    let mut scratch = replace::Scratch::copy_of(&real).map_err(failed)?;
+    // Whether the folder takes a copy is told by making it there.
+    let mut scratch = replace::Scratch::empty(&real).map_err(|error| {
+        match replace::refused_by_folder(&error) {
+            Some(why) => WriteError::Unwritable(why),
+            None => failed(error),
+        }
+    })?;
+    // The file is read this once: the copy is written from what was read,
+    // and is to sound as what was read does.
+    let original = std::fs::read(&real).map_err(failed)?;
+    let mut copy = scratch.holding(&original);
     loaded
-        .save(scratch.file())
+        .save(&mut copy)
         .map_err(|error| WriteError::Failed(error.to_string()))?;
+    copy.end().map_err(failed)?;
     scratch.settle().map_err(failed)?;
+    copied(scratch.path());
 
     // The copy is read as any file is: it is to say what was meant, and
     // sound as the file does.
@@ -379,7 +460,7 @@ fn written(
         ));
     }
     let extension = real.extension().and_then(|extension| extension.to_str());
-    if audio::digest(&real, extension) != audio::digest(scratch.path(), extension) {
+    if !audio::same(&original, scratch.path(), extension) {
         return Err(WriteError::Failed(
             "What was written does not sound as the file does.".to_owned(),
         ));
