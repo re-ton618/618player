@@ -1,16 +1,41 @@
 <p align="center">
-  <img src="icon.png" width="112" height="112" alt="618 Player" />
+  <img src="icon.png" width="112" height="112" alt="618player" />
 </p>
 
-<h1 align="center">618 Player</h1>
+<h1 align="center">618player</h1>
 
 <p align="center">
-  <strong>A lightweight music player that I think looks pretty cool.</strong><br />
+  <strong>The infinitely dense with features, yet paradoxically lightweight music player.</strong><br />
+  <a href="https://the618.app/618player">the618.app/618player</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/re-ton618/618player/releases/latest"><img src="https://img.shields.io/github/v/release/re-ton618/618player?include_prereleases&style=flat-square&logo=github&logoColor=white&label=Release&labelColor=17191c&color=d3eb6f" alt="Release" /></a>
+  <img src="https://img.shields.io/badge/Windows-10%2B-0078d4?style=flat-square&logo=windows&logoColor=white&labelColor=17191c" alt="Windows 10+" />
+  <img src="https://img.shields.io/badge/Linux-x86_64-fcc624?style=flat-square&logo=linux&logoColor=black&labelColor=17191c" alt="Linux x86_64" />
+  <img src="https://img.shields.io/badge/Android-8.0%2B-3ddc84?style=flat-square&logo=android&logoColor=white&labelColor=17191c" alt="Android 8.0+" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-d3eb6f?style=flat-square&labelColor=17191c" alt="License: GPL-3.0" /></a>
+  <img src="https://img.shields.io/github/downloads/re-ton618/618player/total?style=flat-square&logo=github&logoColor=white&label=Downloads&labelColor=17191c&color=d3eb6f" alt="Downloads" />
+  <img src="https://img.shields.io/badge/Rust-1.97%2B-f97316?style=flat-square&logo=rust&logoColor=white&labelColor=17191c" alt="Rust 1.97+" />
+  <img src="https://img.shields.io/badge/NSH-0.10.1-6366f1?style=flat-square&labelColor=17191c" alt="Native Shell 0.10.1" />
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/main.png" width="900" alt="618player's main window: the Topo visualizer beside the library, with the waveform player bar below" />
 </p>
 
 ---
 
-## Why 618 Player
+## Platforms
+
+| Platform | Minimum | Install |
+| --- | --- | --- |
+| Windows | 10 1809+, x86_64 | Installer `.exe` or portable `.zip` from [Releases](https://github.com/re-ton618/618player/releases/latest) |
+| Linux | x86_64, GTK 4.14+ | One-line script, `.deb`, `.rpm`, or AUR — see [Install](#install) |
+| Android | 8.0+, 64-bit | `.apk` |
+| macOS | Source only | `cargo run` — no release yet |
+
+## Why 618player
 
 - **It is small -** Uses Rust on [Native Shell](https://nsh.dev) (NSH), and the downloads are 20 MB for the Windows installer,
   16 MB for the Linux archive.
@@ -21,31 +46,33 @@
 
 ## How it compares
 
-Accuracy matters more than looking good, so the gaps stay in the table.
+Accuracy matters more than looking good, so the gaps stay in the table. Rows where 618player brings its own take come first, and the gaps are at the bottom.
 
-| | 618 Player 0.1.11 | foobar2000 2.x | MusicBee 3.x | Kopuz 1.2.1 |
+| | 618player 0.1.15 | foobar2000 2.x | MusicBee 3.x | Kopuz 1.2.1 |
 | --- | --- | --- | --- | --- |
-| Platforms | Windows, Linux, Android | Windows, macOS, Android, iOS | Windows | Windows, macOS, Linux, Android |
+| Platforms | Windows, Linux, Android (macOS from source, no release) | Windows, macOS, Android, iOS | Windows | Windows, macOS, Linux, Android |
 | Source | Open (GPL-3.0) | Closed, free | Closed, free | Open (EUPL-1.2) |
+| Listen Together | Yes, synced rooms | Not listed | Not listed | Not listed |
+| Equalizer | 5–31 bands, parametric, AutoEq import | 18-band graphic, DSP chain | 10/15-band, DSP plug-ins | 10-band |
+| Tiling layout | Yes (resize, split, place any view) | No | No | No |
+| Tag editing | Yes (desktop) | Yes | Yes | Not listed |
+| Mixes | Yes (daily playlists) | Not listed | Not listed | Not listed |
+| Duplicates | Yes | Not listed | Not listed | Not listed |
+| Sleep timer | Yes | No | No | No |
+| Visualizer | 9 GPU styles | Spectrum, oscilloscope | Plug-ins | Not listed |
+| Themes | 95 built-in, album-art match | Layout editing, dark mode | Skins | Custom themes |
+| Library follows folder changes | Yes (live) | Yes | Yes | On rescan |
+| Lyrics | Synced (`.lrc`, tags) | Plug-in | Yes | Synced |
+| Listening stats | Yes, recap + CSV | Play counts | Play counts | Play counts |
+| System media controls | Windows, Linux, Android | Yes | Yes | Yes |
+| Discord status | Yes (desktop) | Plug-in | Plug-in | Yes |
 | Gapless playback | Yes | Yes | Yes | Not listed |
-| ReplayGain applied | **No** (read and shown only) | Yes, with scanner | Yes, with analyzer | Not listed |
 | Crossfade | **No** | Plug-in | Yes | Yes (desktop) |
-| Equalizer | Graphic 5–31 bands, parametric, AutoEq import | 18-band graphic, DSP chain | 10/15-band, DSP plug-ins | 10-band |
-| Output device choice / exclusive mode | **No** (system default) | Yes / WASAPI | Yes / WASAPI, ASIO | Not listed |
-| Tag editing | Yes on Windows and Linux (one track, or an album's or a playlist's shared tags); **No** on Android | Yes | Yes | Not listed |
 | CUE sheets | **No** | Yes | Yes | Not listed |
 | M3U import / export | **No** | Yes | Yes | Not listed |
-| Smart playlists | **No** (Recently Added and Most Played views only) | Autoplaylists | Auto playlists | Not listed |
-| Lyrics | Synced (`.lrc`, tags) | Plug-in | Yes | Synced |
-| Library follows folder changes | Yes (live) | Yes | Yes | On rescan |
-| Listening stats | Yes, with recap and CSV export | Play counts | Play counts | Play counts |
 | Scrobbling | **No** | Plug-in | Last.fm | ListenBrainz |
-| Discord status | Yes | Plug-in | Plug-in | Yes |
-| System media controls | Windows, Linux, Android (not macOS) | Yes | Yes | Yes |
-| Visualizer | 8 GPU styles | Spectrum, oscilloscope | Plug-ins | Not listed |
 | Streaming, servers, radio | **No** | Internet radio | Radio, podcasts | Jellyfin, Subsonic, YouTube Music, SoundCloud, Spotify, SMB |
 | CD ripping, converting | **No** | Yes | Yes | CD ripping |
-| Themes | 95 built-in | Layout editing, dark mode | Skins | Custom themes |
 
 
 ## Install
@@ -97,6 +124,16 @@ cargo run      # the desktop build
 nsh run        # the same app on NSH's development host, with hot reload
 cargo test     # the library, the audio engine and the UI, headless
 ```
+
+## Contributing
+
+Bug reports and pull requests are welcome on [GitHub Issues](https://github.com/re-ton618/618player/issues). If the app misbehaves, Settings > Debug collects debug information you can copy into a bug report. For code, the Development section above builds the app and runs the tests headless.
+
+## Community
+
+- [the618.app/618player](https://the618.app/618player) — the app's home page
+- [Releases](https://github.com/re-ton618/618player/releases) — installers and changelogs
+- [Native Shell](https://nsh.dev) — the framework 618player is built on
 
 ## License
 
