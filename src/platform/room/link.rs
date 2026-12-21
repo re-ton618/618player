@@ -3521,7 +3521,7 @@ mod tests {
         let (mut send, mut recv) = connection.open_bi().await.unwrap();
         let ask = format!(
             r#"{{"is":"ask","secret":"{}","name":"Old","sound":1}}"#,
-            SECRET.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+            crate::hex(&SECRET)
         );
         let mut written = u32::try_from(ask.len()).unwrap().to_be_bytes().to_vec();
         written.extend_from_slice(ask.as_bytes());

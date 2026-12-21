@@ -52,11 +52,7 @@ fn name(source: &Source) -> String {
     hasher.update(source.size.to_le_bytes());
     hasher.update(source.modified_ns.to_le_bytes());
     let hash = hasher.finalize();
-    let hex: String = hash[..NAME_BYTES]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("{hex}.{EXTENSION}")
+    format!("{}.{EXTENSION}", crate::hex(&hash[..NAME_BYTES]))
 }
 
 /// The shape of `source` kept in `folder`, which is then the last shown;

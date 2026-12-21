@@ -34,6 +34,7 @@ use rustls::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::hex;
 use crate::platform::mornye::{Download, Found, Paired, Stage};
 
 type StoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -543,15 +544,6 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     let mut mac = [0u8; 32];
     mac.copy_from_slice(&outer);
     mac
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    bytes.iter().fold(String::new(), |mut hex, byte| {
-        let _ = write!(hex, "{byte:02x}");
-        hex
-    })
 }
 
 /// Lowercase hex SHA-256 of a DER certificate, as Mornye tells its own.

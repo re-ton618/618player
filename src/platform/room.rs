@@ -48,6 +48,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use crate::audio::{Arriving, Clock, Timeline};
+use crate::hex;
 use crate::library::TrackIdentity;
 
 /// What a written invite starts with: the room's mark, then the version of
@@ -505,15 +506,6 @@ pub(crate) fn test_invite() -> Invite {
         host: link::test_key(),
         secret: [0x5e; SECRET_LENGTH],
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use fmt::Write as _;
-
-    bytes.iter().fold(String::new(), |mut written, byte| {
-        let _ = write!(written, "{byte:02x}");
-        written
-    })
 }
 
 /// The `N` bytes `digits` write, two digits a byte; none for anything else.
