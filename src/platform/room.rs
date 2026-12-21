@@ -40,6 +40,7 @@ mod link;
 mod wire;
 
 use std::fmt;
+use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
@@ -169,14 +170,18 @@ pub(crate) struct Requested {
     pub(crate) recording: Recording,
 }
 
-/// What tells the recording a track is of beyond its names, as far as the
-/// track says: for whoever is told to see whether it has the same one.
+/// What tells the recording a track is of beyond the names it shows, as
+/// far as the track says: for whoever is told to see whether it has the
+/// same one.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Recording {
     pub(crate) isrc: Option<String>,
     /// Its MusicBrainz recording id.
     pub(crate) recording_id: Option<String>,
     pub(crate) duration_ms: Option<u64>,
+    /// The artist it is matched by, of a track that shows none: its
+    /// album's ([`TrackIdentity::artist`]).
+    pub(crate) artist: Option<String>,
 }
 
 /// A file of this player's own library that is the song a room plays: as
@@ -190,21 +195,19 @@ pub(crate) struct Mine {
 }
 
 impl Mine {
-    /// The file, to be read where the room's would be: none when it is
-    /// gone, cannot be read, or is no longer the file the library read.
-    fn open(&self) -> Option<Arriving> {
-        let source = Arriving::whole(self.path.clone()).ok().filter(|_| self.is_there())?;
-        (source.size() == self.size).then_some(source)
-    }
-
-    /// Whether the file is there as the library read it: as long, and
-    /// last written when it was then.
-    pub(crate) fn is_there(&self) -> bool {
-        std::fs::metadata(&self.path).is_ok_and(|metadata| {
-            metadata.is_file()
+    /// The file, to be read where the room's would be; or why it is not:
+    /// it is gone, cannot be read, or is no longer the file the library
+    /// read, as long and last written when it was then.
+    fn open(&self) -> io::Result<Arriving> {
+        Arriving::whole_if(self.path.clone(), |metadata| {
+            let read = metadata.is_file()
                 && self.size > 0
                 && metadata.len() == self.size
-                && crate::library::modified_ns(&metadata) == self.modified_ns
+                && crate::library::modified_ns(metadata) == self.modified_ns;
+            match read {
+                true => Ok(()),
+                false => Err(io::Error::other("it is not the file the library read")),
+            }
         })
     }
 }

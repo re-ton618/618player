@@ -65,7 +65,7 @@ struct File {
 /// the session (its tracks are this library's), what played in rooms, the
 /// Mornye paired with (its key), and whether debug information is
 /// collected.
-const FILES: [File; 17] = [
+const FILES: [File; 18] = [
     File {
         name: "theme-v1.txt",
         shared: true,
@@ -132,6 +132,10 @@ const FILES: [File; 17] = [
     },
     File {
         name: "room-keeping-v1.txt",
+        shared: false,
+    },
+    File {
+        name: "room-own-v1.txt",
         shared: false,
     },
 ];
@@ -528,6 +532,24 @@ mod tests {
             "618player-discord-v1\nshown=1\n"
         );
         assert!(!to.join("session-v1.txt").exists());
+    }
+
+    #[test]
+    fn a_backup_carries_what_was_chosen_of_rooms_and_a_share_none_of_it() {
+        let home = tempdir().unwrap();
+        let rooms = [
+            ("room-v1.txt", "618player-room-v1\nname=Ada\n"),
+            ("room-delay-v1.txt", "618player-room-delay-v1\nmilliseconds=150\n"),
+            ("room-keeping-v1.txt", "618player-room-keeping-v1\nguests=listen\n"),
+            ("room-own-v1.txt", "618player-room-own-v1\nplays=host\n"),
+        ];
+        for (name, contents) in rooms {
+            fs::write(home.path().join(name), contents).unwrap();
+        }
+        let backup = read(&collect_from(home.path(), Kind::Backup, &[])).unwrap();
+        assert_eq!(backup.files, rooms.map(|(name, contents)| (name, contents.to_owned())));
+        let share = read(&collect_from(home.path(), Kind::Share, &[])).unwrap();
+        assert_eq!(share.files, []);
     }
 
     #[test]

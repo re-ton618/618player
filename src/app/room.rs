@@ -389,12 +389,40 @@ struct Copy {
     /// The lyrics in its tags.
     lyrics: Option<Arc<Lyrics>>,
     keep: Keep,
-    /// This player's own file of the song, which is played in place of
-    /// the room's: nothing of that one arrives then.
-    mine: Option<Arriving>,
+    whose: Whose,
+}
+
+/// Whose file of a room's track is played.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Whose {
+    /// The room's, as far as it is here.
+    Hosts,
     /// The host said what song it is, and whether this player has it is
     /// not known yet: nothing of it is played until it is.
-    named: bool,
+    Asked,
+    /// This player's own file of the song, which is played in place of
+    /// the room's: nothing of that one arrives then.
+    Mine(Arriving),
+}
+
+impl Whose {
+    /// This player's own file, when that is the one played.
+    fn mine(&self) -> Option<&Arriving> {
+        match self {
+            Self::Mine(mine) => Some(mine),
+            Self::Hosts | Self::Asked => None,
+        }
+    }
+
+    /// Has the room's file played where this player's own was: whether
+    /// it was.
+    fn give_up_mine(&mut self) -> bool {
+        let mine = self.mine().is_some();
+        if mine {
+            *self = Self::Hosts;
+        }
+        mine
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -979,7 +1007,7 @@ impl State {
             return Some(FILE_REFUSED);
         }
         let copy = hearing.copy(track)?;
-        if copy.mine.is_some() {
+        if copy.whose.mine().is_some() {
             return Some(FILE_OWN);
         }
         Some(match copy.arrived {
@@ -1693,9 +1721,11 @@ impl State {
                         about: None,
                         lyrics: None,
                         keep: Keep::No,
-                        mine: None,
                         // Until the library was looked through for it.
-                        named: hearing.named.iter().any(|(named, _)| *named == track),
+                        whose: match hearing.named.iter().any(|(named, _)| *named == track) {
+                            true => Whose::Asked,
+                            false => Whose::Hosts,
+                        },
                     });
                 }
                 return self.drive();
@@ -1717,19 +1747,18 @@ impl State {
                 let Some(copy) = hearing.copy_mut(track) else {
                     return Vec::new();
                 };
-                copy.named = false;
                 // What the room sent whole is what it has.
                 let source = source.filter(|_| copy.arrived == Arrived::Arriving);
+                let was = std::mem::replace(&mut copy.whose, source.map_or(Whose::Hosts, Whose::Mine));
                 let mut effects = Vec::new();
-                if copy.mine != source {
+                if was.mine() != copy.whose.mine() {
                     // It says of itself what its own file says, as one
                     // that arrived does.
-                    effects.extend(source.as_ref().map(|source| Effect::ReadRoomTrack {
+                    effects.extend(copy.whose.mine().map(|source| Effect::ReadRoomTrack {
                         session,
                         track,
                         path: source.path().to_path_buf(),
                     }));
-                    copy.mine = source;
                     // The engine has the other file of it: this one is
                     // given to it in its place.
                     if hearing.loaded.is_some_and(|loaded| loaded.track == track) {
@@ -1757,8 +1786,7 @@ impl State {
                     copy.arrived = if whole { Arrived::Whole } else { Arrived::Wrong };
                 }
                 // The room's file is the one it has from here on.
-                copy.named = false;
-                let mine = copy.mine.take().is_some();
+                let mine = std::mem::replace(&mut copy.whose, Whose::Hosts).mine().is_some();
                 if whole {
                     // What its own file said of it is not what this one
                     // does.
@@ -1877,7 +1905,7 @@ impl State {
             return Vec::new();
         };
         // Its own file is in the library already: nothing is kept of it.
-        if matches!(copy.keep, Keep::Saving | Keep::Kept) || copy.mine.is_some() {
+        if matches!(copy.keep, Keep::Saving | Keep::Kept) || copy.whose.mine().is_some() {
             return Vec::new();
         }
         match (copy.arrived, &copy.read) {
@@ -1946,7 +1974,7 @@ impl State {
             hearing.duration_ms = None;
             return effects;
         };
-        let playable = |copy: &&Copy| copy.arrived != Arrived::Unplayable && !copy.named;
+        let playable = |copy: &&Copy| copy.arrived != Arrived::Unplayable && copy.whose != Whose::Asked;
         // The engine went on to the queued track as the one before ran
         // out, and the host's word is still of that one: it is late, and
         // nothing is loaded for it.
@@ -2015,7 +2043,7 @@ impl State {
         let Some(hearing) = self.hearing_mut() else {
             return effects;
         };
-        let playable = |copy: &&Copy| copy.arrived != Arrived::Unplayable && !copy.named;
+        let playable = |copy: &&Copy| copy.arrived != Arrived::Unplayable && copy.whose != Whose::Asked;
         let following = hearing.following.filter(|&next| next != track);
         let queued = hearing.queued.map(|queued| queued.track);
         if following != queued {
@@ -2081,7 +2109,7 @@ impl State {
                 hearing.queued = None;
                 hearing.waiting = false;
                 if let Some(copy) = track.and_then(|track| hearing.copy_mut(track)) {
-                    if copy.mine.take().is_some() {
+                    if copy.whose.give_up_mine() {
                         eprintln!("An own copy of a room's track failed: {error}");
                         copy.clear_read();
                         failed = track;
@@ -2098,7 +2126,7 @@ impl State {
             {
                 let track = hearing.queued.take().map(|queued| queued.track);
                 if let Some(copy) = track.and_then(|track| hearing.copy_mut(track))
-                    && copy.mine.take().is_some()
+                    && copy.whose.give_up_mine()
                 {
                     eprintln!("An own copy of a room's track failed: {error}");
                     copy.clear_read();
@@ -2598,19 +2626,31 @@ impl State {
         }
     }
 
+    /// Whether these are the files the link was last given to send, of
+    /// what plays and of what follows: none are, of a player that hosts
+    /// no room.
+    fn carries(&self, playing: Option<&std::path::Path>, next: Option<&std::path::Path>) -> bool {
+        match &self.place {
+            Place::Hosting { carried, .. } => {
+                carried.0.as_deref() == playing && carried.1.as_deref() == next
+            }
+            _ => false,
+        }
+    }
+
     /// Has the link send the guests the files of what plays and of what
     /// follows, when this player hosts and they are not the ones the link
     /// was last given.
     fn carry(&mut self, playing: Option<PathBuf>, next: Option<PathBuf>) -> Option<Effect> {
+        if self.carries(playing.as_deref(), next.as_deref()) {
+            return None;
+        }
         let Place::Hosting {
             carried, unsent, ..
         } = &mut self.place
         else {
             return None;
         };
-        if carried.0 == playing && carried.1 == next {
-            return None;
-        }
         if carried.0 != playing {
             // Whether it is sent is told once the link has looked at it.
             *unsent = None;
@@ -2645,7 +2685,7 @@ impl Copy {
 
     /// The file of it that is played: this player's own, when it has one.
     fn played(&self) -> Arriving {
-        self.mine.as_ref().unwrap_or(&self.source).clone()
+        self.whose.mine().unwrap_or(&self.source).clone()
     }
 
     /// Forgets what a file of it said of itself, but for its name, which
@@ -2658,7 +2698,7 @@ impl Copy {
 
     /// What a row of what played offers of this file.
     fn cell(&self) -> Cell {
-        if self.mine.is_some() {
+        if self.whose.mine().is_some() {
             return Cell::Own;
         }
         match (&self.keep, self.arrived) {
@@ -2709,8 +2749,15 @@ pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
             path: track.path.clone(),
         }));
     }
-    let playing = model.current_track().map(|track| track.path.clone());
-    let next = model.playback.queued().map(|(_, path)| path.to_path_buf());
+    let playing = model.current_track().map(|track| track.path.as_path());
+    let next = model.playback.queued().map(|(_, path)| path);
+    // Nearly every time, the link has these files already: nothing is
+    // made of them then, nor of what songs they are.
+    if model.room.carries(playing, next) {
+        return effects;
+    }
+    let playing = playing.map(|path| path.to_path_buf());
+    let next = next.map(|path| path.to_path_buf());
     // What songs they are is told before their files are given to send.
     let following = model.playback.queued().and_then(|(entry, _)| {
         let index = model.queue.index_of(entry)?;

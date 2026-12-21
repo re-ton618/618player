@@ -1305,7 +1305,6 @@ async fn serve(
                                         hash: None,
                                         checking: false,
                                         whose: Whose::Hosts,
-                                        named: false,
                                     },
                                 });
                                 // The streams the file comes on, and what
@@ -1487,43 +1486,48 @@ async fn send_file(
     }
 }
 
-/// How fast the other end's frames are taken: [`MOST_FRAMES`] at once,
-/// and [`FRAMES_A_SECOND`] from then on.
+/// How fast what the other end sends is taken: `most` at once, and one
+/// more every `each` from then on, up to as many again. Its frames
+/// ([`MOST_FRAMES`], [`FRAMES_A_SECOND`]), and the songs a host names
+/// ([`NAMED_AT_ONCE`], [`NAMED_EVERY`]).
 struct Pace {
-    /// The frames that may be taken now.
+    most: u32,
+    each: Duration,
+    /// How many may be taken now.
     left: u32,
     /// Since when the next one is being earned.
     since: Instant,
 }
 
 impl Pace {
-    fn new(now: Instant) -> Self {
+    fn new(most: u32, each: Duration, now: Instant) -> Self {
         Self {
-            left: MOST_FRAMES,
+            most,
+            each,
+            left: most,
             since: now,
         }
     }
 
-    /// Takes a frame at `now`; or how long the next one waits, when none
-    /// may be taken yet.
+    /// Takes one at `now`; or how long the next one waits, when none may
+    /// be taken yet.
     fn take(&mut self, now: Instant) -> Option<Duration> {
-        let each = Duration::from_secs(1) / FRAMES_A_SECOND;
-        let earned = now.saturating_duration_since(self.since).as_nanos() / each.as_nanos();
+        let passed = now.saturating_duration_since(self.since);
+        let earned = passed.as_nanos() / self.each.as_nanos().max(1);
         let earned = u32::try_from(earned).unwrap_or(u32::MAX);
-        if earned > 0 {
-            self.left = self.left.saturating_add(earned).min(MOST_FRAMES);
-            self.since = if self.left == MOST_FRAMES {
-                now
-            } else {
-                self.since + each * earned
-            };
-        }
+        self.left = self.left.saturating_add(earned).min(self.most);
+        // While as many as there may be are left, none is being earned.
+        self.since = if self.left == self.most {
+            now
+        } else {
+            self.since + self.each * earned
+        };
         match self.left.checked_sub(1) {
             Some(left) => {
                 self.left = left;
                 None
             }
-            None => Some((self.since + each).saturating_duration_since(now)),
+            None => Some((self.since + self.each).saturating_duration_since(now)),
         }
     }
 }
@@ -1534,7 +1538,8 @@ impl Pace {
 /// `frames` holds, so that what an end sends beyond that waits at that
 /// end, and is held nowhere here.
 async fn read_frames(mut recv: RecvStream, most: usize, frames: Sender<Vec<u8>>) {
-    let mut pace = Pace::new(Instant::now());
+    let each = Duration::from_secs(1) / FRAMES_A_SECOND;
+    let mut pace = Pace::new(MOST_FRAMES, each, Instant::now());
     while let Some(frame) = read(&mut recv, most).await {
         while let Some(wait) = pace.take(Instant::now()) {
             tokio::time::sleep(wait).await;
@@ -1713,58 +1718,30 @@ struct Taking {
     /// Whole, its own hash is being reckoned or was.
     checking: bool,
     whose: Whose,
-    /// The host said what song it is, and this player looked for it: only
-    /// of such a track does it play a file of its own.
-    named: bool,
 }
 
-/// How many more of something are let: so many at once, and one more
-/// whenever so much time has passed, up to as many again.
-#[derive(Debug, Clone, Copy)]
-struct Allowance {
-    left: u32,
-    most: u32,
-    every: Duration,
-    since: Instant,
-}
-
-impl Allowance {
-    fn new(most: u32, every: Duration, now: Instant) -> Self {
-        Self {
-            left: most,
-            most,
-            every,
-            since: now,
-        }
-    }
-
-    /// Whether one more is let at `now`; it is taken when it is.
-    fn take(&mut self, now: Instant) -> bool {
-        let passed = now.saturating_duration_since(self.since);
-        let more = u32::try_from(passed.as_nanos() / self.every.as_nanos().max(1)).unwrap_or(u32::MAX);
-        if self.left.saturating_add(more) >= self.most {
-            self.left = self.most;
-            self.since = now;
-        } else {
-            self.left += more;
-            self.since += self.every * more;
-        }
-        let let_ = self.left > 0;
-        self.left -= u32::from(let_);
-        let_
-    }
-}
-
-/// Whose file of a track a guest plays.
+/// Whose file of a track a guest plays. Only of a track whose song the
+/// host said, and this player looked for, does it play a file of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Whose {
-    /// The host's: its bytes are wanted.
+    /// The host's, of a track this player looked for no song of: its
+    /// bytes are wanted, and stay so.
     Hosts,
     /// The host named the song, and this player has not said, since
     /// then, whether it has it: nothing is wanted yet.
     Asked(Instant),
+    /// The host's, of a song this player looked for and has none of, or
+    /// none that plays: its bytes are wanted, until it says it has one.
+    Lacked,
     /// This player's own: nothing of the host's is wanted.
     Own,
+}
+
+impl Whose {
+    /// Whether the bytes of the host's file are wanted.
+    fn is_hosts(self) -> bool {
+        matches!(self, Self::Hosts | Self::Lacked)
+    }
 }
 
 /// The files a guest is being sent, by the track each is of, where the
@@ -1870,7 +1847,7 @@ async fn listen(
     // The song the host said the file it offers next is, and how many
     // more it may name.
     let mut named: Option<(u32, TrackIdentity)> = None;
-    let mut naming = Allowance::new(NAMED_AT_ONCE, NAMED_EVERY, Instant::now());
+    let mut naming = Pace::new(NAMED_AT_ONCE, NAMED_EVERY, Instant::now());
     let mut stand: Option<Stand> = None;
     let mut offsets = Offsets::default();
     let mut reckoned = None;
@@ -1890,8 +1867,7 @@ async fn listen(
     // own, in place of what was coming.
     let want = |tracks: &mut HashMap<u32, Taking>, track: u32, from: u64| {
         // Nothing of a file this player has, or may have, itself.
-        let Some(taking) = tracks.get_mut(&track).filter(|taking| taking.whose == Whose::Hosts)
-        else {
+        let Some(taking) = tracks.get_mut(&track).filter(|taking| taking.whose.is_hosts()) else {
             return;
         };
         let gap = taking.source.gap(from).or_else(|| taking.source.gap(0));
@@ -1995,18 +1971,20 @@ async fn listen(
                             // its bytes, and for one file more than a
                             // guest holds, however short each is.
                             // Of one it plays its own copy of, it holds
-                            // nothing.
-                            let held = |tracks: &HashMap<u32, Taking>| -> u64 {
-                                let sent = tracks.values().filter(|taking| taking.whose != Whose::Own);
-                                sent.map(|taking| taking.source.size()).sum()
+                            // nothing, and that makes way for none.
+                            let own = |tracks: &HashMap<u32, Taking>, track: u32| {
+                                tracks.get(&track).is_some_and(|taking| taking.whose == Whose::Own)
+                            };
+                            let full = |tracks: &HashMap<u32, Taking>| {
+                                let held = || tracks.values().filter(|taking| taking.whose != Whose::Own);
+                                let bytes: u64 = held().map(|taking| taking.source.size()).sum();
+                                bytes.saturating_add(size) > MOST_ARRIVED || held().count() >= MOST_FILES
                             };
                             let playing = stand.map(|stand| stand.track);
-                            while held(&tracks).saturating_add(size) > MOST_ARRIVED
-                                || tracks.len() >= MOST_FILES
-                            {
-                                let oldest = arrived
-                                    .iter()
-                                    .position(|&had| Some(had) != playing && Some(had) != following);
+                            while full(&tracks) {
+                                let oldest = arrived.iter().position(|&had| {
+                                    Some(had) != playing && Some(had) != following && !own(&tracks, had)
+                                });
                                 let Some(gone) = oldest.and_then(|index| arrived.remove(index)) else {
                                     break;
                                 };
@@ -2033,7 +2011,7 @@ async fn listen(
                                     // whether or not it is looked for.
                                     let song = song.filter(|(of, _)| *of == track);
                                     let named = song.is_some();
-                                    let song = song.filter(|_| naming.take(Instant::now()));
+                                    let song = song.filter(|_| naming.take(Instant::now()).is_none());
                                     tracks.insert(track, Taking {
                                         source: source.clone(),
                                         stream: 0,
@@ -2047,7 +2025,6 @@ async fn listen(
                                             Some(_) => Whose::Asked(Instant::now()),
                                             None => Whose::Hosts,
                                         },
-                                        named: song.is_some(),
                                     });
                                     if let Some((_, song)) = song {
                                         let _ = heard.send(Heard::Named { track, song });
@@ -2200,22 +2177,37 @@ async fn listen(
                 };
                 // Its own file, when that is still the one its library
                 // read: the host is told to send nothing of its own.
-                let mine = mine.filter(|_| taking.named);
-                let source = mine.and_then(|mine| tokio::task::block_in_place(|| mine.open()));
+                let mine = mine.filter(|_| taking.whose != Whose::Hosts);
+                let source = mine.and_then(|mine| {
+                    let opened = tokio::task::block_in_place(|| mine.open());
+                    let said = |error: &io::Error| {
+                        note(format_args!("track {track} is not played from this player's own library: {error}"));
+                    };
+                    opened.inspect_err(said).ok()
+                });
                 match &source {
                     Some(_) => {
                         note(format_args!("track {track} is played from this player's own library"));
                         taking.whose = Whose::Own;
-                        // What was coming of it is not waited for.
+                        // What was coming of it is not waited for, nor
+                        // is its file held open for it.
                         taking.stream += 1;
                         taking.coming = false;
+                        taking.source.rest();
                         let _ = say.try_send(Frame::Own { track });
                     }
                     None => {
                         if taking.whose == Whose::Own {
                             note(format_args!("track {track} is wanted from the host after all"));
+                            // Its file is written again, when it can be.
+                            if let Err(error) = tokio::task::block_in_place(|| taking.source.resume()) {
+                                note(format_args!("track {track} could not be written: {error}"));
+                                let _ = did.send(Did::Failed { track });
+                            }
                         }
-                        taking.whose = Whose::Hosts;
+                        if taking.whose != Whose::Hosts {
+                            taking.whose = Whose::Lacked;
+                        }
                     }
                 }
                 if heard.send(Heard::Owned { track, source }).is_err() {
@@ -2226,7 +2218,7 @@ async fn listen(
                 // A named track its player said nothing of is wanted.
                 for (&track, taking) in &mut tracks {
                     if matches!(taking.whose, Whose::Asked(since) if since.elapsed() >= OWN_TIME) {
-                        taking.whose = Whose::Hosts;
+                        taking.whose = Whose::Lacked;
                         let _ = heard.send(Heard::Owned { track, source: None });
                     }
                 }
@@ -2240,7 +2232,7 @@ async fn listen(
                 // What plays and stopped coming is asked for again.
                 if let Some(track) = stand.map(|stand| stand.track)
                     && tracks.get(&track).is_some_and(|taking| {
-                        taking.whose == Whose::Hosts
+                        taking.whose.is_hosts()
                             && !taking.source.is_whole()
                             && taking.asked.elapsed() >= STALL_TIME
                             && taking.source.idle() >= STALL_TIME
@@ -2255,7 +2247,7 @@ async fn listen(
         let waits = |track: u32| {
             let taking = tracks.get(&track);
             taking.is_some_and(|taking| {
-                taking.whose == Whose::Hosts && !taking.coming && !taking.source.is_whole()
+                taking.whose.is_hosts() && !taking.coming && !taking.source.is_whole()
             })
         };
         // Its own copy is as good as here.
@@ -2360,7 +2352,7 @@ async fn take_file(mut stream: RecvStream, files: Files, did: UnboundedSender<Di
         }
         match tokio::task::block_in_place(|| source.write(offset, bytes)) {
             Ok(()) => {}
-            // Whole already, or withdrawn.
+            // Whole already, withdrawn, or not wanted for now.
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
                 let _ = stream.stop(VarInt::from_u32(UNWANTED));
                 break;
@@ -3162,7 +3154,7 @@ mod tests {
     fn frames_are_taken_at_once_up_to_a_point_and_at_a_pace_from_there() {
         let start = Instant::now();
         let each = Duration::from_secs(1) / FRAMES_A_SECOND;
-        let mut pace = Pace::new(start);
+        let mut pace = Pace::new(MOST_FRAMES, each, start);
         assert!((0..MOST_FRAMES).all(|_| pace.take(start).is_none()));
         assert_eq!(pace.take(start), Some(each));
         // One more is earned every so often, and no sooner.
@@ -3668,20 +3660,94 @@ mod tests {
         assert_eq!(owns, [2]);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_holds_nothing_of_a_track_it_plays_its_own_copy_of_and_it_makes_way_for_none() {
+        let endpoint = local(true).await;
+        let address = endpoint.addr();
+        let folder = tempfile::tempdir().unwrap();
+        let (own, _) = file(folder.path(), "ada-own.flac", 1_000);
+        let room = folder.path().join("room");
+        let mut ada = visiting_with(&address, SECRET, "Ada", room.clone()).await;
+
+        // A host that is no player: it lets Ada in, and offers a file,
+        // then as many songs as she looks for at once, a file with each.
+        let connection = endpoint.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+        let ask = read(&mut recv, MOST_ASK).await.unwrap();
+        assert!(matches!(Frame::read(&ask), Some(Frame::Ask { own: true, .. })));
+        let accepted = Frame::Accepted {
+            host: "Studio".to_owned(),
+            sound: true,
+            keeping: true,
+        };
+        send.write_all(&accepted.written()).await.unwrap();
+        assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
+        let offer = |track: u32| Frame::Offer {
+            track,
+            size: 1,
+            next: false,
+        };
+        send.write_all(&offer(1).written()).await.unwrap();
+        for track in 2..=1 + NAMED_AT_ONCE {
+            let song = song(&format!("Song {track}"));
+            send.write_all(&Frame::Named { track, song }.written()).await.unwrap();
+            send.write_all(&offer(track).written()).await.unwrap();
+        }
+
+        // She has every one of the songs, and plays her own file of each:
+        // the room's file of it is closed to what would write it.
+        let (mut offered, mut owned) = (HashMap::new(), 0);
+        while owned < NAMED_AT_ONCE {
+            match ada.heard().await {
+                Heard::Offered { track: 1, .. } | Heard::Named { .. } => {}
+                Heard::Offered { track, source, .. } => {
+                    offered.insert(track, source);
+                    let mine = Some(mine(&own));
+                    ada.send(Command::Own { track, mine });
+                }
+                Heard::Owned { track, source: Some(hers) } => {
+                    assert_eq!(hers.path(), own);
+                    let closed = offered[&track].write(0, &[7]).unwrap_err();
+                    assert_eq!(closed.kind(), io::ErrorKind::BrokenPipe);
+                    owned += 1;
+                }
+                other => panic!("not what a guest is told: {other:?}"),
+            }
+        }
+
+        // With the first file, as many as a room has at once: none makes
+        // way, as the ones she plays of her own are no files she holds.
+        let most = u32::try_from(MOST_FILES).unwrap();
+        for track in 101..100 + most {
+            send.write_all(&offer(track).written()).await.unwrap();
+        }
+        for _ in 101..100 + most {
+            let heard = ada.heard().await;
+            assert!(matches!(heard, Heard::Offered { .. }), "{heard:?}");
+        }
+        // One more, and the first file does: none she plays of her own.
+        send.write_all(&offer(100 + most).written()).await.unwrap();
+        assert_eq!(ada.heard().await, Heard::Withdrawn(1));
+        assert!(matches!(ada.heard().await, Heard::Offered { .. }));
+        let files = MOST_FILES + usize::try_from(NAMED_AT_ONCE).unwrap();
+        assert_eq!(std::fs::read_dir(&room).unwrap().count(), files);
+    }
+
     #[test]
     fn so_many_are_let_at_once_and_one_more_as_time_passes() {
         let start = Instant::now();
         let every = Duration::from_secs(20);
-        let mut naming = Allowance::new(3, every, start);
-        assert!((0..3).all(|_| naming.take(start)));
-        assert!(!naming.take(start));
-        assert!(!naming.take(start + every - Duration::from_millis(1)));
+        let mut naming = Pace::new(3, every, start);
+        let mut take = |now| naming.take(now).is_none();
+        assert!((0..3).all(|_| take(start)));
+        assert!(!take(start));
+        assert!(!take(start + every - Duration::from_millis(1)));
         // One more, and no more than that.
-        assert!(naming.take(start + every));
-        assert!(!naming.take(start + every));
+        assert!(take(start + every));
+        assert!(!take(start + every));
         // However long nothing was named, no more than at first.
         let later = start + every * 1000;
-        assert!((0..3).all(|_| naming.take(later)));
-        assert!(!naming.take(later));
+        assert!((0..3).all(|_| take(later)));
+        assert!(!take(later));
     }
 }
