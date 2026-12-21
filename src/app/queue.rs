@@ -196,6 +196,16 @@ impl State {
         self.revision += 1;
     }
 
+    /// Makes the queue `tracks`, shuffled whether it was or not: the one
+    /// its shuffle puts first is current.
+    pub(super) fn replace_shuffled(&mut self, tracks: impl IntoIterator<Item = i64>) {
+        self.order = tracks.into_iter().map(|id| self.entry(id)).collect();
+        self.unshuffled = Some(self.order.clone());
+        self.shuffle_from(0);
+        self.current = (!self.order.is_empty()).then_some(0);
+        self.revision += 1;
+    }
+
     /// Puts `track_id` right behind the current entry (first, without
     /// one), in the queued order as in the play order.
     pub(super) fn play_next(&mut self, track_id: i64) -> Entry {

@@ -16,7 +16,7 @@ use super::albums::{
 };
 use super::BAR_ICON_SIZE;
 use crate::app::listing::Listing;
-use crate::app::mixes_tab::Tile;
+use crate::app::mixes_tab::{Message as MixesMessage, Tile};
 use crate::app::store::{store, Store};
 use crate::app::thumbnails::Source;
 use crate::app::Message;
@@ -115,13 +115,13 @@ fn analysis(store: Store) -> impl IntoElement {
         let cell = dynamic(move || {
             let cell = match activity.get() {
                 Some(Activity::Paused) => ui::button("Resume", move || {
-                    store.dispatch(Message::AnalysisPausePressed(false));
+                    store.dispatch(Message::Mixes(MixesMessage::AnalysisPausePressed(false)));
                 }),
                 Some(Activity::Waiting) => ui::button("Analyse Now", move || {
-                    store.dispatch(Message::AnalyseNowPressed);
+                    store.dispatch(Message::Mixes(MixesMessage::AnalyseNowPressed));
                 }),
                 _ => ui::button("Pause", move || {
-                    store.dispatch(Message::AnalysisPausePressed(true));
+                    store.dispatch(Message::Mixes(MixesMessage::AnalysisPausePressed(true)));
                 }),
             };
             cell.h_full().border_l_1().border_color(border).into_element()
@@ -288,10 +288,10 @@ fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl
         move || shown.with(|mix| mix.as_ref().map(of).unwrap_or_default())
     };
     // The mix the cell shows when it is asked about, not when it was made.
-    let ask = move |message: &dyn Fn(Rule) -> Message| {
+    let ask = move |message: &dyn Fn(Rule) -> MixesMessage| {
         let rule = shown.with_untracked(|mix| mix.as_ref().map(|mix| Rule::clone(&mix.rule)));
         if let Some(rule) = rule {
-            store.dispatch(message(rule));
+            store.dispatch(Message::Mixes(message(rule)));
         }
     };
     let border = move || theme().border;
@@ -347,34 +347,34 @@ fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl
         .accessibility_label(read(|mix| {
             SharedString::from(format!("{}, {}, {}", mix.title, mix.about, mix.detail))
         }))
-        .on_press(move || ask(&Message::MixPressed))
+        .on_press(move || ask(&MixesMessage::Pressed))
         .child(art)
         .child(info);
 
     subject_menu(face)
-        .child(menu_row("Open", move || ask(&Message::MixPressed)))
+        .child(menu_row("Open", move || ask(&MixesMessage::Pressed)))
         .child(menu_divider())
         .child(menu_row("Play", move || {
-            ask(&|rule| Message::MixPlayPressed {
+            ask(&|rule| MixesMessage::PlayPressed {
                 rule,
                 shuffled: false,
             })
         }))
         .child(menu_row("Shuffle", move || {
-            ask(&|rule| Message::MixPlayPressed {
+            ask(&|rule| MixesMessage::PlayPressed {
                 rule,
                 shuffled: true,
             })
         }))
         .child(menu_row("Play Next", move || {
-            ask(&|rule| Message::MixQueuePressed { rule, next: true })
+            ask(&|rule| MixesMessage::QueuePressed { rule, next: true })
         }))
         .child(menu_row("Add to Queue", move || {
-            ask(&|rule| Message::MixQueuePressed { rule, next: false })
+            ask(&|rule| MixesMessage::QueuePressed { rule, next: false })
         }))
         .child(menu_divider())
         .child(menu_row("Save as Playlist…", move || {
-            ask(&Message::MixSavePressed)
+            ask(&MixesMessage::SavePressed)
         }))
 }
 
@@ -404,7 +404,7 @@ pub(in crate::app) fn mix_view() -> impl IntoElement {
     let store = store();
     let open = store.select(|model| model.mixes.opened().is_some());
     when(open, move || {
-        let close = move || store.dispatch(Message::MixClosed);
+        let close = move || store.dispatch(Message::Mixes(MixesMessage::Closed));
         overlay(
             store,
             Listing::Mix,
@@ -431,10 +431,10 @@ fn header(store: Store, close: impl Fn() + Copy + 'static) -> View {
     });
     let title =
         move || opened.with(|mix| mix.as_ref().map(|(_, title)| title.clone()).unwrap_or_default());
-    let ask = move |message: &dyn Fn(Rule) -> Message| {
+    let ask = move |message: &dyn Fn(Rule) -> MixesMessage| {
         let rule = opened.with_untracked(|mix| mix.as_ref().map(|(rule, _)| Rule::clone(rule)));
         if let Some(rule) = rule {
-            store.dispatch(message(rule));
+            store.dispatch(Message::Mixes(message(rule)));
         }
     };
     let action = move |cell: ButtonElement| cell.flex_1().min_w(px(0.0)).h_full().justify_center();
@@ -477,25 +477,25 @@ fn header(store: Store, close: impl Fn() + Copy + 'static) -> View {
         .min_h(px(0.0))
         .flex_row()
         .child(action(ui::accent_button("Play", move || {
-            ask(&|rule| Message::MixPlayPressed {
+            ask(&|rule| MixesMessage::PlayPressed {
                 rule,
                 shuffled: false,
             });
         })))
         .child(after(ui::button("Shuffle", move || {
-            ask(&|rule| Message::MixPlayPressed {
+            ask(&|rule| MixesMessage::PlayPressed {
                 rule,
                 shuffled: true,
             });
         })))
         .child(after(ui::button("Play Next", move || {
-            ask(&|rule| Message::MixQueuePressed { rule, next: true });
+            ask(&|rule| MixesMessage::QueuePressed { rule, next: true });
         })))
         .child(after(ui::button("Add to Queue", move || {
-            ask(&|rule| Message::MixQueuePressed { rule, next: false });
+            ask(&|rule| MixesMessage::QueuePressed { rule, next: false });
         })))
         .child(after(ui::button("Save as Playlist", move || {
-            ask(&Message::MixSavePressed);
+            ask(&MixesMessage::SavePressed);
         })));
 
     view()

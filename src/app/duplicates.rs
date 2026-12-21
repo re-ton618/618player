@@ -87,6 +87,9 @@ pub(super) struct State {
     found: Option<Arc<Duplicates>>,
     /// They were asked for and are not back yet.
     asked: bool,
+    /// The library failed while they were asked for: they are asked for
+    /// again once it changes or the tab is shown again, and not before.
+    failed: bool,
     /// The library changed since those shown were found.
     stale: bool,
     /// The batches of tags read since the duplicates were last asked for
@@ -178,14 +181,25 @@ impl State {
                     self.stale = true;
                 }
             }
+            // At the duplicates asked for, for all the tab knows: they
+            // are waited for no more.
+            LibraryEvent::Failed(_) => self.failed |= std::mem::take(&mut self.asked),
             _ => {}
+        }
+    }
+
+    /// The tab is hidden: shown again, it asks for what the library
+    /// failed at.
+    pub(super) fn hidden(&mut self) {
+        if std::mem::take(&mut self.failed) {
+            self.stale = true;
         }
     }
 
     /// Whether to ask the library for its duplicates now: those shown are
     /// behind, or there are none, and none are on their way.
     pub(super) fn ask(&mut self) -> bool {
-        if self.asked || self.removing || (self.found.is_some() && !self.stale) {
+        if self.asked || self.removing || ((self.found.is_some() || self.failed) && !self.stale) {
             return false;
         }
         self.asked = true;
@@ -197,6 +211,7 @@ impl State {
     /// holds while the group has the copies it had.
     fn answered(&mut self, found: Box<Duplicates>, size_of: impl Fn(i64) -> u64) {
         self.asked = false;
+        self.failed = false;
         let found: Arc<Duplicates> = Arc::from(found);
         self.places.clear();
         for (possible, groups) in [(false, &found.sure), (true, &found.possible)] {
@@ -797,6 +812,43 @@ mod tests {
 
         let changed = LibraryEvent::Changed(vec![song(5, "d/song.mp3", "MP3", None, Some(96))]);
         assert_eq!(asks(app_update(&mut app, AppMessage::LibraryEvent(changed))), 1);
+    }
+
+    #[test]
+    fn duplicates_the_library_failed_at_are_not_waited_for_nor_asked_for_again_until_it_changes() {
+        let mut app = app();
+        let asks = |effects: Vec<Effect>| {
+            effects
+                .iter()
+                .filter(|effect| **effect == Effect::Library(LibraryCommand::FindDuplicates))
+                .count()
+        };
+        let open = || AppMessage::Tabs(tabs::Message::Open(tabs::Kind::Duplicates));
+        let failed = || AppMessage::LibraryEvent(LibraryEvent::Failed("disk I/O error".to_owned()));
+        let idle = || AppMessage::SearchChanged(String::new());
+        assert_eq!(asks(app_update(&mut app, open())), 1);
+
+        // Not asked again by itself, whatever is dispatched.
+        assert_eq!(asks(app_update(&mut app, failed())), 0);
+        assert_eq!(asks(app_update(&mut app, idle())), 0);
+        assert_eq!(asks(app_update(&mut app, failed())), 0);
+        // The library changed: asked again, once.
+        let changed = LibraryEvent::Changed(vec![song(5, "d/song.mp3", "MP3", None, Some(96))]);
+        assert_eq!(asks(app_update(&mut app, AppMessage::LibraryEvent(changed))), 1);
+        assert_eq!(asks(app_update(&mut app, idle())), 0);
+
+        // It fails again; hidden and shown again, the tab asks again.
+        let _ = app_update(&mut app, failed());
+        let close = AppMessage::Tabs(tabs::Message::Close(tabs::Kind::Duplicates));
+        assert_eq!(asks(app_update(&mut app, close)), 0);
+        assert_eq!(asks(app_update(&mut app, open())), 1);
+
+        // What failed was something else: the duplicates come, and are
+        // taken.
+        let _ = app_update(&mut app, failed());
+        tell(&mut app, vec![group(MatchLevel::Strong, &[1, 2, 3])], Vec::new());
+        assert!(app.duplicates.found().is_some());
+        assert_eq!(asks(app_update(&mut app, idle())), 0);
     }
 
     #[test]
