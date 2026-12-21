@@ -39,17 +39,45 @@ pub(super) struct Job {
 /// before it is tried again.
 pub(super) const FAILED_FOR: i64 = 24 * 60 * 60;
 
-/// What makes a track due: it is there, and no row is of its file as it
-/// is and of this version of the analysis, or the row says why the file
-/// could not be analysed and is from before `?2`.
-const DUE: &str = "FROM tracks
+/// What makes a track that is there due: no row is of its file as it is
+/// and of this version of the analysis (`?1`), or the row says why the
+/// file could not be analysed and is from before `?2`. A macro, so that
+/// the queries it is part of are constants.
+macro_rules! due {
+    () => {
+        "told.track_id IS NULL
+         OR told.version <> ?1
+         OR told.size <> tracks.size
+         OR told.modified_ns <> tracks.modified_ns
+         OR (told.error IS NOT NULL AND told.analysed_at <= ?2)"
+    };
+}
+
+const DUE_JOBS: &str = concat!(
+    "SELECT tracks.id, tracks.path, tracks.size, tracks.modified_ns
+     FROM tracks
      LEFT JOIN track_features AS told ON told.track_id = tracks.id
-     WHERE tracks.present
-       AND (told.track_id IS NULL
-            OR told.version <> ?1
-            OR told.size <> tracks.size
-            OR told.modified_ns <> tracks.modified_ns
-            OR (told.error IS NOT NULL AND told.analysed_at <= ?2))";
+     WHERE tracks.present AND (",
+    due!(),
+    ")
+     ORDER BY tracks.play_count DESC, tracks.id LIMIT ?3"
+);
+
+const COUNTS: &str = concat!(
+    "SELECT COUNT(*), COUNT(CASE WHEN ",
+    due!(),
+    " THEN 1 END)
+     FROM tracks
+     LEFT JOIN track_features AS told ON told.track_id = tracks.id
+     WHERE tracks.present"
+);
+
+/// How many tracks are there, and how many of them are due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Counts {
+    pub(super) present: usize,
+    pub(super) due: usize,
+}
 
 /// The time now, in seconds since the Unix epoch, as the database's
 /// `unixepoch()` tells it.
@@ -74,10 +102,7 @@ pub(super) fn due(
     now: i64,
     most: usize,
 ) -> CacheResult<Vec<Job>> {
-    let mut statement = connection.prepare(&format!(
-        "SELECT tracks.id, tracks.path, tracks.size, tracks.modified_ns {DUE}
-         ORDER BY tracks.play_count DESC, tracks.id LIMIT ?3"
-    ))?;
+    let mut statement = connection.prepare(DUE_JOBS)?;
     let jobs = statement
         .query_map(params![version, failed_before(now), most as i64], |row| {
             Ok(Job {
@@ -91,22 +116,18 @@ pub(super) fn due(
     Ok(jobs)
 }
 
-/// How many tracks are there, and how many of them are due at `now`.
-pub(super) fn counts(
-    connection: &Connection,
-    version: u32,
-    now: i64,
-) -> CacheResult<(usize, usize)> {
-    let present: i64 =
-        connection.query_row("SELECT COUNT(*) FROM tracks WHERE present", [], |row| {
-            row.get(0)
+/// How many tracks are there, and how many of them are due for `version`
+/// of the analysis at `now`.
+pub(super) fn counts(connection: &Connection, version: u32, now: i64) -> CacheResult<Counts> {
+    let (present, due): (i64, i64) = connection
+        .prepare(COUNTS)?
+        .query_row(params![version, failed_before(now)], |row| {
+            Ok((row.get(0)?, row.get(1)?))
         })?;
-    let due: i64 = connection.query_row(
-        &format!("SELECT COUNT(*) {DUE}"),
-        params![version, failed_before(now)],
-        |row| row.get(0),
-    )?;
-    Ok((present as usize, due as usize))
+    Ok(Counts {
+        present: present as usize,
+        due: due as usize,
+    })
 }
 
 /// Keeps what the analysis told of `job`'s file, or why it told nothing,
@@ -279,6 +300,10 @@ pub(super) mod tests {
         }
     }
 
+    fn counted(present: usize, due: usize) -> Counts {
+        Counts { present, due }
+    }
+
     pub(in crate::library) fn told(bpm: f32) -> Features {
         Features {
             bpm,
@@ -298,13 +323,13 @@ pub(super) mod tests {
         let connection = cache.connection();
         let jobs = due(connection, 1, now(), 10)?;
         assert_eq!(jobs.len(), 2);
-        assert_eq!(counts(connection, 1, now())?, (2, 2));
+        assert_eq!(counts(connection, 1, now())?, counted(2, 2));
         assert!(all(connection, 1)?.is_empty());
 
         store(connection, &jobs[0], 1, &Ok(told(120.0)))?;
 
         assert_eq!(due(connection, 1, now(), 10)?, jobs[1..]);
-        assert_eq!(counts(connection, 1, now())?, (2, 1));
+        assert_eq!(counts(connection, 1, now())?, counted(2, 1));
         assert_eq!(
             all(connection, 1)?,
             HashMap::from([(jobs[0].track_id, told(120.0))])
@@ -323,7 +348,7 @@ pub(super) mod tests {
         store(connection, &jobs[0], 1, &Err("no audio".to_owned()))?;
 
         assert_eq!(due(connection, 1, now(), 10)?, []);
-        assert_eq!(counts(connection, 1, now())?, (1, 0));
+        assert_eq!(counts(connection, 1, now())?, counted(1, 0));
         assert!(all(connection, 1)?.is_empty());
         let error: String =
             connection.query_row("SELECT error FROM track_features", [], |row| row.get(0))?;
@@ -342,17 +367,17 @@ pub(super) mod tests {
         // Younger than the limit: waited out, and counted as analysed.
         let young = now() + FAILED_FOR - 60;
         assert_eq!(due(connection, 1, young, 10)?, []);
-        assert_eq!(counts(connection, 1, young)?, (2, 0));
+        assert_eq!(counts(connection, 1, young)?, counted(2, 0));
 
         // Older: due again, the success of any age still not.
         let old = now() + FAILED_FOR + 60;
         assert_eq!(due(connection, 1, old, 10)?, jobs[..1]);
-        assert_eq!(counts(connection, 1, old)?, (2, 1));
+        assert_eq!(counts(connection, 1, old)?, counted(2, 1));
         assert_eq!(due(connection, 1, i64::MAX, 10)?, jobs[..1]);
 
         store(connection, &jobs[0], 1, &Ok(told(90.0)))?;
         assert_eq!(due(connection, 1, i64::MAX, 10)?, []);
-        assert_eq!(counts(connection, 1, i64::MAX)?, (2, 0));
+        assert_eq!(counts(connection, 1, i64::MAX)?, counted(2, 0));
         assert_eq!(all(connection, 1)?[&jobs[0].track_id].bpm, 90.0);
         Ok(())
     }
@@ -372,7 +397,7 @@ pub(super) mod tests {
         assert_eq!(due(connection, 1, now(), 10)?, jobs);
         store(connection, &jobs[0], 1, &Err("held".to_owned()))?;
         assert_eq!(due(connection, 1, now(), 10)?, []);
-        assert_eq!(counts(connection, 1, now())?, (1, 0));
+        assert_eq!(counts(connection, 1, now())?, counted(1, 0));
         Ok(())
     }
 
@@ -418,7 +443,7 @@ pub(super) mod tests {
         let root = directory.path();
         cache.reconcile(folder, &[root.to_path_buf()], vec![file(root, "b.flac", 20)])?;
 
-        assert_eq!(counts(cache.connection(), 1, now())?, (1, 0));
+        assert_eq!(counts(cache.connection(), 1, now())?, counted(1, 0));
         assert_eq!(all(cache.connection(), 1)?.len(), 1);
         assert_eq!(due(cache.connection(), 2, now(), 10)?.len(), 1);
         Ok(())
