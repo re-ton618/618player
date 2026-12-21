@@ -143,7 +143,7 @@ pub(super) fn saved() -> bool {
     match CHOICE.load_from(&own_path()) {
         Ok(own) => own.unwrap_or(true),
         Err(error) => {
-            eprintln!("Room own copies restore failed: {error}");
+            crate::platform::report_error(&format!("Room own copies restore failed: {error}"));
             true
         }
     }
@@ -152,7 +152,7 @@ pub(super) fn saved() -> bool {
 /// Keeps the choice for the next launch.
 pub(super) fn save(own: bool) {
     if let Err(error) = CHOICE.save_to(&own_path(), own) {
-        eprintln!("Room own copies save failed: {error}");
+        crate::platform::report_error(&format!("Room own copies save failed: {error}"));
     }
 }
 

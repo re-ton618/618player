@@ -141,7 +141,9 @@ impl Analyser {
                     worker.run(&database);
                 }
             })
-            .inspect_err(|error| eprintln!("Analysis thread failed to start: {error}"))
+            .inspect_err(|error| {
+                crate::platform::report_error(&format!("Analysis thread failed to start: {error}"));
+            })
             .ok();
         Self {
             control,

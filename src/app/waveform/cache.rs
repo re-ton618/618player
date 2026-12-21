@@ -88,7 +88,7 @@ pub(super) fn count(folder: &Path) -> usize {
         Ok(kept) => kept,
         Err(error) => {
             if error.kind() != io::ErrorKind::NotFound {
-                eprintln!("Waveform cache listing failed: {error}");
+                crate::platform::report_error(&format!("Waveform cache listing failed: {error}"));
             }
             0
         }

@@ -43,7 +43,7 @@ pub(super) fn saved() -> bool {
     match load_from(&choice_path()) {
         Ok(shown) => shown.unwrap_or(false),
         Err(error) => {
-            eprintln!("Waveform setting restore failed: {error}");
+            crate::platform::report_error(&format!("Waveform setting restore failed: {error}"));
             false
         }
     }
@@ -52,7 +52,7 @@ pub(super) fn saved() -> bool {
 /// Keeps `shown` for the next launch.
 pub(super) fn save(shown: bool) {
     if let Err(error) = save_to(&choice_path(), shown) {
-        eprintln!("Waveform setting save failed: {error}");
+        crate::platform::report_error(&format!("Waveform setting save failed: {error}"));
     }
 }
 
@@ -322,7 +322,7 @@ impl Reader {
             .name("waveform".to_owned())
             .spawn(run)
         {
-            eprintln!("Waveform thread failed to start: {error}");
+            crate::platform::report_error(&format!("Waveform thread failed to start: {error}"));
         }
         Self { desk }
     }
@@ -366,13 +366,16 @@ fn shape_of(
     match read {
         Ok(Some(shape)) => {
             if let Err(error) = cache::save(folder, source, &shape, kept) {
-                eprintln!("Waveform cache write failed: {error}");
+                crate::platform::report_error(&format!("Waveform cache write failed: {error}"));
             }
             Some(Some(shape))
         }
         Ok(None) => None,
         Err(error) => {
-            eprintln!("Waveform of {} failed: {error}", source.path.display());
+            crate::platform::report_error(&format!(
+                "Waveform of {} failed: {error}",
+                source.path.display()
+            ));
             Some(None)
         }
     }
