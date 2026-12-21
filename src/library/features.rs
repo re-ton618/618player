@@ -6,10 +6,13 @@
 //! A row is of one file as it was (its size and when it was written) and
 //! of one version of the analysis. A track whose row is of neither any
 //! more is due again; so is one with no row. A file that could not be
-//! analysed has a row saying why, and is left alone until it changes.
+//! analysed has a row saying why, and is left alone until it changes or
+//! for a day ([`FAILED_FOR`]): what failed may have been a drive that was
+//! away or a file another program held.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -32,26 +35,51 @@ pub(super) struct Job {
     pub(super) modified_ns: i64,
 }
 
+/// How long, in seconds, a file the analysis failed on is left alone
+/// before it is tried again.
+pub(super) const FAILED_FOR: i64 = 24 * 60 * 60;
+
 /// What makes a track due: it is there, and no row is of its file as it
-/// is and of this version of the analysis.
+/// is and of this version of the analysis, or the row says why the file
+/// could not be analysed and is from before `?2`.
 const DUE: &str = "FROM tracks
      LEFT JOIN track_features AS told ON told.track_id = tracks.id
      WHERE tracks.present
        AND (told.track_id IS NULL
             OR told.version <> ?1
             OR told.size <> tracks.size
-            OR told.modified_ns <> tracks.modified_ns)";
+            OR told.modified_ns <> tracks.modified_ns
+            OR (told.error IS NOT NULL AND told.analysed_at <= ?2))";
 
-/// The next `most` tracks due for `version` of the analysis: the ones
-/// listened to most first, so that the mixes of what the user plays come
-/// first.
-pub(super) fn due(connection: &Connection, version: u32, most: usize) -> CacheResult<Vec<Job>> {
+/// The time now, in seconds since the Unix epoch, as the database's
+/// `unixepoch()` tells it.
+pub(super) fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs().cast_signed())
+}
+
+/// When a failure from before is old enough to be tried again, `now`
+/// being in seconds since the Unix epoch.
+fn failed_before(now: i64) -> i64 {
+    now.saturating_sub(FAILED_FOR)
+}
+
+/// The next `most` tracks due for `version` of the analysis at `now`
+/// (seconds since the Unix epoch): the ones listened to most first, so
+/// that the mixes of what the user plays come first.
+pub(super) fn due(
+    connection: &Connection,
+    version: u32,
+    now: i64,
+    most: usize,
+) -> CacheResult<Vec<Job>> {
     let mut statement = connection.prepare(&format!(
         "SELECT tracks.id, tracks.path, tracks.size, tracks.modified_ns {DUE}
-         ORDER BY tracks.play_count DESC, tracks.id LIMIT ?2"
+         ORDER BY tracks.play_count DESC, tracks.id LIMIT ?3"
     ))?;
     let jobs = statement
-        .query_map(params![version, most as i64], |row| {
+        .query_map(params![version, failed_before(now), most as i64], |row| {
             Ok(Job {
                 track_id: row.get(0)?,
                 path: read_path(row, 1)?,
@@ -63,21 +91,28 @@ pub(super) fn due(connection: &Connection, version: u32, most: usize) -> CacheRe
     Ok(jobs)
 }
 
-/// How many tracks are there, and how many of them are due.
-pub(super) fn counts(connection: &Connection, version: u32) -> CacheResult<(usize, usize)> {
+/// How many tracks are there, and how many of them are due at `now`.
+pub(super) fn counts(
+    connection: &Connection,
+    version: u32,
+    now: i64,
+) -> CacheResult<(usize, usize)> {
     let present: i64 =
         connection.query_row("SELECT COUNT(*) FROM tracks WHERE present", [], |row| {
             row.get(0)
         })?;
-    let due: i64 = connection.query_row(&format!("SELECT COUNT(*) {DUE}"), [version], |row| {
-        row.get(0)
-    })?;
+    let due: i64 = connection.query_row(
+        &format!("SELECT COUNT(*) {DUE}"),
+        params![version, failed_before(now)],
+        |row| row.get(0),
+    )?;
     Ok((present as usize, due as usize))
 }
 
 /// Keeps what the analysis told of `job`'s file, or why it told nothing,
-/// in place of what was kept of the track before. A track that went from
-/// the database meanwhile is let go.
+/// in place of what was kept of the track before: the row is a new one,
+/// and its `analysed_at` is now. A track that went from the database
+/// meanwhile is let go.
 pub(super) fn store(
     connection: &Connection,
     job: &Job,
@@ -261,21 +296,21 @@ pub(super) mod tests {
     fn what_is_told_of_a_track_is_kept_and_the_track_is_due_no_more() -> CacheResult<()> {
         let (_directory, cache, _) = library(&["a.flac", "b.flac"])?;
         let connection = cache.connection();
-        let jobs = due(connection, 1, 10)?;
+        let jobs = due(connection, 1, now(), 10)?;
         assert_eq!(jobs.len(), 2);
-        assert_eq!(counts(connection, 1)?, (2, 2));
+        assert_eq!(counts(connection, 1, now())?, (2, 2));
         assert!(all(connection, 1)?.is_empty());
 
         store(connection, &jobs[0], 1, &Ok(told(120.0)))?;
 
-        assert_eq!(due(connection, 1, 10)?, jobs[1..]);
-        assert_eq!(counts(connection, 1)?, (2, 1));
+        assert_eq!(due(connection, 1, now(), 10)?, jobs[1..]);
+        assert_eq!(counts(connection, 1, now())?, (2, 1));
         assert_eq!(
             all(connection, 1)?,
             HashMap::from([(jobs[0].track_id, told(120.0))])
         );
         // No more than asked for.
-        assert_eq!(due(connection, 1, 0)?, []);
+        assert_eq!(due(connection, 1, now(), 0)?, []);
         Ok(())
     }
 
@@ -283,12 +318,12 @@ pub(super) mod tests {
     fn a_file_that_could_not_be_analysed_is_left_alone_and_tells_nothing() -> CacheResult<()> {
         let (_directory, cache, _) = library(&["a.flac"])?;
         let connection = cache.connection();
-        let jobs = due(connection, 1, 10)?;
+        let jobs = due(connection, 1, now(), 10)?;
 
         store(connection, &jobs[0], 1, &Err("no audio".to_owned()))?;
 
-        assert_eq!(due(connection, 1, 10)?, []);
-        assert_eq!(counts(connection, 1)?, (1, 0));
+        assert_eq!(due(connection, 1, now(), 10)?, []);
+        assert_eq!(counts(connection, 1, now())?, (1, 0));
         assert!(all(connection, 1)?.is_empty());
         let error: String =
             connection.query_row("SELECT error FROM track_features", [], |row| row.get(0))?;
@@ -297,23 +332,68 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_failure_is_tried_again_once_it_is_a_day_old_and_a_success_never() -> CacheResult<()> {
+        let (_directory, cache, _) = library(&["a.flac", "b.flac"])?;
+        let connection = cache.connection();
+        let jobs = due(connection, 1, now(), 10)?;
+        store(connection, &jobs[0], 1, &Err("drive away".to_owned()))?;
+        store(connection, &jobs[1], 1, &Ok(told(120.0)))?;
+
+        // Younger than the limit: waited out, and counted as analysed.
+        let young = now() + FAILED_FOR - 60;
+        assert_eq!(due(connection, 1, young, 10)?, []);
+        assert_eq!(counts(connection, 1, young)?, (2, 0));
+
+        // Older: due again, the success of any age still not.
+        let old = now() + FAILED_FOR + 60;
+        assert_eq!(due(connection, 1, old, 10)?, jobs[..1]);
+        assert_eq!(counts(connection, 1, old)?, (2, 1));
+        assert_eq!(due(connection, 1, i64::MAX, 10)?, jobs[..1]);
+
+        store(connection, &jobs[0], 1, &Ok(told(90.0)))?;
+        assert_eq!(due(connection, 1, i64::MAX, 10)?, []);
+        assert_eq!(counts(connection, 1, i64::MAX)?, (2, 0));
+        assert_eq!(all(connection, 1)?[&jobs[0].track_id].bpm, 90.0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_keeps_failing_is_tried_once_a_day() -> CacheResult<()> {
+        let (_directory, cache, _) = library(&["a.flac"])?;
+        let connection = cache.connection();
+        let jobs = due(connection, 1, now(), 10)?;
+        store(connection, &jobs[0], 1, &Err("held".to_owned()))?;
+        // A day on it is tried, and fails again: the new failure is of
+        // now, and waits its own day.
+        connection.execute(
+            "UPDATE track_features SET analysed_at = analysed_at - ?1",
+            [FAILED_FOR + 60],
+        )?;
+        assert_eq!(due(connection, 1, now(), 10)?, jobs);
+        store(connection, &jobs[0], 1, &Err("held".to_owned()))?;
+        assert_eq!(due(connection, 1, now(), 10)?, []);
+        assert_eq!(counts(connection, 1, now())?, (1, 0));
+        Ok(())
+    }
+
+    #[test]
     fn a_changed_file_and_another_version_of_the_analysis_make_a_track_due_again(
     ) -> CacheResult<()> {
         let (directory, mut cache, folder) = library(&["a.flac", "b.flac"])?;
-        for job in due(cache.connection(), 1, 10)? {
+        for job in due(cache.connection(), 1, now(), 10)? {
             store(cache.connection(), &job, 1, &Ok(told(120.0)))?;
         }
-        assert_eq!(due(cache.connection(), 1, 10)?, []);
+        assert_eq!(due(cache.connection(), 1, now(), 10)?, []);
 
         // Another analysis: everything again, and nothing of the old one.
-        assert_eq!(due(cache.connection(), 2, 10)?.len(), 2);
+        assert_eq!(due(cache.connection(), 2, now(), 10)?.len(), 2);
         assert!(all(cache.connection(), 2)?.is_empty());
 
         // The first file is written again; the second is as it was.
         let root = directory.path();
         let files = vec![file(root, "a.flac", 11), file(root, "b.flac", 20)];
         cache.reconcile(folder, &[root.to_path_buf()], files)?;
-        let again = due(cache.connection(), 1, 10)?;
+        let again = due(cache.connection(), 1, now(), 10)?;
         assert_eq!(again.len(), 1);
         assert_eq!((again[0].size, again[0].modified_ns), (11, 22));
         // What was told of the file as it was is not told of it now.
@@ -332,15 +412,15 @@ pub(super) mod tests {
     #[test]
     fn a_file_that_is_gone_is_not_due_and_tells_nothing() -> CacheResult<()> {
         let (directory, mut cache, folder) = library(&["a.flac", "b.flac"])?;
-        for job in due(cache.connection(), 1, 10)? {
+        for job in due(cache.connection(), 1, now(), 10)? {
             store(cache.connection(), &job, 1, &Ok(told(120.0)))?;
         }
         let root = directory.path();
         cache.reconcile(folder, &[root.to_path_buf()], vec![file(root, "b.flac", 20)])?;
 
-        assert_eq!(counts(cache.connection(), 1)?, (1, 0));
+        assert_eq!(counts(cache.connection(), 1, now())?, (1, 0));
         assert_eq!(all(cache.connection(), 1)?.len(), 1);
-        assert_eq!(due(cache.connection(), 2, 10)?.len(), 1);
+        assert_eq!(due(cache.connection(), 2, now(), 10)?.len(), 1);
         Ok(())
     }
 
