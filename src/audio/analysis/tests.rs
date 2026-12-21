@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(crate) const RATE: u32 = 44_100;
+const RATE: u32 = 44_100;
 const SECONDS: f32 = 20.0;
 
 /// A generator of noise that is the same every run (xorshift32).
@@ -67,7 +67,7 @@ fn rhythm(bpm: f32, beats: f32, bar: &[(f32, Hit, f32)], seconds: f32) -> Vec<f3
 }
 
 /// A click on every beat at `bpm`.
-pub(crate) fn clicks(bpm: f32, seconds: f32) -> Vec<f32> {
+fn clicks(bpm: f32, seconds: f32) -> Vec<f32> {
     rhythm(bpm, 1.0, &[(0.0, Hit::Click, 0.8)], seconds)
 }
 

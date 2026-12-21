@@ -80,10 +80,20 @@ pub(super) struct Onsets {
     pub(super) flux: f32,
 }
 
-/// Follows the spectra of an excerpt, one frame a hop, for the onsets;
-/// `each` is shown every frame's magnitudes too.
-pub(super) fn onsets(samples: &[f32], rate: f32, mut each: impl FnMut(&[f32])) -> Onsets {
-    let mut spectra = Spectra::new(FRAME);
+/// What [`onsets`] reads an excerpt through.
+pub(super) fn spectra() -> Spectra {
+    Spectra::new(FRAME)
+}
+
+/// Follows the spectra of an excerpt through `spectra` ([`spectra`]),
+/// one frame a hop, for the onsets; `each` is shown every frame's
+/// magnitudes too.
+pub(super) fn onsets(
+    spectra: &mut Spectra,
+    samples: &[f32],
+    rate: f32,
+    mut each: impl FnMut(&[f32]),
+) -> Onsets {
     let frames = samples.len().saturating_sub(FRAME) / HOP + 1;
     let bins = FRAME / 2 + 1;
     // The compressed spectra of the last frames, the oldest overwritten.
