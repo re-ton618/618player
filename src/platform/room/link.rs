@@ -1305,7 +1305,6 @@ async fn serve(
                                         hash: None,
                                         checking: false,
                                         whose: Whose::Hosts,
-                                        named: false,
                                     },
                                 });
                                 // The streams the file comes on, and what
@@ -1713,9 +1712,6 @@ struct Taking {
     /// Whole, its own hash is being reckoned or was.
     checking: bool,
     whose: Whose,
-    /// The host said what song it is, and this player looked for it: only
-    /// of such a track does it play a file of its own.
-    named: bool,
 }
 
 /// How many more of something are let: so many at once, and one more
@@ -1755,16 +1751,28 @@ impl Allowance {
     }
 }
 
-/// Whose file of a track a guest plays.
+/// Whose file of a track a guest plays. Only of a track whose song the
+/// host said, and this player looked for, does it play a file of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Whose {
-    /// The host's: its bytes are wanted.
+    /// The host's, of a track this player looked for no song of: its
+    /// bytes are wanted, and stay so.
     Hosts,
     /// The host named the song, and this player has not said, since
     /// then, whether it has it: nothing is wanted yet.
     Asked(Instant),
+    /// The host's, of a song this player looked for and has none of, or
+    /// none that plays: its bytes are wanted, until it says it has one.
+    Lacked,
     /// This player's own: nothing of the host's is wanted.
     Own,
+}
+
+impl Whose {
+    /// Whether the bytes of the host's file are wanted.
+    fn is_hosts(self) -> bool {
+        matches!(self, Self::Hosts | Self::Lacked)
+    }
 }
 
 /// The files a guest is being sent, by the track each is of, where the
@@ -1890,8 +1898,7 @@ async fn listen(
     // own, in place of what was coming.
     let want = |tracks: &mut HashMap<u32, Taking>, track: u32, from: u64| {
         // Nothing of a file this player has, or may have, itself.
-        let Some(taking) = tracks.get_mut(&track).filter(|taking| taking.whose == Whose::Hosts)
-        else {
+        let Some(taking) = tracks.get_mut(&track).filter(|taking| taking.whose.is_hosts()) else {
             return;
         };
         let gap = taking.source.gap(from).or_else(|| taking.source.gap(0));
@@ -2047,7 +2054,6 @@ async fn listen(
                                             Some(_) => Whose::Asked(Instant::now()),
                                             None => Whose::Hosts,
                                         },
-                                        named: song.is_some(),
                                     });
                                     if let Some((_, song)) = song {
                                         let _ = heard.send(Heard::Named { track, song });
@@ -2200,7 +2206,7 @@ async fn listen(
                 };
                 // Its own file, when that is still the one its library
                 // read: the host is told to send nothing of its own.
-                let mine = mine.filter(|_| taking.named);
+                let mine = mine.filter(|_| taking.whose != Whose::Hosts);
                 let source = mine.and_then(|mine| tokio::task::block_in_place(|| mine.open()));
                 match &source {
                     Some(_) => {
@@ -2215,7 +2221,9 @@ async fn listen(
                         if taking.whose == Whose::Own {
                             note(format_args!("track {track} is wanted from the host after all"));
                         }
-                        taking.whose = Whose::Hosts;
+                        if taking.whose != Whose::Hosts {
+                            taking.whose = Whose::Lacked;
+                        }
                     }
                 }
                 if heard.send(Heard::Owned { track, source }).is_err() {
@@ -2226,7 +2234,7 @@ async fn listen(
                 // A named track its player said nothing of is wanted.
                 for (&track, taking) in &mut tracks {
                     if matches!(taking.whose, Whose::Asked(since) if since.elapsed() >= OWN_TIME) {
-                        taking.whose = Whose::Hosts;
+                        taking.whose = Whose::Lacked;
                         let _ = heard.send(Heard::Owned { track, source: None });
                     }
                 }
@@ -2240,7 +2248,7 @@ async fn listen(
                 // What plays and stopped coming is asked for again.
                 if let Some(track) = stand.map(|stand| stand.track)
                     && tracks.get(&track).is_some_and(|taking| {
-                        taking.whose == Whose::Hosts
+                        taking.whose.is_hosts()
                             && !taking.source.is_whole()
                             && taking.asked.elapsed() >= STALL_TIME
                             && taking.source.idle() >= STALL_TIME
@@ -2255,7 +2263,7 @@ async fn listen(
         let waits = |track: u32| {
             let taking = tracks.get(&track);
             taking.is_some_and(|taking| {
-                taking.whose == Whose::Hosts && !taking.coming && !taking.source.is_whole()
+                taking.whose.is_hosts() && !taking.coming && !taking.source.is_whole()
             })
         };
         // Its own copy is as good as here.

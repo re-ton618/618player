@@ -227,6 +227,12 @@ impl Decoder {
         }
     }
 
+    /// Whether it reads a file this player had all along as an arriving
+    /// one is read ([`Arriving::whole`]).
+    pub(super) fn was_here(&self) -> bool {
+        matches!(&self.from, From::Arriving(source) if source.was_here())
+    }
+
     /// The file's length, when its container tells it.
     pub(super) fn duration(&self) -> Option<Duration> {
         self.duration

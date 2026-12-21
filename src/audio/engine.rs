@@ -280,7 +280,8 @@ struct Session {
     /// The decoder was stopped by what has not arrived of its file.
     lacked: bool,
     /// Why the file that is heard could not be decoded to its end, when
-    /// that is not its end: a room's track is given up for it.
+    /// that is not its end: kept of a file of this player's own that is
+    /// read as a room's, which alone is given up for it.
     broke: Option<String>,
     /// Where the file before ended, in seconds, as this one took over.
     handed: Option<f64>,
@@ -1390,9 +1391,11 @@ impl Session {
                         return;
                     }
                     crate::platform::report_error(&format!("Playback stopped: {error}"));
-                    match &mut self.next {
-                        Some(next) if queued => next.broke = Some(error),
-                        _ => self.broke = Some(error),
+                    if decoder.was_here() {
+                        match &mut self.next {
+                            Some(next) if queued => next.broke = Some(error),
+                            _ => self.broke = Some(error),
+                        }
                     }
                     true
                 }
