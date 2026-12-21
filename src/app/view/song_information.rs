@@ -4,7 +4,7 @@ use nsh_base::theme;
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
-use super::format::{file_size, length, timestamp};
+use super::format::{file_size, length, sample_rate, timestamp};
 use crate::app::store::store;
 use crate::app::{dates, room, tag_editor, Message, Model};
 use crate::library::{MetadataState, Track};
@@ -362,13 +362,6 @@ fn of_total(number: Option<u32>, total: Option<u32>) -> Option<String> {
         Some(total) => format!("{number} of {total}"),
         None => number.to_string(),
     })
-}
-
-/// Hertz as kilohertz, with only the decimals it needs: "44.1 kHz".
-fn sample_rate(hertz: u32) -> String {
-    let kilohertz = format!("{:.3}", f64::from(hertz) / 1_000.0);
-    let kilohertz = kilohertz.trim_end_matches('0').trim_end_matches('.');
-    format!("{kilohertz} kHz")
 }
 
 fn channels(count: u8) -> String {

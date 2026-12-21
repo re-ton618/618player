@@ -25,6 +25,13 @@ pub(super) fn length(milliseconds: u64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
+/// Hertz as kilohertz, with only the decimals it needs: "44.1 kHz".
+pub(super) fn sample_rate(hertz: u32) -> String {
+    let kilohertz = format!("{:.3}", f64::from(hertz) / 1_000.0);
+    let kilohertz = kilohertz.trim_end_matches('0').trim_end_matches('.');
+    format!("{kilohertz} kHz")
+}
+
 /// A length of time as people say it, to the minute past one: "2 hr 13
 /// min", "48 min", "35 sec".
 pub(in crate::app) fn total_duration(milliseconds: u64) -> String {
