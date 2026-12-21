@@ -488,6 +488,87 @@ fn a_cover_is_set_replaced_and_removed() {
 }
 
 #[test]
+fn a_picture_frame_is_told_apart_by_all_it_holds_but_its_text_encoding() {
+    use lofty::TextEncoding;
+    use lofty::id3::v2::{AttachedPictureFrame, Frame, FrameFlags};
+    use lofty::picture::{MimeType, Picture, PictureType};
+
+    #[derive(Clone)]
+    struct Made {
+        kind: PictureType,
+        mime: Option<MimeType>,
+        description: Option<&'static str>,
+        data: &'static [u8],
+        flags: FrameFlags,
+        encoding: TextEncoding,
+    }
+    let said = |made: Made| {
+        let description = made.description.map(str::to_owned);
+        let picture =
+            Picture::new_unchecked(made.kind, made.mime, description, made.data.to_vec());
+        let mut frame = AttachedPictureFrame::new(made.encoding, picture);
+        frame.set_flags(made.flags);
+        formats::frame_said(&Frame::Picture(frame))
+    };
+    let one = Made {
+        kind: PictureType::CoverFront,
+        mime: Some(MimeType::Png),
+        description: Some("Front"),
+        data: &[1, 2, 3],
+        flags: FrameFlags::default(),
+        encoding: TextEncoding::UTF8,
+    };
+    let others = [
+        Made {
+            kind: PictureType::CoverBack,
+            ..one.clone()
+        },
+        Made {
+            mime: Some(MimeType::Jpeg),
+            ..one.clone()
+        },
+        Made {
+            mime: None,
+            ..one.clone()
+        },
+        Made {
+            description: Some("Back"),
+            ..one.clone()
+        },
+        Made {
+            description: None,
+            ..one.clone()
+        },
+        // As long, and other bytes; then the same bytes, and one more.
+        Made {
+            data: &[1, 2, 4],
+            ..one.clone()
+        },
+        Made {
+            data: &[1, 2, 3, 0],
+            ..one.clone()
+        },
+        Made {
+            flags: FrameFlags {
+                read_only: true,
+                ..FrameFlags::default()
+            },
+            ..one.clone()
+        },
+    ];
+    let same = Made {
+        encoding: TextEncoding::UTF16,
+        ..one.clone()
+    };
+
+    let line = said(one);
+    for other in others {
+        assert_ne!(said(other), line);
+    }
+    assert_eq!(said(same), line);
+}
+
+#[test]
 fn a_picture_that_is_none_is_no_cover() {
     assert!(Cover::from_bytes(b"GIF89a....".to_vec()).is_err());
     assert!(Cover::from_bytes(b"\x89PNG\r\n\x1a\nnot a picture".to_vec()).is_err());

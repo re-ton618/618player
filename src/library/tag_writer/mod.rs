@@ -57,6 +57,17 @@ impl<T> Change<T> {
     pub(crate) fn is_keep(&self) -> bool {
         matches!(self, Self::Keep)
     }
+
+    /// What a field holds once this is done to it: what it `had`, what
+    /// this sets, as `written` writes it in the field's own form, or
+    /// nothing.
+    fn resolve<U>(&self, had: Option<U>, written: impl FnOnce(&T) -> U) -> Option<U> {
+        match self {
+            Self::Keep => had,
+            Self::Set(value) => Some(written(value)),
+            Self::Clear => None,
+        }
+    }
 }
 
 impl Change<String> {
