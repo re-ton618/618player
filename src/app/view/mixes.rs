@@ -4,6 +4,8 @@
 //! over the window, as the Albums tab opens an album: what it is, what to
 //! do with it, and its tracks in its order.
 
+use std::sync::Arc;
+
 use nsh_base::{button, theme, ButtonElement};
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
@@ -152,7 +154,7 @@ fn analysis(store: Store) -> impl IntoElement {
 /// What the tab says while the day has no mix: that there are none, and
 /// what each of them has of what it needs, the nearest first.
 fn waiting(store: Store) -> impl IntoElement {
-    let awaited = store.select(|model| model.mixes.awaited().to_vec());
+    let awaited = store.select(|model| Arc::clone(model.mixes.awaited()));
     let analysing = store.select(|model| {
         model
             .mixes
@@ -171,13 +173,13 @@ fn waiting(store: Store) -> impl IntoElement {
         view()
             .w_full()
             .child(strip(said).border_b_1().border_color(border))
-            .children(awaited.get().into_iter().map(awaited_line))
+            .children(awaited.get().iter().map(awaited_line))
     }))
 }
 
 /// A mix the tab waits for: its name, what it counts, and how many of
 /// them it has of those it needs.
-fn awaited_line(awaited: Awaited) -> View {
+fn awaited_line(awaited: &Awaited) -> View {
     let Awaited {
         title,
         counted,
@@ -196,7 +198,7 @@ fn awaited_line(awaited: Awaited) -> View {
         .border_color(move || theme().border)
         .role(AccessibilityRole::Text)
         .child(
-            text(title)
+            text(title.clone())
                 .text_size(px(AWAITED_TEXT_SIZE))
                 .font_weight(FontWeight::MEDIUM)
                 .number_of_lines(1)
@@ -226,10 +228,21 @@ fn awaited_line(awaited: Awaited) -> View {
 /// The covers `covers` reads, filling their container: two rows of two
 /// while there are four, else the first of them alone; `card` where a
 /// cover is not read yet or there is none.
-fn collage(store: Store, covers: impl Fn(&crate::app::Model) -> Vec<Source> + Copy + 'static) -> View {
-    let whole = store.select(move |model| covers(model).len() >= COVERS);
+fn collage(
+    store: Store,
+    covers: impl Fn(&crate::app::Model) -> Option<&Arc<[Source]>> + 'static,
+) -> View {
+    // The one reader of the model here: the rest follows it, and runs only
+    // when the covers are others.
+    let covers = store.select(move |model| covers(model).cloned());
+    let whole = computed(move || {
+        covers.with(|covers| covers.as_ref().is_some_and(|covers| covers.len() >= COVERS))
+    });
     let cover = move |place: usize| {
-        let cover = store.album_cover(store.select(move |model| covers(model).get(place).cloned()));
+        let source = computed(move || {
+            covers.with(|covers| covers.as_ref().and_then(|covers| covers.get(place).cloned()))
+        });
+        let cover = store.album_cover(source);
         let read = computed(move || cover.with(Option::is_some));
         view()
             .flex_1()
@@ -270,19 +283,19 @@ fn collage(store: Store, covers: impl Fn(&crate::app::Model) -> Vec<Source> + Co
 /// name in the accent. A press opens it; the secondary button opens the
 /// menu that plays, queues or keeps it.
 fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl IntoElement {
-    let shown = store.select(move |model| model.mixes.tiles().get(at.index()).cloned());
-    let read = move |of: fn(&Tile) -> SharedString| {
+    let shown = store.select(move |model| model.mixes.tiles().get(at.index()).map(Shown::of));
+    let read = move |of: fn(&Shown) -> SharedString| {
         move || shown.with(|mix| mix.as_ref().map(of).unwrap_or_default())
     };
     // The mix the cell shows when it is asked about, not when it was made.
     let ask = move |message: &dyn Fn(Rule) -> Message| {
-        let rule = shown.with_untracked(|mix| mix.as_ref().map(|mix| mix.rule.clone()));
+        let rule = shown.with_untracked(|mix| mix.as_ref().map(|mix| Rule::clone(&mix.rule)));
         if let Some(rule) = rule {
             store.dispatch(message(rule));
         }
     };
     let border = move || theme().border;
-    let line = move |of: fn(&Tile) -> SharedString| {
+    let line = move |of: fn(&Shown) -> SharedString| {
         text(read(of))
             .text_size(px(ARTISTS_TEXT_SIZE))
             .number_of_lines(1)
@@ -295,12 +308,7 @@ fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl
         .min_h(px(0.0))
         .overflow_hidden()
         .child(collage(store, move |model| {
-            model
-                .mixes
-                .tiles()
-                .get(at.index())
-                .map(|mix| mix.covers.clone())
-                .unwrap_or_default()
+            model.mixes.tiles().get(at.index()).map(|mix| &mix.covers)
         }));
     let info = view()
         .w_full()
@@ -370,6 +378,27 @@ fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl
         }))
 }
 
+/// What a tile says of its mix, and the rule a press on it asks by: all a
+/// tile follows of the model, and nothing that is copied to be read.
+#[derive(Clone, PartialEq)]
+struct Shown {
+    rule: Arc<Rule>,
+    title: SharedString,
+    about: SharedString,
+    detail: SharedString,
+}
+
+impl Shown {
+    fn of(mix: &Tile) -> Self {
+        Self {
+            rule: Arc::clone(&mix.rule),
+            title: mix.title.clone(),
+            about: mix.about.clone(),
+            detail: mix.detail.clone(),
+        }
+    }
+}
+
 /// The open mix, while the model has one.
 pub(in crate::app) fn mix_view() -> impl IntoElement {
     let store = store();
@@ -393,11 +422,17 @@ pub(in crate::app) fn mix_view() -> impl IntoElement {
 /// it as a playlist, sharing the row's width.
 fn header(store: Store, close: impl Fn() + Copy + 'static) -> View {
     let border = move || theme().border;
-    let opened = store.select(|model| model.mixes.opened().cloned());
+    // Its rule and its name: all the header says of it but its covers.
+    let opened = store.select(|model| {
+        model
+            .mixes
+            .opened()
+            .map(|mix| (Arc::clone(&mix.rule), mix.title.clone()))
+    });
     let title =
-        move || opened.with(|mix| mix.as_ref().map(|mix| mix.title.clone()).unwrap_or_default());
+        move || opened.with(|mix| mix.as_ref().map(|(_, title)| title.clone()).unwrap_or_default());
     let ask = move |message: &dyn Fn(Rule) -> Message| {
-        let rule = opened.with_untracked(|mix| mix.as_ref().map(|mix| mix.rule.clone()));
+        let rule = opened.with_untracked(|mix| mix.as_ref().map(|(rule, _)| Rule::clone(rule)));
         if let Some(rule) = rule {
             store.dispatch(message(rule));
         }
@@ -479,11 +514,7 @@ fn header(store: Store, close: impl Fn() + Copy + 'static) -> View {
                 .border_r_1()
                 .border_color(border)
                 .child(collage(store, |model| {
-                    model
-                        .mixes
-                        .opened()
-                        .map(|mix| mix.covers.clone())
-                        .unwrap_or_default()
+                    model.mixes.opened().map(|mix| &mix.covers)
                 })),
         )
         .child(

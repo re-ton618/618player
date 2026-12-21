@@ -3,14 +3,19 @@
 //! whether it stays or goes, and a press on it changes that; the bar over
 //! the list removes what is chosen to go.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+
 use nsh_base::{button, theme, ButtonElement};
 use nsh_core::prelude::*;
 
-use super::format::{file_size, length};
+use super::format::{file_size, length, sample_rate};
 use crate::app::duplicates::{copies, said, Key, Line, Message as DuplicatesMessage};
 use crate::app::store::{store, Store};
 use crate::app::{Message, Model};
-use crate::library::Track;
+use crate::library::{MatchLevel, Quality, Track};
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{self, caption, hint};
 
@@ -29,6 +34,181 @@ const NAMES_GAP: f32 = 2.0;
 const CHOICE_WIDTH: f32 = 76.0;
 /// The fill of a copy that goes: 8% of the destructive color.
 const GOES_TINT: f32 = 0.08;
+
+/// What a line of the list is written from, as the model has it. It is
+/// read at every change of the model, so it borrows what it reads: a line
+/// owns it, and writes its text of it, only once it is another.
+#[derive(Debug, Clone, PartialEq, Default)]
+enum Facts<'a> {
+    #[default]
+    Nothing,
+    Section {
+        possible: bool,
+        groups: usize,
+        listed: bool,
+    },
+    Group {
+        key: Key,
+        /// Of its best copy, as who it is by.
+        title: Cow<'a, str>,
+        artist: Option<Cow<'a, str>>,
+        level: MatchLevel,
+        copies: usize,
+        chosen: bool,
+    },
+    Copy {
+        key: Key,
+        track: i64,
+        goes: bool,
+        /// None while the library has no such track.
+        file: Option<File<'a>>,
+    },
+}
+
+/// What a copy's two lines tell of its file.
+#[derive(Debug, Clone, PartialEq)]
+struct File<'a> {
+    format: Option<Cow<'a, str>>,
+    quality: Option<Quality>,
+    /// Of a lossless file alone: a lossy file's rate tells little beside
+    /// its bitrate.
+    rate: Option<u32>,
+    size: u64,
+    duration_ms: Option<u64>,
+    play_count: u32,
+    album: Option<Cow<'a, str>>,
+    folder: Option<Cow<'a, Path>>,
+}
+
+/// What is lent, owned.
+fn own<T: ToOwned + ?Sized + 'static>(lent: Cow<'_, T>) -> Cow<'static, T> {
+    Cow::Owned(lent.into_owned())
+}
+
+impl<'a> File<'a> {
+    fn of(track: &'a Track) -> Self {
+        Self {
+            format: track.format(),
+            quality: track.quality(),
+            rate: track.bit_depth.and(track.sample_rate),
+            size: track.size,
+            duration_ms: track.duration_ms,
+            play_count: track.play_count,
+            album: track.album.as_deref().map(Cow::Borrowed),
+            folder: track.path.parent().map(Cow::Borrowed),
+        }
+    }
+
+    fn kept(self) -> File<'static> {
+        File {
+            format: self.format.map(own),
+            quality: self.quality,
+            rate: self.rate,
+            size: self.size,
+            duration_ms: self.duration_ms,
+            play_count: self.play_count,
+            album: self.album.map(own),
+            folder: self.folder.map(own),
+        }
+    }
+}
+
+impl<'a> Facts<'a> {
+    fn of(model: &'a Model, index: usize) -> Self {
+        let state = &model.duplicates;
+        let Some((line, found)) = state.lines().get(index).zip(state.found()) else {
+            return Self::Nothing;
+        };
+        let track = |id: i64| {
+            model
+                .track_positions
+                .get(&id)
+                .and_then(|&position| model.tracks.get(position))
+        };
+        match *line {
+            Line::Section { possible } => Self::Section {
+                possible,
+                groups: if possible {
+                    found.possible.len()
+                } else {
+                    found.sure.len()
+                },
+                listed: !possible || state.possible_shown(),
+            },
+            Line::Group(key) => {
+                let Some(group) = state.group(key) else {
+                    return Self::Nothing;
+                };
+                let best = group.tracks.first().and_then(|&best| track(best));
+                Self::Group {
+                    key,
+                    title: Cow::Borrowed(best.map_or("", |track| &track.title)),
+                    artist: best
+                        .and_then(|track| track.artist.as_deref())
+                        .map(Cow::Borrowed),
+                    level: group.level,
+                    copies: group.tracks.len(),
+                    chosen: group.tracks.iter().any(|&copy| state.goes(key, group, copy)),
+                }
+            }
+            Line::Copy(key, at) => {
+                let copy = state
+                    .group(key)
+                    .and_then(|group| Some((group, *group.tracks.get(at)?)));
+                let Some((group, id)) = copy else {
+                    return Self::Nothing;
+                };
+                Self::Copy {
+                    key,
+                    track: id,
+                    goes: state.goes(key, group, id),
+                    file: track(id).map(File::of),
+                }
+            }
+        }
+    }
+
+    fn kept(self) -> Facts<'static> {
+        match self {
+            Self::Nothing => Facts::Nothing,
+            Self::Section {
+                possible,
+                groups,
+                listed,
+            } => Facts::Section {
+                possible,
+                groups,
+                listed,
+            },
+            Self::Group {
+                key,
+                title,
+                artist,
+                level,
+                copies,
+                chosen,
+            } => Facts::Group {
+                key,
+                title: own(title),
+                artist: artist.map(own),
+                level,
+                copies,
+                chosen,
+            },
+            Self::Copy {
+                key,
+                track,
+                goes,
+                file,
+            } => Facts::Copy {
+                key,
+                track,
+                goes,
+                file: file.map(File::kept),
+            },
+        }
+    }
+}
 
 /// What a line of the list shows.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -61,57 +241,51 @@ enum Row {
 }
 
 impl Row {
-    fn of(model: &Model, index: usize) -> Self {
-        let state = &model.duplicates;
-        let Some((line, found)) = state.lines().get(index).zip(state.found()) else {
-            return Self::Nothing;
-        };
-        let track = |id: i64| {
-            model
-                .track_positions
-                .get(&id)
-                .map(|&position| &model.tracks[position])
-        };
-        match *line {
-            Line::Section { possible } => Self::Section {
+    fn of(facts: &Facts<'_>) -> Self {
+        match facts {
+            Facts::Nothing => Self::Nothing,
+            &Facts::Section {
                 possible,
-                groups: if possible {
-                    found.possible.len()
-                } else {
-                    found.sure.len()
-                },
-                listed: !possible || state.possible_shown(),
+                groups,
+                listed,
+            } => Self::Section {
+                possible,
+                groups,
+                listed,
             },
-            Line::Group(key) => {
-                let Some(group) = state.group(key) else {
-                    return Self::Nothing;
-                };
-                let best = track(group.suggested());
-                let artist = best.and_then(|track| track.artist.clone());
+            Facts::Group {
+                key,
+                title,
+                artist,
+                level,
+                copies: count,
+                chosen,
+            } => {
                 let byline = artist
+                    .as_deref()
+                    .map(str::to_owned)
                     .into_iter()
-                    .chain([said(group.level).to_owned(), copies(group.tracks.len())])
+                    .chain([said(*level).to_owned(), copies(*count)])
                     .collect::<Vec<_>>()
                     .join(" \u{b7} ");
                 Self::Group {
-                    key,
-                    title: best.map(|track| track.title.clone()).unwrap_or_default(),
+                    key: *key,
+                    title: title.to_string(),
                     byline,
-                    chosen: group.tracks.iter().any(|&copy| state.goes(key, group, copy)),
+                    chosen: *chosen,
                 }
             }
-            Line::Copy(key, at) => {
-                let copy = state
-                    .group(key)
-                    .and_then(|group| Some((group, *group.tracks.get(at)?)));
-                let Some((group, id)) = copy else {
-                    return Self::Nothing;
-                };
-                let (file, place) = track(id).map(described).unwrap_or_default();
+            Facts::Copy {
+                key,
+                track,
+                goes,
+                file,
+            } => {
+                let (file, place) = file.as_ref().map(described).unwrap_or_default();
                 Self::Copy {
-                    key,
-                    track: id,
-                    goes: state.goes(key, group, id),
+                    key: *key,
+                    track: *track,
+                    goes: *goes,
                     file,
                     place,
                 }
@@ -122,30 +296,25 @@ impl Row {
 
 /// A copy's two lines: "FLAC · 24-bit · 96 kHz · 34.2 MB · 3:05 · 4
 /// plays", and its album with the folder it is in.
-fn described(track: &Track) -> (String, String) {
-    let rate = |hertz: u32| {
-        let kilohertz = format!("{:.1}", f64::from(hertz) / 1_000.0);
-        format!("{} kHz", kilohertz.trim_end_matches(".0"))
-    };
-    let plays = match track.play_count {
+fn described(file: &File<'_>) -> (String, String) {
+    let plays = match file.play_count {
         0 => None,
         1 => Some("1 play".to_owned()),
         count => Some(format!("{count} plays")),
     };
+    let folder = file
+        .folder
+        .as_deref()
+        .map(|folder| folder.display().to_string());
+    let place = [file.album.as_deref().map(str::to_owned), folder];
     let file = [
-        track.format().map(|format| format.to_uppercase()),
-        track.quality().map(|quality| quality.to_string()),
-        // A lossy file's rate tells little beside its bitrate.
-        track.bit_depth.and(track.sample_rate).map(rate),
-        Some(file_size(track.size)),
-        track.duration_ms.map(length),
+        file.format.as_deref().map(str::to_uppercase),
+        file.quality.map(|quality| quality.to_string()),
+        file.rate.map(sample_rate),
+        Some(file_size(file.size)),
+        file.duration_ms.map(length),
         plays,
     ];
-    let folder = track
-        .path
-        .parent()
-        .map(|folder| folder.display().to_string());
-    let place = [track.album.clone(), folder];
     let joined = |parts: &[Option<String>], with: &str| {
         parts.iter().flatten().cloned().collect::<Vec<_>>().join(with)
     };
@@ -158,31 +327,28 @@ pub(super) fn duplicates() -> impl IntoElement {
     let border = move || theme().border;
     let known = store.select(|model| model.duplicates.found().is_some());
     let count = store.select(|model| model.duplicates.lines().len());
-    // Still being read: what is found may not be all there is.
+    // Still being read: what is found may not be all there is. How many of
+    // how many files are read, while some are not.
     let reading = store.select(|model| {
         let found = model.duplicates.found()?;
-        (found.unread > 0).then(|| {
-            let read = found.files.saturating_sub(found.unread);
-            SharedString::from(format!(
-                "The library is still reading its files: {read} of {} read. Until it is done, \
-                 this may not be every duplicate.",
-                found.files
-            ))
-        })
+        (found.unread > 0).then(|| (found.files.saturating_sub(found.unread), found.files))
     });
-    let result = store.select(|model| model.duplicates.said().map(|said| SharedString::from(said.to_owned())));
+    // What was last said, kept: it is owned again only once the model says
+    // something else.
+    let last_said = RefCell::new(None::<SharedString>);
+    let result = store.select(move |model| {
+        let said = model.duplicates.said();
+        let mut last = last_said.borrow_mut();
+        if last.as_ref().map(SharedString::as_str) != said {
+            *last = said.map(|said| SharedString::from(said.to_owned()));
+        }
+        last.clone()
+    });
+    // How many groups are dismissed, while none is left.
     let none = store.select(|model| {
         let found = model.duplicates.found()?;
         let none = found.sure.is_empty() && found.possible.is_empty();
-        none.then(|| {
-            SharedString::from(match found.dismissed {
-                0 => "No duplicates: no song is in the library more than once.".to_owned(),
-                1 => "No duplicates but the one group you said is not one.".to_owned(),
-                dismissed => {
-                    format!("No duplicates but the {dismissed} groups you said are not.")
-                }
-            })
-        })
+        none.then_some(found.dismissed)
     });
 
     let list = list(move || count.get(), move |at| line(store, at))
@@ -194,10 +360,13 @@ pub(super) fn duplicates() -> impl IntoElement {
         .min_h(px(0.0))
         .child(bar(store))
         .child(dynamic(move || match reading.get() {
-            Some(said) => ui::warning_strip(said)
-                .border_b_1()
-                .border_color(border)
-                .into_element(),
+            Some((read, files)) => ui::warning_strip(SharedString::from(format!(
+                "The library is still reading its files: {read} of {files} read. Until it is \
+                 done, this may not be every duplicate."
+            )))
+            .border_b_1()
+            .border_color(border)
+            .into_element(),
             None => view().into_element(),
         }))
         .child(dynamic(move || match result.get() {
@@ -216,10 +385,16 @@ pub(super) fn duplicates() -> impl IntoElement {
             },
         ))
         .child(dynamic(move || match none.get() {
-            Some(said) => ui::strip(said)
-                .border_b_1()
-                .border_color(border)
-                .into_element(),
+            Some(dismissed) => ui::strip(SharedString::from(match dismissed {
+                0 => "No duplicates: no song is in the library more than once.".to_owned(),
+                1 => "No duplicates but the one group you said is not one.".to_owned(),
+                dismissed => {
+                    format!("No duplicates but the {dismissed} groups you said are not.")
+                }
+            }))
+            .border_b_1()
+            .border_color(border)
+            .into_element(),
             None => view().into_element(),
         }))
         .child(list)
@@ -331,7 +506,18 @@ fn bar_cell(
 /// A cell of the list: it shows whichever line it is given, made again
 /// when that is another.
 fn line(store: Store, at: Position) -> impl IntoElement {
-    let row = store.select(move |model| Row::of(model, at.index()));
+    // What the line was last written from: a change of the model that
+    // leaves it as it is costs a comparison, and no text.
+    let last = RefCell::new(Rc::new(Facts::Nothing));
+    let facts = store.select(move |model| {
+        let read = Facts::of(model, at.index());
+        let mut last = last.borrow_mut();
+        if **last != read {
+            *last = Rc::new(read.kept());
+        }
+        Rc::clone(&last)
+    });
+    let row = computed(move || facts.with(|facts| Row::of(facts)));
     view()
         .w_full()
         .h(px(LINE_HEIGHT))

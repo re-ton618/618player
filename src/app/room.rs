@@ -2881,7 +2881,7 @@ pub(super) const DELAY_STEP: i32 = delay::STEP;
 /// Where the files rooms send are, this run's and any other's.
 #[cfg(test)]
 pub(super) fn files_root() -> PathBuf {
-    files::root()
+    files::root().to_path_buf()
 }
 
 /// Whether the file at `path` is one a room sent here: it goes when the

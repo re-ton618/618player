@@ -8,7 +8,7 @@
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The file a run holds locked in its folder for as long as it lives.
@@ -26,11 +26,22 @@ const TRY_PAUSE: Duration = Duration::from_millis(200);
 static NAME: OnceLock<String> = OnceLock::new();
 static HELD: OnceLock<Option<File>> = OnceLock::new();
 
-/// Where every run's folder is.
-pub(super) fn root() -> PathBuf {
+/// Where every run's folder is: found once, as every row of a list asks
+/// whether its file is under it each time the model changes. What the
+/// platform says at the first question holds for the run, and it has
+/// said by then: nothing asks before the store is made (its rows, its
+/// effects and the sweep it starts), and the root calls
+/// `platform::init`, the one place a phone's cache folder is set,
+/// before it makes the store.
+static ROOT: LazyLock<PathBuf> = LazyLock::new(|| {
     crate::platform::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("618player/room")
+});
+
+/// Where every run's folder is.
+pub(super) fn root() -> &'static Path {
+    &ROOT
 }
 
 /// This run's folder: named by what no other run is.
@@ -90,7 +101,7 @@ pub(super) fn clear(folder: &Path) {
 /// Removes what the runs before this one left behind: every folder whose
 /// run is gone. Called once, as the app starts.
 pub(super) fn sweep() {
-    sweep_under(&root(), Some(&run()));
+    sweep_under(root(), Some(&run()));
 }
 
 fn sweep_under(root: &Path, own: Option<&Path>) {
