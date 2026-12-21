@@ -6,24 +6,18 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 
+use super::asking::Asking;
 use crate::library::{Period, Report};
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct State {
     period: Period,
     report: Option<Arc<Report>>,
-    /// The period whose stats were asked for and are not back yet, and
-    /// the day they were asked on.
-    asked: Option<(Period, NaiveDate)>,
-    /// The day they were asked on when the library failed: they are asked
-    /// for again once they are behind anew, another period is chosen or
-    /// the tab is shown again, and not before.
-    failed: Option<NaiveDate>,
+    /// How it stands with the stats of a period asked for on a day: they
+    /// are behind once something was heard or the library changed.
+    pub(super) asking: Asking<(Period, NaiveDate)>,
     /// The day the stats shown were asked on: their period ends on it.
     day: Option<NaiveDate>,
-    /// Something was heard, or the library changed, since the stats shown
-    /// were worked out.
-    stale: bool,
     /// Where the history was last exported to, or why it was not.
     pub(super) exported: Option<Result<PathBuf, String>>,
 }
@@ -42,12 +36,12 @@ impl State {
 
     pub(super) fn choose(&mut self, period: Period) {
         self.period = period;
-        self.failed = None;
+        self.asking.again();
     }
 
     /// What was listened to, or what is known of it, changed.
     pub(super) fn stale(&mut self) {
-        self.stale = true;
+        self.asking.stale();
     }
 
     /// The period to work the stats of out now, if they are not shown
@@ -55,36 +49,14 @@ impl State {
     /// just fail at them: a period ends on the day it was asked on, and is
     /// another the day after.
     pub(super) fn ask(&mut self, today: NaiveDate) -> Option<Period> {
-        let shown = self.report().is_some() && !self.stale && self.day == Some(today);
-        if self.asked.is_some() || shown || (self.failed.is_some() && !self.stale) {
-            return None;
-        }
-        self.asked = Some((self.period, today));
-        self.stale = false;
-        Some(self.period)
-    }
-
-    /// The library failed at something, for all the tab knows at the
-    /// stats it was asked for: they are waited for no more.
-    pub(super) fn failed(&mut self) {
-        if let Some((_, day)) = self.asked.take() {
-            self.failed = Some(day);
-        }
-    }
-
-    /// The tab is hidden: shown again, it asks for what the library
-    /// failed at.
-    pub(super) fn hidden(&mut self) {
-        if self.failed.take().is_some() {
-            self.stale = true;
-        }
+        let shown = self.report().is_some() && self.day == Some(today);
+        self.asking.ask((self.period, today), shown).then_some(self.period)
     }
 
     /// The library's stats came back: those waited for, or those it had
     /// not failed at after all.
     pub(super) fn answered(&mut self, report: Box<Report>) {
-        let asked = self.asked.take().map(|(_, day)| day);
-        self.day = asked.or(self.failed.take());
+        self.day = self.asking.answered().map(|(_, day)| day);
         self.report = Some(Arc::from(report));
     }
 }
@@ -175,5 +147,29 @@ mod tests {
         assert!(asked(update(&mut app, answer)).is_empty());
         assert!(app.stats.report().is_some());
         assert!(asked(update(&mut app, Message::PromptCancelled)).is_empty());
+    }
+
+    #[test]
+    fn stats_the_library_failed_at_are_asked_for_again_the_day_after() {
+        let today = NaiveDate::from_ymd_opt(2024, 6, 15).unwrap();
+        let tomorrow = today.succ_opt().unwrap();
+        let mut stats = State::default();
+        assert_eq!(stats.ask(today), Some(Period::Week));
+        stats.answered(of(Period::Week));
+        stats.stale();
+        assert_eq!(stats.ask(today), Some(Period::Week));
+        stats.asking.failed();
+        assert_eq!(stats.ask(today), None);
+        // The week shown ends a day early now: asked for, once, and not
+        // again that day if the library fails at it too.
+        assert_eq!(stats.ask(tomorrow), Some(Period::Week));
+        stats.asking.failed();
+        assert_eq!(stats.ask(tomorrow), None);
+        // An answer leaves nothing of the failure behind.
+        stats.stale();
+        assert_eq!(stats.ask(tomorrow), Some(Period::Week));
+        stats.answered(of(Period::Week));
+        assert_eq!(stats.ask(tomorrow), None);
+        assert_eq!(stats.ask(tomorrow.succ_opt().unwrap()), Some(Period::Week));
     }
 }

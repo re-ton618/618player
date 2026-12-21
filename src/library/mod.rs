@@ -171,8 +171,6 @@ pub(crate) struct TagEdit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TagsWritten {
     pub(crate) track: i64,
-    /// The file, as the library has it; none when it has no such file.
-    pub(crate) path: Option<PathBuf>,
     /// The album the library had it of before the edit
     /// ([`Track::album_identity`]): a cover kept an album was kept under
     /// it, whatever album the edit makes the track of.

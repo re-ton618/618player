@@ -998,7 +998,7 @@ async fn pick_and_read<T: Send + 'static>(
             None
         }
     }?;
-    let name = tag_editor::file_name(&path);
+    let name = super::view::file_name(&path);
     let read = blocking(move || read(&path))
         .await
         .unwrap_or_else(|error| Err(error.to_string()));

@@ -19,6 +19,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use super::asking::Asking;
 use super::room::{Answer, Stage};
 use super::{playback, Effect, Model};
 use crate::library::{
@@ -85,13 +86,9 @@ pub(super) enum Message {
 pub(super) struct State {
     /// What the library found last; nothing until it first told.
     found: Option<Arc<Duplicates>>,
-    /// They were asked for and are not back yet.
-    asked: bool,
-    /// The library failed while they were asked for: they are asked for
-    /// again once it changes or the tab is shown again, and not before.
-    failed: bool,
-    /// The library changed since those shown were found.
-    stale: bool,
+    /// How it stands with the duplicates asked for: they are behind once
+    /// the library changed.
+    pub(super) asking: Asking<()>,
     /// The batches of tags read since the duplicates were last asked for
     /// on their account.
     batches: u32,
@@ -172,46 +169,29 @@ impl State {
     pub(super) fn library_changed(&mut self, event: &LibraryEvent) {
         match event {
             LibraryEvent::Loaded(_) | LibraryEvent::Changed(_) | LibraryEvent::Complete => {
-                self.stale = true;
+                self.asking.stale();
             }
             LibraryEvent::MetadataBatch(_) => {
                 self.batches += 1;
                 if self.batches >= BATCHES {
                     self.batches = 0;
-                    self.stale = true;
+                    self.asking.stale();
                 }
             }
-            // At the duplicates asked for, for all the tab knows: they
-            // are waited for no more.
-            LibraryEvent::Failed(_) => self.failed |= std::mem::take(&mut self.asked),
             _ => {}
-        }
-    }
-
-    /// The tab is hidden: shown again, it asks for what the library
-    /// failed at.
-    pub(super) fn hidden(&mut self) {
-        if std::mem::take(&mut self.failed) {
-            self.stale = true;
         }
     }
 
     /// Whether to ask the library for its duplicates now: those shown are
     /// behind, or there are none, and none are on their way.
     pub(super) fn ask(&mut self) -> bool {
-        if self.asked || self.removing || ((self.found.is_some() || self.failed) && !self.stale) {
-            return false;
-        }
-        self.asked = true;
-        self.stale = false;
-        true
+        !self.removing && self.asking.ask((), self.found.is_some())
     }
 
     /// The library's duplicates came back. What the user chose of a group
     /// holds while the group has the copies it had.
     fn answered(&mut self, found: Box<Duplicates>, size_of: impl Fn(i64) -> u64) {
-        self.asked = false;
-        self.failed = false;
+        self.asking.answered();
         let found: Arc<Duplicates> = Arc::from(found);
         self.places.clear();
         for (possible, groups) in [(false, &found.sure), (true, &found.possible)] {
@@ -492,12 +472,12 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
             if let Some(group) = model.duplicates.group(key) {
                 let tracks = group.tracks.clone();
                 model.duplicates.marks.remove(&key);
-                model.duplicates.asked = true;
+                model.duplicates.asking.wait(());
                 return vec![Effect::Library(LibraryCommand::DismissDuplicates(tracks))];
             }
         }
         Message::RestoreDismissedPressed => {
-            model.duplicates.asked = true;
+            model.duplicates.asking.wait(());
             return vec![Effect::Library(LibraryCommand::RestoreDismissedDuplicates)];
         }
         Message::RemovePressed => {
@@ -682,7 +662,7 @@ fn files_removed(
     let state = &mut model.duplicates;
     state.said = Some(said);
     state.removing = false;
-    state.stale = true;
+    state.asking.stale();
     effects
 }
 

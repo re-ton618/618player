@@ -2195,26 +2195,6 @@ impl State {
     /// left or is let no more, and not at all when the room it was asked
     /// in is no more.
     pub(super) fn held(&mut self, ticket: u64, holds: Vec<Option<i64>>) -> Vec<Effect> {
-        let Place::Hosting { sought, .. } = &mut self.place else {
-            return Vec::new();
-        };
-        let Some(at) = sought.iter().position(|sought| sought.ticket == ticket) else {
-            return Vec::new();
-        };
-        let asked = sought.remove(at);
-        self.requested(asked, holds)
-    }
-
-    /// Hears what a guest asks to have queued, of which the library holds
-    /// `holds`, one for each track when it was looked through for them.
-    fn requested(&mut self, asked: Sought, holds: Vec<Option<i64>>) -> Vec<Effect> {
-        let Sought {
-            peer,
-            request,
-            list,
-            tracks,
-            ..
-        } = asked;
         let Place::Hosting {
             guests,
             requests,
@@ -2225,15 +2205,24 @@ impl State {
         else {
             return Vec::new();
         };
+        let Some(at) = sought.iter().position(|sought| sought.ticket == ticket) else {
+            return Vec::new();
+        };
+        let Sought {
+            peer,
+            request,
+            list,
+            tracks,
+            ..
+        } = sought.remove(at);
         let guest = match asking(guests, requests, sought, (peer, request), tracks.len()) {
             Ok(guest) => guest,
             Err(effects) => return effects,
         };
         *last_request += 1;
         let key = *last_request;
-        // What the library has of them, when it was looked through for
-        // just these.
-        let holds = if holds.len() == tracks.len() { holds } else { Vec::new() };
+        // One for each track, in the order asked; a track it said
+        // nothing of is fetched as one it has not.
         let mut holds = holds.into_iter();
         // Another player's word, as its name is.
         let mut wanted = |track: Requested| Wanted {
@@ -2643,12 +2632,10 @@ impl State {
     }
 
     /// Has the link send the guests the files of what plays and of what
-    /// follows, when this player hosts and they are not the ones the link
-    /// was last given.
+    /// follows, when this player hosts. Whether they are the ones the
+    /// link was last given is asked first, by whoever has them carried
+    /// ([`Self::carries`]).
     fn carry(&mut self, playing: Option<PathBuf>, next: Option<PathBuf>) -> Option<Effect> {
-        if self.carries(playing.as_deref(), next.as_deref()) {
-            return None;
-        }
         let Place::Hosting {
             carried, unsent, ..
         } = &mut self.place
@@ -4177,10 +4164,14 @@ pub(super) mod tests {
         assert_eq!(State::default().carry(path("one"), None), None);
         assert_eq!(guest().carry(path("one"), None), None);
 
+        // Nor again what the link was last given, which at first is
+        // nothing.
         let mut room = hosting();
-        assert_eq!(room.carry(None, None), None);
+        assert!(room.carries(None, None));
+        assert!(!room.carries(path("one").as_deref(), None));
         assert_eq!(room.carry(path("one"), None), carry(path("one"), None));
-        assert_eq!(room.carry(path("one"), None), None);
+        assert!(room.carries(path("one").as_deref(), None));
+        assert!(!room.carries(path("one").as_deref(), path("two").as_deref()));
         assert_eq!(room.carry(path("one"), path("two")), carry(path("one"), path("two")));
         // One too long to send is said until another plays.
         hear(&mut room, Heard::Carrying { size: 300 * 1024 * 1024, sent: false });

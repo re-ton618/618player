@@ -6,6 +6,7 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use nsh_core::prelude::SharedString;
 
+use super::asking::Asking;
 use super::listing::Listing;
 use super::thumbnails::Source;
 use super::{playlists, tabs, Effect, Model};
@@ -58,17 +59,11 @@ pub(super) struct State {
     /// The mixes that have too little to be made of, the fullest first:
     /// shared, as a tile's covers are.
     awaited: Arc<[Awaited]>,
-    /// The day whose mixes were asked for and are not back yet.
-    asked: Option<NaiveDate>,
-    /// The library failed while they were asked for: they are asked for
-    /// again once they are behind anew or the tab is shown again, and
-    /// not before.
-    failed: bool,
+    /// How it stands with the mixes of a day: they are behind once the
+    /// library changed, or more of it is analysed.
+    pub(super) asking: Asking<NaiveDate>,
     /// The day the mixes shown are of; none until they are first back.
     day: Option<NaiveDate>,
-    /// The library changed, or more of it is analysed, since the mixes
-    /// shown were made.
-    stale: bool,
     /// The mix open over the window.
     opened: Option<Rule>,
     /// How far the analysis is; none until it first says.
@@ -127,7 +122,7 @@ impl State {
 
     /// The library's tracks changed.
     pub(super) fn stale(&mut self) {
-        self.stale = true;
+        self.asking.stale();
     }
 
     /// The analysis says how far it is. The mixes are behind once it came
@@ -139,7 +134,7 @@ impl State {
             && before.is_none_or(|before| before.activity != Activity::Done);
         if progress.analysed >= self.analysed + step || (ended && progress.analysed != self.analysed)
         {
-            self.stale = true;
+            self.asking.stale();
         }
     }
 
@@ -147,28 +142,11 @@ impl State {
     /// are `today`, none are on their way and the library did not just
     /// fail at them.
     pub(super) fn ask(&mut self, today: NaiveDate) -> Option<NaiveDate> {
-        let shown = self.day == Some(today) && !self.stale;
-        if self.asked.is_some() || shown || (self.failed && !self.stale) {
+        if !self.asking.ask(today, self.day == Some(today)) {
             return None;
         }
-        self.asked = Some(today);
-        self.stale = false;
         self.analysed = self.progress.map_or(0, |progress| progress.analysed);
         Some(today)
-    }
-
-    /// The library failed at something, for all the tab knows at the
-    /// mixes it was asked for: they are waited for no more.
-    pub(super) fn failed(&mut self) {
-        self.failed |= self.asked.take().is_some();
-    }
-
-    /// Neither the tab nor a mix shows: shown again, it asks for what
-    /// the library failed at.
-    pub(super) fn hidden(&mut self) {
-        if std::mem::take(&mut self.failed) {
-            self.stale = true;
-        }
     }
 
     /// The library's mixes came back, of the tracks `track` finds. The
@@ -178,8 +156,7 @@ impl State {
         mixes: Mixes,
         track: impl Fn(i64) -> Option<&'a Track> + Copy,
     ) {
-        self.asked = None;
-        self.failed = false;
+        self.asking.answered();
         self.day = Some(mixes.day);
         self.tiles = mixes.mixes.iter().map(|mix| tile(mix, track)).collect();
         self.awaited = mixes.awaited.into();
@@ -220,7 +197,8 @@ pub(super) fn rows(model: &Model) -> Vec<usize> {
 /// one of them is open, and they are not up to date.
 pub(super) fn sync(model: &mut Model) -> Option<Effect> {
     if !model.tabs.shows(tabs::Kind::Mixes) && model.mixes.opened().is_none() {
-        model.mixes.hidden();
+        // Shown again, it asks for what the library failed at.
+        model.mixes.asking.again();
         return None;
     }
     let today = (model.clock)().local().date();
@@ -546,6 +524,18 @@ mod tests {
         assert_eq!(app.mixes.tiles().len(), 2);
         assert!(mixes_asked(&app_update(&mut app, AppMessage::PromptCancelled)).is_empty());
         assert_eq!(mixes_asked(&app_update(&mut app, complete())), [day(15)]);
+
+        // It fails at those too, and the tab stays open over midnight:
+        // the mixes of the new day are asked for, once.
+        let _ = app_update(&mut app, failed());
+        assert!(mixes_asked(&app_update(&mut app, AppMessage::PromptCancelled)).is_empty());
+        app.clock = || Moment {
+            utc_ms: 1_718_490_600_000,
+            offset_min: 120,
+        };
+        assert_eq!(mixes_asked(&app_update(&mut app, AppMessage::PromptCancelled)), [day(16)]);
+        let _ = app_update(&mut app, failed());
+        assert!(mixes_asked(&app_update(&mut app, AppMessage::PromptCancelled)).is_empty());
     }
 
     #[test]

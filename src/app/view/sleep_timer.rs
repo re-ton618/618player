@@ -136,7 +136,7 @@ fn armed(store: Store) -> View {
                         .justify_center()
                         .role(AccessibilityRole::Text)
                         .child(
-                            text(move || said.get())
+                            text(said)
                                 .text_size(px(TEXT_SIZE))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(move || theme().primary),
@@ -207,7 +207,7 @@ pub(in crate::app) fn sleep_timer_cell(opened: impl Fn() + 'static) -> ButtonEle
             opened();
         },
     )
-    .tooltip(hint(move || said.get()))
+    .tooltip(hint(said))
 }
 
 /// What the armed timer will do and when, as the tab and the bar's sign

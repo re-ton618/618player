@@ -1,5 +1,6 @@
 mod albums;
 mod artists;
+mod asking;
 mod backup;
 mod dates;
 mod deletion;
@@ -881,10 +882,10 @@ impl Model {
                 }
                 LibraryEvent::Failed(error) => {
                     crate::platform::report_error(&format!("Library failed: {error}"));
-                    // Whatever it failed at, no tab waits for it: the
-                    // Duplicates tab was told in `update`.
-                    self.stats.failed();
-                    self.mixes.failed();
+                    // Whatever it failed at, no tab waits for it.
+                    self.stats.asking.failed();
+                    self.mixes.asking.failed();
+                    self.duplicates.asking.failed();
                 }
             },
             Message::SearchChanged(query) => {
@@ -1846,7 +1847,8 @@ impl Model {
     /// are not up to date.
     fn sync_stats(&mut self) -> Option<Effect> {
         if !self.tabs.shows(tabs::Kind::Stats) {
-            self.stats.hidden();
+            // Shown again, it asks for what the library failed at.
+            self.stats.asking.again();
             return None;
         }
         let today = (self.clock)().local().date();
@@ -1859,7 +1861,8 @@ impl Model {
     /// and those it shows are behind.
     fn sync_duplicates(&mut self) -> Option<Effect> {
         if !self.tabs.shows(tabs::Kind::Duplicates) {
-            self.duplicates.hidden();
+            // Shown again, it asks for what the library failed at.
+            self.duplicates.asking.again();
             return None;
         }
         self.duplicates

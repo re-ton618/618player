@@ -36,14 +36,13 @@ fn prompt(store: Store) -> impl IntoElement {
     let border = move || theme().border;
     // What it is for stays while it is open.
     let (title, confirm) = store
-        .select(|model| {
+        .peek(|model| {
             model
                 .playlists
                 .prompt
                 .as_ref()
                 .map(|prompt| (prompt.title(), prompt.confirm_label()))
         })
-        .get_untracked()
         .unwrap_or(("", ""));
     let name = store.select(|model| {
         model

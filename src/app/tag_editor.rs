@@ -11,11 +11,12 @@
 //! among the fields of several.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use nsh_core::prelude::SharedString;
 
 use super::playback::Transport;
+use super::view::file_name;
 use super::{Effect, Model, room, thumbnails};
 use crate::library::tag_writer::{
     Change, Cover, CoverKind, Date, Edit, Inspected, Outcome, Tags, WriteError,
@@ -190,15 +191,6 @@ impl Target {
     fn name(&self) -> String {
         file_name(&self.path)
     }
-}
-
-/// The name the file at `path` is shown by: its own, else all of the
-/// path.
-pub(super) fn file_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || path.display().to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -575,13 +567,13 @@ fn save(model: &mut Model) -> Vec<Effect> {
 }
 
 /// The library is `done` files into a write of `total`: the editor says
-/// so while that write is its own.
+/// so while it saves, as every write is its own then; nothing else has
+/// tags written, and it does not close before its save has ended.
 pub(super) fn writing(model: &mut Model, done: usize, total: usize) {
     if let Some(editor) = model.tag_editor.editor.as_mut()
         && editor.stage == Stage::Saving
-        && editor.progress.total == total
     {
-        editor.progress.done = done.min(total);
+        editor.progress = Progress { done, total };
     }
 }
 
@@ -618,28 +610,26 @@ pub(super) fn written(model: &mut Model, written: Vec<TagsWritten>) -> Vec<Effec
         // A track that is there twice is named as it is first.
         targets.entry(target.track).or_insert(target);
     }
-    if !written.iter().all(|file| targets.contains_key(&file.track)) {
-        return effects;
-    }
-    let mut report = std::mem::take(&mut editor.skipped);
-    report.extend(written.iter().map(|file| {
-        let name = match (targets.get(&file.track), &file.path) {
-            (Some(target), _) => target.name(),
-            (None, Some(path)) => file_name(path),
-            (None, None) => String::new(),
-        };
+    // A write of files that are not all its own is another's.
+    let lines = written.iter().map(|file| {
+        let name = targets.get(&file.track)?.name();
         let (written, said) = match &file.result {
             Ok(Outcome::Written) => (true, "Written.".to_owned()),
             Ok(Outcome::Unchanged) => (true, "It said all of it already.".to_owned()),
             Err(WriteError::Unwritable(why) | WriteError::Invalid(why)) => (false, why.clone()),
             Err(WriteError::Failed(why)) => (false, format!("The write failed: {why}")),
         };
-        Line {
+        Some(Line {
             name: name.into(),
             written,
             said: said.into(),
-        }
-    }));
+        })
+    });
+    let Some(lines) = lines.collect::<Option<Vec<_>>>() else {
+        return effects;
+    };
+    let mut report = std::mem::take(&mut editor.skipped);
+    report.extend(lines);
     if report.iter().all(|line| line.written) {
         model.tag_editor.editor = None;
     } else {
@@ -983,6 +973,8 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use crate::app::{Message as AppMessage, update as update_app};
     use crate::library::{LibraryEvent, Playlist, test_track};
@@ -1083,7 +1075,6 @@ mod tests {
     fn written(track: i64, result: Result<Outcome, WriteError>) -> TagsWritten {
         TagsWritten {
             track,
-            path: Some(PathBuf::from(format!("/music/album/{track}.flac"))),
             album: String::new(),
             result,
             cover_changed: false,
@@ -1122,9 +1113,6 @@ mod tests {
         assert_eq!(sent(&send(&mut app, Message::SavePressed)).len(), 3);
         assert_eq!(editor(&app).status(), status("Writing\u{2026}", false));
         told_writing(&mut app, 1, 3);
-        assert_eq!(editor(&app).status(), status("Writing 1 of 3\u{2026}", false));
-        // A write of other files than these is not this save's.
-        told_writing(&mut app, 4, 5);
         assert_eq!(editor(&app).status(), status("Writing 1 of 3\u{2026}", false));
         told_writing(&mut app, 3, 3);
         assert_eq!(editor(&app).status(), status("Writing 3 of 3\u{2026}", false));
