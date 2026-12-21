@@ -56,7 +56,7 @@ pub(crate) use scanner::modified_ns;
 pub(crate) use mixes::{Awaited, Mix, Mixes, Rule};
 pub(crate) use service::Library;
 pub(crate) use stats::{Bar, Entry, Period, Report};
-pub(crate) use track::{MetadataState, Quality, Track, TrackUpdate, VARIOUS_ARTISTS};
+pub(crate) use track::{MetadataState, Track, TrackUpdate, VARIOUS_ARTISTS};
 
 /// A folder the library is made of.
 #[derive(Debug, Clone, PartialEq, Eq)]
