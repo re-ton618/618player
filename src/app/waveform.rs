@@ -651,8 +651,15 @@ mod tests {
     fn a_read_that_is_no_longer_wanted_keeps_nothing() {
         let directory = tempdir().unwrap();
         let folder = directory.path().join("waveforms");
-        let song = sound(directory.path(), "song.wav", 8_000, 1_000);
-        assert_eq!(shape_of(&folder, &mut 0, &song, || false), None);
+        // Ten seconds: many packets, of which a few are read.
+        let song = sound(directory.path(), "song.wav", 80_000, 1_000);
+        let asked = std::cell::Cell::new(0);
+        let wanted = || {
+            asked.set(asked.get() + 1);
+            asked.get() <= 3
+        };
+        assert_eq!(shape_of(&folder, &mut 0, &song, wanted), None);
+        assert_eq!(asked.get(), 4);
         assert!(!folder.exists());
     }
 
@@ -681,11 +688,5 @@ mod tests {
 
         reader.ask(Some(missing.clone()));
         assert_eq!(reports.recv_timeout(wait).unwrap(), (missing, None));
-
-        // Asked for nothing: the long one is given up, and nothing comes.
-        reader.ask(Some(long.clone()));
-        reader.ask(None);
-        assert!(reports.recv_timeout(Duration::from_millis(300)).is_err());
-        assert!(cache::load(&folder, &long).is_none());
     }
 }

@@ -265,17 +265,19 @@ pub(in crate::app) fn progress(store: Store, hit_height: f32, text_size: f32) ->
         .min_w(px(0.0))
         .flex_row()
         .items_center()
-        .child(when(waveform, move || {
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .h(px(wave_height))
-                .flex_row()
-                .items_center()
-                .child(wave(shape, played))
-                .child(line(wave_height))
-        }))
-        .child(when(move || !waveform.get(), move || line(hit_height)));
+        .child(
+            when(waveform, move || {
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h(px(wave_height))
+                    .flex_row()
+                    .items_center()
+                    .child(wave(shape, played))
+                    .child(line(wave_height))
+            })
+            .otherwise(move || line(hit_height)),
+        );
 
     view()
         .flex_1()
