@@ -252,6 +252,12 @@ impl Store {
         computed(move || model.with(&read))
     }
 
+    /// Something of the model as it is now, read once: nothing is kept
+    /// to follow it.
+    pub(super) fn peek<T>(&self, read: impl FnOnce(&Model) -> T) -> T {
+        self.model.with_untracked(read)
+    }
+
     /// The shape of the sound of the track the seek bar shows, once it is
     /// read: none while it is not, for a track that has none, and while
     /// the bar is to be a line ([`super::waveform::source`]).

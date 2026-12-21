@@ -10,6 +10,7 @@
 //! something is typed into it. A track's own title and number are not
 //! among the fields of several.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use nsh_core::prelude::SharedString;
@@ -51,6 +52,16 @@ pub(crate) enum Field {
     Composer,
 }
 
+// `Field::index` is the discriminant: `Field::ALL` must list the fields in
+// the order they are declared, or a field would read and write another's tag.
+const _: () = {
+    let mut index = 0;
+    while index < Field::ALL.len() {
+        assert!(Field::ALL[index] as usize == index);
+        index += 1;
+    }
+};
+
 impl Field {
     pub(super) const ALL: [Self; 11] = [
         Self::Title,
@@ -66,11 +77,9 @@ impl Field {
         Self::Composer,
     ];
 
+    /// Where it is in [`Self::ALL`], which lists them as they are declared.
     fn index(self) -> usize {
-        Self::ALL
-            .iter()
-            .position(|&field| field == self)
-            .expect("every field is listed")
+        self as usize
     }
 
     pub(super) fn label(self) -> &'static str {
@@ -210,6 +219,14 @@ pub(crate) struct Line {
     pub(crate) said: SharedString,
 }
 
+/// How far the library is with the files a save sent it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Progress {
+    /// How many of them it has done with, written or not.
+    done: usize,
+    total: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Editor {
     /// What it is open on, as its title says it.
@@ -227,7 +244,18 @@ pub(super) struct Editor {
     cover_refused: Option<String>,
     /// The files that were not sent to be written, and why.
     skipped: Vec<Line>,
+    /// How far the save is, while there is one.
+    progress: Progress,
     report: Vec<Line>,
+    /// How many of the files are written, as of when they were last
+    /// looked at: counted there, not by whoever asks.
+    writable: usize,
+    /// What is wrong with the files, as of then too.
+    notice: Option<SharedString>,
+    /// What the fields and the cover make as they are now: whether it is
+    /// anything to write, or the field that cannot be read and what to
+    /// write in it. Made again whenever one of them changes.
+    made: Result<bool, (Field, &'static str)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -373,6 +401,7 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
                 && editor.stage == Stage::Editing
             {
                 editor.entries[field.index()].text = text;
+                editor.remake();
             }
         }
         Message::CoverPressed => {
@@ -393,6 +422,7 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
                     Some(Ok(Picked { name, cover })) => {
                         editor.cover = CoverChange::Set { name, cover };
                         editor.cover_refused = None;
+                        editor.remake();
                     }
                     Some(Err(why)) => editor.cover_refused = Some(why),
                     None => {}
@@ -409,6 +439,7 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
                     CoverChange::Keep
                 };
                 editor.cover_refused = None;
+                editor.remake();
             }
         }
         Message::SavePressed => return save(model),
@@ -453,7 +484,7 @@ fn open(model: &mut Model, heading: Option<String>, tracks: Vec<i64>, several: b
         was: Was::Same(String::new()),
         text: String::new(),
     };
-    model.tag_editor.editor = Some(Editor {
+    let mut editor = Editor {
         heading: heading.unwrap_or_default(),
         several,
         targets,
@@ -464,8 +495,14 @@ fn open(model: &mut Model, heading: Option<String>, tracks: Vec<i64>, several: b
         cover: CoverChange::Keep,
         cover_refused: None,
         skipped: Vec::new(),
+        progress: Progress { done: 0, total: 0 },
         report: Vec::new(),
-    });
+        writable: 0,
+        notice: None,
+        made: Ok(false),
+    };
+    editor.look_at_files();
+    model.tag_editor.editor = Some(editor);
     vec![Effect::InspectTags(Reading { request, paths })]
 }
 
@@ -515,12 +552,27 @@ fn save(model: &mut Model) -> Vec<Effect> {
         }
     }
     if edits.is_empty() {
-        editor.report = std::mem::take(&mut editor.skipped);
-        editor.stage = Stage::Done;
+        let report = std::mem::take(&mut editor.skipped);
+        editor.done(report);
         return Vec::new();
     }
     editor.stage = Stage::Saving;
+    editor.progress = Progress {
+        done: 0,
+        total: edits.len(),
+    };
     vec![Effect::Library(LibraryCommand::WriteTags(edits))]
+}
+
+/// The library is `done` files into a write of `total`: the editor says
+/// so while that write is its own.
+pub(super) fn writing(model: &mut Model, done: usize, total: usize) {
+    if let Some(editor) = model.tag_editor.editor.as_mut()
+        && editor.stage == Stage::Saving
+        && editor.progress.total == total
+    {
+        editor.progress.done = done.min(total);
+    }
 }
 
 /// The library wrote tags, for the editor or for whoever else asked: the
@@ -539,17 +591,22 @@ pub(super) fn written(model: &mut Model, written: Vec<TagsWritten>) -> Vec<Effec
     let Some(editor) = model.tag_editor.editor.as_mut() else {
         return effects;
     };
-    let asked = |file: &TagsWritten| editor.targets.iter().any(|target| target.track == file.track);
-    if editor.stage != Stage::Saving || !written.iter().all(asked) {
+    if editor.stage != Stage::Saving {
+        return effects;
+    }
+    let mut targets: HashMap<i64, &Target> = HashMap::with_capacity(editor.targets.len());
+    for target in &editor.targets {
+        // A track that is there twice is named as it is first.
+        targets.entry(target.track).or_insert(target);
+    }
+    if !written.iter().all(|file| targets.contains_key(&file.track)) {
         return effects;
     }
     let mut report = std::mem::take(&mut editor.skipped);
     report.extend(written.iter().map(|file| {
-        let name = editor
-            .targets
-            .iter()
-            .find(|target| target.track == file.track)
-            .map_or_else(|| file_name(&file.path), Target::name);
+        let name = targets
+            .get(&file.track)
+            .map_or_else(|| file_name(&file.path), |target| target.name());
         let (written, said) = match &file.result {
             Ok(Outcome::Written) => (true, "Written.".to_owned()),
             Ok(Outcome::Unchanged) => (true, "It said all of it already.".to_owned()),
@@ -567,8 +624,7 @@ pub(super) fn written(model: &mut Model, written: Vec<TagsWritten>) -> Vec<Effec
     } else {
         // What was not written first.
         report.sort_by_key(|line| line.written);
-        editor.report = report;
-        editor.stage = Stage::Done;
+        editor.done(report);
     }
     effects
 }
@@ -617,6 +673,30 @@ impl Editor {
             _ => Covered::Some,
         };
         self.stage = Stage::Editing;
+        self.look_at_files();
+        self.remake();
+    }
+
+    /// A save ended with not every file written: `report` says which.
+    fn done(&mut self, report: Vec<Line>) {
+        self.report = report;
+        self.stage = Stage::Done;
+        self.look_at_files();
+    }
+
+    /// Counts the files that are written and says what is wrong with the
+    /// others, for [`Self::writable`] and [`Self::notice`] to hand out:
+    /// wherever what is known of the files, or the stage, changes.
+    fn look_at_files(&mut self) {
+        self.writable = self.count_writable();
+        self.notice = self.said_of_files().map(SharedString::from);
+    }
+
+    /// Makes the edit again, for [`Self::invalid`], [`Self::status`] and
+    /// [`Self::savable`] to hand out: wherever a field or the cover
+    /// changes.
+    fn remake(&mut self) {
+        self.made = self.edit().map(|edit| !edit.is_empty());
     }
 
     /// The fields this editor has.
@@ -666,6 +746,10 @@ impl Editor {
 
     /// How many of the files are written.
     fn writable(&self) -> usize {
+        self.writable
+    }
+
+    fn count_writable(&self) -> usize {
         self.targets
             .iter()
             .filter(|target| target.unwritable.is_none())
@@ -680,7 +764,11 @@ impl Editor {
 
     /// What is wrong with the files, said before anyone types: which of
     /// them are not written, and why.
-    pub(crate) fn notice(&self) -> Option<String> {
+    pub(crate) fn notice(&self) -> Option<SharedString> {
+        self.notice.clone()
+    }
+
+    fn said_of_files(&self) -> Option<String> {
         if self.stage == Stage::Reading {
             return None;
         }
@@ -791,7 +879,7 @@ impl Editor {
 
     /// The field that cannot be saved as it is written.
     pub(crate) fn invalid(&self) -> Option<Field> {
-        self.edit().err().map(|(field, _)| field)
+        self.made.err().map(|(field, _)| field)
     }
 
     /// How many things Save changes: the fields that say something else
@@ -833,7 +921,13 @@ impl Editor {
     pub(crate) fn status(&self) -> (String, bool) {
         match self.stage {
             Stage::Reading => return ("Reading the tags\u{2026}".to_owned(), false),
-            Stage::Saving => return ("Writing\u{2026}".to_owned(), false),
+            Stage::Saving => {
+                let said = match self.progress {
+                    Progress { done: 0, .. } => "Writing\u{2026}".to_owned(),
+                    Progress { done, total } => format!("Writing {done} of {total}\u{2026}"),
+                };
+                return (said, false);
+            }
             Stage::Done => {
                 let written = self.report.iter().filter(|line| line.written).count();
                 let said = match (written, self.report.len()) {
@@ -850,7 +944,7 @@ impl Editor {
         if let Some(why) = &self.cover_refused {
             return (format!("That picture is no cover. {why}"), true);
         }
-        match self.edit() {
+        match self.made {
             Err((field, why)) => (format!("{} {why}", field.label()), true),
             Ok(_) => (String::new(), false),
         }
@@ -858,7 +952,7 @@ impl Editor {
 
     /// Whether Save has something to write, and can.
     pub(crate) fn savable(&self) -> bool {
-        self.editable() && self.edit().is_ok_and(|edit| !edit.is_empty())
+        self.editable() && self.made == Ok(true)
     }
 
     pub(crate) fn report(&self) -> &[Line] {
@@ -976,6 +1070,34 @@ mod tests {
 
     fn told(app: &mut Model, files: Vec<TagsWritten>) -> Vec<Effect> {
         update_app(app, AppMessage::LibraryEvent(LibraryEvent::TagsWritten(files)))
+    }
+
+    fn told_writing(app: &mut Model, done: usize, total: usize) {
+        let event = LibraryEvent::TagsWriting { done, total };
+        let _ = update_app(app, AppMessage::LibraryEvent(event));
+    }
+
+    #[test]
+    fn a_save_says_how_many_of_its_files_are_written_so_far() {
+        let mut app = app(3);
+        opened_on_album(
+            &mut app,
+            ["One", "Two", "Three"].map(|title| readable(tags(title, "Singer", None))),
+        );
+        // Nothing is being written yet: nothing is said of it.
+        told_writing(&mut app, 1, 3);
+        assert_eq!(editor(&app).status(), (String::new(), false));
+
+        type_in(&mut app, Field::Album, "New Album");
+        assert_eq!(sent(&send(&mut app, Message::SavePressed)).len(), 3);
+        assert_eq!(editor(&app).status(), ("Writing\u{2026}".to_owned(), false));
+        told_writing(&mut app, 1, 3);
+        assert_eq!(editor(&app).status(), ("Writing 1 of 3\u{2026}".to_owned(), false));
+        // A write of other files than these is not this save's.
+        told_writing(&mut app, 4, 5);
+        assert_eq!(editor(&app).status(), ("Writing 1 of 3\u{2026}".to_owned(), false));
+        told_writing(&mut app, 3, 3);
+        assert_eq!(editor(&app).status(), ("Writing 3 of 3\u{2026}".to_owned(), false));
     }
 
     #[test]
@@ -1315,6 +1437,108 @@ mod tests {
         );
         assert_eq!(shown.report()[0].name, "1.flac");
         assert_eq!(shown.report()[0].said, "The file is read-only.");
+    }
+
+    /// What the editor keeps of its files and of its form is what it
+    /// would make of them now.
+    fn kept_is_fresh(app: &Model) {
+        let editor = editor(app);
+        assert_eq!(editor.writable(), editor.count_writable());
+        assert_eq!(editor.notice().as_deref(), editor.said_of_files().as_deref());
+        assert_eq!(editor.made, editor.edit().map(|edit| !edit.is_empty()));
+    }
+
+    #[test]
+    fn what_the_editor_keeps_of_its_files_and_its_form_is_never_stale() {
+        let cover = Cover::from_bytes(
+            std::fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("src/library/tag_writer/fixtures/cover.png"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut app = app(3);
+        let album = app.tracks[0].album_identity().to_owned();
+        let read = reading(&send(&mut app, Message::AlbumPressed(album.into())));
+        kept_is_fresh(&app);
+        assert_eq!(editor(&app).notice(), None);
+
+        // The tags are read: one of the files cannot be written.
+        let files = vec![
+            readable(tags("One", "Singer", None)),
+            Ok(Inspected {
+                tags: tags("Two", "Singer", None),
+                unwritable: Some("The file is read-only.".to_owned()),
+            }),
+            readable(tags("Three", "Singer", None)),
+        ];
+        let request = read.request;
+        let _ = send(&mut app, Message::Inspected { request, files });
+        kept_is_fresh(&app);
+        assert!(editor(&app).notice().is_some());
+        assert!(editor(&app).editable() && !editor(&app).savable());
+
+        // Typed: what cannot be saved, what can, and what the files say.
+        type_in(&mut app, Field::Date, "soon");
+        kept_is_fresh(&app);
+        assert_eq!(editor(&app).invalid(), Some(Field::Date));
+        assert!(!editor(&app).savable());
+        type_in(&mut app, Field::Date, "2002");
+        kept_is_fresh(&app);
+        assert_eq!(editor(&app).invalid(), None);
+        assert!(editor(&app).savable());
+        type_in(&mut app, Field::Date, "2001-02-03");
+        kept_is_fresh(&app);
+        assert!(!editor(&app).savable());
+
+        // A cover picked, removed, and left after all.
+        let effects = send(&mut app, Message::CoverPressed);
+        let Some(Effect::PickCover(request)) = effects.first() else {
+            panic!("{effects:?}");
+        };
+        let picked = Some(Ok(Picked {
+            name: "cover.png".to_owned(),
+            cover,
+        }));
+        let request = *request;
+        let _ = send(&mut app, Message::CoverPicked { request, picked });
+        kept_is_fresh(&app);
+        assert!(editor(&app).savable());
+        let _ = send(&mut app, Message::CoverRemovePressed);
+        kept_is_fresh(&app);
+        assert!(editor(&app).savable());
+        let _ = send(&mut app, Message::CoverKeepPressed);
+        kept_is_fresh(&app);
+        assert!(!editor(&app).savable());
+
+        // A save, while it is written and once it ended with a file left.
+        type_in(&mut app, Field::Album, "New Album");
+        kept_is_fresh(&app);
+        assert_eq!(sent(&send(&mut app, Message::SavePressed)).len(), 2);
+        kept_is_fresh(&app);
+        let failed = Err(WriteError::Failed("No space left on device".to_owned()));
+        let _ = told(&mut app, vec![written(1, Ok(Outcome::Written)), written(3, failed)]);
+        assert_eq!(editor(&app).stage(), Stage::Done);
+        kept_is_fresh(&app);
+
+        // Opened again, on a file that can be written, and saved again.
+        let _ = send(&mut app, Message::Closed);
+        opened_on_one(&mut app, tags("Song", "Singer", None));
+        kept_is_fresh(&app);
+        assert_eq!(editor(&app).notice(), None);
+        assert!(!editor(&app).savable());
+        type_in(&mut app, Field::TrackTotal, "none");
+        kept_is_fresh(&app);
+        assert_eq!(editor(&app).invalid(), Some(Field::TrackTotal));
+        type_in(&mut app, Field::TrackTotal, "12");
+        kept_is_fresh(&app);
+        assert_eq!(sent(&send(&mut app, Message::SavePressed)).len(), 1);
+        kept_is_fresh(&app);
+        let refused = Err(WriteError::Unwritable("The file is read-only.".to_owned()));
+        let _ = told(&mut app, vec![written(1, refused)]);
+        assert_eq!(editor(&app).stage(), Stage::Done);
+        kept_is_fresh(&app);
     }
 
     #[test]

@@ -147,9 +147,10 @@ pub(crate) enum LibraryCommand {
     /// charging), until the app closes.
     AnalyseNow,
     /// Writes tags into the files of these tracks, one after another, each
-    /// whatever became of the one before; told back as
-    /// [`LibraryEvent::TagsWritten`], after the tracks that were written
-    /// are told as changed. Their tags are read again at once.
+    /// whatever became of the one before, between whatever else is asked
+    /// meanwhile: [`LibraryEvent::TagsWriting`] tells how far it is. Told
+    /// back as [`LibraryEvent::TagsWritten`], after the tracks that were
+    /// written are told as changed. Their tags are read again at once.
     WriteTags(Vec<TagEdit>),
 }
 
@@ -199,6 +200,9 @@ pub(crate) enum LibraryEvent {
     Analysis(Progress),
     /// The mixes of the day that was asked for.
     Mixes(Box<Mixes>),
+    /// How far the writing of a [`LibraryCommand::WriteTags`] is, after
+    /// each of its files: how many are done, of how many.
+    TagsWriting { done: usize, total: usize },
     /// What became of every edit of a [`LibraryCommand::WriteTags`], in
     /// the order they were asked.
     TagsWritten(Vec<TagsWritten>),
