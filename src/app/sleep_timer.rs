@@ -81,10 +81,9 @@ pub(super) enum Message {
 }
 
 /// How often the timer wants to look at the clock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pace {
     /// Not at all: none is armed.
-    #[default]
     Idle,
     Waiting,
     /// It fades what sounds.
@@ -109,21 +108,40 @@ struct Armed {
     /// How long before that the fade starts: [`FADE_MS`], or all of a
     /// timer set for sooner.
     fade_ms: i64,
+    /// The fade is under way or a tick away: the clock is looked at
+    /// more often.
+    fading: bool,
+}
+
+/// What the fade has the engine sound at in place of the user's volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Faded {
+    /// The user's volume it was lowered from.
+    from: u8,
+    /// The volume the engine was last given.
+    given: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct State {
     armed: Option<Armed>,
     action: Action,
-    /// The volume the engine was last given in place of the user's, and
-    /// the user's it was lowered from, while the fade has lowered it.
-    faded: Option<(u8, u8)>,
-    pace: Pace,
+    /// What the fade has lowered, while it has.
+    faded: Option<Faded>,
 }
 
 impl State {
     pub(super) const fn is_armed(&self) -> bool {
         self.armed.is_some()
+    }
+
+    /// How often the timer wants to look at the clock.
+    const fn pace(&self) -> Pace {
+        match self.armed {
+            None => Pace::Idle,
+            Some(Armed { fading: false, .. }) => Pace::Waiting,
+            Some(Armed { fading: true, .. }) => Pace::Fading,
+        }
     }
 
     pub(super) const fn action(&self) -> Action {
@@ -156,6 +174,7 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
             model.sleep_timer.armed = Some(Armed {
                 due_ms,
                 fade_ms: FADE_MS.min(due_ms - now_ms),
+                fading: false,
             });
             // One that was fading starts over, at the user's volume.
             let mut effects: Vec<Effect> = model.sleep_timer.restore(volume).into_iter().collect();
@@ -168,7 +187,6 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
         }
         Message::CancelPressed => {
             model.sleep_timer.armed = None;
-            model.sleep_timer.pace = Pace::Idle;
             model.sleep_timer.restore(volume).into_iter().collect()
         }
         Message::Tick => look(model, now_ms),
@@ -184,7 +202,6 @@ fn look(model: &mut Model, now_ms: i64) -> Vec<Effect> {
     let volume = model.playback.volume();
     if left_ms <= 0 {
         model.sleep_timer.armed = None;
-        model.sleep_timer.pace = Pace::Idle;
         // The bar's own pause, and only of what sounds: pressed on a
         // silent player it would start it.
         let mut effects = if room::sounding(model) {
@@ -200,18 +217,21 @@ fn look(model: &mut Model, now_ms: i64) -> Vec<Effect> {
     }
     // A tick early, so the first step of the fade is not a late one.
     let fading = left_ms <= armed.fade_ms + WAITING_PERIOD.as_millis() as i64;
-    model.sleep_timer.pace = if fading { Pace::Fading } else { Pace::Waiting };
+    model.sleep_timer.armed = Some(Armed { fading, ..armed });
     if left_ms >= armed.fade_ms || !room::sounding(model) {
         return Vec::new();
     }
     // From the user's volume as it is now: one changed meanwhile was
     // given to the engine whole, and is lowered again.
-    let lowered = faded_volume(volume, left_ms, armed.fade_ms);
-    if model.sleep_timer.faded == Some((volume, lowered)) {
+    let faded = Faded {
+        from: volume,
+        given: faded_volume(volume, left_ms, armed.fade_ms),
+    };
+    if model.sleep_timer.faded == Some(faded) {
         return Vec::new();
     }
-    model.sleep_timer.faded = Some((volume, lowered));
-    vec![Effect::Player(audio::Command::Volume(lowered))]
+    model.sleep_timer.faded = Some(faded);
+    vec![Effect::Player(audio::Command::Volume(faded.given))]
 }
 
 /// The volume `left_ms` before a timer is due, of a fade `fade_ms` long
@@ -432,7 +452,7 @@ impl Ticker {
 /// Has the timer of `store`'s model told to look at the clock, at the pace
 /// it asks for. The ticker's thread is started with the first timer set.
 pub(super) fn bind(store: Store) {
-    let pace = store.select(|model| model.sleep_timer.pace);
+    let pace = store.select(|model| model.sleep_timer.pace());
     let (ticks, mut ticked) = unbounded_channel();
     spawn(async move {
         while ticked.recv().await.is_some() {
@@ -617,7 +637,7 @@ mod tests {
         assert!(playing(&app));
 
         assert!(send(&mut app, Message::Set(When::In(10))).is_empty());
-        assert_eq!(app.sleep_timer.pace, Pace::Waiting);
+        assert_eq!(app.sleep_timer.pace(), Pace::Waiting);
         // The time it says is the clock's where the test runs.
         let said = sentence(&app).unwrap();
         assert!(
@@ -627,10 +647,10 @@ mod tests {
         // It waits: the volume is the user's.
         assert!(tick_at(&mut app, 300_000).is_empty());
         assert!(tick_at(&mut app, 590_000).is_empty());
-        assert_eq!(app.sleep_timer.pace, Pace::Waiting);
+        assert_eq!(app.sleep_timer.pace(), Pace::Waiting);
         // A tick before the fade, the ticks come faster.
         assert!(tick_at(&mut app, 591_500).is_empty());
-        assert_eq!(app.sleep_timer.pace, Pace::Fading);
+        assert_eq!(app.sleep_timer.pace(), Pace::Fading);
 
         // The last eight seconds: lower and lower, a volume told once.
         let effects = tick_at(&mut app, 596_000);
@@ -656,7 +676,7 @@ mod tests {
         assert!(!effects.contains(&Effect::Quit));
         assert!(!playing(&app));
         assert!(!app.sleep_timer.is_armed());
-        assert_eq!(app.sleep_timer.pace, Pace::Idle);
+        assert_eq!(app.sleep_timer.pace(), Pace::Idle);
         assert_eq!(status(&app), None);
         // It is done with: a later tick does nothing.
         assert!(tick_at(&mut app, 601_000).is_empty());
@@ -708,7 +728,7 @@ mod tests {
         assert_eq!(commands(&effects), [&audio::Command::Volume(50)]);
         let effects = send(&mut app, Message::Set(When::In(15)));
         assert_eq!(commands(&effects), [&audio::Command::Volume(100)]);
-        assert_eq!(app.sleep_timer.pace, Pace::Waiting);
+        assert_eq!(app.sleep_timer.pace(), Pace::Waiting);
         assert!(tick_at(&mut app, 60_000).is_empty());
         assert!(playing(&app));
         assert!(sentence(&app).unwrap().ends_with("(in 15 minutes)"));
@@ -718,7 +738,7 @@ mod tests {
         assert_eq!(commands(&effects), [&audio::Command::Volume(25)]);
         let effects = send(&mut app, Message::CancelPressed);
         assert_eq!(commands(&effects), [&audio::Command::Volume(100)]);
-        assert_eq!(app.sleep_timer.pace, Pace::Idle);
+        assert_eq!(app.sleep_timer.pace(), Pace::Idle);
         assert!(tick_at(&mut app, 3_600_000).is_empty());
         assert!(playing(&app));
         // Cancelling none is nothing.
