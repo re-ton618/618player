@@ -2195,26 +2195,6 @@ impl State {
     /// left or is let no more, and not at all when the room it was asked
     /// in is no more.
     pub(super) fn held(&mut self, ticket: u64, holds: Vec<Option<i64>>) -> Vec<Effect> {
-        let Place::Hosting { sought, .. } = &mut self.place else {
-            return Vec::new();
-        };
-        let Some(at) = sought.iter().position(|sought| sought.ticket == ticket) else {
-            return Vec::new();
-        };
-        let asked = sought.remove(at);
-        self.requested(asked, holds)
-    }
-
-    /// Hears what a guest asks to have queued, of which the library holds
-    /// `holds`, one for each track when it was looked through for them.
-    fn requested(&mut self, asked: Sought, holds: Vec<Option<i64>>) -> Vec<Effect> {
-        let Sought {
-            peer,
-            request,
-            list,
-            tracks,
-            ..
-        } = asked;
         let Place::Hosting {
             guests,
             requests,
@@ -2225,15 +2205,24 @@ impl State {
         else {
             return Vec::new();
         };
+        let Some(at) = sought.iter().position(|sought| sought.ticket == ticket) else {
+            return Vec::new();
+        };
+        let Sought {
+            peer,
+            request,
+            list,
+            tracks,
+            ..
+        } = sought.remove(at);
         let guest = match asking(guests, requests, sought, (peer, request), tracks.len()) {
             Ok(guest) => guest,
             Err(effects) => return effects,
         };
         *last_request += 1;
         let key = *last_request;
-        // What the library has of them, when it was looked through for
-        // just these.
-        let holds = if holds.len() == tracks.len() { holds } else { Vec::new() };
+        // One for each track, in the order asked; a track it said
+        // nothing of is fetched as one it has not.
         let mut holds = holds.into_iter();
         // Another player's word, as its name is.
         let mut wanted = |track: Requested| Wanted {
