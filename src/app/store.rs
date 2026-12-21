@@ -559,27 +559,21 @@ impl Store {
     ) {
         let store = *self;
         spawn(async move {
-            let deleted = match mode {
-                deletion::Mode::Trash => move_to_trash(path).await.map(|_| ()),
-                deletion::Mode::Permanent => {
-                    let answer = alert_dialog()
-                        .title(format!("Delete \u{201c}{title}\u{201d} from disk?"))
-                        .description("The file is deleted for good; it cannot be taken back.")
-                        .cancel("cancel", "Cancel")
-                        .destructive("delete", "Delete")
-                        .show();
-                    let sure = answer
-                        .await
-                        .is_ok_and(|answer| answer.action.as_deref() == Some("delete"));
-                    if !sure {
-                        return;
-                    }
-                    blocking(move || std::fs::remove_file(&path).map_err(|error| error.to_string()))
-                        .await
-                        .unwrap_or_else(|error| Err(error.to_string()))
+            if matches!(mode, deletion::Mode::Permanent) {
+                let answer = alert_dialog()
+                    .title(format!("Delete \u{201c}{title}\u{201d} from disk?"))
+                    .description("The file is deleted for good; it cannot be taken back.")
+                    .cancel("cancel", "Cancel")
+                    .destructive("delete", "Delete")
+                    .show();
+                let sure = answer
+                    .await
+                    .is_ok_and(|answer| answer.action.as_deref() == Some("delete"));
+                if !sure {
+                    return;
                 }
-            };
-            match deleted {
+            }
+            match remove_file(path, mode).await {
                 Ok(()) => store.dispatch(Message::FileDeleted(track)),
                 Err(error) => {
                     eprintln!("Deleting {title} failed: {error}");
@@ -666,14 +660,7 @@ impl Store {
                 let removed = match stale {
                     Err(error) => Err(error.to_string()),
                     Ok(Some(why)) => Err(why.said().to_owned()),
-                    Ok(None) => match mode {
-                        deletion::Mode::Trash => move_to_trash(path).await.map(|_| ()),
-                        deletion::Mode::Permanent => blocking(move || {
-                            std::fs::remove_file(&path).map_err(|error| error.to_string())
-                        })
-                        .await
-                        .unwrap_or_else(|error| Err(error.to_string())),
-                    },
+                    Ok(None) => remove_file(path, mode).await,
                 };
                 match removed {
                     Ok(()) => gone.push(track),
@@ -1007,6 +994,19 @@ impl Store {
                 picked,
             }));
         });
+    }
+}
+
+/// Takes the file at `path` off the disk as `mode` says: to the trash, or
+/// for good, off the UI thread. Every file the app removes goes this way.
+async fn remove_file(path: std::path::PathBuf, mode: deletion::Mode) -> Result<(), String> {
+    match mode {
+        deletion::Mode::Trash => move_to_trash(path).await.map(|_| ()),
+        deletion::Mode::Permanent => {
+            blocking(move || std::fs::remove_file(&path).map_err(|error| error.to_string()))
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()))
+        }
     }
 }
 

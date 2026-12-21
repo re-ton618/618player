@@ -83,9 +83,8 @@ pub(super) enum Message {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct State {
-    found: Arc<Duplicates>,
-    /// The library told its duplicates at least once.
-    known: bool,
+    /// What the library found last; nothing until it first told.
+    found: Option<Arc<Duplicates>>,
     /// They were asked for and are not back yet.
     asked: bool,
     /// The library changed since those shown were found.
@@ -103,16 +102,24 @@ pub(super) struct State {
     chosen: (usize, u64),
     /// Copies are being removed: nothing else is until they are.
     removing: bool,
-    /// The copies the library would not let go of the removal under way.
-    refused: Vec<(i64, Refusal)>,
+    /// Why the library would not let go of each copy it kept back of the
+    /// removal under way.
+    refused: Vec<Refusal>,
     /// What came of the last removal.
     said: Option<String>,
 }
 
 impl State {
-    /// What the library found last; nothing until it first told.
     pub(super) fn found(&self) -> Option<&Arc<Duplicates>> {
-        self.known.then_some(&self.found)
+        self.found.as_ref()
+    }
+
+    /// The groups that were found, a kind at a time: those that are
+    /// surely one song, then, told as such, those that only may be.
+    fn kinds(&self) -> impl Iterator<Item = (bool, &[DuplicateGroup])> {
+        self.found
+            .iter()
+            .flat_map(|found| [(false, &found.sure[..]), (true, &found.possible[..])])
     }
 
     pub(super) fn lines(&self) -> &[Line] {
@@ -137,10 +144,11 @@ impl State {
     }
 
     pub(super) fn group(&self, key: Key) -> Option<&DuplicateGroup> {
+        let found = self.found.as_ref()?;
         let groups = if key.possible {
-            &self.found.possible
+            &found.possible
         } else {
-            &self.found.sure
+            &found.sure
         };
         groups.get(*self.places.get(&key)?)
     }
@@ -177,7 +185,7 @@ impl State {
     /// Whether to ask the library for its duplicates now: those shown are
     /// behind, or there are none, and none are on their way.
     pub(super) fn ask(&mut self) -> bool {
-        if self.asked || self.removing || (self.known && !self.stale) {
+        if self.asked || self.removing || (self.found.is_some() && !self.stale) {
             return false;
         }
         self.asked = true;
@@ -189,16 +197,14 @@ impl State {
     /// holds while the group has the copies it had.
     fn answered(&mut self, found: Box<Duplicates>, size_of: impl Fn(i64) -> u64) {
         self.asked = false;
-        self.known = true;
-        self.found = Arc::from(found);
+        let found: Arc<Duplicates> = Arc::from(found);
         self.places.clear();
-        for (possible, groups) in [(false, &self.found.sure), (true, &self.found.possible)] {
+        for (possible, groups) in [(false, &found.sure), (true, &found.possible)] {
             for (at, group) in groups.iter().enumerate() {
                 let first = group.first();
                 self.places.insert(Key { possible, first }, at);
             }
         }
-        let found = Arc::clone(&self.found);
         let places = &self.places;
         self.marks.retain(|key, mark| {
             let groups = if key.possible {
@@ -210,6 +216,7 @@ impl State {
                 .get(key)
                 .is_some_and(|&at| sorted(&groups[at].tracks) == mark.of)
         });
+        self.found = Some(found);
         self.lay_out();
         self.count(size_of);
     }
@@ -219,7 +226,7 @@ impl State {
     /// be one song are listed, changes them.
     fn lay_out(&mut self) {
         let mut lines = Vec::new();
-        for (possible, groups) in [(false, &self.found.sure), (true, &self.found.possible)] {
+        for (possible, groups) in self.kinds() {
             if groups.is_empty() {
                 continue;
             }
@@ -243,7 +250,7 @@ impl State {
     /// counted once.
     fn count(&mut self, size_of: impl Fn(i64) -> u64) {
         let mut going: HashSet<i64> = HashSet::new();
-        for (possible, groups) in [(false, &self.found.sure), (true, &self.found.possible)] {
+        for (possible, groups) in self.kinds() {
             for group in groups {
                 let key = Key {
                     possible,
@@ -317,7 +324,7 @@ impl State {
         let mut merges = Vec::new();
         let mut asked: HashSet<i64> = HashSet::new();
         let mut left = 0;
-        for (possible, groups) in [(false, &self.found.sure), (true, &self.found.possible)] {
+        for (possible, groups) in self.kinds() {
             if possible && !self.possible_shown {
                 continue;
             }
@@ -566,7 +573,7 @@ pub(super) fn merged(model: &mut Model, merged: Merged) -> Vec<Effect> {
     if current.is_some_and(|current| into.contains_key(&current)) {
         effects.extend(play_kept_copy(model));
     }
-    model.duplicates.refused = refused;
+    model.duplicates.refused = refused.into_iter().map(|(_, why)| why).collect();
     if removals.is_empty() {
         effects.extend(files_removed(model, Vec::new(), Vec::new(), failed));
         return effects;
@@ -605,15 +612,16 @@ fn play_kept_copy(model: &mut Model) -> Vec<Effect> {
 
 /// " 2 copies left where they are: {reason}." for each reason there is,
 /// in the order they first come.
-fn say_left(said: &mut String, reasons: impl Iterator<Item = String>) {
-    let mut counted: Vec<(String, usize)> = Vec::new();
+fn say_left<Reason: AsRef<str>>(said: &mut String, reasons: impl Iterator<Item = Reason>) {
+    let mut counted: Vec<(Reason, usize)> = Vec::new();
     for reason in reasons {
-        match counted.iter_mut().find(|(known, _)| *known == reason) {
+        match counted.iter_mut().find(|(known, _)| known.as_ref() == reason.as_ref()) {
             Some((_, count)) => *count += 1,
             None => counted.push((reason, 1)),
         }
     }
     for (reason, count) in counted {
+        let reason = reason.as_ref();
         said.push_str(&format!(" {} left {}: {reason}.", copies(count), where_left(count)));
     }
 }
@@ -655,7 +663,7 @@ fn files_removed(
              copies that stayed all the same.",
         );
     }
-    say_left(&mut said, refused.iter().map(|(_, why)| why.said().to_owned()));
+    say_left(&mut said, refused.iter().map(|why| why.said()));
     let state = &mut model.duplicates;
     state.said = Some(said);
     state.removing = false;
