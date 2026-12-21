@@ -7,14 +7,16 @@
 //! or is cleared ([`Change`]): a field nobody named cannot be written by
 //! mistake, and clearing one is not leaving it alone.
 //!
-//! [`write`] never writes into the file it is given. It copies the file
-//! beside itself, has the tags written into the copy, reads the copy back
-//! (its tags are to be what was meant and nothing else, and its sound what
-//! it was), and only then puts the copy in the file's place, in one step
-//! of the file system. Whatever fails before that step leaves the file as
-//! it was; so does a crash, which leaves only a copy the library takes for
-//! no track of its own (`.618tag`) and takes away at a later scan, once
-//! it is plainly nobody's ([`remove_abandoned_copy`]).
+//! [`write`] never writes into the file it is given. It reads the file,
+//! once, has what it read written beside the file with its new tags (the
+//! copy, written once), reads the copy back (its tags are to be what was
+//! meant and nothing else, and its sound what was read), and only then
+//! puts the copy in the file's place, in one step of the file system.
+//! The file is in memory meanwhile, and a second time while what writes
+//! its tags (Lofty) has it. Whatever fails before that step leaves the
+//! file as it was; so does a crash, which leaves only a copy the library
+//! takes for no track of its own (`.618tag`) and takes away at a later
+//! scan, once it is plainly nobody's ([`remove_abandoned_copy`]).
 //!
 //! The tags are changed in the form the file has them (`formats`): no tag
 //! is turned into one of another kind or version, and what this knows
@@ -379,7 +381,19 @@ fn write_with(
     meanwhile: impl FnOnce(),
     put: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<Outcome, WriteError> {
-    guarded(|| written(path, edit, meanwhile, put)).unwrap_or_else(|| {
+    write_through(path, edit, |_| (), meanwhile, put)
+}
+
+/// [`write_with`], and what a test has become of the copy: `copied` is
+/// given it once it is written, before it is read back.
+fn write_through(
+    path: &Path,
+    edit: &Edit,
+    copied: impl FnOnce(&Path),
+    meanwhile: impl FnOnce(),
+    put: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<Outcome, WriteError> {
+    guarded(|| written(path, edit, copied, meanwhile, put)).unwrap_or_else(|| {
         Err(WriteError::Failed(
             "Its tags could not be worked out.".to_owned(),
         ))
@@ -389,6 +403,7 @@ fn write_with(
 fn written(
     path: &Path,
     edit: &Edit,
+    copied: impl FnOnce(&Path),
     meanwhile: impl FnOnce(),
     put: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<Outcome, WriteError> {
@@ -416,16 +431,22 @@ fn written(
     }
 
     // Whether the folder takes a copy is told by making it there.
-    let mut scratch = replace::Scratch::copy_of(&real).map_err(|error| {
+    let mut scratch = replace::Scratch::empty(&real).map_err(|error| {
         match replace::refused_by_folder(&error) {
             Some(why) => WriteError::Unwritable(why),
             None => failed(error),
         }
     })?;
+    // The file is read this once: the copy is written from what was read,
+    // and is to sound as what was read does.
+    let original = std::fs::read(&real).map_err(failed)?;
+    let mut copy = scratch.holding(&original);
     loaded
-        .save(scratch.file())
+        .save(&mut copy)
         .map_err(|error| WriteError::Failed(error.to_string()))?;
+    copy.end().map_err(failed)?;
     scratch.settle().map_err(failed)?;
+    copied(scratch.path());
 
     // The copy is read as any file is: it is to say what was meant, and
     // sound as the file does.
@@ -439,7 +460,7 @@ fn written(
         ));
     }
     let extension = real.extension().and_then(|extension| extension.to_str());
-    if audio::digest(&real, extension) != audio::digest(scratch.path(), extension) {
+    if !audio::same(&original, scratch.path(), extension) {
         return Err(WriteError::Failed(
             "What was written does not sound as the file does.".to_owned(),
         ));

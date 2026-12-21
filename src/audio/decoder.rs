@@ -600,4 +600,50 @@ mod tests {
             Some("New Song")
         );
     }
+
+    /// What the tag editor may not change of a file of any kind it
+    /// writes: one sample of what the file decodes to.
+    #[test]
+    fn a_file_whose_tags_are_written_decodes_to_the_samples_it_did() {
+        use crate::library::tag_writer::{self, Change, Cover, Edit, Outcome};
+
+        /// Every sample the file at `path` decodes to, to the bit.
+        fn samples(path: &Path) -> Vec<u32> {
+            let mut decoder = Decoder::open(path).unwrap();
+            let mut samples = Vec::new();
+            while let Some((_, frames)) = decoder.next().unwrap() {
+                samples.extend(frames.iter().map(|sample| sample.to_bits()));
+            }
+            samples
+        }
+
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/library/tag_writer/fixtures");
+        let edit = Edit {
+            title: Change::Set("New Title".to_owned()),
+            cover: Change::Set(Cover::read(&fixtures.join("cover.png")).unwrap()),
+            ..Edit::default()
+        };
+        let folder = tempfile::tempdir().unwrap();
+        for name in [
+            "tagged-v23.mp3",
+            "tagged-v24.mp3",
+            "tagged.flac",
+            "tagged.ogg",
+            "tagged.opus",
+            "tagged.m4a",
+            "tagged.wav",
+            "tagged.aiff",
+            "tone.aac",
+        ] {
+            let path = folder.path().join(name);
+            std::fs::copy(fixtures.join(name), &path).unwrap();
+            let before = samples(&path);
+            assert!(!before.is_empty(), "{name}");
+
+            assert_eq!(tag_writer::write(&path, &edit), Ok(Outcome::Written), "{name}");
+
+            assert!(samples(&path) == before, "{name}");
+        }
+    }
 }

@@ -82,6 +82,36 @@ fn sound(path: &Path) -> [u8; 32] {
     audio::digest(path, extension).unwrap()
 }
 
+/// Where in the file at `path` a byte of its sound is: one in the middle
+/// of the packet in the middle of its audio stream, as Symphonia reads it.
+fn a_byte_of_sound(path: &Path) -> usize {
+    use symphonia::core::formats::probe::Hint;
+    use symphonia::core::formats::{FormatOptions, TrackType};
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+
+    let mut hint = Hint::new();
+    hint.with_extension(path.extension().unwrap().to_str().unwrap());
+    let file = fs::File::open(path).unwrap();
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut reader = symphonia::default::get_probe()
+        .probe(&hint, stream, FormatOptions::default(), MetadataOptions::default())
+        .unwrap();
+    let track = reader.default_track(TrackType::Audio).unwrap().id;
+    let mut packets = Vec::new();
+    while let Ok(Some(packet)) = reader.next_packet() {
+        if packet.track_id == track {
+            packets.push(packet.data);
+        }
+    }
+    let packet = &packets[packets.len() / 2];
+    let length = packet.len().min(16);
+    let middle = &packet[(packet.len() - length) / 2..][..length];
+    let bytes = fs::read(path).unwrap();
+    let found = bytes.windows(length).position(|window| window == middle);
+    found.unwrap_or_else(|| panic!("{} holds its packets as read", path.display())) + length / 2
+}
+
 /// What is in `folder`, by name.
 fn names(folder: &TempDir) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(folder.path())
@@ -491,6 +521,124 @@ fn a_write_that_gives_up_leaves_the_file_as_it_was() {
     assert!(matches!(failed, Err(WriteError::Failed(_))));
     assert_eq!(fs::read(&path).unwrap(), before);
     assert_eq!(names(&folder), ["tagged.flac"]);
+}
+
+#[test]
+fn a_copy_that_does_not_sound_as_its_file_does_is_not_put_in_its_place() {
+    for name in PLAIN.iter().chain(&TAGGED) {
+        let (folder, path) = copy(name);
+        let before = fs::read(&path).unwrap();
+        let edit = Edit {
+            title: text("New Title"),
+            ..Edit::default()
+        };
+
+        let failed = write_through(
+            &path,
+            &edit,
+            |copy| {
+                let mut bytes = fs::read(copy).unwrap();
+                bytes[a_byte_of_sound(copy)] ^= 0x10;
+                fs::write(copy, bytes).unwrap();
+            },
+            || (),
+            |from, to| fs::rename(from, to),
+        );
+
+        assert_eq!(
+            failed,
+            Err(WriteError::Failed(
+                "What was written does not sound as the file does.".to_owned()
+            )),
+            "{name}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before, "{name}");
+        assert_eq!(names(&folder), [name.to_string()], "{name}");
+    }
+}
+
+#[test]
+fn the_copy_tags_are_written_into_behaves_as_one_made_beforehand_would() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    use lofty::io::{Length, Truncate};
+
+    trait Whole:
+        Read + Write + Seek + Truncate<Error = std::io::Error> + Length<Error = std::io::Error>
+    {
+    }
+    impl<T> Whole for T where
+        T: Read + Write + Seek + Truncate<Error = std::io::Error> + Length<Error = std::io::Error>
+    {
+    }
+    fn rest(file: &mut dyn Whole) -> Vec<u8> {
+        let mut read = Vec::new();
+        file.read_to_end(&mut read).unwrap();
+        read.extend(file.len().unwrap().to_le_bytes());
+        read
+    }
+
+    // What a writer does to the copy, and what it reads of it meanwhile.
+    let ways: [fn(&mut dyn Whole) -> Vec<u8>; 5] = [
+        // As most files are written: read whole, emptied, written anew.
+        |file| {
+            let read = rest(file);
+            file.rewind().unwrap();
+            file.truncate(0).unwrap();
+            file.write_all(&read[..500]).unwrap();
+            file.write_all(b"new").unwrap();
+            read
+        },
+        // As a FLAC file is: cut down to its head, and written from there.
+        |file| {
+            file.seek(SeekFrom::Start(42)).unwrap();
+            let read = rest(file);
+            file.seek(SeekFrom::Start(42)).unwrap();
+            file.truncate(42).unwrap();
+            file.write_all(b"new").unwrap();
+            read
+        },
+        // Written into where it is.
+        |file| {
+            file.seek(SeekFrom::End(-10)).unwrap();
+            file.write_all(b"new").unwrap();
+            file.seek(SeekFrom::Current(-6)).unwrap();
+            rest(file)
+        },
+        // Made longer than it was.
+        |file| {
+            file.seek(SeekFrom::Start(990)).unwrap();
+            file.truncate(1010).unwrap();
+            rest(file)
+        },
+        // Not written at all.
+        |file| {
+            let mut read = vec![0; 7];
+            file.seek(SeekFrom::Start(3)).unwrap();
+            file.read_exact(&mut read).unwrap();
+            assert!(file.seek(SeekFrom::Current(-11)).is_err());
+            read
+        },
+    ];
+    let original: Vec<u8> = (0..=255).cycle().take(1000).collect();
+    for (way, does) in ways.into_iter().enumerate() {
+        let folder = tempdir().unwrap();
+        let path = folder.path().join("file");
+        fs::write(&path, &original).unwrap();
+        let beforehand = folder.path().join("beforehand");
+        fs::copy(&path, &beforehand).unwrap();
+        let mut file = fs::OpenOptions::new().read(true).write(true).open(&beforehand).unwrap();
+
+        let read_of_file = does(&mut file);
+        let mut scratch = replace::Scratch::empty(&path).unwrap();
+        let mut copy = scratch.holding(&original);
+        let read_of_copy = does(&mut copy);
+        copy.end().unwrap();
+        scratch.settle().unwrap();
+
+        assert_eq!(read_of_copy, read_of_file, "way {way}");
+        assert_eq!(fs::read(scratch.path()).unwrap(), fs::read(&beforehand).unwrap(), "way {way}");
+    }
 }
 
 #[test]

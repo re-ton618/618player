@@ -35,6 +35,7 @@ use lofty::tag::{Tag, TagExt};
 use lofty::TextEncoding;
 use sha2::{Digest, Sha256};
 
+use super::replace::Rewrite;
 use super::{Change, Cover, CoverKind, Edit, Tags};
 
 /// Between the values of a field that has several, as they are shown.
@@ -375,7 +376,7 @@ impl Loaded {
 
     /// Writes the tags into `file`, a copy of the file they were read
     /// from.
-    pub(super) fn save(&self, file: &mut File) -> Result<(), LoftyError> {
+    pub(super) fn save(&self, file: &mut Rewrite<'_>) -> Result<(), LoftyError> {
         file.rewind()?;
         let options = WriteOptions::default();
         match self {
