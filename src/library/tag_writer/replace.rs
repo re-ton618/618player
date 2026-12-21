@@ -171,15 +171,6 @@ impl Scratch {
         })
     }
 
-    /// Copies `target` beside itself, whole: what a write that dies before
-    /// its last step leaves.
-    #[cfg(test)]
-    pub(super) fn copy_of(target: &Path) -> io::Result<Self> {
-        let mut scratch = Self::empty(target)?;
-        scratch.file().write_all(&fs::read(target)?)?;
-        Ok(scratch)
-    }
-
     pub(super) fn path(&self) -> &Path {
         &self.path
     }

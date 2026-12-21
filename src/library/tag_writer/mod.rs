@@ -7,11 +7,13 @@
 //! or is cleared ([`Change`]): a field nobody named cannot be written by
 //! mistake, and clearing one is not leaving it alone.
 //!
-//! [`write`] never writes into the file it is given. It reads the file,
-//! once, has what it read written beside the file with its new tags (the
-//! copy, written once), reads the copy back (its tags are to be what was
-//! meant and nothing else, and its sound what was read), and only then
-//! puts the copy in the file's place, in one step of the file system.
+//! [`write`] never writes into the file it is given. It reads the tags
+//! from the file, then reads the file whole, once, for the copy and the
+//! comparison: what it read is written beside the file with its new tags
+//! (the copy, written once), the copy is read back (its tags are to be
+//! what was meant and nothing else, and its sound what was read), and
+//! only then is the copy put in the file's place, in one step of the
+//! file system.
 //! The file is in memory meanwhile, and a second time while what writes
 //! its tags (Lofty) has it. Whatever fails before that step leaves the
 //! file as it was; so does a crash, which leaves only a copy the library
@@ -319,12 +321,6 @@ pub(crate) fn inspect_all(paths: &[PathBuf]) -> Vec<Result<Inspected, String>> {
     inspect_with(paths, replace::folder_unwritable)
 }
 
-/// [`inspect_all`] of one file.
-#[cfg(test)]
-pub(crate) fn inspect(path: &Path) -> Result<Inspected, String> {
-    inspected(path, &mut Folders::new(), &mut replace::folder_unwritable)
-}
-
 /// What the folders tried so far said: why each takes no file, when it
 /// takes none.
 type Folders = HashMap<PathBuf, Option<String>>;
@@ -381,45 +377,41 @@ pub(crate) fn is_copy(path: &Path) -> bool {
 /// Changes the tags of the file at `path` as `edit` says, and nothing
 /// else of it. The file is replaced whole or not at all.
 pub(crate) fn write(path: &Path, edit: &Edit) -> Result<Outcome, WriteError> {
-    write_with(path, edit, || (), |from, to| std::fs::rename(from, to))
+    write_with(path, edit, &Hooks::default())
 }
 
-/// [`write`], with what a test has happen or fail given: `meanwhile` runs
-/// once the copy is written and checked, before the file is looked at a
-/// last time, and `put` is the step that puts the copy in the file's
-/// place.
-fn write_with(
-    path: &Path,
-    edit: &Edit,
-    meanwhile: impl FnOnce(),
-    put: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
-) -> Result<Outcome, WriteError> {
-    write_through(path, edit, |_| (), meanwhile, put)
+/// What a test has happen or fail in the middle of a write. By default
+/// nothing happens, and the copy is put in the file's place by a rename.
+struct Hooks<'a> {
+    /// Given the copy once it is written, before it is read back.
+    copied: &'a dyn Fn(&Path),
+    /// Runs once the copy is written and checked, before the file is
+    /// looked at a last time.
+    meanwhile: &'a dyn Fn(),
+    /// The step that puts the copy in the file's place.
+    put: &'a dyn Fn(&Path, &Path) -> std::io::Result<()>,
 }
 
-/// [`write_with`], and what a test has become of the copy: `copied` is
-/// given it once it is written, before it is read back.
-fn write_through(
-    path: &Path,
-    edit: &Edit,
-    copied: impl FnOnce(&Path),
-    meanwhile: impl FnOnce(),
-    put: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
-) -> Result<Outcome, WriteError> {
-    guarded(|| written(path, edit, copied, meanwhile, put)).unwrap_or_else(|| {
+impl Default for Hooks<'_> {
+    fn default() -> Self {
+        Self {
+            copied: &|_| (),
+            meanwhile: &|| (),
+            put: &|from, to| std::fs::rename(from, to),
+        }
+    }
+}
+
+/// [`write`], with what a test has happen or fail given.
+fn write_with(path: &Path, edit: &Edit, hooks: &Hooks) -> Result<Outcome, WriteError> {
+    guarded(|| written(path, edit, hooks)).unwrap_or_else(|| {
         Err(WriteError::Failed(
             "Its tags could not be worked out.".to_owned(),
         ))
     })
 }
 
-fn written(
-    path: &Path,
-    edit: &Edit,
-    copied: impl FnOnce(&Path),
-    meanwhile: impl FnOnce(),
-    put: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
-) -> Result<Outcome, WriteError> {
+fn written(path: &Path, edit: &Edit, hooks: &Hooks) -> Result<Outcome, WriteError> {
     let failed = |error: std::io::Error| WriteError::Failed(error.to_string());
     let edit = edit.tidied();
     if edit.is_empty() {
@@ -450,8 +442,9 @@ fn written(
             None => failed(error),
         }
     })?;
-    // The file is read this once: the copy is written from what was read,
-    // and is to sound as what was read does.
+    // The tags were read from the file above. Here it is read whole,
+    // once: the copy is written from what was read, and is to sound as
+    // what was read does.
     let original = std::fs::read(&real).map_err(failed)?;
     let mut copy = scratch.holding(&original);
     loaded
@@ -459,7 +452,7 @@ fn written(
         .map_err(|error| WriteError::Failed(error.to_string()))?;
     copy.end().map_err(failed)?;
     scratch.settle().map_err(failed)?;
-    copied(scratch.path());
+    (hooks.copied)(scratch.path());
 
     // The copy is read as any file is: it is to say what was meant, and
     // sound as the file does.
@@ -478,7 +471,7 @@ fn written(
             "What was written does not sound as the file does.".to_owned(),
         ));
     }
-    meanwhile();
+    (hooks.meanwhile)();
     // Another program may have written the file since it was read: what
     // it wrote is not this copy's to replace.
     let now = std::fs::metadata(&real).map_err(failed)?;
@@ -487,7 +480,7 @@ fn written(
             "The file changed while its tags were written.".to_owned(),
         ));
     }
-    scratch.replace(&real, &before, put).map_err(failed)?;
+    scratch.replace(&real, &before, hooks.put).map_err(failed)?;
     Ok(Outcome::Written)
 }
 

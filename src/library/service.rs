@@ -170,10 +170,14 @@ fn run(
             input = inputs.try_recv().ok();
         }
 
-        if service
-            .pending
-            .due()
-            .is_some_and(|due| due <= Instant::now())
+        // While tags are written the watcher's changes wait: every file
+        // written marks its folder, which would be walked between the
+        // files again and again.
+        if service.writes.is_empty()
+            && service
+                .pending
+                .due()
+                .is_some_and(|due| due <= Instant::now())
             && let Some(dirty) = service.pending.take()
         {
             service.rescan(dirty);
@@ -468,11 +472,11 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
     /// files that were written as they are now (the tracks they were,
     /// their tags due to be read) and tells what became of every edit.
     /// One file a pass, so that whatever else is asked is not kept
-    /// waiting; on this thread, so that no scan sees a file half done. A
-    /// scan between two files finds those already written, and the
-    /// watcher's look later finds nothing new of them. No folder is
-    /// walked for it: what else changed beside them is the watcher's to
-    /// find.
+    /// waiting; on this thread, so that no scan sees a file half done.
+    /// No folder is walked for it: what the watcher saw meanwhile waits
+    /// until nothing is left to write, and is scanned once then. That
+    /// scan finds nothing new of the written files, and whatever else
+    /// changed beside them.
     fn write_next(&mut self) {
         let Some(writing) = self.writes.front_mut() else {
             return;
@@ -862,6 +866,17 @@ mod tests {
         /// Starts a library whose database is in `home`, with `music` as
         /// its first folder on its first run.
         fn start(home: &Path, music: &Path) -> Self {
+            Self::start_with(home, music, |_| {})
+        }
+
+        /// As [`Self::start`]; `seen` is given each event on the
+        /// library's thread before it is told, so that a test can hold
+        /// the library where it is.
+        fn start_with(
+            home: &Path,
+            music: &Path,
+            mut seen: impl FnMut(&LibraryEvent) + Send + 'static,
+        ) -> Self {
             let (database, music) = (home.join("library.sqlite3"), music.to_path_buf());
             let (sender, events) = mpsc::channel();
             let library = Library::spawn_with(
@@ -870,7 +885,10 @@ mod tests {
                     cache.seed(Some(music))?;
                     Ok(cache)
                 },
-                move |event| sender.send(event).is_ok(),
+                move |event| {
+                    seen(&event);
+                    sender.send(event).is_ok()
+                },
             );
             Self {
                 library: Some(library),
@@ -1460,16 +1478,68 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_changes_while_tags_are_written_is_scanned_once_after_them() {
+        use super::super::watcher::QUIET;
+
+        let (home, music) = music();
+        let paths = batch(&music, 2);
+        // Between the two files, two edits that write nothing; after
+        // each the library is held for longer than the watcher waits for
+        // quiet. A new file is made at the first, so at the second the
+        // folder is due to be scanned with a file still to write.
+        let new = music.join("first").join("new.wav");
+        let held = QUIET + Duration::from_millis(100);
+        let mut library = Following::start_with(home.path(), &music, move |event| match event {
+            LibraryEvent::TagsWriting { done: 2, .. } => {
+                write_wav(&new, 44_100, 4_410);
+                std::thread::sleep(held);
+            }
+            LibraryEvent::TagsWriting { done: 3, .. } => std::thread::sleep(held),
+            _ => {}
+        });
+        library.until("the first scan", |library| library.present().len() == 6);
+        let changes_before = library.changes;
+
+        let mut edits = another_album(&library, &paths);
+        let mut missing = edits[0].clone();
+        missing.track = i64::MAX;
+        edits.splice(1..1, [missing.clone(), missing]);
+        library.send(LibraryCommand::WriteTags(edits));
+        library.until_told("the tags written", |library| !library.written.is_empty());
+
+        // Nothing was scanned between the files: only the written ones
+        // were told, once.
+        assert_eq!(library.changes - changes_before, 1);
+        assert!(library.named("new.wav").is_none());
+
+        library.until("the watcher's look", |library| library.named("new.wav").is_some());
+        assert_eq!(library.changes - changes_before, 2);
+        assert_eq!(library.present().len(), 7);
+        library.stop();
+    }
+
+    #[test]
     fn what_is_asked_while_tags_are_written_is_answered_before_they_all_are() {
         use crate::library::Period;
 
         let (home, music) = music();
-        let paths = batch(&music, 24);
-        let mut library = Following::start(home.path(), &music);
-        library.until("the first scan", |library| library.present().len() == 28);
+        let paths = batch(&music, 3);
+        // The library is held at the first file until the stats are
+        // asked: they are asked with two files left to write.
+        let (reached, at_first) = mpsc::channel();
+        let (go_on, resumed) = mpsc::channel::<()>();
+        let mut library = Following::start_with(home.path(), &music, move |event| {
+            if matches!(event, LibraryEvent::TagsWriting { done: 1, .. }) {
+                let _ = reached.send(());
+                let _ = resumed.recv_timeout(PATIENCE);
+            }
+        });
+        library.until("the first scan", |library| library.present().len() == 7);
 
         library.send(LibraryCommand::WriteTags(another_album(&library, &paths)));
+        at_first.recv_timeout(PATIENCE).expect("the first file is written");
         library.send(LibraryCommand::Stats(Period::Week));
+        go_on.send(()).unwrap();
         let deadline = Instant::now() + PATIENCE;
         let mut answered_after = None;
         while library.written.is_empty() {
@@ -1483,11 +1553,8 @@ mod tests {
             }
         }
 
-        assert!(
-            answered_after.is_some_and(|done| done < paths.len()),
-            "the stats were answered after {answered_after:?} of {} files",
-            paths.len()
-        );
+        // Before the next file, not after the last.
+        assert_eq!(answered_after, Some(1));
         assert_eq!(library.written.len(), paths.len());
         library.stop();
     }
@@ -1506,10 +1573,12 @@ mod tests {
             library.take("the stop", event);
         }
 
-        // The file in hand was finished, and none after it begun.
+        // However far it came before the stop: the file in hand was
+        // finished and none after it begun, and nothing is told as
+        // written unless all of it was.
         let done = library.writing.last().map_or(0, |&(done, _)| done);
-        assert!(done < paths.len(), "all {done} were written before the stop");
-        assert!(library.written.is_empty());
+        let told = if done == paths.len() { done } else { 0 };
+        assert_eq!(library.written.len(), told);
         for path in &paths[done..] {
             assert_eq!(fs::read(path).unwrap(), untouched, "{}", path.display());
         }

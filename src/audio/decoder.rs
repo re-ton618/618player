@@ -587,10 +587,8 @@ mod tests {
         assert_eq!(heard + rest(&mut playing), whole);
         // Opened again, it is the file with its tags, and sounds the same.
         assert_eq!(rest(&mut Decoder::open(&path).unwrap()), whole);
-        assert_eq!(
-            tag_writer::inspect(&path).unwrap().tags.title.as_deref(),
-            Some("New Song")
-        );
+        let inspected = tag_writer::inspect_all(std::slice::from_ref(&path)).remove(0);
+        assert_eq!(inspected.unwrap().tags.title.as_deref(), Some("New Song"));
     }
 
     /// What the tag editor may not change of a file of any kind it

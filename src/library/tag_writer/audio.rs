@@ -105,33 +105,3 @@ impl<'s> Packets<'s> {
         }
     }
 }
-
-/// The sound of the file at `path`, which is of the kind `extension`
-/// names, as one word the tests compare: the hash of its audio packets
-/// and of where they end; or why it has none to tell.
-#[cfg(test)]
-pub(super) fn digest(path: &Path, extension: Option<&str>) -> Result<[u8; 32], String> {
-    use sha2::{Digest, Sha256};
-
-    let file = File::open(path).map_err(|error| error.to_string())?;
-    let mut packets = Packets::open(Box::new(file), extension)?;
-    let mut hash = Sha256::new();
-    let mut count: u64 = 0;
-    loop {
-        match packets.next() {
-            Step::Packet(data) => {
-                hash.update((data.len() as u64).to_le_bytes());
-                hash.update(&data);
-                count += 1;
-            }
-            Step::End(why) => {
-                hash.update(why.unwrap_or_default().as_bytes());
-                break;
-            }
-        }
-    }
-    hash.update(count.to_le_bytes());
-    let mut digest = [0; 32];
-    digest.copy_from_slice(&hash.finalize());
-    Ok(digest)
-}
