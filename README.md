@@ -16,8 +16,8 @@
   <img src="https://img.shields.io/badge/Android-8.0%2B-3ddc84?style=flat-square&logo=android&logoColor=white&labelColor=17191c" alt="Android 8.0+" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-d3eb6f?style=flat-square&labelColor=17191c" alt="License: GPL-3.0" /></a>
   <img src="https://img.shields.io/github/downloads/re-ton618/618player/total?style=flat-square&logo=github&logoColor=white&label=Downloads&labelColor=17191c&color=d3eb6f" alt="Downloads" />
-  <img src="https://img.shields.io/badge/Rust-1.97%2B-f97316?style=flat-square&logo=rust&logoColor=white&labelColor=17191c" alt="Rust 1.97+" />
   <img src="https://img.shields.io/badge/NSH-0.10.1-6366f1?style=flat-square&labelColor=17191c" alt="Native Shell 0.10.1" />
+  <a href="https://ko-fi.com/theton618"><img src="https://img.shields.io/badge/Ko--fi-Support%20me-ff5e5b?style=flat-square&logo=kofi&logoColor=white&labelColor=17191c" alt="Ko-fi: support me" /></a>
 </p>
 
 <p align="center">
