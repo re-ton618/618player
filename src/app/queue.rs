@@ -224,17 +224,23 @@ impl State {
         entry
     }
 
-    /// Has every entry of track `from` be of track `into`, another file
-    /// of its song, where it is and under its key.
-    pub(super) fn repoint(&mut self, from: i64, into: i64) {
+    /// Has every entry of a track that `into` names be of the track it
+    /// names there, another file of its song, where it is and under its
+    /// key: all of them in one walk of the queue.
+    pub(super) fn repoint(&mut self, into: &std::collections::HashMap<i64, i64>) {
+        if into.is_empty() {
+            return;
+        }
         let mut changed = false;
         let entries = self
             .order
             .iter_mut()
             .chain(self.unshuffled.iter_mut().flatten());
-        for entry in entries.filter(|entry| entry.track_id == from) {
-            entry.track_id = into;
-            changed = true;
+        for entry in entries {
+            if let Some(&into) = into.get(&entry.track_id) {
+                entry.track_id = into;
+                changed = true;
+            }
         }
         self.revision += u64::from(changed);
     }

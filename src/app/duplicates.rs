@@ -210,34 +210,49 @@ impl State {
                 .get(key)
                 .is_some_and(|&at| sorted(&groups[at].tracks) == mark.of)
         });
-        self.lay_out(size_of);
+        self.lay_out();
+        self.count(size_of);
     }
 
-    /// Makes the lines of what was found, and counts what is chosen.
-    fn lay_out(&mut self, size_of: impl Fn(i64) -> u64) {
-        let found = Arc::clone(&self.found);
+    /// Makes the lines of what was found. They are the same whatever is
+    /// chosen: only what is found, and whether the groups that only may
+    /// be one song are listed, changes them.
+    fn lay_out(&mut self) {
         let mut lines = Vec::new();
-        let mut going: HashSet<i64> = HashSet::new();
-        for (possible, groups) in [(false, &found.sure), (true, &found.possible)] {
+        for (possible, groups) in [(false, &self.found.sure), (true, &self.found.possible)] {
             if groups.is_empty() {
                 continue;
             }
             lines.push(Line::Section { possible });
-            let listed = !possible || self.possible_shown;
+            if possible && !self.possible_shown {
+                continue;
+            }
             for group in groups {
                 let key = Key {
                     possible,
                     first: group.first(),
                 };
-                if listed {
-                    lines.push(Line::Group(key));
-                    lines.extend((0..group.tracks.len()).map(|copy| Line::Copy(key, copy)));
-                }
+                lines.push(Line::Group(key));
+                lines.extend((0..group.tracks.len()).map(|copy| Line::Copy(key, copy)));
+            }
+        }
+        self.lines = lines;
+    }
+
+    /// Counts what is chosen. A copy that is in a group of each kind is
+    /// counted once.
+    fn count(&mut self, size_of: impl Fn(i64) -> u64) {
+        let mut going: HashSet<i64> = HashSet::new();
+        for (possible, groups) in [(false, &self.found.sure), (true, &self.found.possible)] {
+            for group in groups {
+                let key = Key {
+                    possible,
+                    first: group.first(),
+                };
                 let chosen = group.tracks.iter().filter(|&&track| self.goes(key, group, track));
                 going.extend(chosen);
             }
         }
-        self.lines = lines;
         self.chosen = (going.len(), going.iter().map(|&track| size_of(track)).sum());
     }
 
@@ -286,6 +301,7 @@ impl State {
         if !shown {
             self.marks.retain(|key, _| !key.possible);
         }
+        self.lay_out();
     }
 
     /// What is chosen, as the library is asked to do it: of each group
@@ -370,36 +386,43 @@ fn where_left(count: usize) -> &'static str {
     }
 }
 
-/// Whether an open room may be reading the file of `track`, which is
-/// then left where it is. A host sends the files of what its queue plays
-/// and of what follows; a guest sends those it asked its host to queue,
-/// which this player keeps by their paths alone, so while one is still
-/// asked for or being sent every file stays.
-fn held(model: &Model, track: i64) -> bool {
-    match model.room.stage() {
-        Stage::Hosting => model
-            .queue
-            .entries()
-            .iter()
-            .any(|entry| entry.track_id == track),
-        Stage::Guest => model
-            .room
-            .asked_for()
-            .iter()
-            .any(|own| matches!(own.answer, Answer::Asked | Answer::Sending(_))),
-        Stage::Outside | Stage::Opening | Stage::Asking => false,
-    }
+/// Tells whether an open room may be reading the file of a track, which
+/// is then left where it is. A host sends the files of what its queue
+/// plays and of what follows; a guest sends those it asked its host to
+/// queue, which this player keeps by their paths alone, so while one is
+/// still asked for or being sent every file stays.
+///
+/// The queue is gone through here, once, for however many tracks are
+/// asked about.
+fn held(model: &Model) -> impl Fn(i64) -> bool {
+    let (every, queued): (bool, HashSet<i64>) = match model.room.stage() {
+        Stage::Hosting => {
+            let queued = model.queue.entries().iter().map(|entry| entry.track_id);
+            (false, queued.collect())
+        }
+        Stage::Guest => {
+            let sending = model
+                .room
+                .asked_for()
+                .iter()
+                .any(|own| matches!(own.answer, Answer::Asked | Answer::Sending(_)));
+            (sending, HashSet::new())
+        }
+        Stage::Outside | Stage::Opening | Stage::Asking => (false, HashSet::new()),
+    };
+    move |track| every || queued.contains(&track)
 }
 
 /// `merges` without the copies an open room may be reading, and how many
 /// those are.
 fn unheld(model: &Model, merges: Vec<Merge>) -> (Vec<Merge>, usize) {
+    let held = held(model);
     let mut left = 0;
     let merges = merges
         .into_iter()
         .filter_map(|mut merge| {
             let before = merge.remove.len();
-            merge.remove.retain(|seen| !held(model, seen.id));
+            merge.remove.retain(|seen| !held(seen.id));
             left += before - merge.remove.len();
             (!merge.remove.is_empty()).then_some(merge)
         })
@@ -416,10 +439,10 @@ fn size_of(model: &Model) -> impl Fn(i64) -> u64 + '_ {
     }
 }
 
-/// Lays the lines out again after what is chosen or shown changed.
-fn lay_out(model: &mut Model) {
+/// Counts what is chosen again after it changed.
+fn recount(model: &mut Model) {
     let mut state = std::mem::take(&mut model.duplicates);
-    state.lay_out(size_of(model));
+    state.count(size_of(model));
     model.duplicates = state;
 }
 
@@ -429,18 +452,18 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     match message {
         Message::PossibleShown(shown) => {
             model.duplicates.show_possible(shown);
-            lay_out(model);
+            recount(model);
         }
         Message::CopyPressed(key, track) => {
             if !model.duplicates.removing {
                 model.duplicates.toggle(key, track);
-                lay_out(model);
+                recount(model);
             }
         }
         Message::KeepAllPressed(key) => {
             if !model.duplicates.removing {
                 model.duplicates.keep_all(key);
-                lay_out(model);
+                recount(model);
             }
         }
         Message::NotDuplicatesPressed(key) => {
@@ -460,7 +483,7 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
                 return Vec::new();
             }
             let track = |id: i64| model.playable(id).map(|position| &model.tracks[position]);
-            let (merges, left) = model.duplicates.merges(track, |id| held(model, id));
+            let (merges, left) = model.duplicates.merges(track, held(model));
             let going: Vec<i64> = merges
                 .iter()
                 .flat_map(|merge| merge.remove.iter().map(|seen| seen.id))
@@ -533,10 +556,14 @@ pub(super) fn merged(model: &mut Model, merged: Merged) -> Vec<Effect> {
     }
     let current = model.queue.current().map(|entry| entry.track_id);
     let mut effects = Vec::new();
-    for removal in &removals {
-        model.queue.repoint(removal.track, removal.into);
-    }
-    if removals.iter().any(|removal| Some(removal.track) == current) {
+    // No copy that goes is a copy that stays (`duplicates::checked`
+    // refuses those), so one look per entry leads it all the way.
+    let into: HashMap<i64, i64> = removals
+        .iter()
+        .map(|removal| (removal.track, removal.into))
+        .collect();
+    model.queue.repoint(&into);
+    if current.is_some_and(|current| into.contains_key(&current)) {
         effects.extend(play_kept_copy(model));
     }
     model.duplicates.refused = refused;
