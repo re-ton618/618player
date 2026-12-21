@@ -618,28 +618,26 @@ pub(super) fn written(model: &mut Model, written: Vec<TagsWritten>) -> Vec<Effec
         // A track that is there twice is named as it is first.
         targets.entry(target.track).or_insert(target);
     }
-    if !written.iter().all(|file| targets.contains_key(&file.track)) {
-        return effects;
-    }
-    let mut report = std::mem::take(&mut editor.skipped);
-    report.extend(written.iter().map(|file| {
-        let name = match (targets.get(&file.track), &file.path) {
-            (Some(target), _) => target.name(),
-            (None, Some(path)) => file_name(path),
-            (None, None) => String::new(),
-        };
+    // A write of files that are not all its own is another's.
+    let lines = written.iter().map(|file| {
+        let name = targets.get(&file.track)?.name();
         let (written, said) = match &file.result {
             Ok(Outcome::Written) => (true, "Written.".to_owned()),
             Ok(Outcome::Unchanged) => (true, "It said all of it already.".to_owned()),
             Err(WriteError::Unwritable(why) | WriteError::Invalid(why)) => (false, why.clone()),
             Err(WriteError::Failed(why)) => (false, format!("The write failed: {why}")),
         };
-        Line {
+        Some(Line {
             name: name.into(),
             written,
             said: said.into(),
-        }
-    }));
+        })
+    });
+    let Some(lines) = lines.collect::<Option<Vec<_>>>() else {
+        return effects;
+    };
+    let mut report = std::mem::take(&mut editor.skipped);
+    report.extend(lines);
     if report.iter().all(|line| line.written) {
         model.tag_editor.editor = None;
     } else {
@@ -1083,7 +1081,6 @@ mod tests {
     fn written(track: i64, result: Result<Outcome, WriteError>) -> TagsWritten {
         TagsWritten {
             track,
-            path: Some(PathBuf::from(format!("/music/album/{track}.flac"))),
             album: String::new(),
             result,
             cover_changed: false,

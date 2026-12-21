@@ -480,9 +480,8 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
         if let Some(TagEdit { track, edit }) = writing.left.next() {
             let known = self.cache.track(track).filter(|track| track.present);
             let album = known.map_or_else(String::new, |track| track.album_identity().to_owned());
-            let path = known.map(|track| track.path.clone());
-            let result = match &path {
-                Some(path) => tag_writer::write(path, &edit),
+            let result = match known {
+                Some(known) => tag_writer::write(&known.path, &edit),
                 None => Err(WriteError::Failed(
                     "The library has no such file any more.".to_owned(),
                 )),
@@ -492,7 +491,6 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
             }
             writing.written.push(TagsWritten {
                 track,
-                path,
                 album,
                 result,
                 cover_changed: edit.changes_cover(),
@@ -1262,7 +1260,6 @@ mod tests {
             library.written,
             [TagsWritten {
                 track: id,
-                path: Some(path.clone()),
                 album: track.album_identity().to_owned(),
                 result: Ok(Outcome::Written),
                 cover_changed: false,
@@ -1383,21 +1380,19 @@ mod tests {
         let results: Vec<_> = library
             .written
             .iter()
-            .map(|written| (written.track, written.path.clone(), written.result.clone()))
+            .map(|written| (written.track, written.result.clone()))
             .collect();
         assert_eq!(
             results,
             [
-                (ids[0], Some(paths[0].clone()), Ok(Outcome::Written)),
+                (ids[0], Ok(Outcome::Written)),
                 (
                     ids[1],
-                    Some(paths[1].clone()),
                     Err(WriteError::Unwritable("The file is read-only.".to_owned()))
                 ),
-                (ids[2], Some(paths[2].clone()), Ok(Outcome::Written)),
+                (ids[2], Ok(Outcome::Written)),
                 (
                     i64::MAX,
-                    None,
                     Err(WriteError::Failed(
                         "The library has no such file any more.".to_owned()
                     ))
