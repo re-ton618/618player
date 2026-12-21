@@ -11,7 +11,6 @@
 //! Windows 10, macOS and Linux all have), and the app's icon shows without.
 
 use std::collections::HashMap;
-use std::fs;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -23,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 
 use super::media::NowPlaying;
+use crate::settings::YesOrNo;
 
 /// The Discord application the activity is of: its name heads it
 /// ("Listening to <name>") and its icon stands in for a missing cover. From
@@ -56,6 +56,14 @@ const PING: u32 = 3;
 const PONG: u32 = 4;
 
 const HEADER: &str = "618player-discord-v1";
+/// The choice's file: whether what plays is shown on Discord.
+const CHOICE: YesOrNo = YesOrNo {
+    header: HEADER,
+    key: "shown",
+    yes: "true",
+    no: "false",
+    called: "Discord presence choice",
+};
 
 /// What Discord is to show: the track (its position left at zero), and
 /// where it is in time.
@@ -137,20 +145,16 @@ pub(crate) fn show(now: Option<&NowPlaying>) {
 /// Whether the user chose to show what plays on Discord (shown unless
 /// they chose not to).
 pub(crate) fn saved() -> bool {
-    fs::read_to_string(choice_path())
+    CHOICE
+        .load_from(&choice_path())
         .ok()
-        .and_then(|contents| parse(&contents))
+        .flatten()
         .unwrap_or(true)
 }
 
 /// Shows what plays on Discord or takes it down, and keeps the choice.
 pub(crate) fn choose(shown: bool) {
-    let path = choice_path();
-    let saved = path
-        .parent()
-        .map_or(Ok(()), fs::create_dir_all)
-        .and_then(|()| fs::write(&path, format!("{HEADER}\nshown={shown}\n")));
-    if let Err(error) = saved {
+    if let Err(error) = CHOICE.save_to(&choice_path(), shown) {
         eprintln!("Discord presence choice save failed: {error}");
     }
     with(|presence| {
@@ -206,14 +210,6 @@ fn choice_path() -> PathBuf {
     super::config_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("618player/discord-v1.txt")
-}
-
-fn parse(contents: &str) -> Option<bool> {
-    let mut lines = contents.lines();
-    if lines.next() != Some(HEADER) {
-        return None;
-    }
-    lines.next()?.strip_prefix("shown=")?.parse().ok()
 }
 
 fn unix_ms() -> u64 {
@@ -473,7 +469,7 @@ fn connect() -> io::Result<Box<dyn Ipc>> {
 fn open() -> io::Result<Box<dyn Ipc>> {
     let mut last = io::Error::from(io::ErrorKind::NotFound);
     for n in 0..10 {
-        match fs::OpenOptions::new()
+        match std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(format!(r"\\.\pipe\discord-ipc-{n}"))
@@ -738,8 +734,22 @@ mod tests {
 
     #[test]
     fn the_choice_round_trips() {
-        assert_eq!(parse(&format!("{HEADER}\nshown=false\n")), Some(false));
-        assert_eq!(parse(&format!("{HEADER}\nshown=true\n")), Some(true));
-        assert_eq!(parse("618player-discord-v9\nshown=false\n"), None);
+        assert_eq!(CHOICE.parse(&format!("{HEADER}\nshown=false\n")).ok(), Some(false));
+        assert_eq!(CHOICE.parse(&format!("{HEADER}\nshown=true\n")).ok(), Some(true));
+        assert_eq!(CHOICE.parse("618player-discord-v9\nshown=false\n").ok(), None);
+    }
+
+    #[test]
+    fn the_choice_is_written_and_read_as_the_file_has_always_been() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("discord.txt");
+        for (shown, written) in [
+            (true, "618player-discord-v1\nshown=true\n"),
+            (false, "618player-discord-v1\nshown=false\n"),
+        ] {
+            CHOICE.save_to(&path, shown).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), written.as_bytes());
+            assert_eq!(CHOICE.parse(written).unwrap(), shown);
+        }
     }
 }

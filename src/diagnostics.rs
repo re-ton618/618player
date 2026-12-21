@@ -19,11 +19,12 @@
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
+
+use crate::settings::YesOrNo;
 
 /// How many events are kept: the oldest goes first.
 const MOST_EVENTS: usize = 200;
@@ -40,6 +41,14 @@ const AUDIO_INTERVAL: Duration = Duration::from_secs(60);
 const LATE: Duration = Duration::from_millis(10);
 
 const HEADER: &str = "618player-debug-v1";
+/// The choice's file: whether to collect.
+const CHOICE: YesOrNo = YesOrNo {
+    header: HEADER,
+    key: "collect",
+    yes: "on",
+    no: "off",
+    called: "debug",
+};
 
 /// Whether the user chose to collect: until they do, nothing is noted.
 static COLLECTING: AtomicBool = AtomicBool::new(false);
@@ -294,7 +303,7 @@ pub(crate) fn collect(on: bool) {
     if COLLECTING.swap(on, Ordering::Relaxed) != on && !on {
         forget();
     }
-    if let Err(error) = save_to(&choice_path(), on) {
+    if let Err(error) = CHOICE.save_to(&choice_path(), on) {
         eprintln!("Debug choice save failed: {error}");
     }
 }
@@ -479,7 +488,7 @@ pub(crate) fn report() -> String {
 
 /// What the user chose last; at first, not to collect.
 fn saved() -> bool {
-    match load_from(&choice_path()) {
+    match CHOICE.load_from(&choice_path()) {
         Ok(on) => on.unwrap_or(false),
         Err(error) => {
             eprintln!("Debug choice restore failed: {error}");
@@ -494,33 +503,10 @@ fn choice_path() -> PathBuf {
         .join("618player/debug-v1.txt")
 }
 
-fn load_from(path: &Path) -> Result<Option<bool>, Box<dyn std::error::Error + Send + Sync>> {
-    let contents = match fs::read_to_string(path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let mut lines = contents.lines();
-    if lines.next() != Some(HEADER) {
-        return Err("unknown debug header".into());
-    }
-    match lines.next().and_then(|line| line.strip_prefix("collect=")) {
-        Some("on") => Ok(Some(true)),
-        Some("off") => Ok(Some(false)),
-        _ => Err("missing collect line".into()),
-    }
-}
-
-fn save_to(path: &Path, on: bool) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let collect = if on { "on" } else { "off" };
-    fs::write(path, format!("{HEADER}\ncollect={collect}\n"))
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -611,13 +597,27 @@ mod tests {
     fn the_choice_to_collect_round_trips_and_is_off_at_first() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("nested/debug.txt");
-        assert_eq!(load_from(&path).unwrap(), None);
+        assert_eq!(CHOICE.load_from(&path).unwrap(), None);
         for on in [true, false] {
-            save_to(&path, on).unwrap();
-            assert_eq!(load_from(&path).unwrap(), Some(on));
+            CHOICE.save_to(&path, on).unwrap();
+            assert_eq!(CHOICE.load_from(&path).unwrap(), Some(on));
         }
         fs::write(&path, "618player-debug-v9\ncollect=on\n").unwrap();
-        assert!(load_from(&path).is_err());
+        assert!(CHOICE.load_from(&path).is_err());
+    }
+
+    #[test]
+    fn the_choice_to_collect_is_written_and_read_as_the_file_has_always_been() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("debug.txt");
+        for (on, written) in [
+            (true, "618player-debug-v1\ncollect=on\n"),
+            (false, "618player-debug-v1\ncollect=off\n"),
+        ] {
+            CHOICE.save_to(&path, on).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), written.as_bytes());
+            assert_eq!(CHOICE.parse(written).unwrap(), on);
+        }
     }
 
     #[test]
