@@ -219,9 +219,10 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
 
     fn handle(&mut self, command: LibraryCommand) {
         match command {
-            LibraryCommand::AddFolder(path) => match self.cache.add_folder(&path) {
-                Ok(Some(id)) => {
+            LibraryCommand::AddFolder(path) => match self.cache.add_folder_telling(&path) {
+                Ok(Some((id, absent))) => {
                     self.refresh_folders();
+                    self.changed(absent);
                     self.scan(id, &path, std::slice::from_ref(&path));
                 }
                 // A folder of the library holds it already.
@@ -1662,6 +1663,149 @@ mod tests {
         library.send(LibraryCommand::RestoreDismissedDuplicates);
         library.until_told("the restoring", |library| library.duplicates.is_some());
         assert_eq!(library.duplicates.take().unwrap().sure.len(), 1);
+        library.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_under_two_folders_is_no_duplicate_of_itself_and_is_never_removed_for_one() {
+        use crate::library::{Refusal, Seen};
+
+        let (home, music) = music();
+        let [best, second, third] = copies(&music);
+        // A second folder, which becomes a link to the first once the
+        // library has it: every file is there under two paths.
+        let linked = home.path().join("linked");
+        fs::create_dir(&linked).unwrap();
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| all_read(library, 7));
+        library.send(LibraryCommand::AddFolder(linked.clone()));
+        library.until_told("the second folder", |library| library.folders.len() == 2);
+        fs::remove_dir(&linked).unwrap();
+        std::os::unix::fs::symlink(&music, &linked).unwrap();
+        library.send(LibraryCommand::Rescan);
+        library.until("the files under both", |library| all_read(library, 14));
+        let track = |library: &Following, path: &Path| {
+            library.tracks.values().find(|track| track.path == path).unwrap().clone()
+        };
+        let (real, twin) = (
+            track(&library, &best),
+            track(&library, &linked.join("first/song.wav")),
+        );
+        assert_eq!(real.file_identity, twin.file_identity);
+        assert!(real.file_identity.is_some());
+
+        // The song has three files, not six, and no file is a copy of
+        // itself: not the tagged ones, nor the four that match nothing.
+        let told = found(&mut library);
+        assert_eq!(told.sure.len(), 1);
+        assert_eq!(told.sure[0].tracks.len(), 3);
+        let files: std::collections::HashSet<Option<String>> = told.sure[0]
+            .tracks
+            .iter()
+            .map(|id| library.tracks[id].file_identity.clone())
+            .collect();
+        assert_eq!(files.len(), 3);
+        assert!(told.possible.is_empty());
+
+        // Asked all the same to keep one path and remove the other,
+        // either way round: refused, and the file reads under both.
+        for (keep, remove) in [(&real, &twin), (&twin, &real)] {
+            let asked = vec![Merge {
+                keep: Seen::of(keep),
+                remove: vec![Seen::of(remove)],
+            }];
+            let merged = merge(&mut library, asked);
+            assert_eq!(merged.removals, []);
+            assert_eq!(merged.refused, [(remove.id, Refusal::SameFile)]);
+            // Nor would its file go, had the library let it through.
+            let file = |track: &Track| (track.path.clone(), track.size, track.modified_ns);
+            let removal = Removal {
+                track: remove.id,
+                into: keep.id,
+                file: file(remove),
+                kept_file: file(keep),
+            };
+            assert_eq!(removal.stale(), Some(Refusal::SameFile));
+        }
+        assert_eq!(fs::read(&real.path).unwrap(), fs::read(&twin.path).unwrap());
+        // A true copy of it still goes.
+        let lesser = track(&library, &second);
+        let asked = vec![Merge {
+            keep: Seen::of(&real),
+            remove: vec![Seen::of(&lesser)],
+        }];
+        let merged = merge(&mut library, asked);
+        assert_eq!(merged.refused, []);
+        assert_eq!(merged.removals.len(), 1);
+        assert_eq!(merged.removals[0].stale(), None);
+        assert!(third.is_file());
+        library.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_folder_taken_up_by_the_folder_it_leads_into_keeps_its_tracks() {
+        use crate::library::listens::{Listen, ListenEnd, Moment};
+
+        // A library of one folder, which is a link to an album of the
+        // music: its tracks are known under the link's path.
+        let (home, music) = music();
+        let linked = home.path().join("linked");
+        std::os::unix::fs::symlink(music.join("first"), &linked).unwrap();
+        let mut library = Following::start(home.path(), &linked);
+        library.until("the first scan", |library| all_read(library, 2));
+        let before = library
+            .tracks
+            .values()
+            .find(|track| track.path == linked.join("1.wav"))
+            .unwrap()
+            .clone();
+        // One of them was played, and is in a playlist.
+        library.send(LibraryCommand::RecordListen(Listen {
+            track_id: before.id,
+            started: Moment {
+                utc_ms: 1_000,
+                offset_min: 0,
+            },
+            heard_ms: 1_000,
+            counted: true,
+            end: Some(ListenEnd::Finished),
+        }));
+        library.send(LibraryCommand::CreatePlaylist {
+            name: "Kept".to_owned(),
+            tracks: vec![before.id],
+        });
+        library.until_playlists("the playlist", &[("Kept", vec![before.id])]);
+
+        // The music itself is added: it holds where the link leads, and
+        // takes the linked folder up.
+        library.send(LibraryCommand::AddFolder(music.clone()));
+        library.until("the music added", |library| {
+            library.folders.len() == 1 && library.folders[0].path == music && all_read(library, 4)
+        });
+
+        // Each file is the track it was, where it really is: once, with
+        // what was its.
+        let after = &library.tracks[&before.id];
+        assert!(after.present);
+        assert_eq!(after.path, music.join("first/1.wav"));
+        assert_eq!(after.play_count, 1);
+        assert_eq!(after.file_identity, before.file_identity);
+        let of_the_file = |track: &&Track| track.file_identity == before.file_identity;
+        assert_eq!(library.present().into_iter().filter(of_the_file).count(), 1);
+        assert!(library.present().iter().all(|track| track.path.starts_with(&music)));
+        assert_eq!(library.tracks.len(), 4);
+        assert_eq!(library.playlists[0].tracks, [before.id]);
+
+        // And so it is found by the next run.
+        library.stop();
+        let mut library = Following::start(home.path(), &music);
+        library.until("the second run", |library| all_read(library, 4));
+        let kept = &library.tracks[&before.id];
+        assert_eq!((kept.present, kept.play_count), (true, 1));
+        assert_eq!(kept.path, music.join("first/1.wav"));
+        assert_eq!(library.tracks.len(), 4);
         library.stop();
     }
 

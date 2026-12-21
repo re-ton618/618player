@@ -113,7 +113,7 @@ pub(crate) fn modified_ns(metadata: &Metadata) -> i64 {
 /// What names the file itself rather than where it is, so that a renamed
 /// or moved file is known again: the device and the inode.
 #[cfg(unix)]
-fn file_identity(_path: &Path, metadata: &Metadata) -> Option<String> {
+pub(super) fn file_identity(_path: &Path, metadata: &Metadata) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
 
     Some(format!("{}:{}", metadata.dev(), metadata.ino()))
@@ -125,7 +125,7 @@ fn file_identity(_path: &Path, metadata: &Metadata) -> Option<String> {
 /// within the volume and does not hand it to another file; FAT and exFAT
 /// make one up from where the file's entry is, which a rename may change.
 #[cfg(windows)]
-fn file_identity(path: &Path, _metadata: &Metadata) -> Option<String> {
+pub(super) fn file_identity(path: &Path, _metadata: &Metadata) -> Option<String> {
     let handle = winapi_util::Handle::from_path_any(path).ok()?;
     let information = winapi_util::file::information(&handle).ok()?;
     let index = information.file_index();
@@ -133,7 +133,7 @@ fn file_identity(path: &Path, _metadata: &Metadata) -> Option<String> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn file_identity(_path: &Path, _metadata: &Metadata) -> Option<String> {
+pub(super) fn file_identity(_path: &Path, _metadata: &Metadata) -> Option<String> {
     None
 }
 
