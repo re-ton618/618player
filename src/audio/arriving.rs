@@ -90,7 +90,8 @@ struct Shared {
 }
 
 struct State {
-    /// What writes the file, until it is whole or withdrawn.
+    /// What writes the file, until it is whole or withdrawn, and not
+    /// while it rests ([`Arriving::rest`]).
     file: Option<File>,
     have: Spans,
     /// The file is not coming any more.
@@ -215,6 +216,23 @@ impl Arriving {
         state.file = None;
         drop(state);
         self.0.version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Closes the file to what writes it, while nothing of it is wanted:
+    /// what arrived of it stays, and nothing more is written until it
+    /// is wanted again ([`Self::resume`]).
+    pub(crate) fn rest(&self) {
+        self.0.state().file = None;
+    }
+
+    /// Opens a file that rested to be written again, when bytes of it are
+    /// still to come.
+    pub(crate) fn resume(&self) -> io::Result<()> {
+        let mut state = self.0.state();
+        if state.file.is_none() && !state.gone && state.have.ahead(0) < self.0.size {
+            state.file = Some(OpenOptions::new().write(true).open(&self.0.path)?);
+        }
+        Ok(())
     }
 
     /// Whether it is a file this player had all along ([`Self::whole`]),
@@ -511,6 +529,38 @@ mod tests {
         arriving.write(0, b"abcd").unwrap();
         // Whole, it is closed.
         assert!(arriving.write(0, b"abcd").is_err());
+    }
+
+    #[test]
+    fn a_file_that_rests_is_written_no_more_until_it_is_wanted_again() {
+        let (_folder, arriving) = arriving(4);
+        arriving.write(0, b"ab").unwrap();
+        arriving.rest();
+        let closed = arriving.write(2, b"cd").unwrap_err();
+        assert_eq!(closed.kind(), io::ErrorKind::BrokenPipe);
+        // What arrived of it stays, and is read.
+        assert!(!arriving.is_gone() && !arriving.is_whole());
+        assert_eq!((arriving.have(), arriving.gap(0)), (2, Some((2, 4))));
+        let mut read = [0; 2];
+        arriving.reader().unwrap().read_exact(&mut read).unwrap();
+        assert_eq!(&read, b"ab");
+
+        arriving.resume().unwrap();
+        arriving.write(2, b"cd").unwrap();
+        assert!(arriving.is_whole());
+        assert_eq!(std::fs::read(arriving.path()).unwrap(), b"abcd");
+        // Whole or withdrawn, it is not opened again.
+        arriving.resume().unwrap();
+        assert!(arriving.write(0, b"abcd").is_err());
+        let (_folder, withdrawn) = self::arriving(4);
+        withdrawn.withdraw();
+        withdrawn.resume().unwrap();
+        assert!(withdrawn.write(0, b"abcd").is_err());
+        // One whose file is no more cannot be.
+        let (folder, lost) = self::arriving(4);
+        lost.rest();
+        drop(folder);
+        assert!(lost.resume().is_err());
     }
 
     #[test]
