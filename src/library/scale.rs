@@ -9,7 +9,7 @@ use std::time::Instant;
 use super::cache::Cache;
 use super::catalog::Catalog;
 use super::filter::{matching_track_indices, SortColumn, SortDirection};
-use super::identity::{IdentityIndex, MatchLevel, TrackIdentity};
+use super::identity::{IdentityIndex, TrackIdentity};
 use super::scanner::{self, DiscoveredTrack};
 use super::track::{FileRecord, Metadata, MetadataState, Track, TrackUpdate};
 
@@ -270,19 +270,14 @@ fn scale_of_identity_at_50_000_tracks() {
             .sum::<usize>()
     });
     assert_eq!(found, 40_000 + 2 * 2 * 10_000);
-    let found = timed("identity: 60,000 lookups of the library's own tracks", || {
-        tracks
-            .iter()
-            .map(|track| index.matches_of(track.id).len())
-            .sum::<usize>()
+    let grouped = timed("identity: grouped by sure matches and by any", || {
+        index.grouped()
     });
-    assert_eq!(found, 2 * 10_000);
-    for level in [MatchLevel::Exact, MatchLevel::Strong, MatchLevel::Weak] {
-        let groups = timed(&format!("identity: grouped at {level:?}"), || {
-            index.groups(level)
-        });
-        println!("    {} groups", groups.len());
-    }
+    println!(
+        "    {} sure groups, {} with the weak",
+        grouped.strong.len(),
+        grouped.weak.len()
+    );
     // What the Duplicates tab is told: the groups, the best copy first.
     let by_id: std::collections::HashMap<i64, Track> =
         tracks.iter().map(|track| (track.id, track.clone())).collect();

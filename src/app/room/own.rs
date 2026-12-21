@@ -391,7 +391,7 @@ mod tests {
 
     impl Level for Track {
         fn level(&self, song: &TrackIdentity) -> Option<MatchLevel> {
-            TrackIdentity::of(self).compare(song)
+            TrackIdentity::of(self).folded().compare(&song.folded())
         }
     }
 }

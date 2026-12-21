@@ -9,7 +9,7 @@
 //! ([`Folded::compare`]), which is most of the work: whoever compares one
 //! song with many folds each once. An [`IdentityIndex`] answers for a
 //! whole library, by lookup ([`IdentityIndex::matches`]) or as sets
-//! ([`IdentityIndex::groups`]).
+//! ([`IdentityIndex::grouped`]).
 //!
 //! # The levels
 //!
@@ -222,13 +222,6 @@ impl TrackIdentity {
         }
     }
 
-    /// How surely this and `other` are the same song, each folded for
-    /// this once ([`Folded::compare`]).
-    #[cfg(test)]
-    pub(crate) fn compare(&self, other: &Self) -> Option<MatchLevel> {
-        self.folded().compare(&other.folded())
-    }
-
     /// The song ready to be compared, with many others for the work of
     /// folding it once.
     pub(crate) fn folded(&self) -> Folded {
@@ -240,13 +233,6 @@ impl TrackIdentity {
             self.album.as_deref(),
             self.duration_ms,
         )
-    }
-
-    /// The folded artist and title the song is matched by, on two lines;
-    /// nothing for a song that can only be matched by its identifiers.
-    #[cfg(test)]
-    pub(crate) fn match_key(&self) -> Option<String> {
-        match_key(self.artist.as_deref(), &self.title)
     }
 }
 
@@ -347,7 +333,28 @@ impl IdentityIndex {
     /// first, and those of one level by id. Asked with the identity of one
     /// of its own tracks, that track is among them.
     pub(crate) fn matches(&self, identity: &TrackIdentity) -> Vec<TrackMatch> {
-        self.matching(&identity.folded(), None)
+        let folded = identity.folded();
+        let bucket = |map: &HashMap<String, Vec<i64>>, key: &Option<String>| {
+            key.as_ref()
+                .and_then(|key| map.get(key))
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .to_vec()
+        };
+        let mut candidates = bucket(&self.by_isrc, &folded.isrc);
+        candidates.extend(bucket(&self.by_recording, &folded.recording_id));
+        candidates.extend(bucket(&self.by_key, &folded.key));
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut matches: Vec<TrackMatch> = candidates
+            .into_iter()
+            .filter_map(|track_id| {
+                let level = folded.compare(&self.tracks[&track_id])?;
+                Some(TrackMatch { track_id, level })
+            })
+            .collect();
+        matches.sort_unstable_by_key(|found| (Reverse(found.level), found.track_id));
+        matches
     }
 
     /// The track of the library, whose `tracks` these are, that a host
@@ -382,37 +389,17 @@ impl IdentityIndex {
             .map(|track| track.id)
     }
 
-    /// The other tracks of the library that are the song of its track
-    /// `id`, as [`Self::matches`] tells them.
-    #[cfg(test)]
-    pub(crate) fn matches_of(&self, id: i64) -> Vec<TrackMatch> {
-        self.tracks
-            .get(&id)
-            .map(|folded| self.matching(folded, Some(id)))
-            .unwrap_or_default()
-    }
-
-    /// The library as sets of tracks that are one song, tied by matches of
-    /// `at_least` this level; a track that matches no other is in none.
-    /// The sets are in the order of their first tracks.
+    /// The library as sets of tracks that are one song, tied by matches
+    /// of [`MatchLevel::Strong`] at least and by any match, for one walk
+    /// of it: the second are the first with the weak matches joined in.
+    /// A track that matches no other is in no set, and the sets are in
+    /// the order of their first tracks.
     ///
-    /// A set is everything that is tied together, so at
-    /// [`MatchLevel::Weak`] a track with no duration ties every track of
-    /// its key into one set, whatever their durations.
-    #[cfg(test)]
-    pub(crate) fn groups(&self, at_least: MatchLevel) -> Vec<MatchGroup> {
-        let mut ties = self.ties(at_least < MatchLevel::Exact);
-        if at_least == MatchLevel::Weak {
-            ties.join_weak();
-        }
-        ties.groups()
-    }
-
-    /// The sets of [`Self::groups`] at [`MatchLevel::Strong`] and at
-    /// [`MatchLevel::Weak`], for one walk of the library: the second are
-    /// the first with the weak matches joined in.
+    /// A set is everything that is tied together, so among the weak a
+    /// track with no duration ties every track of its key into one set,
+    /// whatever their durations.
     pub(crate) fn grouped(&self) -> Grouped {
-        let mut ties = self.ties(true);
+        let mut ties = self.ties();
         let strong = ties.groups();
         ties.join_weak();
         Grouped {
@@ -421,10 +408,9 @@ impl IdentityIndex {
         }
     }
 
-    /// Ties the library's tracks by their identifiers and, when `keyed`,
-    /// by their keys as well: the sure matches at once, the weak ones
-    /// set aside.
-    fn ties(&self, keyed: bool) -> Ties {
+    /// Ties the library's tracks by their identifiers and by their
+    /// keys: the sure matches at once, the weak ones set aside.
+    fn ties(&self) -> Ties {
         let mut ids: Vec<i64> = self.tracks.keys().copied().collect();
         ids.sort_unstable();
         let position: HashMap<i64, usize> = ids
@@ -442,28 +428,26 @@ impl IdentityIndex {
             }
         }
         let mut weak = Vec::new();
-        if keyed {
-            for bucket in self.by_key.values().filter(|bucket| bucket.len() > 1) {
-                // By duration, the unknown first: a track is only compared
-                // with those close enough to match.
-                let mut members: Vec<(Option<u64>, i64)> = bucket
-                    .iter()
-                    .map(|id| (self.tracks[id].duration_ms, *id))
-                    .collect();
-                members.sort_unstable();
-                for (index, &(duration, id)) in members.iter().enumerate() {
-                    for &(other_duration, other) in &members[index + 1..] {
-                        if let (Some(duration), Some(other_duration)) = (duration, other_duration)
-                            && other_duration - duration > DURATION_REJECT_MS
-                        {
-                            break;
-                        }
-                        let pair = (position[&id], position[&other]);
-                        match self.tracks[&id].compare(&self.tracks[&other]) {
-                            Some(MatchLevel::Weak) => weak.push(pair),
-                            Some(level) => sets.join(pair.0, pair.1, level),
-                            None => {}
-                        }
+        for bucket in self.by_key.values().filter(|bucket| bucket.len() > 1) {
+            // By duration, the unknown first: a track is only compared
+            // with those close enough to match.
+            let mut members: Vec<(Option<u64>, i64)> = bucket
+                .iter()
+                .map(|id| (self.tracks[id].duration_ms, *id))
+                .collect();
+            members.sort_unstable();
+            for (index, &(duration, id)) in members.iter().enumerate() {
+                for &(other_duration, other) in &members[index + 1..] {
+                    if let (Some(duration), Some(other_duration)) = (duration, other_duration)
+                        && other_duration - duration > DURATION_REJECT_MS
+                    {
+                        break;
+                    }
+                    let pair = (position[&id], position[&other]);
+                    match self.tracks[&id].compare(&self.tracks[&other]) {
+                        Some(MatchLevel::Weak) => weak.push(pair),
+                        Some(level) => sets.join(pair.0, pair.1, level),
+                        None => {}
                     }
                 }
             }
@@ -488,31 +472,6 @@ impl IdentityIndex {
         note(&mut self.by_recording, &folded.recording_id);
         note(&mut self.by_key, &folded.key);
         self.tracks.insert(track.id, folded);
-    }
-
-    fn matching(&self, folded: &Folded, except: Option<i64>) -> Vec<TrackMatch> {
-        let bucket = |map: &HashMap<String, Vec<i64>>, key: &Option<String>| {
-            key.as_ref()
-                .and_then(|key| map.get(key))
-                .map(Vec::as_slice)
-                .unwrap_or_default()
-                .to_vec()
-        };
-        let mut candidates = bucket(&self.by_isrc, &folded.isrc);
-        candidates.extend(bucket(&self.by_recording, &folded.recording_id));
-        candidates.extend(bucket(&self.by_key, &folded.key));
-        candidates.sort_unstable();
-        candidates.dedup();
-        let mut matches: Vec<TrackMatch> = candidates
-            .into_iter()
-            .filter(|&id| Some(id) != except)
-            .filter_map(|track_id| {
-                let level = folded.compare(&self.tracks[&track_id])?;
-                Some(TrackMatch { track_id, level })
-            })
-            .collect();
-        matches.sort_unstable_by_key(|found| (Reverse(found.level), found.track_id));
-        matches
     }
 }
 
@@ -1051,7 +1010,8 @@ mod tests {
 
     fn key(artist: &str, title: &str) -> String {
         song(artist, title)
-            .match_key()
+            .folded()
+            .key
             .unwrap_or_else(|| panic!("{artist} / {title} has a key"))
     }
 
@@ -1405,16 +1365,18 @@ mod tests {
                 duration_ms: Some(1_000),
                 ..TrackIdentity::default()
             };
-            assert_eq!(identity.match_key(), None, "{artist:?} / {title:?}");
-            assert_eq!(identity.compare(&identity.clone()), None);
+            let folded = identity.folded();
+            assert_eq!(folded.key, None, "{artist:?} / {title:?}");
+            assert_eq!(folded.compare(&folded), None);
         }
         let untagged = TrackIdentity {
             title: "Song".into(),
             duration_ms: Some(1_000),
             ..TrackIdentity::default()
         };
-        assert_eq!(untagged.match_key(), None);
-        assert_eq!(untagged.compare(&untagged.clone()), None);
+        let untagged = untagged.folded();
+        assert_eq!(untagged.key, None);
+        assert_eq!(untagged.compare(&untagged), None);
     }
 
     #[test]
@@ -1480,14 +1442,14 @@ mod tests {
                 360,
             )
         };
-        assert_eq!(flac.compare(&by_isrc), Some(Exact));
-        assert_eq!(by_isrc.compare(&flac), Some(Exact));
+        assert_eq!(flac.folded().compare(&by_isrc.folded()), Some(Exact));
+        assert_eq!(by_isrc.folded().compare(&flac.folded()), Some(Exact));
         let by_recording = TrackIdentity {
             isrc: Some("GBAYE0601498".into()),
             recording_id: Some(recording.to_uppercase()),
             ..song("Someone", "Else")
         };
-        assert_eq!(flac.compare(&by_recording), Some(Exact));
+        assert_eq!(flac.folded().compare(&by_recording.folded()), Some(Exact));
 
         // An identifier one side lacks says nothing; one that is no
         // identifier matches nothing.
@@ -1495,8 +1457,8 @@ mod tests {
             isrc: Some(isrc.into()),
             ..TrackIdentity::default()
         };
-        assert_eq!(junk("0").compare(&junk("0")), None);
-        assert_eq!(flac.compare(&junk("GBAYE0601498")), None);
+        assert_eq!(junk("0").folded().compare(&junk("0").folded()), None);
+        assert_eq!(flac.folded().compare(&junk("GBAYE0601498").folded()), None);
     }
 
     #[test]
@@ -1556,14 +1518,14 @@ mod tests {
             (same_album, Some(391_000 - DURATION_REJECT_MS - 1), None),
             (None, Some(200_000), None),
         ] {
-            let other = other(album, duration);
+            let (base, other) = (base.folded(), other(album, duration).folded());
             assert_eq!(base.compare(&other), level, "{album:?} {duration:?}");
             assert_eq!(other.compare(&base), level, "{album:?} {duration:?}");
         }
 
         // Neither names an album: nothing speaks against it.
         let loose = |seconds| timed("Eagles", "Hotel California", None, seconds);
-        assert_eq!(loose(391).compare(&loose(392)), Some(Strong));
+        assert_eq!(loose(391).folded().compare(&loose(392).folded()), Some(Strong));
         // Another version is no match at any length.
         let live = timed(
             "Eagles",
@@ -1571,7 +1533,7 @@ mod tests {
             Some("Hotel California"),
             391,
         );
-        assert_eq!(base.compare(&live), None);
+        assert_eq!(base.folded().compare(&live.folded()), None);
         // Nor is another artist's song of that title.
         let cover = timed(
             "Gipsy Kings",
@@ -1579,15 +1541,18 @@ mod tests {
             Some("Hotel California"),
             391,
         );
-        assert_eq!(base.compare(&cover), None);
+        assert_eq!(base.folded().compare(&cover.folded()), None);
     }
 
     #[test]
     fn other_recording_ids_weaken_a_match_and_other_isrcs_do_not() {
-        let tagged = |isrc: Option<&str>, recording: Option<&str>| TrackIdentity {
-            isrc: isrc.map(str::to_owned),
-            recording_id: recording.map(str::to_owned),
-            ..timed("Artist", "Song", Some("Album"), 200)
+        let tagged = |isrc: Option<&str>, recording: Option<&str>| {
+            TrackIdentity {
+                isrc: isrc.map(str::to_owned),
+                recording_id: recording.map(str::to_owned),
+                ..timed("Artist", "Song", Some("Album"), 200)
+            }
+            .folded()
         };
         let (mono, stereo) = (
             "b1a9c0e9-d987-4042-ae91-78d6a3267d69",
@@ -1644,7 +1609,7 @@ mod tests {
         };
         assert_eq!(by_album_artist("Artist").artist.as_deref(), Some("Artist"));
         assert_eq!(by_album_artist("Various Artists").artist, None);
-        assert_eq!(by_album_artist("Various Artists").match_key(), None);
+        assert_eq!(by_album_artist("Various Artists").folded().key, None);
     }
 
     #[test]
@@ -1729,14 +1694,12 @@ mod tests {
         };
         assert!(index.matches(&nameless).is_empty());
 
-        // A track's own duplicates: itself left out.
-        assert_eq!(
-            ids(&index.matches_of(4)),
-            [(1, Strong), (5, Weak), (6, Weak)]
-        );
-        assert_eq!(ids(&index.matches_of(7)), []);
-        assert_eq!(ids(&index.matches_of(10)), []);
-        assert_eq!(ids(&index.matches_of(99)), []);
+        // Asked with one of its own tracks, that track is among them;
+        // one that is absent is not.
+        let own = |id: usize| ids(&index.matches(&TrackIdentity::of(&tracks[id - 1])));
+        assert_eq!(own(4), [(1, Strong), (4, Strong), (5, Weak), (6, Weak)]);
+        assert_eq!(own(7), [(7, Strong)]);
+        assert_eq!(own(10), [(1, Strong), (4, Strong), (5, Strong), (6, Weak)]);
     }
 
     #[test]
@@ -1826,7 +1789,11 @@ mod tests {
     fn the_index_follows_the_library_as_it_changes() {
         let tracks = [track(1, |_| {}), track(2, |_| {})];
         let mut index = IdentityIndex::of(&tracks);
-        assert_eq!(ids(&index.matches_of(1)), [(2, Strong)]);
+        // The first track's song, as the index has it: itself, and its
+        // copies.
+        let first = TrackIdentity::of(&tracks[0]);
+        let copies = |index: &IdentityIndex| ids(&index.matches(&first));
+        assert_eq!(copies(&index), [(1, Strong), (2, Strong)]);
 
         // Read again as another song, with an ISRC.
         let retagged = track(2, |tags| {
@@ -1834,7 +1801,7 @@ mod tests {
             tags.isrc = Some("USRC17607839".into());
         });
         index.update(&retagged);
-        assert_eq!(ids(&index.matches_of(1)), []);
+        assert_eq!(copies(&index), [(1, Strong)]);
         let asked = TrackIdentity {
             isrc: Some("USRC17607839".into()),
             ..TrackIdentity::default()
@@ -1844,23 +1811,23 @@ mod tests {
         // New, then gone absent, then back, then forgotten.
         let mut added = track(3, |_| {});
         index.update(&added);
-        assert_eq!(ids(&index.matches_of(1)), [(3, Strong)]);
+        assert_eq!(copies(&index), [(1, Strong), (3, Strong)]);
         added.present = false;
         index.update(&added);
-        assert_eq!(ids(&index.matches_of(1)), []);
+        assert_eq!(copies(&index), [(1, Strong)]);
         added.present = true;
         index.update(&added);
-        assert_eq!(ids(&index.matches_of(1)), [(3, Strong)]);
+        assert_eq!(copies(&index), [(1, Strong), (3, Strong)]);
         index.remove(3);
         index.remove(3);
-        assert_eq!(ids(&index.matches_of(1)), []);
+        assert_eq!(copies(&index), [(1, Strong)]);
         index.remove(2);
         assert!(index.matches(&asked).is_empty());
         assert!(index.by_isrc.is_empty() && index.by_key.len() == 1);
     }
 
     #[test]
-    fn the_library_is_grouped_into_songs_at_the_level_asked() {
+    fn the_library_is_grouped_into_songs_by_sure_matches_and_by_any() {
         let titled = |id: i64, title: &str, seconds: Option<u64>, album: Option<&str>| {
             track(id, |tags| {
                 tags.title = title.into();
@@ -1902,17 +1869,16 @@ mod tests {
         ];
         tracks[13].present = false;
         let index = IdentityIndex::of(&tracks);
-        let groups = |level| -> Vec<(MatchLevel, Vec<i64>)> {
-            index
-                .groups(level)
-                .into_iter()
-                .map(|group| (group.level, group.tracks))
+        let grouped = index.grouped();
+        let told = |groups: &[MatchGroup]| -> Vec<(MatchLevel, Vec<i64>)> {
+            groups
+                .iter()
+                .map(|group| (group.level, group.tracks.clone()))
                 .collect()
         };
 
-        assert_eq!(groups(Exact), [(Exact, vec![1, 2]), (Exact, vec![15, 16])]);
         assert_eq!(
-            groups(Strong),
+            told(&grouped.strong),
             [
                 (Exact, vec![1, 2]),
                 (Strong, vec![3, 4]),
@@ -1921,7 +1887,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            groups(Weak),
+            told(&grouped.weak),
             [
                 (Exact, vec![1, 2]),
                 (Weak, vec![3, 4, 5]),
@@ -1930,30 +1896,32 @@ mod tests {
                 (Strong, vec![15, 16, 17]),
             ]
         );
-        // Every pair of a group is found by lookup too, and no other.
-        for group in index.groups(Weak) {
-            for &id in &group.tracks {
+        // What a lookup finds for a track of a group is in the group,
+        // and nothing else is.
+        for group in &grouped.weak {
+            for track in tracks.iter().filter(|track| group.tracks.contains(&track.id)) {
                 assert!(
                     index
-                        .matches_of(id)
+                        .matches(&TrackIdentity::of(track))
                         .iter()
                         .all(|found| group.tracks.contains(&found.track_id)),
-                    "{id}"
+                    "{}",
+                    track.id
                 );
             }
         }
-        assert!(IdentityIndex::default().groups(Weak).is_empty());
+        let nothing = IdentityIndex::default().grouped();
+        assert!(nothing.strong.is_empty() && nothing.weak.is_empty());
     }
 
     #[test]
     fn a_library_of_no_duplicates_has_no_groups() {
         let tracks = crate::library::test_library(2_000);
         let index = IdentityIndex::of(&tracks);
-        assert!(index.groups(Weak).is_empty());
+        assert!(index.grouped().weak.is_empty());
         for track in tracks.iter().step_by(97) {
             let found = index.matches(&TrackIdentity::of(track));
             assert_eq!(ids(&found), [(track.id, Strong)]);
-            assert!(index.matches_of(track.id).is_empty());
         }
     }
 }
