@@ -478,7 +478,7 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
             }
             writing.written.push(TagsWritten {
                 track,
-                path: path.unwrap_or_default(),
+                path,
                 album,
                 result,
                 cover_changed: edit.changes_cover(),
@@ -1188,7 +1188,7 @@ mod tests {
             library.written,
             [TagsWritten {
                 track: id,
-                path: path.clone(),
+                path: Some(path.clone()),
                 album: track.album_identity().to_owned(),
                 result: Ok(Outcome::Written),
                 cover_changed: false,
@@ -1314,16 +1314,16 @@ mod tests {
         assert_eq!(
             results,
             [
-                (ids[0], paths[0].clone(), Ok(Outcome::Written)),
+                (ids[0], Some(paths[0].clone()), Ok(Outcome::Written)),
                 (
                     ids[1],
-                    paths[1].clone(),
+                    Some(paths[1].clone()),
                     Err(WriteError::Unwritable("The file is read-only.".to_owned()))
                 ),
-                (ids[2], paths[2].clone(), Ok(Outcome::Written)),
+                (ids[2], Some(paths[2].clone()), Ok(Outcome::Written)),
                 (
                     i64::MAX,
-                    PathBuf::new(),
+                    None,
                     Err(WriteError::Failed(
                         "The library has no such file any more.".to_owned()
                     ))
