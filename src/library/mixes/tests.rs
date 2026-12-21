@@ -323,7 +323,7 @@ fn keys_that_go_together_sit_together() {
         })
         .collect();
     let names: Vec<String> = features.iter().map(|f| f.key().unwrap().name()).collect();
-    let arranged = order::arranged(&placed, 0);
+    let arranged = order::arranged(&placed);
     // C goes on to G, a fifth up, not to F# across the circle.
     let second = &names[arranged[1] as usize];
     assert!(

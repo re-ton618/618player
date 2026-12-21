@@ -440,7 +440,7 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
         let told = features::all(connection, analysis::VERSION)?;
         let kept = features::kept_mixes(connection, day)?;
         let made = mixes::build(self.cache.every_track(), &heard.tracks, &told, day, &kept);
-        if made.mixes != kept_as_made(&kept, &made) {
+        if !kept_as_made(&kept, &made.mixes) {
             features::keep_mixes(self.cache.connection(), day, &made.mixes)?;
         }
         Ok(made)
@@ -735,20 +735,12 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
     }
 }
 
-/// The mixes that were kept, with the covers `made` gave them: equal to
-/// what was made when nothing is to be written.
-fn kept_as_made(kept: &[mixes::Mix], made: &Mixes) -> Vec<mixes::Mix> {
-    kept.iter()
-        .map(|mix| mixes::Mix {
-            cover: made
-                .mixes
-                .iter()
-                .find(|other| other.rule == mix.rule)
-                .map(|other| other.cover.clone())
-                .unwrap_or_default(),
-            ..mix.clone()
-        })
-        .collect()
+/// Whether the mixes that were kept are the ones made, and nothing is to
+/// be written: the same rules with the same tracks, in the same order. A
+/// mix's cover is not kept.
+fn kept_as_made(kept: &[mixes::Mix], made: &[mixes::Mix]) -> bool {
+    let kept = kept.iter().map(|mix| (&mix.rule, &mix.tracks));
+    kept.eq(made.iter().map(|mix| (&mix.rule, &mix.tracks)))
 }
 
 fn extract_batch(jobs: &[MetadataJob]) -> Vec<TrackUpdate> {

@@ -450,14 +450,16 @@ fn stays(mix: &Mix, least: usize, places: &HashMap<i64, usize>) -> bool {
 /// the mixes are made in: its kind, its minimum and its songs.
 fn rules(songs: &[Song<'_>], day: NaiveDate) -> Vec<(Rule, usize, Pool)> {
     let today = start_ms(day);
+    // The song at `place`, wanted this much but for its skips.
+    let weighed = |place: usize, wanted: f32| {
+        let weight = wanted * songs[place].fondness();
+        (weight > 0.0).then_some((place, weight))
+    };
     let pool = |wanted: &dyn Fn(&Song<'_>) -> Option<f32>| -> Pool {
         songs
             .iter()
             .enumerate()
-            .filter_map(|(place, song)| {
-                let weight = wanted(song)? * song.fondness();
-                (weight > 0.0).then_some((place, weight))
-            })
+            .filter_map(|(place, song)| weighed(place, wanted(song)?))
             .collect()
     };
     let sound = |wanted: &dyn Fn(&Features) -> Option<f32>| -> Pool {
@@ -497,12 +499,14 @@ fn rules(songs: &[Song<'_>], day: NaiveDate) -> Vec<(Rule, usize, Pool)> {
             fresh.then_some(if song.heard.plays == 0 { 2.0 } else { 1.0 })
         }),
     ));
-    for genre in genres(songs) {
-        let named = genre.to_lowercase();
+    for (genre, places) in genres(songs) {
         rules.push((
-            Rule::Genre(genre),
+            Rule::Genre(genre.to_owned()),
             LEAST_OF_A_GENRE,
-            pool(&|song| (genre_of(song.track)? == named).then_some(song.liked())),
+            places
+                .into_iter()
+                .filter_map(|place| weighed(place, songs[place].liked()))
+                .collect(),
         ));
     }
     rules.push((
@@ -558,12 +562,6 @@ fn rules(songs: &[Song<'_>], day: NaiveDate) -> Vec<(Rule, usize, Pool)> {
     rules
 }
 
-/// The genre a track is tagged as, in lower case; none for a blank one.
-fn genre_of(track: &Track) -> Option<String> {
-    let genre = track.genre.as_deref()?.trim();
-    (!genre.is_empty()).then(|| genre.to_lowercase())
-}
-
 /// The first year of the decade a track is of.
 fn decade_of(track: &Track) -> Option<u32> {
     track
@@ -572,35 +570,47 @@ fn decade_of(track: &Track) -> Option<u32> {
         .map(|year| year - year % 10)
 }
 
-/// The genres that get a mix: those with songs enough, the most played
-/// first and then the largest, as the tags of their first track spell
-/// them.
-fn genres(songs: &[Song<'_>]) -> Vec<String> {
-    // By the genre in lower case: its songs, its plays, and its name.
-    let mut found: HashMap<String, (usize, u32, &str)> = HashMap::new();
-    for song in songs {
-        let Some(genre) = genre_of(song.track) else {
-            continue;
-        };
-        let name = song.track.genre.as_deref().unwrap_or_default().trim();
-        let entry = found.entry(genre).or_insert((0, 0, name));
-        entry.0 += 1;
-        entry.1 += song.heard.plays;
+/// The genres that get a mix, each with where its songs are: those with
+/// songs enough, the most played first and then the largest, as the tags
+/// of their first track spell them. A song's genre is put in lower case
+/// here, once, and nowhere else.
+fn genres<'a>(songs: &[Song<'a>]) -> Vec<(&'a str, Vec<usize>)> {
+    /// What the songs of one genre come to.
+    struct Genre<'a> {
+        name: &'a str,
+        songs: Vec<usize>,
+        plays: u32,
     }
-    let mut genres: Vec<(String, (usize, u32, &str))> = found
+    // By the genre in lower case.
+    let mut found: HashMap<String, Genre<'a>> = HashMap::new();
+    for (place, song) in songs.iter().enumerate() {
+        let name = song.track.genre.as_deref().unwrap_or_default().trim();
+        if name.is_empty() {
+            continue;
+        }
+        let genre = found.entry(name.to_lowercase()).or_insert(Genre {
+            name,
+            songs: Vec::new(),
+            plays: 0,
+        });
+        genre.songs.push(place);
+        genre.plays += song.heard.plays;
+    }
+    let mut ranked: Vec<(String, Genre<'a>)> = found
         .into_iter()
-        .filter(|(_, (songs, _, _))| *songs >= LEAST_OF_A_GENRE)
+        .filter(|(_, genre)| genre.songs.len() >= LEAST_OF_A_GENRE)
         .collect();
-    genres.sort_by(|(one, (songs, plays, _)), (other, (other_songs, other_plays, _))| {
-        other_plays
-            .cmp(plays)
-            .then(other_songs.cmp(songs))
+    ranked.sort_by(|(one, genre), (other, other_genre)| {
+        other_genre
+            .plays
+            .cmp(&genre.plays)
+            .then(other_genre.songs.len().cmp(&genre.songs.len()))
             .then(one.cmp(other))
     });
-    genres
+    ranked
         .into_iter()
         .take(GENRE_MIXES)
-        .map(|(_, (_, _, name))| name.to_owned())
+        .map(|(_, genre)| (genre.name, genre.songs))
         .collect()
 }
 
@@ -661,19 +671,14 @@ fn like_lately(songs: &[Song<'_>]) -> Pool {
         .filter(|(_, song)| song.heard.plays_lately == 0)
         .filter_map(|(place, song)| {
             let here = sounding(song.features?);
-            let mut gaps: Vec<f32> = lately
-                .iter()
-                .map(|(_, there)| {
-                    here.iter()
-                        .zip(there)
-                        .map(|(one, other)| (one - other) * (one - other))
-                        .sum::<f32>()
-                        .sqrt()
-                })
-                .collect();
-            gaps.sort_by(f32::total_cmp);
-            let nearest = &gaps[..gaps.len().min(3)];
-            Some((place, nearest.iter().sum::<f32>() / nearest.len() as f32))
+            let gaps = lately.iter().map(|(_, there)| {
+                here.iter()
+                    .zip(there)
+                    .map(|(one, other)| (one - other) * (one - other))
+                    .sum::<f32>()
+                    .sqrt()
+            });
+            Some((place, mean_of_least_three(gaps)))
         })
         .collect();
     near.sort_by(|(place, gap), (other_place, other_gap)| {
@@ -683,6 +688,26 @@ fn like_lately(songs: &[Song<'_>]) -> Pool {
     near.into_iter()
         .map(|(place, gap)| (place, songs[place].fondness() / (0.25 + gap)))
         .collect()
+}
+
+/// The mean of the three least of `gaps`, or of them all when they are
+/// fewer, summed from the least up.
+fn mean_of_least_three(gaps: impl Iterator<Item = f32>) -> f32 {
+    let mut least = [0.0f32; 3];
+    let mut kept = 0;
+    for gap in gaps {
+        // In order: before the first of those kept that is larger.
+        let at = least[..kept]
+            .iter()
+            .position(|other| gap.total_cmp(other).is_lt())
+            .unwrap_or(kept);
+        if at < least.len() {
+            kept = (kept + 1).min(least.len());
+            least[at..kept].rotate_right(1);
+            least[at] = gap;
+        }
+    }
+    least[..kept].iter().sum::<f32>() / kept as f32
 }
 
 /// Draws a mix out of `pool`: each song by how much it is wanted, and no
@@ -762,7 +787,7 @@ fn arrange(songs: &[Song<'_>], picked: &[usize]) -> Vec<i64> {
             }
         })
         .collect();
-    order::arranged(&placed, 0)
+    order::arranged(&placed)
 }
 
 /// Up to four of `tracks` to make a cover of: the first off each album,

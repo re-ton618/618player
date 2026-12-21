@@ -171,13 +171,13 @@ impl State {
         }
     }
 
-    /// The library's mixes came back, of the tracks `track` finds. Whether
-    /// the open mix is no longer among them, and closed.
+    /// The library's mixes came back, of the tracks `track` finds. The
+    /// open mix closes when it is no longer among them.
     pub(super) fn answered<'a>(
         &mut self,
         mixes: Mixes,
         track: impl Fn(i64) -> Option<&'a Track> + Copy,
-    ) -> bool {
+    ) {
         self.asked = None;
         self.failed = false;
         self.day = Some(mixes.day);
@@ -190,7 +190,6 @@ impl State {
         if gone {
             self.opened = None;
         }
-        gone
     }
 }
 
@@ -627,9 +626,9 @@ mod tests {
         assert!(!state.open(Rule::Calm));
         assert_eq!(state.tracks(&Rule::Calm), [1, 2]);
 
-        assert!(!state.answered(mixes(day(15), &[Rule::Calm]), |_| None));
+        state.answered(mixes(day(15), &[Rule::Calm]), |_| None);
         assert!(state.opened().is_some());
-        assert!(state.answered(mixes(day(16), &[Rule::Unheard]), |_| None));
+        state.answered(mixes(day(16), &[Rule::Unheard]), |_| None);
         assert!(state.opened().is_none());
         assert!(!state.close());
     }
