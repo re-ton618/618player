@@ -19,7 +19,7 @@ mod key;
 mod spectrum;
 mod tempo;
 
-pub(crate) use excerpts::{CANCELLED, analyse_file};
+pub(crate) use excerpts::{Failure, analyse_file};
 pub(crate) use key::Key;
 
 /// The analysis whose values these are. Raised when the same file would
@@ -77,6 +77,21 @@ pub(crate) struct Features {
 }
 
 impl Features {
+    /// Whether every value is a number: one that is not cannot be kept.
+    pub(crate) fn finite(&self) -> bool {
+        [
+            self.bpm,
+            self.bpm_confidence,
+            self.loudness_db,
+            self.loudness_range_db,
+            self.brightness_hz,
+            self.energy,
+            self.key_clarity,
+        ]
+        .iter()
+        .all(|value| value.is_finite())
+    }
+
     /// The tempo, when it is sure enough to go by.
     pub(crate) fn tempo(&self) -> Option<f32> {
         (self.bpm > 0.0 && self.bpm_confidence >= LEAST_TEMPO_CONFIDENCE).then_some(self.bpm)

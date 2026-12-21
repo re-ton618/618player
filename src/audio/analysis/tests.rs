@@ -407,11 +407,51 @@ fn what_real_files_are_told_as() {
                     path.file_name().unwrap().to_string_lossy()
                 );
             }
-            Err(error) => println!("# {}: {error}", path.display()),
+            Err(error) => println!("# {}: {error:?}", path.display()),
         }
     }
     println!(
         "# {told} files in {:.1} s",
         started.elapsed().as_secs_f32()
     );
+}
+
+/// A WAV file of `samples` at [`RATE`], one channel of 32-bit floats.
+fn wav(directory: &std::path::Path, samples: &[f32]) -> std::path::PathBuf {
+    let size = samples.len() as u32 * 4;
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend((36 + size).to_le_bytes());
+    bytes.extend(b"WAVEfmt ");
+    bytes.extend(16_u32.to_le_bytes());
+    // IEEE float, one channel.
+    bytes.extend(3_u16.to_le_bytes());
+    bytes.extend(1_u16.to_le_bytes());
+    bytes.extend(RATE.to_le_bytes());
+    bytes.extend((RATE * 4).to_le_bytes());
+    bytes.extend(4_u16.to_le_bytes());
+    bytes.extend(32_u16.to_le_bytes());
+    bytes.extend(b"data");
+    bytes.extend(size.to_le_bytes());
+    for sample in samples {
+        bytes.extend(sample.to_le_bytes());
+    }
+    let path = directory.join("sound.wav");
+    std::fs::write(&path, bytes).expect("the file is written");
+    path
+}
+
+#[test]
+fn broken_samples_are_silence_and_the_file_is_told_all_the_same() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let mut samples = clicks(120.0, 30.0);
+    // Three of them, in the excerpt that is read (from 5 s to 25 s).
+    for (second, broken) in [(10, f32::NAN), (12, f32::NEG_INFINITY), (14, f32::MAX)] {
+        samples[second * RATE as usize] = broken;
+    }
+    let features = analyse_file(&wav(directory.path(), &samples), &|| false)
+        .expect("the file is analysed");
+    assert!(features.finite(), "{features:?}");
+    assert!(features.loudness_db < 0.0, "{features:?}");
+    let tempo = features.tempo().expect("a tempo");
+    assert!((tempo - 120.0).abs() < 1.2, "{tempo}");
 }

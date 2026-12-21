@@ -26,7 +26,7 @@ use rusqlite::Connection;
 
 use super::cache::CacheResult;
 use super::features::{self, Counts, Job};
-use crate::audio::analysis::{self, Features};
+use crate::audio::analysis::{self, Failure, Features};
 
 /// How many tracks are taken from the database at a time: many, so that
 /// the query for them, over every track that is due, is seldom asked.
@@ -68,7 +68,7 @@ pub(crate) struct Progress {
 }
 
 /// What reads a file: the analysis, or a test's stand-in for it.
-type Analyse = fn(&Path, &dyn Fn() -> bool) -> Result<Features, String>;
+type Analyse = fn(&Path, &dyn Fn() -> bool) -> Result<Features, Failure>;
 
 /// What the thread is told from outside.
 struct Control {
@@ -295,8 +295,9 @@ impl<T: FnMut(Progress)> Worker<T> {
     /// when it was told to leave it.
     fn analysed(&self, job: &Job) -> Option<Result<Features, String>> {
         match (self.analyse)(&job.path, &|| self.control.leave()) {
-            Err(error) if error == analysis::CANCELLED => None,
-            told => Some(told),
+            Ok(features) => Some(Ok(features)),
+            Err(Failure::Left) => None,
+            Err(Failure::Failed(why)) => Some(Err(why)),
         }
     }
 
@@ -333,7 +334,7 @@ mod tests {
     /// How long a test waits for the thread before it fails.
     const PATIENCE: Duration = Duration::from_secs(20);
 
-    fn ready(_: &Path, _: &dyn Fn() -> bool) -> Result<Features, String> {
+    fn ready(_: &Path, _: &dyn Fn() -> bool) -> Result<Features, Failure> {
         Ok(told(120.0))
     }
 
@@ -386,7 +387,7 @@ mod tests {
     #[test]
     fn every_track_is_analysed_once_and_a_second_run_finds_nothing_to_do() -> CacheResult<()> {
         static ANALYSED: AtomicUsize = AtomicUsize::new(0);
-        fn counted(path: &Path, leave: &dyn Fn() -> bool) -> Result<Features, String> {
+        fn counted(path: &Path, leave: &dyn Fn() -> bool) -> Result<Features, Failure> {
             ANALYSED.fetch_add(1, Ordering::Relaxed);
             ready(path, leave)
         }
@@ -430,9 +431,9 @@ mod tests {
     #[test]
     fn a_file_that_fails_is_tried_once_and_counted_as_analysed() -> CacheResult<()> {
         static ANALYSED: AtomicUsize = AtomicUsize::new(0);
-        fn failing(_: &Path, _: &dyn Fn() -> bool) -> Result<Features, String> {
+        fn failing(_: &Path, _: &dyn Fn() -> bool) -> Result<Features, Failure> {
             ANALYSED.fetch_add(1, Ordering::Relaxed);
-            Err("drive away".to_owned())
+            Err(Failure::Failed("drive away".to_owned()))
         }
         let (directory, _cache, _) = library(&["a.flac", "b.flac"])?;
         let database = directory.path().join("library.sqlite3");
@@ -484,7 +485,7 @@ mod tests {
     fn the_rest_after_a_track_is_not_waited_out_when_the_analysis_is_dropped() -> CacheResult<()> {
         /// As long as the stand-in takes, so as long as the rest after it.
         const TAKES: Duration = Duration::from_secs(1);
-        fn slow(path: &Path, leave: &dyn Fn() -> bool) -> Result<Features, String> {
+        fn slow(path: &Path, leave: &dyn Fn() -> bool) -> Result<Features, Failure> {
             std::thread::sleep(TAKES);
             ready(path, leave)
         }
@@ -509,14 +510,14 @@ mod tests {
     fn a_file_it_is_in_is_left_when_the_analysis_is_paused_or_dropped() -> CacheResult<()> {
         /// The file the stand-in is in, once it is.
         static INSIDE: Mutex<Option<Sender<()>>> = Mutex::new(None);
-        fn long(_: &Path, leave: &dyn Fn() -> bool) -> Result<Features, String> {
+        fn long(_: &Path, leave: &dyn Fn() -> bool) -> Result<Features, Failure> {
             if let Some(inside) = INSIDE.lock().unwrap().as_ref() {
                 let _ = inside.send(());
             }
             let until = Instant::now() + PATIENCE;
             while Instant::now() < until {
                 if leave() {
-                    return Err(analysis::CANCELLED.to_owned());
+                    return Err(Failure::Left);
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }

@@ -130,6 +130,11 @@ pub(super) fn counts(connection: &Connection, version: u32, now: i64) -> CacheRe
     })
 }
 
+/// Why nothing is kept of a file whose values are not all numbers: its
+/// row would say the file is analysed, and [`all`] tells nothing of a
+/// row without an energy.
+const NOT_FINITE: &str = "what it told is no number";
+
 /// Keeps what the analysis told of `job`'s file, or why it told nothing,
 /// in place of what was kept of the track before: the row is a new one,
 /// and its `analysed_at` is now. A track that went from the database
@@ -140,7 +145,12 @@ pub(super) fn store(
     version: u32,
     told: &Result<Features, String>,
 ) -> CacheResult<()> {
-    let features = told.as_ref().ok();
+    let told: Result<&Features, &str> = match told {
+        Ok(features) if features.finite() => Ok(features),
+        Ok(_) => Err(NOT_FINITE),
+        Err(why) => Err(why),
+    };
+    let features = told.ok();
     let value = |of: fn(&Features) -> f32| features.map(|features| f64::from(of(features)));
     connection.execute(
         "INSERT OR REPLACE INTO track_features
@@ -161,7 +171,7 @@ pub(super) fn store(
             value(|features| features.energy),
             features.and_then(|features| features.key).map(Key::code),
             value(|features| features.key_clarity),
-            told.as_ref().err(),
+            told.err(),
         ],
     )?;
     Ok(())
@@ -353,6 +363,31 @@ pub(super) mod tests {
         let error: String =
             connection.query_row("SELECT error FROM track_features", [], |row| row.get(0))?;
         assert_eq!(error, "no audio");
+        Ok(())
+    }
+
+    #[test]
+    fn values_that_are_no_numbers_are_kept_as_a_failure_not_as_a_track_with_none(
+    ) -> CacheResult<()> {
+        let (_directory, cache, _) = library(&["a.flac"])?;
+        let connection = cache.connection();
+        let jobs = due(connection, 1, now(), 10)?;
+        let broken = Features {
+            energy: f32::NAN,
+            ..told(120.0)
+        };
+
+        store(connection, &jobs[0], 1, &Ok(broken))?;
+
+        assert!(all(connection, 1)?.is_empty());
+        let (error, bpm): (Option<String>, Option<f64>) =
+            connection.query_row("SELECT error, bpm FROM track_features", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        assert_eq!(error.as_deref(), Some(NOT_FINITE));
+        assert_eq!(bpm, None);
+        // As any failure, it is tried again a day on.
+        assert_eq!(due(connection, 1, now() + FAILED_FOR + 60, 10)?, jobs);
         Ok(())
     }
 
