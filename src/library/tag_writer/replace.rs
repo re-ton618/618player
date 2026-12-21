@@ -1,6 +1,13 @@
 //! The copy a file is written into with its new tags, and the step that
 //! puts it in the file's place: a rename within the file's own folder,
 //! which the file system does whole or not at all.
+//!
+//! The copy is another file than the one it replaces, and has of it what
+//! is given to it here: its permissions and, on Unix, its owner and
+//! group, as far as the system lets this user give them. Not kept are its
+//! extended attributes, its access control list (on Windows too), the
+//! other names of a file that has several (hard links, which go on
+//! naming the file as it was) and, on Windows, the time it was made.
 
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -201,7 +208,8 @@ impl Scratch {
     }
 
     /// Puts the copy in the place of `target`, which `was` describes: with
-    /// its permissions, and in one step (`put`, a rename).
+    /// its owner and group where they can be given, with its permissions,
+    /// and in one step (`put`, a rename).
     pub(super) fn replace(
         mut self,
         target: &Path,
@@ -209,6 +217,18 @@ impl Scratch {
         put: impl FnOnce(&Path, &Path) -> io::Result<()>,
     ) -> io::Result<()> {
         self.settle()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt as _, chown};
+
+            // Only its owner's own groups are an unprivileged user's to
+            // give: another user's file keeps its group at least, and
+            // what is refused altogether stays this user's.
+            if chown(&self.path, Some(was.uid()), Some(was.gid())).is_err() {
+                let _ = chown(&self.path, None, Some(was.gid()));
+            }
+        }
+        // After the owner, whose change takes the set-id bits away.
         fs::set_permissions(&self.path, was.permissions())?;
         put(&self.path, target)?;
         // Nothing of the copy is left to take away.

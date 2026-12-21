@@ -785,6 +785,32 @@ fn a_written_file_keeps_its_permissions_and_a_link_to_it_stays_a_link() {
     assert_eq!(tags(&path), whole_tags());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_written_file_keeps_its_group() {
+    use std::os::unix::fs::{MetadataExt as _, chown};
+
+    let (_folder, path) = copy("tagged.flac");
+    // A new file is of the group its user is in first (or its folder's):
+    // another of the user's groups is one only keeping it leaves.
+    let made_with = fs::metadata(&path).unwrap().gid();
+    let groups = std::process::Command::new("id").arg("-G").output().unwrap();
+    let other = String::from_utf8_lossy(&groups.stdout)
+        .split_whitespace()
+        .filter_map(|group| group.parse::<u32>().ok())
+        .find(|&group| group != made_with);
+    let Some(other) = other else {
+        eprintln!("skipped: this user is in one group only, and has no other to give a file");
+        return;
+    };
+    chown(&path, None, Some(other)).unwrap();
+
+    assert_eq!(write(&path, &whole()), Ok(Outcome::Written));
+
+    assert_eq!(fs::metadata(&path).unwrap().gid(), other);
+    assert_eq!(tags(&path), whole_tags());
+}
+
 #[test]
 fn a_file_whose_tags_cannot_be_written_says_so() {
     let folder = tempdir().unwrap();
