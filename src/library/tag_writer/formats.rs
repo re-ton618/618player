@@ -394,10 +394,7 @@ impl Loaded {
 }
 
 fn hash(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::hex(&Sha256::digest(bytes))
 }
 
 /// `text` as a field shows it: none when it is blank.

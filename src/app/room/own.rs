@@ -43,16 +43,22 @@
 //! Whether a guest plays its own copies at all is its user's choice in
 //! Settings, kept beside the workspace as a line of text.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::{kept, MOST_TITLE};
 use crate::library::{known_ms, stands_in, Folded, MatchLevel, MetadataState, Track, TrackIdentity};
 use crate::platform::room::{Mine, Recording, Song};
-
-type StoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+use crate::settings::YesOrNo;
 
 const HEADER: &str = "618player-room-own-v1";
+/// The choice's file: whether a guest plays its own copies or the host's.
+const CHOICE: YesOrNo = YesOrNo {
+    header: HEADER,
+    key: "plays",
+    yes: "own",
+    no: "host",
+    called: "room own copies",
+};
 
 /// How far apart, at most, the lengths of a guest's copy and of the
 /// host's file are for the guest to play its own.
@@ -134,10 +140,10 @@ pub(super) fn mine(track: &Track) -> Mine {
 
 /// What the user chose last; at first, that its own copies are played.
 pub(super) fn saved() -> bool {
-    match load_from(&own_path()) {
+    match CHOICE.load_from(&own_path()) {
         Ok(own) => own.unwrap_or(true),
         Err(error) => {
-            eprintln!("Room own copies restore failed: {error}");
+            crate::platform::report_error(&format!("Room own copies restore failed: {error}"));
             true
         }
     }
@@ -145,8 +151,8 @@ pub(super) fn saved() -> bool {
 
 /// Keeps the choice for the next launch.
 pub(super) fn save(own: bool) {
-    if let Err(error) = save_to(&own_path(), own) {
-        eprintln!("Room own copies save failed: {error}");
+    if let Err(error) = CHOICE.save_to(&own_path(), own) {
+        crate::platform::report_error(&format!("Room own copies save failed: {error}"));
     }
 }
 
@@ -154,36 +160,6 @@ fn own_path() -> PathBuf {
     crate::platform::config_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("618player/room-own-v1.txt")
-}
-
-fn load_from(path: &Path) -> StoreResult<Option<bool>> {
-    let contents = match fs::read_to_string(path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    parse(&contents).map(Some)
-}
-
-fn parse(contents: &str) -> StoreResult<bool> {
-    let mut lines = contents.lines();
-    if lines.next() != Some(HEADER) {
-        return Err("unknown room own copies header".into());
-    }
-    match lines.next().and_then(|line| line.strip_prefix("plays=")) {
-        Some("own") => Ok(true),
-        Some("host") => Ok(false),
-        _ => Err("missing plays line".into()),
-    }
-}
-
-fn save_to(path: &Path, own: bool) -> StoreResult<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let plays = if own { "own" } else { "host" };
-    fs::write(path, format!("{HEADER}\nplays={plays}\n"))?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -385,14 +361,28 @@ mod tests {
     fn the_choice_round_trips_and_a_new_file_plays_own_copies() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("nested/own.txt");
-        assert_eq!(load_from(&path).unwrap(), None);
+        assert_eq!(CHOICE.load_from(&path).unwrap(), None);
         for own in [false, true] {
-            save_to(&path, own).unwrap();
-            assert_eq!(load_from(&path).unwrap(), Some(own));
+            CHOICE.save_to(&path, own).unwrap();
+            assert_eq!(CHOICE.load_from(&path).unwrap(), Some(own));
         }
-        assert!(parse("618player-room-own-v9\nplays=own\n").is_err());
-        assert!(parse(&format!("{HEADER}\nplays=all\n")).is_err());
-        assert!(parse(&format!("{HEADER}\n")).is_err());
+        assert!(CHOICE.parse("618player-room-own-v9\nplays=own\n").is_err());
+        assert!(CHOICE.parse(&format!("{HEADER}\nplays=all\n")).is_err());
+        assert!(CHOICE.parse(&format!("{HEADER}\n")).is_err());
+    }
+
+    #[test]
+    fn the_choice_is_written_and_read_as_the_file_has_always_been() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("own.txt");
+        for (own, written) in [
+            (true, "618player-room-own-v1\nplays=own\n"),
+            (false, "618player-room-own-v1\nplays=host\n"),
+        ] {
+            CHOICE.save_to(&path, own).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), written.as_bytes());
+            assert_eq!(CHOICE.parse(written).unwrap(), own);
+        }
     }
 
     trait Level {

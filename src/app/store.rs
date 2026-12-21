@@ -679,7 +679,9 @@ impl Store {
                 match removed {
                     Ok(()) => gone.push(track),
                     Err(error) => {
-                        eprintln!("Removing a duplicate failed: {error}");
+                        crate::platform::report_error(&format!(
+                            "Removing a duplicate failed: {error}"
+                        ));
                         left.push((track, error));
                     }
                 }
@@ -992,7 +994,7 @@ async fn pick_and_read<T: Send + 'static>(
     let path = match pick_paths(dialog).await {
         Ok(picked) => picked.into_iter().flatten().next(),
         Err(error) => {
-            eprintln!("{what} dialog failed: {error}");
+            crate::platform::report_error(&format!("{what} dialog failed: {error}"));
             None
         }
     }?;

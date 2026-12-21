@@ -5,6 +5,10 @@ use nsh_core::desktop::WindowFrameStyle;
 use nsh_core::desktop::{TitleBarOptions, TitleBarStyle};
 use nsh_core::prelude::*;
 
+mod yes_or_no;
+
+pub(crate) use yes_or_no::YesOrNo;
+
 pub const TITLE: &str = "618 Player";
 pub const APP_ID: &str = "com.player618.app";
 /// The window's size on the first launch, fitted to a smaller display;

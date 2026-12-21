@@ -2110,7 +2110,9 @@ impl State {
                 hearing.waiting = false;
                 if let Some(copy) = track.and_then(|track| hearing.copy_mut(track)) {
                     if copy.whose.give_up_mine() {
-                        eprintln!("An own copy of a room's track failed: {error}");
+                        crate::platform::report_error(&format!(
+                            "An own copy of a room's track failed: {error}"
+                        ));
                         copy.clear_read();
                         failed = track;
                     } else {
@@ -2128,7 +2130,9 @@ impl State {
                 if let Some(copy) = track.and_then(|track| hearing.copy_mut(track))
                     && copy.whose.give_up_mine()
                 {
-                    eprintln!("An own copy of a room's track failed: {error}");
+                    crate::platform::report_error(&format!(
+                        "An own copy of a room's track failed: {error}"
+                    ));
                     copy.clear_read();
                     failed = track;
                 }

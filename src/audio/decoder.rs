@@ -527,21 +527,7 @@ mod tests {
 
     /// A mono 16-bit WAV of `frames` frames of nothing.
     fn wav(frames: u32) -> Vec<u8> {
-        let (rate, size) = (8_000_u32, frames * 2);
-        let mut bytes = b"RIFF".to_vec();
-        bytes.extend((36 + size).to_le_bytes());
-        bytes.extend(b"WAVEfmt ");
-        bytes.extend(16_u32.to_le_bytes());
-        bytes.extend(1_u16.to_le_bytes());
-        bytes.extend(1_u16.to_le_bytes());
-        bytes.extend(rate.to_le_bytes());
-        bytes.extend((rate * 2).to_le_bytes());
-        bytes.extend(2_u16.to_le_bytes());
-        bytes.extend(16_u16.to_le_bytes());
-        bytes.extend(b"data");
-        bytes.extend(size.to_le_bytes());
-        bytes.resize(bytes.len() + size as usize, 0);
-        bytes
+        crate::audio::test_wav(8_000, &vec![0_i16; frames as usize])
     }
 
     /// As a file of the user's own is read: not one that arrives.

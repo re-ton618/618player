@@ -411,7 +411,7 @@ impl Ticker {
             .name("sleep-timer".to_owned())
             .spawn(run)
         {
-            eprintln!("Sleep timer thread failed to start: {error}");
+            crate::platform::report_error(&format!("Sleep timer thread failed to start: {error}"));
         }
         Self { pace }
     }

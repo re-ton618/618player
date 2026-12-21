@@ -42,3 +42,15 @@ pub fn App() -> impl IntoElement {
         .on_close_press(move |_| store.closing())
         .content(app::root)
 }
+
+/// `bytes` written as hex, two lowercase digits a byte.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut written, byte| {
+            let _ = write!(written, "{byte:02x}");
+            written
+        })
+}

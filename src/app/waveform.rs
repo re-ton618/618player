@@ -43,7 +43,7 @@ pub(super) fn saved() -> bool {
     match load_from(&choice_path()) {
         Ok(shown) => shown.unwrap_or(false),
         Err(error) => {
-            eprintln!("Waveform setting restore failed: {error}");
+            crate::platform::report_error(&format!("Waveform setting restore failed: {error}"));
             false
         }
     }
@@ -52,7 +52,7 @@ pub(super) fn saved() -> bool {
 /// Keeps `shown` for the next launch.
 pub(super) fn save(shown: bool) {
     if let Err(error) = save_to(&choice_path(), shown) {
-        eprintln!("Waveform setting save failed: {error}");
+        crate::platform::report_error(&format!("Waveform setting save failed: {error}"));
     }
 }
 
@@ -322,7 +322,7 @@ impl Reader {
             .name("waveform".to_owned())
             .spawn(run)
         {
-            eprintln!("Waveform thread failed to start: {error}");
+            crate::platform::report_error(&format!("Waveform thread failed to start: {error}"));
         }
         Self { desk }
     }
@@ -366,13 +366,16 @@ fn shape_of(
     match read {
         Ok(Some(shape)) => {
             if let Err(error) = cache::save(folder, source, &shape, kept) {
-                eprintln!("Waveform cache write failed: {error}");
+                crate::platform::report_error(&format!("Waveform cache write failed: {error}"));
             }
             Some(Some(shape))
         }
         Ok(None) => None,
         Err(error) => {
-            eprintln!("Waveform of {} failed: {error}", source.path.display());
+            crate::platform::report_error(&format!(
+                "Waveform of {} failed: {error}",
+                source.path.display()
+            ));
             Some(None)
         }
     }
@@ -399,32 +402,12 @@ mod tests {
         Shape::of(vec![level; BUCKETS]).unwrap()
     }
 
-    /// A mono 16-bit WAV at 8 kHz of `frames` frames at `level`.
-    fn wav(frames: u32, level: i16) -> Vec<u8> {
-        let (rate, size) = (8_000_u32, frames * 2);
-        let mut bytes = b"RIFF".to_vec();
-        bytes.extend((36 + size).to_le_bytes());
-        bytes.extend(b"WAVEfmt ");
-        bytes.extend(16_u32.to_le_bytes());
-        bytes.extend(1_u16.to_le_bytes());
-        bytes.extend(1_u16.to_le_bytes());
-        bytes.extend(rate.to_le_bytes());
-        bytes.extend((rate * 2).to_le_bytes());
-        bytes.extend(2_u16.to_le_bytes());
-        bytes.extend(16_u16.to_le_bytes());
-        bytes.extend(b"data");
-        bytes.extend(size.to_le_bytes());
-        for _ in 0..frames {
-            bytes.extend(level.to_le_bytes());
-        }
-        bytes
-    }
-
-    /// A WAV of `frames` frames at `level` in `folder`, as the library
-    /// would know it.
+    /// A mono 16-bit WAV at 8 kHz of `frames` frames at `level` in
+    /// `folder`, as the library would know it.
     fn sound(folder: &Path, name: &str, frames: u32, level: i16) -> Source {
         let path = folder.join(name);
-        fs::write(&path, wav(frames, level)).unwrap();
+        let bytes = crate::audio::test_wav(8_000, &vec![level; frames as usize]);
+        fs::write(&path, bytes).unwrap();
         Source {
             size: fs::metadata(&path).unwrap().len(),
             path,

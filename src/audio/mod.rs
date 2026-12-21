@@ -232,6 +232,55 @@ struct Format {
     channels: usize,
 }
 
+/// A sample of a test's WAV file: a 16-bit integer or a 32-bit float.
+#[cfg(test)]
+pub(crate) trait WavSample: Copy {
+    /// What the file's header says its samples are: 1, integers; 3, floats.
+    const FORMAT: u16;
+    /// The sample's bytes, the least significant first.
+    fn bytes(self) -> impl IntoIterator<Item = u8>;
+}
+
+#[cfg(test)]
+impl WavSample for i16 {
+    const FORMAT: u16 = 1;
+    fn bytes(self) -> impl IntoIterator<Item = u8> {
+        self.to_le_bytes()
+    }
+}
+
+#[cfg(test)]
+impl WavSample for f32 {
+    const FORMAT: u16 = 3;
+    fn bytes(self) -> impl IntoIterator<Item = u8> {
+        self.to_le_bytes()
+    }
+}
+
+/// A WAV file of one channel of `samples` at `rate`, as the tests write
+/// the sound they play, read and analyse.
+#[cfg(test)]
+pub(crate) fn test_wav<S: WavSample>(rate: u32, samples: &[S]) -> Vec<u8> {
+    let width = size_of::<S>() as u16;
+    let size = samples.len() as u32 * u32::from(width);
+    let mut bytes = Vec::with_capacity(44 + size as usize);
+    bytes.extend(b"RIFF");
+    bytes.extend((36 + size).to_le_bytes());
+    bytes.extend(b"WAVEfmt ");
+    bytes.extend(16_u32.to_le_bytes());
+    bytes.extend(S::FORMAT.to_le_bytes());
+    // One channel.
+    bytes.extend(1_u16.to_le_bytes());
+    bytes.extend(rate.to_le_bytes());
+    bytes.extend((rate * u32::from(width)).to_le_bytes());
+    bytes.extend(width.to_le_bytes());
+    bytes.extend((width * 8).to_le_bytes());
+    bytes.extend(b"data");
+    bytes.extend(size.to_le_bytes());
+    bytes.extend(samples.iter().flat_map(|sample| sample.bytes()));
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -460,21 +509,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("own.wav");
         // A minute of quiet, as a WAV file.
-        let (rate, frames) = (44_100_u32, 44_100_u32 * 60);
-        let mut bytes = Vec::new();
-        bytes.extend(b"RIFF");
-        bytes.extend((36 + frames * 2).to_le_bytes());
-        bytes.extend(b"WAVEfmt ");
-        bytes.extend(16_u32.to_le_bytes());
-        bytes.extend(1_u16.to_le_bytes());
-        bytes.extend(1_u16.to_le_bytes());
-        bytes.extend(rate.to_le_bytes());
-        bytes.extend((rate * 2).to_le_bytes());
-        bytes.extend(2_u16.to_le_bytes());
-        bytes.extend(16_u16.to_le_bytes());
-        bytes.extend(b"data");
-        bytes.extend((frames * 2).to_le_bytes());
-        bytes.resize(bytes.len() + frames as usize * 2, 0);
+        let bytes = test_wav(44_100, &vec![0_i16; 44_100 * 60]);
         std::fs::write(&path, &bytes).unwrap();
 
         let (sender, events) = mpsc::channel();

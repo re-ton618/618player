@@ -209,23 +209,13 @@ mod tests {
             tag.push(0);
         }
 
-        let samples = vec![0_u8; 8_000];
-        let mut bytes = b"RIFF".to_vec();
-        bytes.extend((36 + samples.len() as u32 + 8 + tag.len() as u32).to_le_bytes());
-        bytes.extend(b"WAVEfmt ");
-        bytes.extend(16_u32.to_le_bytes());
-        bytes.extend(1_u16.to_le_bytes());
-        bytes.extend(1_u16.to_le_bytes());
-        bytes.extend(8_000_u32.to_le_bytes());
-        bytes.extend(16_000_u32.to_le_bytes());
-        bytes.extend(2_u16.to_le_bytes());
-        bytes.extend(16_u16.to_le_bytes());
-        bytes.extend(b"data");
-        bytes.extend((samples.len() as u32).to_le_bytes());
-        bytes.extend(samples);
+        let mut bytes = crate::audio::test_wav(8_000, &[0_i16; 4_000]);
         bytes.extend(b"id3 ");
         bytes.extend((tag.len() as u32).to_le_bytes());
         bytes.extend(tag);
+        // The RIFF chunk holds the tag's chunk as well as the sound.
+        let riff = bytes.len() as u32 - 8;
+        bytes[4..8].copy_from_slice(&riff.to_le_bytes());
         bytes
     }
 

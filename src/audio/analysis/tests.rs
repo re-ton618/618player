@@ -418,25 +418,8 @@ fn what_real_files_are_told_as() {
 
 /// A WAV file of `samples` at [`RATE`], one channel of 32-bit floats.
 fn wav(directory: &std::path::Path, samples: &[f32]) -> std::path::PathBuf {
-    let size = samples.len() as u32 * 4;
-    let mut bytes = b"RIFF".to_vec();
-    bytes.extend((36 + size).to_le_bytes());
-    bytes.extend(b"WAVEfmt ");
-    bytes.extend(16_u32.to_le_bytes());
-    // IEEE float, one channel.
-    bytes.extend(3_u16.to_le_bytes());
-    bytes.extend(1_u16.to_le_bytes());
-    bytes.extend(RATE.to_le_bytes());
-    bytes.extend((RATE * 4).to_le_bytes());
-    bytes.extend(4_u16.to_le_bytes());
-    bytes.extend(32_u16.to_le_bytes());
-    bytes.extend(b"data");
-    bytes.extend(size.to_le_bytes());
-    for sample in samples {
-        bytes.extend(sample.to_le_bytes());
-    }
     let path = directory.join("sound.wav");
-    std::fs::write(&path, bytes).expect("the file is written");
+    std::fs::write(&path, crate::audio::test_wav(RATE, samples)).expect("the file is written");
     path
 }
 

@@ -1449,22 +1449,7 @@ mod tests {
 
     /// Writes `samples` as a mono 16-bit WAV file.
     fn wav(path: &Path, rate: u32, samples: &[i16]) {
-        let size = samples.len() as u32 * 2;
-        let mut bytes = Vec::new();
-        bytes.extend(b"RIFF");
-        bytes.extend((36 + size).to_le_bytes());
-        bytes.extend(b"WAVEfmt ");
-        bytes.extend(16_u32.to_le_bytes());
-        bytes.extend(1_u16.to_le_bytes());
-        bytes.extend(1_u16.to_le_bytes());
-        bytes.extend(rate.to_le_bytes());
-        bytes.extend((rate * 2).to_le_bytes());
-        bytes.extend(2_u16.to_le_bytes());
-        bytes.extend(16_u16.to_le_bytes());
-        bytes.extend(b"data");
-        bytes.extend(size.to_le_bytes());
-        bytes.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
-        std::fs::write(path, bytes).unwrap();
+        std::fs::write(path, crate::audio::test_wav(rate, samples)).unwrap();
     }
 
     /// The tone cut into two files, and the folder that holds them.
