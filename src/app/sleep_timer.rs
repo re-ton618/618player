@@ -303,22 +303,51 @@ pub(super) fn parse_minutes(typed: &str) -> Option<u32> {
     (1..=MOST_MINUTES).contains(&minutes).then_some(minutes)
 }
 
-/// What the armed timer is going to do and when, as the tab and the bar's
-/// sign say it: "Pausing at 23:30 (in 42 minutes)". None when none is
-/// armed.
-pub(super) fn status(model: &Model) -> Option<String> {
-    let armed = model.sleep_timer.armed?;
-    let due = Local.timestamp_millis_opt(armed.due_ms).single()?;
-    let left_ms = armed.due_ms - (model.clock)().utc_ms;
-    Some(says(
-        model.sleep_timer.action,
-        due.time(),
-        model.dates.hours,
-        left_ms,
-    ))
+/// What the tab and the bar's sign say of the armed timer is made of: it
+/// changes once a minute, once a second in the last, and the sentence is
+/// written from it only then ([`Status::says`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Status {
+    /// When it is due, in milliseconds since 1970 (UTC).
+    due_ms: i64,
+    action: Action,
+    hours: Hours,
+    /// How long is left as it is said ([`said_seconds`]).
+    left_s: u64,
 }
 
-fn says(action: Action, due: NaiveTime, hours: Hours, left_ms: i64) -> String {
+/// The armed timer's [`Status`] now; None when none is armed.
+pub(super) fn status(model: &Model) -> Option<Status> {
+    let armed = model.sleep_timer.armed?;
+    Some(Status {
+        due_ms: armed.due_ms,
+        action: model.sleep_timer.action,
+        hours: model.dates.hours,
+        left_s: said_seconds(armed.due_ms - (model.clock)().utc_ms),
+    })
+}
+
+impl Status {
+    /// What the armed timer is going to do and when: "Pausing at 23:30 (in
+    /// 42 minutes)". None for a due time no clock here says.
+    pub(super) fn says(self) -> Option<String> {
+        let due = Local.timestamp_millis_opt(self.due_ms).single()?;
+        Some(says(self.action, due.time(), self.hours, self.left_s))
+    }
+}
+
+/// How long `left_ms` is in whole seconds, as it is said: seconds under a
+/// minute, else minutes, a started one counted whole.
+fn said_seconds(left_ms: i64) -> u64 {
+    let seconds = u64::try_from(left_ms).unwrap_or(0).div_ceil(1000);
+    if seconds < 60 {
+        seconds
+    } else {
+        seconds.div_ceil(60) * 60
+    }
+}
+
+fn says(action: Action, due: NaiveTime, hours: Hours, left_s: u64) -> String {
     let doing = match action {
         Action::Pause => "Pausing",
         Action::Close => "Pausing and closing",
@@ -332,21 +361,20 @@ fn says(action: Action, due: NaiveTime, hours: Hours, left_ms: i64) -> String {
         }
         Hours::TwentyFour => format!("{:02}:{minute:02}", due.hour()),
     };
-    format!("{doing} at {at} (in {})", left(left_ms))
+    format!("{doing} at {at} (in {})", left(left_s))
 }
 
-/// How long `left_ms` is, in words: seconds under a minute, else minutes,
-/// a started one counted whole, under their hours.
-fn left(left_ms: i64) -> String {
-    let count = |many: i64, one: &str| {
+/// How long `seconds` is, in words: seconds under a minute, else minutes
+/// under their hours.
+fn left(seconds: u64) -> String {
+    let count = |many: u64, one: &str| {
         let plural = if many == 1 { "" } else { "s" };
         format!("{many} {one}{plural}")
     };
-    let seconds = (left_ms.max(0) + 999) / 1000;
     if seconds < 60 {
         return count(seconds, "second");
     }
-    let minutes = (seconds + 59) / 60;
+    let minutes = seconds / 60;
     match (minutes / 60, minutes % 60) {
         (0, minutes) => count(minutes, "minute"),
         (hours, 0) => count(hours, "hour"),
@@ -576,6 +604,11 @@ mod tests {
 
     const PLAY_PAUSE: super::super::Message = super::super::Message::PlayPausePressed;
 
+    /// What the tab and the bar's sign say of `app`'s timer.
+    fn sentence(app: &Model) -> Option<String> {
+        status(app).and_then(Status::says)
+    }
+
     #[test]
     fn a_timer_fades_what_plays_out_then_pauses_it_and_gives_the_volume_back() {
         let mut app = app();
@@ -586,7 +619,7 @@ mod tests {
         assert!(send(&mut app, Message::Set(When::In(10))).is_empty());
         assert_eq!(app.sleep_timer.pace, Pace::Waiting);
         // The time it says is the clock's where the test runs.
-        let said = status(&app).unwrap();
+        let said = sentence(&app).unwrap();
         assert!(
             said.starts_with("Pausing at ") && said.ends_with(" (in 10 minutes)"),
             "{said}"
@@ -678,7 +711,7 @@ mod tests {
         assert_eq!(app.sleep_timer.pace, Pace::Waiting);
         assert!(tick_at(&mut app, 60_000).is_empty());
         assert!(playing(&app));
-        assert!(status(&app).unwrap().ends_with("(in 15 minutes)"));
+        assert!(sentence(&app).unwrap().ends_with("(in 15 minutes)"));
 
         // Cancelled while it fades: the volume is back, and nothing stops.
         let effects = tick_at(&mut app, 56_000 + 15 * 60_000 - 2_000);
@@ -741,14 +774,14 @@ mod tests {
         let _ = super::super::update(&mut app, PLAY_PAUSE);
         let _ = send(&mut app, Message::ActionChosen(Action::Close));
         let _ = send(&mut app, Message::Set(When::In(5)));
-        let said = status(&app).unwrap();
+        let said = sentence(&app).unwrap();
         assert!(
             said.starts_with("Pausing and closing at ") && said.ends_with(" (in 5 minutes)"),
             "{said}"
         );
         // The armed timer's too: chosen again, it only pauses.
         let _ = send(&mut app, Message::ActionChosen(Action::Pause));
-        assert!(status(&app).unwrap().starts_with("Pausing at"));
+        assert!(sentence(&app).unwrap().starts_with("Pausing at"));
         let _ = send(&mut app, Message::ActionChosen(Action::Close));
 
         let effects = tick_at(&mut app, 300_000);
@@ -984,14 +1017,15 @@ mod tests {
     #[test]
     fn what_a_timer_will_do_is_said_with_when_and_how_long_that_is() {
         let due = NaiveTime::from_hms_opt(23, 30, 0).unwrap();
-        let said = says(Action::Pause, due, Hours::TwentyFour, 42 * 60_000);
+        let said = says(Action::Pause, due, Hours::TwentyFour, 42 * 60);
         assert_eq!(said, "Pausing at 23:30 (in 42 minutes)");
-        let said = says(Action::Close, due, Hours::Twelve, 65 * 60_000);
+        let said = says(Action::Close, due, Hours::Twelve, 65 * 60);
         assert_eq!(
             said,
             "Pausing and closing at 11:30 PM (in 1 hour 5 minutes)"
         );
         // A started minute is a whole one; under one, seconds.
+        let left = |left_ms| left(said_seconds(left_ms));
         assert_eq!(left(41 * 60_000 + 1), "42 minutes");
         assert_eq!(left(60_000), "1 minute");
         assert_eq!(left(59_001), "1 minute");
