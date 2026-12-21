@@ -287,6 +287,22 @@ pub(crate) fn heard(listens: &[Listen], day: NaiveDate) -> HashMap<i64, Heard> {
     heard
 }
 
+/// [`heard`] of a day, kept from one making of the day's mixes to the
+/// next, so that every listen is read for it once. It holds until a
+/// listen it counts is told of, or given to another track.
+pub(crate) struct HeardBefore {
+    pub(crate) day: NaiveDate,
+    pub(crate) tracks: HashMap<i64, Heard>,
+}
+
+impl HeardBefore {
+    /// Whether `listen` is one of those it counts: it started before the
+    /// day did.
+    pub(crate) fn counts(&self, listen: &Listen) -> bool {
+        listen.started.local_ms() < start_ms(self.day)
+    }
+}
+
 /// Midnight at the start of `day`, in milliseconds on the wall clock.
 fn start_ms(day: NaiveDate) -> i64 {
     day.and_time(chrono::NaiveTime::MIN)

@@ -128,6 +128,7 @@ fn run(
         listening: true,
         analysis,
         analyser: None,
+        heard: None,
     };
 
     service.emit(LibraryEvent::Loaded(service.cache.tracks()));
@@ -211,6 +212,9 @@ struct Service<E> {
     /// The analysis of the tracks, from the first time the library is
     /// complete: it starts behind the scan, not beside it.
     analyser: Option<Analyser>,
+    /// What the listens before a day tell of each track, from when that
+    /// day's mixes were last made.
+    heard: Option<mixes::HeardBefore>,
 }
 
 /// The edits of one [`LibraryCommand::WriteTags`], while they are written.
@@ -281,6 +285,10 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
             LibraryCommand::RecordListen(listen) => {
                 if let Err(error) = self.cache.record_listen(&listen) {
                     self.fail(error);
+                }
+                // A listen from before the day is the day's mixes' to count.
+                if self.heard.as_ref().is_some_and(|kept| kept.counts(&listen)) {
+                    self.heard = None;
                 }
             }
             LibraryCommand::Stats(period) => match self.stats(period) {
@@ -395,8 +403,10 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
             .collect();
         match self.cache.merge_duplicates(&allowed) {
             Ok(plays) => {
-                // The stats are of other tracks from here on.
+                // The stats are of other tracks from here on, and so is
+                // what the day's mixes count.
                 self.unsettled |= !removals.is_empty();
+                self.heard = None;
                 Merged {
                     removals,
                     refused,
@@ -416,17 +426,20 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
     /// The mixes of `day`: the ones made for it before as they were, and
     /// what the tracks analysed since add to them.
     fn mixes(&mut self, day: NaiveDate) -> CacheResult<Mixes> {
-        let listens = self.cache.listens_since(i64::MIN)?;
+        // Every listen is read once for a day: what is listened to on the
+        // day itself is not the day's mixes' to count.
+        let heard = match &mut self.heard {
+            Some(heard) if heard.day == day => heard,
+            other => {
+                let listens = self.cache.listens_since(i64::MIN)?;
+                let tracks = mixes::heard(&listens, day);
+                other.insert(mixes::HeardBefore { day, tracks })
+            }
+        };
         let connection = self.cache.connection();
         let told = features::all(connection, analysis::VERSION)?;
         let kept = features::kept_mixes(connection, day)?;
-        let made = mixes::build(
-            self.cache.every_track(),
-            &mixes::heard(&listens, day),
-            &told,
-            day,
-            &kept,
-        );
+        let made = mixes::build(self.cache.every_track(), &heard.tracks, &told, day, &kept);
         if made.mixes != kept_as_made(&kept, &made) {
             features::keep_mixes(self.cache.connection(), day, &made.mixes)?;
         }
@@ -1031,6 +1044,74 @@ mod tests {
             }
         }
         assert_eq!(made(&library), first);
+        library.stop();
+    }
+
+    #[test]
+    fn the_days_mixes_count_a_listen_of_an_earlier_day_told_or_merged_after_they_were_made() {
+        use crate::library::listens::{Listen, ListenEnd};
+        use crate::library::Seen;
+
+        let (home, music) = music();
+        let [best, second, _] = copies(&music);
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| all_read(library, 7));
+        let track = |library: &Following, path: &Path| {
+            library.tracks.values().find(|track| track.path == path).unwrap().clone()
+        };
+        let (keep, lesser) = (track(&library, &best), track(&library, &second));
+        let other = library.named("1.wav").unwrap().id;
+
+        let day = NaiveDate::from_ymd_opt(2024, 6, 15).unwrap();
+        // How many songs On Repeat has: those played twice in the month
+        // before the day.
+        let repeated = |library: &Following| {
+            library.send(LibraryCommand::Mixes(day));
+            let deadline = Instant::now() + PATIENCE;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match library.events.recv_timeout(left).expect("the mixes") {
+                    LibraryEvent::Mixes(made) => {
+                        let on_repeat = |awaited: &&mixes::Awaited| awaited.title == "On Repeat";
+                        break made.awaited.iter().find(on_repeat).map(|awaited| awaited.has);
+                    }
+                    LibraryEvent::Failed(error) => panic!("{error}"),
+                    _ => {}
+                }
+            }
+        };
+        assert_eq!(repeated(&library), Some(0));
+
+        // Plays of the day before, told only now: two of one track, and
+        // one of each of two copies of a song.
+        let noon_before = 1_718_366_400_000;
+        let heard = |track_id: i64, minutes: i64| {
+            LibraryCommand::RecordListen(Listen {
+                track_id,
+                started: Moment {
+                    utc_ms: noon_before + minutes * 60_000,
+                    offset_min: 0,
+                },
+                heard_ms: 60_000,
+                counted: true,
+                end: Some(ListenEnd::Finished),
+            })
+        };
+        for (track, minutes) in [(other, 0), (other, 5), (keep.id, 10), (lesser.id, 15)] {
+            library.send(heard(track, minutes));
+        }
+        assert_eq!(repeated(&library), Some(1));
+
+        // The copies merged, both plays are the kept copy's.
+        let merged = merge(
+            &mut library,
+            vec![Merge {
+                keep: Seen::of(&keep),
+                remove: vec![Seen::of(&lesser)],
+            }],
+        );
+        assert_eq!(merged.plays, [(keep.id, 2), (lesser.id, 0)]);
+        assert_eq!(repeated(&library), Some(2));
         library.stop();
     }
 
