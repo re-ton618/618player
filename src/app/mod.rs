@@ -758,8 +758,7 @@ enum Effect {
     PastePreferences,
     /// Asks for a newer version of the app and shows what came of it.
     CheckForUpdates,
-    /// Closes the app, as its window's close button does: the sleep
-    /// timer's.
+    /// Closes the app, as its window's close button does.
     Quit,
     /// Waits a moment for the library to write what it was sent: the app
     /// is closing.

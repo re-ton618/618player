@@ -35,13 +35,29 @@ pub(super) fn sample_rate(hertz: u32) -> String {
 /// A length of time as people say it, to the minute past one: "2 hr 13
 /// min", "48 min", "35 sec".
 pub(in crate::app) fn total_duration(milliseconds: u64) -> String {
-    let seconds = milliseconds / 1_000;
-    let (hours, minutes) = (seconds / 3_600, seconds / 60 % 60);
-    match (hours, minutes) {
-        (0, 0) => format!("{seconds} sec"),
-        (0, minutes) => format!("{minutes} min"),
-        (hours, 0) => format!("{hours} hr"),
-        (hours, minutes) => format!("{hours} hr {minutes} min"),
+    spoken(milliseconds / 1_000, ["sec", "min", "hr"], false)
+}
+
+/// How long is left, in words, to the minute past one: "1 hour 5
+/// minutes", "42 minutes", "59 seconds".
+pub(in crate::app) fn time_left(seconds: u64) -> String {
+    spoken(seconds, ["second", "minute", "hour"], true)
+}
+
+/// `seconds` in hours and minutes, or in seconds under a minute: each
+/// count followed by its unit of `units` (second, minute, hour), with an
+/// "s" where `plurals` asks and the count is not one.
+fn spoken(seconds: u64, units: [&str; 3], plurals: bool) -> String {
+    let [second, minute, hour] = units;
+    let count = |many: u64, unit: &str| {
+        let plural = if plurals && many != 1 { "s" } else { "" };
+        format!("{many} {unit}{plural}")
+    };
+    match (seconds / 3_600, seconds / 60 % 60) {
+        (0, 0) => count(seconds, second),
+        (0, minutes) => count(minutes, minute),
+        (hours, 0) => count(hours, hour),
+        (hours, minutes) => format!("{} {}", count(hours, hour), count(minutes, minute)),
     }
 }
 

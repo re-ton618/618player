@@ -117,14 +117,12 @@ pub(super) fn sleep_timer() -> impl IntoElement {
 /// off; nothing while none is set.
 fn armed(store: Store) -> View {
     let border = move || theme().border;
-    let status = store.select(sleep_timer::status);
-    let is_armed = computed(move || status.with(Option::is_some));
-    let said = move || SharedString::from(status.get().unwrap_or_default());
+    let said = said(store);
 
     view()
         .w_full()
         .flex_shrink_0()
-        .child(when(is_armed, move || {
+        .child(when(sleep_timer_armed(store), move || {
             view()
                 .w_full()
                 .min_h(px(ui::ROW_HEIGHT))
@@ -139,7 +137,7 @@ fn armed(store: Store) -> View {
                         .justify_center()
                         .role(AccessibilityRole::Text)
                         .child(
-                            text(said)
+                            text(move || said.get())
                                 .text_size(px(TEXT_SIZE))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(move || theme().primary),
@@ -216,7 +214,7 @@ fn entry(
 /// ([`sleep_timer_armed`]), and gives it its width and its edge.
 pub(in crate::app) fn sleep_timer_cell(opened: impl Fn() + 'static) -> ButtonElement {
     let store = store();
-    let status = store.select(sleep_timer::status);
+    let said = said(store);
     chrome_button(
         Icon::Moon,
         BAR_ICON_SIZE,
@@ -227,9 +225,21 @@ pub(in crate::app) fn sleep_timer_cell(opened: impl Fn() + 'static) -> ButtonEle
             opened();
         },
     )
-    .tooltip(hint(move || {
-        SharedString::from(status.get().unwrap_or_default())
-    }))
+    .tooltip(hint(move || said.get()))
+}
+
+/// What the armed timer will do and when, as the tab and the bar's sign
+/// say it ([`sleep_timer::Status::says`]); nothing while none is armed.
+/// The sentence is written again only when what it says changes.
+fn said(store: Store) -> Memo<SharedString> {
+    let status = store.select(sleep_timer::status);
+    computed(move || {
+        status
+            .get()
+            .and_then(sleep_timer::Status::says)
+            .unwrap_or_default()
+            .into()
+    })
 }
 
 /// Whether a sleep timer is armed: while it is, the bars show

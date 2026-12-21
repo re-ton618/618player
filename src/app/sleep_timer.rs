@@ -28,12 +28,13 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::offset::LocalResult;
-use chrono::{DateTime, Local, NaiveTime, TimeZone, Timelike};
+use chrono::{DateTime, Local, NaiveTime, TimeZone};
 use nsh_core::prelude::*;
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::dates::Hours;
 use super::store::Store;
+use super::view::time_left;
 use super::{Effect, Model, room};
 use crate::audio;
 
@@ -81,10 +82,9 @@ pub(super) enum Message {
 }
 
 /// How often the timer wants to look at the clock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pace {
     /// Not at all: none is armed.
-    #[default]
     Idle,
     Waiting,
     /// It fades what sounds.
@@ -109,21 +109,40 @@ struct Armed {
     /// How long before that the fade starts: [`FADE_MS`], or all of a
     /// timer set for sooner.
     fade_ms: i64,
+    /// The fade is under way or a tick away: the clock is looked at
+    /// more often.
+    fading: bool,
+}
+
+/// What the fade has the engine sound at in place of the user's volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Faded {
+    /// The user's volume it was lowered from.
+    from: u8,
+    /// The volume the engine was last given.
+    given: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct State {
     armed: Option<Armed>,
     action: Action,
-    /// The volume the engine was last given in place of the user's, and
-    /// the user's it was lowered from, while the fade has lowered it.
-    faded: Option<(u8, u8)>,
-    pace: Pace,
+    /// What the fade has lowered, while it has.
+    faded: Option<Faded>,
 }
 
 impl State {
     pub(super) const fn is_armed(&self) -> bool {
         self.armed.is_some()
+    }
+
+    /// How often the timer wants to look at the clock.
+    const fn pace(&self) -> Pace {
+        match self.armed {
+            None => Pace::Idle,
+            Some(Armed { fading: false, .. }) => Pace::Waiting,
+            Some(Armed { fading: true, .. }) => Pace::Fading,
+        }
     }
 
     pub(super) const fn action(&self) -> Action {
@@ -156,6 +175,7 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
             model.sleep_timer.armed = Some(Armed {
                 due_ms,
                 fade_ms: FADE_MS.min(due_ms - now_ms),
+                fading: false,
             });
             // One that was fading starts over, at the user's volume.
             let mut effects: Vec<Effect> = model.sleep_timer.restore(volume).into_iter().collect();
@@ -168,7 +188,6 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
         }
         Message::CancelPressed => {
             model.sleep_timer.armed = None;
-            model.sleep_timer.pace = Pace::Idle;
             model.sleep_timer.restore(volume).into_iter().collect()
         }
         Message::Tick => look(model, now_ms),
@@ -184,7 +203,6 @@ fn look(model: &mut Model, now_ms: i64) -> Vec<Effect> {
     let volume = model.playback.volume();
     if left_ms <= 0 {
         model.sleep_timer.armed = None;
-        model.sleep_timer.pace = Pace::Idle;
         // The bar's own pause, and only of what sounds: pressed on a
         // silent player it would start it.
         let mut effects = if room::sounding(model) {
@@ -200,18 +218,21 @@ fn look(model: &mut Model, now_ms: i64) -> Vec<Effect> {
     }
     // A tick early, so the first step of the fade is not a late one.
     let fading = left_ms <= armed.fade_ms + WAITING_PERIOD.as_millis() as i64;
-    model.sleep_timer.pace = if fading { Pace::Fading } else { Pace::Waiting };
+    model.sleep_timer.armed = Some(Armed { fading, ..armed });
     if left_ms >= armed.fade_ms || !room::sounding(model) {
         return Vec::new();
     }
     // From the user's volume as it is now: one changed meanwhile was
     // given to the engine whole, and is lowered again.
-    let lowered = faded_volume(volume, left_ms, armed.fade_ms);
-    if model.sleep_timer.faded == Some((volume, lowered)) {
+    let faded = Faded {
+        from: volume,
+        given: faded_volume(volume, left_ms, armed.fade_ms),
+    };
+    if model.sleep_timer.faded == Some(faded) {
         return Vec::new();
     }
-    model.sleep_timer.faded = Some((volume, lowered));
-    vec![Effect::Player(audio::Command::Volume(lowered))]
+    model.sleep_timer.faded = Some(faded);
+    vec![Effect::Player(audio::Command::Volume(faded.given))]
 }
 
 /// The volume `left_ms` before a timer is due, of a fade `fade_ms` long
@@ -303,55 +324,56 @@ pub(super) fn parse_minutes(typed: &str) -> Option<u32> {
     (1..=MOST_MINUTES).contains(&minutes).then_some(minutes)
 }
 
-/// What the armed timer is going to do and when, as the tab and the bar's
-/// sign say it: "Pausing at 23:30 (in 42 minutes)". None when none is
-/// armed.
-pub(super) fn status(model: &Model) -> Option<String> {
-    let armed = model.sleep_timer.armed?;
-    let due = Local.timestamp_millis_opt(armed.due_ms).single()?;
-    let left_ms = armed.due_ms - (model.clock)().utc_ms;
-    Some(says(
-        model.sleep_timer.action,
-        due.time(),
-        model.dates.hours,
-        left_ms,
-    ))
+/// What the tab and the bar's sign say of the armed timer is made of: it
+/// changes once a minute, once a second in the last, and the sentence is
+/// written from it only then ([`Status::says`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Status {
+    /// When it is due, in milliseconds since 1970 (UTC).
+    due_ms: i64,
+    action: Action,
+    hours: Hours,
+    /// How long is left as it is said ([`said_seconds`]).
+    left_s: u64,
 }
 
-fn says(action: Action, due: NaiveTime, hours: Hours, left_ms: i64) -> String {
+/// The armed timer's [`Status`] now; None when none is armed.
+pub(super) fn status(model: &Model) -> Option<Status> {
+    let armed = model.sleep_timer.armed?;
+    Some(Status {
+        due_ms: armed.due_ms,
+        action: model.sleep_timer.action,
+        hours: model.dates.hours,
+        left_s: said_seconds(armed.due_ms - (model.clock)().utc_ms),
+    })
+}
+
+impl Status {
+    /// What the armed timer is going to do and when: "Pausing at 23:30 (in
+    /// 42 minutes)". None for a due time no clock here says.
+    pub(super) fn says(self) -> Option<String> {
+        let due = Local.timestamp_millis_opt(self.due_ms).single()?;
+        Some(says(self.action, due.time(), self.hours, self.left_s))
+    }
+}
+
+/// How long `left_ms` is in whole seconds, as it is said: seconds under a
+/// minute, else minutes, a started one counted whole.
+fn said_seconds(left_ms: i64) -> u64 {
+    let seconds = u64::try_from(left_ms).unwrap_or(0).div_ceil(1000);
+    if seconds < 60 {
+        seconds
+    } else {
+        seconds.div_ceil(60) * 60
+    }
+}
+
+fn says(action: Action, due: NaiveTime, hours: Hours, left_s: u64) -> String {
     let doing = match action {
         Action::Pause => "Pausing",
         Action::Close => "Pausing and closing",
     };
-    let minute = due.minute();
-    let at = match hours {
-        Hours::Twelve => {
-            let (afternoon, hour) = due.hour12();
-            let half = if afternoon { "PM" } else { "AM" };
-            format!("{hour}:{minute:02} {half}")
-        }
-        Hours::TwentyFour => format!("{:02}:{minute:02}", due.hour()),
-    };
-    format!("{doing} at {at} (in {})", left(left_ms))
-}
-
-/// How long `left_ms` is, in words: seconds under a minute, else minutes,
-/// a started one counted whole, under their hours.
-fn left(left_ms: i64) -> String {
-    let count = |many: i64, one: &str| {
-        let plural = if many == 1 { "" } else { "s" };
-        format!("{many} {one}{plural}")
-    };
-    let seconds = (left_ms.max(0) + 999) / 1000;
-    if seconds < 60 {
-        return count(seconds, "second");
-    }
-    let minutes = (seconds + 59) / 60;
-    match (minutes / 60, minutes % 60) {
-        (0, minutes) => count(minutes, "minute"),
-        (hours, 0) => count(hours, "hour"),
-        (hours, minutes) => format!("{} {}", count(hours, "hour"), count(minutes, "minute")),
-    }
+    format!("{doing} at {} (in {})", hours.write(due), time_left(left_s))
 }
 
 /// What tells the timer to look at the clock, from a thread of its own: at
@@ -404,7 +426,7 @@ impl Ticker {
 /// Has the timer of `store`'s model told to look at the clock, at the pace
 /// it asks for. The ticker's thread is started with the first timer set.
 pub(super) fn bind(store: Store) {
-    let pace = store.select(|model| model.sleep_timer.pace);
+    let pace = store.select(|model| model.sleep_timer.pace());
     let (ticks, mut ticked) = unbounded_channel();
     spawn(async move {
         while ticked.recv().await.is_some() {
@@ -426,22 +448,9 @@ pub(super) fn bind(store: Store) {
     });
 }
 
-/// Closes the app as its window's close button does: what closing saves
-/// is saved first (the session, the queue, what was listened to), and a
-/// room is left. Where the app has no window of its own to close (a
-/// phone), nothing closes; the tab does not offer it there.
-pub(super) fn quit(store: Store) {
-    // Once the update that asked is carried out whole: what it saves is
-    // then written before what closing does, which is the last word.
-    spawn(async move {
-        store.closing();
-        nsh_core::element::desktop::quit();
-    });
-}
-
 #[cfg(test)]
 mod tests {
-    use chrono::{FixedOffset, NaiveDate, NaiveDateTime};
+    use chrono::{FixedOffset, NaiveDate, NaiveDateTime, Timelike};
 
     use super::*;
 
@@ -576,6 +585,11 @@ mod tests {
 
     const PLAY_PAUSE: super::super::Message = super::super::Message::PlayPausePressed;
 
+    /// What the tab and the bar's sign say of `app`'s timer.
+    fn sentence(app: &Model) -> Option<String> {
+        status(app).and_then(Status::says)
+    }
+
     #[test]
     fn a_timer_fades_what_plays_out_then_pauses_it_and_gives_the_volume_back() {
         let mut app = app();
@@ -584,9 +598,9 @@ mod tests {
         assert!(playing(&app));
 
         assert!(send(&mut app, Message::Set(When::In(10))).is_empty());
-        assert_eq!(app.sleep_timer.pace, Pace::Waiting);
+        assert_eq!(app.sleep_timer.pace(), Pace::Waiting);
         // The time it says is the clock's where the test runs.
-        let said = status(&app).unwrap();
+        let said = sentence(&app).unwrap();
         assert!(
             said.starts_with("Pausing at ") && said.ends_with(" (in 10 minutes)"),
             "{said}"
@@ -594,10 +608,10 @@ mod tests {
         // It waits: the volume is the user's.
         assert!(tick_at(&mut app, 300_000).is_empty());
         assert!(tick_at(&mut app, 590_000).is_empty());
-        assert_eq!(app.sleep_timer.pace, Pace::Waiting);
+        assert_eq!(app.sleep_timer.pace(), Pace::Waiting);
         // A tick before the fade, the ticks come faster.
         assert!(tick_at(&mut app, 591_500).is_empty());
-        assert_eq!(app.sleep_timer.pace, Pace::Fading);
+        assert_eq!(app.sleep_timer.pace(), Pace::Fading);
 
         // The last eight seconds: lower and lower, a volume told once.
         let effects = tick_at(&mut app, 596_000);
@@ -623,7 +637,7 @@ mod tests {
         assert!(!effects.contains(&Effect::Quit));
         assert!(!playing(&app));
         assert!(!app.sleep_timer.is_armed());
-        assert_eq!(app.sleep_timer.pace, Pace::Idle);
+        assert_eq!(app.sleep_timer.pace(), Pace::Idle);
         assert_eq!(status(&app), None);
         // It is done with: a later tick does nothing.
         assert!(tick_at(&mut app, 601_000).is_empty());
@@ -675,17 +689,17 @@ mod tests {
         assert_eq!(commands(&effects), [&audio::Command::Volume(50)]);
         let effects = send(&mut app, Message::Set(When::In(15)));
         assert_eq!(commands(&effects), [&audio::Command::Volume(100)]);
-        assert_eq!(app.sleep_timer.pace, Pace::Waiting);
+        assert_eq!(app.sleep_timer.pace(), Pace::Waiting);
         assert!(tick_at(&mut app, 60_000).is_empty());
         assert!(playing(&app));
-        assert!(status(&app).unwrap().ends_with("(in 15 minutes)"));
+        assert!(sentence(&app).unwrap().ends_with("(in 15 minutes)"));
 
         // Cancelled while it fades: the volume is back, and nothing stops.
         let effects = tick_at(&mut app, 56_000 + 15 * 60_000 - 2_000);
         assert_eq!(commands(&effects), [&audio::Command::Volume(25)]);
         let effects = send(&mut app, Message::CancelPressed);
         assert_eq!(commands(&effects), [&audio::Command::Volume(100)]);
-        assert_eq!(app.sleep_timer.pace, Pace::Idle);
+        assert_eq!(app.sleep_timer.pace(), Pace::Idle);
         assert!(tick_at(&mut app, 3_600_000).is_empty());
         assert!(playing(&app));
         // Cancelling none is nothing.
@@ -741,14 +755,14 @@ mod tests {
         let _ = super::super::update(&mut app, PLAY_PAUSE);
         let _ = send(&mut app, Message::ActionChosen(Action::Close));
         let _ = send(&mut app, Message::Set(When::In(5)));
-        let said = status(&app).unwrap();
+        let said = sentence(&app).unwrap();
         assert!(
             said.starts_with("Pausing and closing at ") && said.ends_with(" (in 5 minutes)"),
             "{said}"
         );
         // The armed timer's too: chosen again, it only pauses.
         let _ = send(&mut app, Message::ActionChosen(Action::Pause));
-        assert!(status(&app).unwrap().starts_with("Pausing at"));
+        assert!(sentence(&app).unwrap().starts_with("Pausing at"));
         let _ = send(&mut app, Message::ActionChosen(Action::Close));
 
         let effects = tick_at(&mut app, 300_000);
@@ -984,14 +998,15 @@ mod tests {
     #[test]
     fn what_a_timer_will_do_is_said_with_when_and_how_long_that_is() {
         let due = NaiveTime::from_hms_opt(23, 30, 0).unwrap();
-        let said = says(Action::Pause, due, Hours::TwentyFour, 42 * 60_000);
+        let said = says(Action::Pause, due, Hours::TwentyFour, 42 * 60);
         assert_eq!(said, "Pausing at 23:30 (in 42 minutes)");
-        let said = says(Action::Close, due, Hours::Twelve, 65 * 60_000);
+        let said = says(Action::Close, due, Hours::Twelve, 65 * 60);
         assert_eq!(
             said,
             "Pausing and closing at 11:30 PM (in 1 hour 5 minutes)"
         );
         // A started minute is a whole one; under one, seconds.
+        let left = |left_ms| time_left(said_seconds(left_ms));
         assert_eq!(left(41 * 60_000 + 1), "42 minutes");
         assert_eq!(left(60_000), "1 minute");
         assert_eq!(left(59_001), "1 minute");
