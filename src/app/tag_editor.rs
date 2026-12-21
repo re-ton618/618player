@@ -11,11 +11,12 @@
 //! among the fields of several.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use nsh_core::prelude::SharedString;
 
 use super::playback::Transport;
+use super::view::file_name;
 use super::{Effect, Model, room, thumbnails};
 use crate::library::tag_writer::{
     Change, Cover, CoverKind, Date, Edit, Inspected, Outcome, Tags, WriteError,
@@ -190,15 +191,6 @@ impl Target {
     fn name(&self) -> String {
         file_name(&self.path)
     }
-}
-
-/// The name the file at `path` is shown by: its own, else all of the
-/// path.
-pub(super) fn file_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || path.display().to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -981,6 +973,8 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use crate::app::{Message as AppMessage, update as update_app};
     use crate::library::{LibraryEvent, Playlist, test_track};

@@ -1,8 +1,19 @@
 //! How the views write figures and dates: shared by every tab.
 
+use std::path::Path;
+
 use chrono::{DateTime, Local};
 
 use crate::app::dates;
+
+/// The name the file at `path` is shown by: its own, else all of the
+/// path.
+pub(in crate::app) fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
 
 /// Bytes in the largest binary unit under 1024 of them, to a tenth.
 pub(in crate::app) fn file_size(bytes: u64) -> String {

@@ -2632,12 +2632,10 @@ impl State {
     }
 
     /// Has the link send the guests the files of what plays and of what
-    /// follows, when this player hosts and they are not the ones the link
-    /// was last given.
+    /// follows, when this player hosts. Whether they are the ones the
+    /// link was last given is asked first, by whoever has them carried
+    /// ([`Self::carries`]).
     fn carry(&mut self, playing: Option<PathBuf>, next: Option<PathBuf>) -> Option<Effect> {
-        if self.carries(playing.as_deref(), next.as_deref()) {
-            return None;
-        }
         let Place::Hosting {
             carried, unsent, ..
         } = &mut self.place
@@ -4166,10 +4164,14 @@ pub(super) mod tests {
         assert_eq!(State::default().carry(path("one"), None), None);
         assert_eq!(guest().carry(path("one"), None), None);
 
+        // Nor again what the link was last given, which at first is
+        // nothing.
         let mut room = hosting();
-        assert_eq!(room.carry(None, None), None);
+        assert!(room.carries(None, None));
+        assert!(!room.carries(path("one").as_deref(), None));
         assert_eq!(room.carry(path("one"), None), carry(path("one"), None));
-        assert_eq!(room.carry(path("one"), None), None);
+        assert!(room.carries(path("one").as_deref(), None));
+        assert!(!room.carries(path("one").as_deref(), path("two").as_deref()));
         assert_eq!(room.carry(path("one"), path("two")), carry(path("one"), path("two")));
         // One too long to send is said until another plays.
         hear(&mut room, Heard::Carrying { size: 300 * 1024 * 1024, sent: false });
