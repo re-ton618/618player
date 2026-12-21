@@ -9,7 +9,7 @@
 //! be, nothing is written past that, and only what was written is read.
 
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -81,7 +81,7 @@ pub(crate) struct Arriving(Arc<Shared>);
 struct Shared {
     path: PathBuf,
     size: u64,
-    /// It was here before it was asked for ([`Arriving::whole`]).
+    /// It was here before it was asked for ([`Arriving::whole_if`]).
     was_here: bool,
     /// Counts what happened to the file: a reader that lacked something
     /// tries again only once this moved.
@@ -154,11 +154,23 @@ impl Arriving {
         })))
     }
 
+    /// [`Self::whole_if`], whatever the file is: what a test plays.
+    #[cfg(test)]
+    pub(crate) fn whole(path: PathBuf) -> io::Result<Self> {
+        Self::whole_if(path, |_| Ok(()))
+    }
+
     /// The file at `path` as it is now, every byte of it here: one this
     /// player had all along, read as an arriving one is. It lacks nothing,
-    /// and nothing is written to it.
-    pub(crate) fn whole(path: PathBuf) -> io::Result<Self> {
-        let size = File::open(&path)?.metadata()?.len();
+    /// and nothing is written to it. What the file tells of itself as it
+    /// is opened is `is`'s to refuse, when it is not the file meant.
+    pub(crate) fn whole_if(
+        path: PathBuf,
+        is: impl FnOnce(&Metadata) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let metadata = File::open(&path)?.metadata()?;
+        is(&metadata)?;
+        let size = metadata.len();
         let mut have = Spans::default();
         have.add(0, size);
         Ok(Self(Arc::new(Shared {
@@ -235,8 +247,8 @@ impl Arriving {
         Ok(())
     }
 
-    /// Whether it is a file this player had all along ([`Self::whole`]),
-    /// not one that arrived.
+    /// Whether it is a file this player had all along
+    /// ([`Self::whole_if`]), not one that arrived.
     pub(crate) fn was_here(&self) -> bool {
         self.0.was_here
     }

@@ -2178,7 +2178,13 @@ async fn listen(
                 // Its own file, when that is still the one its library
                 // read: the host is told to send nothing of its own.
                 let mine = mine.filter(|_| taking.whose != Whose::Hosts);
-                let source = mine.and_then(|mine| tokio::task::block_in_place(|| mine.open()));
+                let source = mine.and_then(|mine| {
+                    let opened = tokio::task::block_in_place(|| mine.open());
+                    let said = |error: &io::Error| {
+                        note(format_args!("track {track} is not played from this player's own library: {error}"));
+                    };
+                    opened.inspect_err(said).ok()
+                });
                 match &source {
                     Some(_) => {
                         note(format_args!("track {track} is played from this player's own library"));

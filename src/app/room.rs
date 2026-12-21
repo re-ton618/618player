@@ -2626,19 +2626,31 @@ impl State {
         }
     }
 
+    /// Whether these are the files the link was last given to send, of
+    /// what plays and of what follows: none are, of a player that hosts
+    /// no room.
+    fn carries(&self, playing: Option<&std::path::Path>, next: Option<&std::path::Path>) -> bool {
+        match &self.place {
+            Place::Hosting { carried, .. } => {
+                carried.0.as_deref() == playing && carried.1.as_deref() == next
+            }
+            _ => false,
+        }
+    }
+
     /// Has the link send the guests the files of what plays and of what
     /// follows, when this player hosts and they are not the ones the link
     /// was last given.
     fn carry(&mut self, playing: Option<PathBuf>, next: Option<PathBuf>) -> Option<Effect> {
+        if self.carries(playing.as_deref(), next.as_deref()) {
+            return None;
+        }
         let Place::Hosting {
             carried, unsent, ..
         } = &mut self.place
         else {
             return None;
         };
-        if carried.0 == playing && carried.1 == next {
-            return None;
-        }
         if carried.0 != playing {
             // Whether it is sent is told once the link has looked at it.
             *unsent = None;
@@ -2737,8 +2749,15 @@ pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
             path: track.path.clone(),
         }));
     }
-    let playing = model.current_track().map(|track| track.path.clone());
-    let next = model.playback.queued().map(|(_, path)| path.to_path_buf());
+    let playing = model.current_track().map(|track| track.path.as_path());
+    let next = model.playback.queued().map(|(_, path)| path);
+    // Nearly every time, the link has these files already: nothing is
+    // made of them then, nor of what songs they are.
+    if model.room.carries(playing, next) {
+        return effects;
+    }
+    let playing = playing.map(|path| path.to_path_buf());
+    let next = next.map(|path| path.to_path_buf());
     // What songs they are is told before their files are given to send.
     let following = model.playback.queued().and_then(|(entry, _)| {
         let index = model.queue.index_of(entry)?;

@@ -40,6 +40,7 @@ mod link;
 mod wire;
 
 use std::fmt;
+use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
@@ -194,21 +195,19 @@ pub(crate) struct Mine {
 }
 
 impl Mine {
-    /// The file, to be read where the room's would be: none when it is
-    /// gone, cannot be read, or is no longer the file the library read.
-    fn open(&self) -> Option<Arriving> {
-        let source = Arriving::whole(self.path.clone()).ok().filter(|_| self.is_there())?;
-        (source.size() == self.size).then_some(source)
-    }
-
-    /// Whether the file is there as the library read it: as long, and
-    /// last written when it was then.
-    pub(crate) fn is_there(&self) -> bool {
-        std::fs::metadata(&self.path).is_ok_and(|metadata| {
-            metadata.is_file()
+    /// The file, to be read where the room's would be; or why it is not:
+    /// it is gone, cannot be read, or is no longer the file the library
+    /// read, as long and last written when it was then.
+    fn open(&self) -> io::Result<Arriving> {
+        Arriving::whole_if(self.path.clone(), |metadata| {
+            let read = metadata.is_file()
                 && self.size > 0
                 && metadata.len() == self.size
-                && crate::library::modified_ns(&metadata) == self.modified_ns
+                && crate::library::modified_ns(metadata) == self.modified_ns;
+            match read {
+                true => Ok(()),
+                false => Err(io::Error::other("it is not the file the library read")),
+            }
         })
     }
 }

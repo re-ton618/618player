@@ -228,7 +228,7 @@ impl Decoder {
     }
 
     /// Whether it reads a file this player had all along as an arriving
-    /// one is read ([`Arriving::whole`]).
+    /// one is read ([`Arriving::whole_if`]).
     pub(super) fn was_here(&self) -> bool {
         matches!(&self.from, From::Arriving(source) if source.was_here())
     }
