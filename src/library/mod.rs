@@ -169,6 +169,10 @@ pub(crate) struct TagsWritten {
     pub(crate) track: i64,
     /// The file, as the library has it; empty when it has none.
     pub(crate) path: PathBuf,
+    /// The album the library had it of before the edit
+    /// ([`Track::album_identity`]): a cover kept an album was kept under
+    /// it, whatever album the edit makes the track of.
+    pub(crate) album: String,
     pub(crate) result: Result<tag_writer::Outcome, tag_writer::WriteError>,
     /// The edit named the cover: a cover that is kept of this file may be
     /// another now.

@@ -358,9 +358,9 @@ impl Store {
                 Effect::PickFilters => self.pick_filters(),
                 Effect::InspectTags(reading) => self.inspect_tags(reading),
                 Effect::PickCover(request) => self.pick_cover(request),
-                Effect::ForgetCovers => {
-                    self.thumbnails.forget();
-                    self.album_covers.forget();
+                Effect::ForgetCovers(written) => {
+                    self.thumbnails.forget(&written);
+                    self.album_covers.forget(&written);
                 }
                 Effect::ChooseDiscordPresence(shown) => crate::platform::presence::choose(shown),
                 Effect::PairWithMornye { address, pin } => self.ask_mornye(

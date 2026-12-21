@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use nsh_core::prelude::SharedString;
 
 use super::playback::Transport;
-use super::{Effect, Model, room};
+use super::{Effect, Model, room, thumbnails};
 use crate::library::tag_writer::{
     Change, Cover, CoverKind, Date, Edit, Inspected, Outcome, Tags, WriteError,
 };
@@ -576,17 +576,26 @@ pub(super) fn writing(model: &mut Model, done: usize, total: usize) {
 }
 
 /// The library wrote tags, for the editor or for whoever else asked: the
-/// covers that are kept are read again when one was written, and the
-/// editor closes when all it sent was written, else says what was not.
-/// The tracks themselves come as every change of the library does.
+/// covers that are kept of the files a cover was written into are read
+/// again, and the editor closes when all it sent was written, else says
+/// what was not. The tracks themselves come as every change of the
+/// library does.
 pub(super) fn written(model: &mut Model, written: Vec<TagsWritten>) -> Vec<Effect> {
-    let covers = written
-        .iter()
-        .any(|file| file.cover_changed && file.result == Ok(Outcome::Written));
+    let mut covers = thumbnails::Written::default();
+    for file in &written {
+        if file.cover_changed && file.result == Ok(Outcome::Written) {
+            covers.note(file.track, &file.album);
+            // Its tags may have been read again already, and say another
+            // album: its cover is asked for under that one now.
+            if let Some(&position) = model.track_positions.get(&file.track) {
+                covers.note(file.track, model.tracks[position].album_identity());
+            }
+        }
+    }
     let mut effects = Vec::new();
-    if covers {
+    if !covers.is_empty() {
         model.playlists.forget_art();
-        effects.push(Effect::ForgetCovers);
+        effects.push(Effect::ForgetCovers(covers));
     }
     let Some(editor) = model.tag_editor.editor.as_mut() else {
         return effects;
@@ -1063,6 +1072,7 @@ mod tests {
         TagsWritten {
             track,
             path: PathBuf::from(format!("/music/album/{track}.flac")),
+            album: String::new(),
             result,
             cover_changed: false,
         }
@@ -1602,13 +1612,19 @@ mod tests {
         let effects = told(
             &mut app,
             vec![TagsWritten {
+                album: "another".to_owned(),
                 cover_changed: true,
                 ..written(1, Ok(Outcome::Written))
             }],
         );
-        assert!(effects.contains(&Effect::ForgetCovers));
+        // Those of its track alone: under the album it was of, and the
+        // one it is of now.
+        let mut covers = thumbnails::Written::default();
+        covers.note(1, "another");
+        covers.note(1, app.tracks[app.track_positions[&1]].album_identity());
+        assert!(effects.contains(&Effect::ForgetCovers(covers)));
         let effects = told(&mut app, vec![written(1, Ok(Outcome::Written))]);
-        assert!(!effects.contains(&Effect::ForgetCovers));
+        assert!(!effects.iter().any(|effect| matches!(effect, Effect::ForgetCovers(_))));
     }
 
     #[test]

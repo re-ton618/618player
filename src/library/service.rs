@@ -462,11 +462,9 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
             return;
         };
         if let Some(TagEdit { track, edit }) = writing.left.next() {
-            let path = self
-                .cache
-                .track(track)
-                .filter(|track| track.present)
-                .map(|track| track.path.clone());
+            let known = self.cache.track(track).filter(|track| track.present);
+            let album = known.map_or_else(String::new, |track| track.album_identity().to_owned());
+            let path = known.map(|track| track.path.clone());
             let result = match &path {
                 Some(path) => tag_writer::write(path, &edit),
                 None => Err(WriteError::Failed(
@@ -482,6 +480,7 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
             writing.written.push(TagsWritten {
                 track,
                 path: path.unwrap_or_default(),
+                album,
                 result,
                 cover_changed: edit.changes_cover(),
             });
@@ -1145,6 +1144,7 @@ mod tests {
             [TagsWritten {
                 track: id,
                 path: path.clone(),
+                album: track.album_identity().to_owned(),
                 result: Ok(Outcome::Written),
                 cover_changed: false,
             }]
