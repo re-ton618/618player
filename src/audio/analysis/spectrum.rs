@@ -1,6 +1,7 @@
 //! What the analysis reads its sound through: fewer samples a second
 //! than the file has, and the spectrum of a frame of them.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use realfft::num_complex::Complex;
@@ -10,18 +11,22 @@ use realfft::{RealFftPlanner, RealToComplex};
 /// away. Half of it is the highest pitch the brightness can tell.
 const WORKING_RATE: u32 = 22_050;
 
-/// `samples` at `rate`, thinned to the working rate by a whole factor
-/// (each sample the mean of that many), and the rate they are at after.
-pub(super) fn thinned(samples: &[f32], rate: u32) -> (Vec<f32>, f32) {
-    let factor = ((rate as f32 / WORKING_RATE as f32).round() as usize).max(1);
+/// The whole factor that sound at `rate` is thinned by to be near the
+/// working rate: 1 or more.
+pub(super) fn thinning(rate: u32) -> usize {
+    ((rate as f32 / WORKING_RATE as f32).round() as usize).max(1)
+}
+
+/// `samples` thinned by `factor` ([`thinning`]): each sample the mean of
+/// that many, at a rate that many times lower.
+pub(super) fn thinned(samples: &[f32], factor: usize) -> Cow<'_, [f32]> {
     if factor == 1 {
-        return (samples.to_vec(), rate as f32);
+        return Cow::Borrowed(samples);
     }
-    let thinned = samples
+    samples
         .chunks_exact(factor)
         .map(|chunk| chunk.iter().sum::<f32>() / factor as f32)
-        .collect();
-    (thinned, rate as f32 / factor as f32)
+        .collect()
 }
 
 /// The spectra of frames of one size, under a Hann window.

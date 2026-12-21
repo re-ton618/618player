@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(crate) const RATE: u32 = 44_100;
+const RATE: u32 = 44_100;
 const SECONDS: f32 = 20.0;
 
 /// A generator of noise that is the same every run (xorshift32).
@@ -67,7 +67,7 @@ fn rhythm(bpm: f32, beats: f32, bar: &[(f32, Hit, f32)], seconds: f32) -> Vec<f3
 }
 
 /// A click on every beat at `bpm`.
-pub(crate) fn clicks(bpm: f32, seconds: f32) -> Vec<f32> {
+fn clicks(bpm: f32, seconds: f32) -> Vec<f32> {
     rhythm(bpm, 1.0, &[(0.0, Hit::Click, 0.8)], seconds)
 }
 
@@ -407,11 +407,103 @@ fn what_real_files_are_told_as() {
                     path.file_name().unwrap().to_string_lossy()
                 );
             }
-            Err(error) => println!("# {}: {error}", path.display()),
+            Err(error) => println!("# {}: {error:?}", path.display()),
         }
     }
     println!(
         "# {told} files in {:.1} s",
         started.elapsed().as_secs_f32()
     );
+}
+
+/// A WAV file of `samples` at [`RATE`], one channel of 32-bit floats.
+fn wav(directory: &std::path::Path, samples: &[f32]) -> std::path::PathBuf {
+    let size = samples.len() as u32 * 4;
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend((36 + size).to_le_bytes());
+    bytes.extend(b"WAVEfmt ");
+    bytes.extend(16_u32.to_le_bytes());
+    // IEEE float, one channel.
+    bytes.extend(3_u16.to_le_bytes());
+    bytes.extend(1_u16.to_le_bytes());
+    bytes.extend(RATE.to_le_bytes());
+    bytes.extend((RATE * 4).to_le_bytes());
+    bytes.extend(4_u16.to_le_bytes());
+    bytes.extend(32_u16.to_le_bytes());
+    bytes.extend(b"data");
+    bytes.extend(size.to_le_bytes());
+    for sample in samples {
+        bytes.extend(sample.to_le_bytes());
+    }
+    let path = directory.join("sound.wav");
+    std::fs::write(&path, bytes).expect("the file is written");
+    path
+}
+
+#[test]
+fn broken_samples_are_silence_and_the_file_is_told_all_the_same() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let mut samples = clicks(120.0, 30.0);
+    // Three of them, in the excerpt that is read (from 5 s to 25 s).
+    for (second, broken) in [(10, f32::NAN), (12, f32::NEG_INFINITY), (14, f32::MAX)] {
+        samples[second * RATE as usize] = broken;
+    }
+    let features = analyse_file(&wav(directory.path(), &samples), &|| false)
+        .expect("the file is analysed");
+    assert!(features.finite(), "{features:?}");
+    assert!(features.loudness_db < 0.0, "{features:?}");
+    let tempo = features.tempo().expect("a tempo");
+    assert!((tempo - 120.0).abs() < 1.2, "{tempo}");
+}
+
+/// The samples of `seconds` of sound at [`RATE`], from `from` seconds in.
+fn stretch(samples: &[f32], from: usize, seconds: usize) -> &[f32] {
+    &samples[from * RATE as usize..][..seconds * RATE as usize]
+}
+
+#[test]
+fn a_long_file_is_told_from_two_excerpts_past_its_intro_and_before_its_outro() {
+    // Ninety seconds at 140, but for the twenty from 27 s and from 54 s
+    // (three and six tenths in), which are at 100.
+    let mut samples = clicks(140.0, 90.0);
+    let inside = clicks(100.0, 20.0);
+    for from in [27, 54] {
+        samples[from * RATE as usize..][..inside.len()].copy_from_slice(&inside);
+    }
+    let directory = tempfile::tempdir().expect("a directory");
+    let features = analyse_file(&wav(directory.path(), &samples), &|| false)
+        .expect("the file is analysed");
+
+    let tempo = features.tempo().expect("a tempo");
+    assert!((tempo - 100.0).abs() < 1.0, "{features:?}");
+    let excerpts = [stretch(&samples, 27, 20), stretch(&samples, 54, 20)];
+    assert_eq!(Some(features), analyse(&excerpts, RATE));
+}
+
+#[test]
+fn a_short_file_is_told_from_one_excerpt_from_its_middle() {
+    // Thirty seconds at 140, but for the twenty in the middle.
+    let mut samples = clicks(140.0, 30.0);
+    let inside = clicks(100.0, 20.0);
+    samples[5 * RATE as usize..][..inside.len()].copy_from_slice(&inside);
+    let directory = tempfile::tempdir().expect("a directory");
+    let features = analyse_file(&wav(directory.path(), &samples), &|| false)
+        .expect("the file is analysed");
+
+    assert_eq!(Some(features), analyse(&[stretch(&samples, 5, 20)], RATE));
+}
+
+#[test]
+fn a_file_is_left_once_it_is_said_to_be_whether_at_once_or_some_packets_in() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let path = wav(directory.path(), &clicks(120.0, 30.0));
+    assert_eq!(analyse_file(&path, &|| true), Err(Failure::Left));
+
+    let asked = std::cell::Cell::new(0);
+    let leave = || {
+        asked.set(asked.get() + 1);
+        asked.get() > 3
+    };
+    assert_eq!(analyse_file(&path, &leave), Err(Failure::Left));
+    assert_eq!(asked.get(), 4);
 }

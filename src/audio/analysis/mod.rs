@@ -19,7 +19,7 @@ mod key;
 mod spectrum;
 mod tempo;
 
-pub(crate) use excerpts::{CANCELLED, analyse_file};
+pub(crate) use excerpts::{Failure, analyse_file};
 pub(crate) use key::Key;
 
 /// The analysis whose values these are. Raised when the same file would
@@ -77,6 +77,21 @@ pub(crate) struct Features {
 }
 
 impl Features {
+    /// Whether every value is a number: one that is not cannot be kept.
+    pub(crate) fn finite(&self) -> bool {
+        [
+            self.bpm,
+            self.bpm_confidence,
+            self.loudness_db,
+            self.loudness_range_db,
+            self.brightness_hz,
+            self.energy,
+            self.key_clarity,
+        ]
+        .iter()
+        .all(|value| value.is_finite())
+    }
+
     /// The tempo, when it is sure enough to go by.
     pub(crate) fn tempo(&self) -> Option<f32> {
         (self.bpm > 0.0 && self.bpm_confidence >= LEAST_TEMPO_CONFIDENCE).then_some(self.bpm)
@@ -101,14 +116,18 @@ impl Features {
 pub(crate) fn analyse(excerpts: &[&[f32]], rate: u32) -> Option<Features> {
     let (loudness_db, loudness_range_db) = loudness(excerpts, rate)?;
 
-    let mut chroma = key::Chroma::default();
+    // What the excerpts are heard through is set up once for all of them.
+    let factor = spectrum::thinning(rate);
+    let rate = rate as f32 / factor as f32;
+    let mut chroma = key::Chroma::new(rate);
+    let mut spectra = tempo::spectra();
     let mut centroid = Centroid::default();
     let mut envelopes = Vec::with_capacity(excerpts.len());
     let (mut flux, mut heard, mut envelope_rate) = (0.0, 0usize, 0.0);
     for excerpt in excerpts {
-        let (samples, rate) = spectrum::thinned(excerpt, rate);
-        chroma.hear(&samples, rate);
-        let onsets = tempo::onsets(&samples, rate, |magnitudes| {
+        let samples = spectrum::thinned(excerpt, factor);
+        chroma.hear(&samples);
+        let onsets = tempo::onsets(&mut spectra, &samples, rate, |magnitudes| {
             centroid.hear(magnitudes, rate);
         });
         flux += onsets.flux * onsets.envelope.len() as f32;
@@ -206,4 +225,4 @@ impl Centroid {
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

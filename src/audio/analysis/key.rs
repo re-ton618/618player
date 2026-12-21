@@ -92,20 +92,20 @@ impl Key {
     }
 }
 
-/// How much of each pitch class a stretch of sound has.
-#[derive(Default)]
-pub(super) struct Chroma([f64; 12]);
+/// How much of each pitch class sound at one rate has, and what it is
+/// heard through.
+pub(super) struct Chroma {
+    spectra: Spectra,
+    /// The pitch class of every bin that is a note's.
+    classes: Vec<Option<usize>>,
+    heard: [f64; 12],
+}
 
 impl Chroma {
-    /// Adds what `samples` at `rate` have.
-    pub(super) fn hear(&mut self, samples: &[f32], rate: f32) {
-        if samples.len() < FRAME {
-            return;
-        }
-        let mut spectra = Spectra::new(FRAME);
+    /// Of nothing yet, for sound at `rate`.
+    pub(super) fn new(rate: f32) -> Self {
         let width = rate / FRAME as f32;
-        // The pitch class of every bin that is a note's.
-        let classes: Vec<Option<usize>> = (0..FRAME / 2 + 1)
+        let classes = (0..FRAME / 2 + 1)
             .map(|bin| {
                 let hz = bin as f32 * width;
                 if hz <= 0.0 {
@@ -117,10 +117,22 @@ impl Chroma {
                     .then(|| note.rem_euclid(12) as usize)
             })
             .collect();
+        Self {
+            spectra: Spectra::new(FRAME),
+            classes,
+            heard: [0.0; 12],
+        }
+    }
+
+    /// Adds what `samples` have.
+    pub(super) fn hear(&mut self, samples: &[f32]) {
+        if samples.len() < FRAME {
+            return;
+        }
         for frame in 0..=(samples.len() - FRAME) / HOP {
-            let magnitudes = spectra.of(&samples[frame * HOP..frame * HOP + FRAME]);
+            let magnitudes = self.spectra.of(&samples[frame * HOP..frame * HOP + FRAME]);
             let mut heard = [0.0f64; 12];
-            for (magnitude, class) in magnitudes.iter().zip(&classes) {
+            for (magnitude, class) in magnitudes.iter().zip(&self.classes) {
                 if let Some(class) = class {
                     heard[*class] += f64::from(magnitude * magnitude);
                 }
@@ -129,7 +141,7 @@ impl Chroma {
             // the quiet ones.
             let total: f64 = heard.iter().sum();
             if total > 1e-12 {
-                for (sum, heard) in self.0.iter_mut().zip(heard) {
+                for (sum, heard) in self.heard.iter_mut().zip(heard) {
                     *sum += (heard / total).sqrt();
                 }
             }
@@ -140,10 +152,10 @@ impl Chroma {
     /// is ahead of the best key that shares fewer notes with it than a
     /// neighbour does, from 0 to 1. None of silence.
     pub(super) fn key(&self) -> Option<(Key, f32)> {
-        if self.0.iter().sum::<f64>() <= 0.0 {
+        if self.heard.iter().sum::<f64>() <= 0.0 {
             return None;
         }
-        let heard = self.0.map(|value| value as f32);
+        let heard = self.heard.map(|value| value as f32);
         let mut fits: Vec<(Key, f32)> = (0..24)
             .filter_map(Key::from_code)
             .map(|key| {

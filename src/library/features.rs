@@ -39,17 +39,45 @@ pub(super) struct Job {
 /// before it is tried again.
 pub(super) const FAILED_FOR: i64 = 24 * 60 * 60;
 
-/// What makes a track due: it is there, and no row is of its file as it
-/// is and of this version of the analysis, or the row says why the file
-/// could not be analysed and is from before `?2`.
-const DUE: &str = "FROM tracks
+/// What makes a track that is there due: no row is of its file as it is
+/// and of this version of the analysis (`?1`), or the row says why the
+/// file could not be analysed and is from before `?2`. A macro, so that
+/// the queries it is part of are constants.
+macro_rules! due {
+    () => {
+        "told.track_id IS NULL
+         OR told.version <> ?1
+         OR told.size <> tracks.size
+         OR told.modified_ns <> tracks.modified_ns
+         OR (told.error IS NOT NULL AND told.analysed_at <= ?2)"
+    };
+}
+
+const DUE_JOBS: &str = concat!(
+    "SELECT tracks.id, tracks.path, tracks.size, tracks.modified_ns
+     FROM tracks
      LEFT JOIN track_features AS told ON told.track_id = tracks.id
-     WHERE tracks.present
-       AND (told.track_id IS NULL
-            OR told.version <> ?1
-            OR told.size <> tracks.size
-            OR told.modified_ns <> tracks.modified_ns
-            OR (told.error IS NOT NULL AND told.analysed_at <= ?2))";
+     WHERE tracks.present AND (",
+    due!(),
+    ")
+     ORDER BY tracks.play_count DESC, tracks.id LIMIT ?3"
+);
+
+const COUNTS: &str = concat!(
+    "SELECT COUNT(*), COUNT(CASE WHEN ",
+    due!(),
+    " THEN 1 END)
+     FROM tracks
+     LEFT JOIN track_features AS told ON told.track_id = tracks.id
+     WHERE tracks.present"
+);
+
+/// How many tracks are there, and how many of them are due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Counts {
+    pub(super) present: usize,
+    pub(super) due: usize,
+}
 
 /// The time now, in seconds since the Unix epoch, as the database's
 /// `unixepoch()` tells it.
@@ -74,10 +102,7 @@ pub(super) fn due(
     now: i64,
     most: usize,
 ) -> CacheResult<Vec<Job>> {
-    let mut statement = connection.prepare(&format!(
-        "SELECT tracks.id, tracks.path, tracks.size, tracks.modified_ns {DUE}
-         ORDER BY tracks.play_count DESC, tracks.id LIMIT ?3"
-    ))?;
+    let mut statement = connection.prepare(DUE_JOBS)?;
     let jobs = statement
         .query_map(params![version, failed_before(now), most as i64], |row| {
             Ok(Job {
@@ -91,23 +116,24 @@ pub(super) fn due(
     Ok(jobs)
 }
 
-/// How many tracks are there, and how many of them are due at `now`.
-pub(super) fn counts(
-    connection: &Connection,
-    version: u32,
-    now: i64,
-) -> CacheResult<(usize, usize)> {
-    let present: i64 =
-        connection.query_row("SELECT COUNT(*) FROM tracks WHERE present", [], |row| {
-            row.get(0)
+/// How many tracks are there, and how many of them are due for `version`
+/// of the analysis at `now`.
+pub(super) fn counts(connection: &Connection, version: u32, now: i64) -> CacheResult<Counts> {
+    let (present, due): (i64, i64) = connection
+        .prepare(COUNTS)?
+        .query_row(params![version, failed_before(now)], |row| {
+            Ok((row.get(0)?, row.get(1)?))
         })?;
-    let due: i64 = connection.query_row(
-        &format!("SELECT COUNT(*) {DUE}"),
-        params![version, failed_before(now)],
-        |row| row.get(0),
-    )?;
-    Ok((present as usize, due as usize))
+    Ok(Counts {
+        present: present as usize,
+        due: due as usize,
+    })
 }
+
+/// Why nothing is kept of a file whose values are not all numbers: its
+/// row would say the file is analysed, and [`all`] tells nothing of a
+/// row without an energy.
+const NOT_FINITE: &str = "what it told is no number";
 
 /// Keeps what the analysis told of `job`'s file, or why it told nothing,
 /// in place of what was kept of the track before: the row is a new one,
@@ -119,7 +145,12 @@ pub(super) fn store(
     version: u32,
     told: &Result<Features, String>,
 ) -> CacheResult<()> {
-    let features = told.as_ref().ok();
+    let told: Result<&Features, &str> = match told {
+        Ok(features) if features.finite() => Ok(features),
+        Ok(_) => Err(NOT_FINITE),
+        Err(why) => Err(why),
+    };
+    let features = told.ok();
     let value = |of: fn(&Features) -> f32| features.map(|features| f64::from(of(features)));
     connection.execute(
         "INSERT OR REPLACE INTO track_features
@@ -140,7 +171,7 @@ pub(super) fn store(
             value(|features| features.energy),
             features.and_then(|features| features.key).map(Key::code),
             value(|features| features.key_clarity),
-            told.as_ref().err(),
+            told.err(),
         ],
     )?;
     Ok(())
@@ -209,7 +240,7 @@ pub(super) fn kept_mixes(connection: &Connection, day: NaiveDate) -> CacheResult
                 .map(|id| id.parse().ok())
                 .collect::<Option<Vec<i64>>>()?;
             Some(Mix {
-                rule: Rule::from_slug(rule)?,
+                rule: Rule::from_slug(&unescaped(rule))?,
                 tracks,
                 cover: Vec::new(),
             })
@@ -222,9 +253,46 @@ pub(super) fn keep_mixes(connection: &Connection, day: NaiveDate, mixes: &[Mix])
     let mut kept = day.to_string();
     for mix in mixes {
         let tracks: Vec<String> = mix.tracks.iter().map(i64::to_string).collect();
-        kept.push_str(&format!("\n{}\t{}", mix.rule.slug(), tracks.join(",")));
+        kept.push('\n');
+        escape(&mut kept, &mix.rule.slug());
+        kept.push('\t');
+        kept.push_str(&tracks.join(","));
     }
     set(connection, MIXES, &kept)
+}
+
+/// Adds `slug` to `kept` with the tab and the new line the kept mixes
+/// are told apart by written as `\t` and `\n`, and a backslash as two: a
+/// genre is spelled as its tags spell it, and may have any of them.
+fn escape(kept: &mut String, slug: &str) {
+    for character in slug.chars() {
+        match character {
+            '\\' => kept.push_str("\\\\"),
+            '\t' => kept.push_str("\\t"),
+            '\n' => kept.push_str("\\n"),
+            other => kept.push(other),
+        }
+    }
+}
+
+/// The slug that was kept as `kept` ([`escape`]). A backslash before
+/// anything else is itself, as it was kept before slugs were escaped.
+fn unescaped(kept: &str) -> String {
+    let mut slug = String::with_capacity(kept.len());
+    let mut characters = kept.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            slug.push(character);
+            continue;
+        }
+        match characters.next() {
+            Some('t') => slug.push('\t'),
+            Some('n') => slug.push('\n'),
+            Some('\\') | None => slug.push('\\'),
+            Some(other) => slug.extend(['\\', other]),
+        }
+    }
+    slug
 }
 
 fn setting(connection: &Connection, key: &str) -> CacheResult<Option<String>> {
@@ -279,6 +347,10 @@ pub(super) mod tests {
         }
     }
 
+    fn counted(present: usize, due: usize) -> Counts {
+        Counts { present, due }
+    }
+
     pub(in crate::library) fn told(bpm: f32) -> Features {
         Features {
             bpm,
@@ -298,13 +370,13 @@ pub(super) mod tests {
         let connection = cache.connection();
         let jobs = due(connection, 1, now(), 10)?;
         assert_eq!(jobs.len(), 2);
-        assert_eq!(counts(connection, 1, now())?, (2, 2));
+        assert_eq!(counts(connection, 1, now())?, counted(2, 2));
         assert!(all(connection, 1)?.is_empty());
 
         store(connection, &jobs[0], 1, &Ok(told(120.0)))?;
 
         assert_eq!(due(connection, 1, now(), 10)?, jobs[1..]);
-        assert_eq!(counts(connection, 1, now())?, (2, 1));
+        assert_eq!(counts(connection, 1, now())?, counted(2, 1));
         assert_eq!(
             all(connection, 1)?,
             HashMap::from([(jobs[0].track_id, told(120.0))])
@@ -323,11 +395,36 @@ pub(super) mod tests {
         store(connection, &jobs[0], 1, &Err("no audio".to_owned()))?;
 
         assert_eq!(due(connection, 1, now(), 10)?, []);
-        assert_eq!(counts(connection, 1, now())?, (1, 0));
+        assert_eq!(counts(connection, 1, now())?, counted(1, 0));
         assert!(all(connection, 1)?.is_empty());
         let error: String =
             connection.query_row("SELECT error FROM track_features", [], |row| row.get(0))?;
         assert_eq!(error, "no audio");
+        Ok(())
+    }
+
+    #[test]
+    fn values_that_are_no_numbers_are_kept_as_a_failure_not_as_a_track_with_none(
+    ) -> CacheResult<()> {
+        let (_directory, cache, _) = library(&["a.flac"])?;
+        let connection = cache.connection();
+        let jobs = due(connection, 1, now(), 10)?;
+        let broken = Features {
+            energy: f32::NAN,
+            ..told(120.0)
+        };
+
+        store(connection, &jobs[0], 1, &Ok(broken))?;
+
+        assert!(all(connection, 1)?.is_empty());
+        let (error, bpm): (Option<String>, Option<f64>) =
+            connection.query_row("SELECT error, bpm FROM track_features", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        assert_eq!(error.as_deref(), Some(NOT_FINITE));
+        assert_eq!(bpm, None);
+        // As any failure, it is tried again a day on.
+        assert_eq!(due(connection, 1, now() + FAILED_FOR + 60, 10)?, jobs);
         Ok(())
     }
 
@@ -342,17 +439,17 @@ pub(super) mod tests {
         // Younger than the limit: waited out, and counted as analysed.
         let young = now() + FAILED_FOR - 60;
         assert_eq!(due(connection, 1, young, 10)?, []);
-        assert_eq!(counts(connection, 1, young)?, (2, 0));
+        assert_eq!(counts(connection, 1, young)?, counted(2, 0));
 
         // Older: due again, the success of any age still not.
         let old = now() + FAILED_FOR + 60;
         assert_eq!(due(connection, 1, old, 10)?, jobs[..1]);
-        assert_eq!(counts(connection, 1, old)?, (2, 1));
+        assert_eq!(counts(connection, 1, old)?, counted(2, 1));
         assert_eq!(due(connection, 1, i64::MAX, 10)?, jobs[..1]);
 
         store(connection, &jobs[0], 1, &Ok(told(90.0)))?;
         assert_eq!(due(connection, 1, i64::MAX, 10)?, []);
-        assert_eq!(counts(connection, 1, i64::MAX)?, (2, 0));
+        assert_eq!(counts(connection, 1, i64::MAX)?, counted(2, 0));
         assert_eq!(all(connection, 1)?[&jobs[0].track_id].bpm, 90.0);
         Ok(())
     }
@@ -372,7 +469,7 @@ pub(super) mod tests {
         assert_eq!(due(connection, 1, now(), 10)?, jobs);
         store(connection, &jobs[0], 1, &Err("held".to_owned()))?;
         assert_eq!(due(connection, 1, now(), 10)?, []);
-        assert_eq!(counts(connection, 1, now())?, (1, 0));
+        assert_eq!(counts(connection, 1, now())?, counted(1, 0));
         Ok(())
     }
 
@@ -418,7 +515,7 @@ pub(super) mod tests {
         let root = directory.path();
         cache.reconcile(folder, &[root.to_path_buf()], vec![file(root, "b.flac", 20)])?;
 
-        assert_eq!(counts(cache.connection(), 1, now())?, (1, 0));
+        assert_eq!(counts(cache.connection(), 1, now())?, counted(1, 0));
         assert_eq!(all(cache.connection(), 1)?.len(), 1);
         assert_eq!(due(cache.connection(), 2, now(), 10)?.len(), 1);
         Ok(())
@@ -469,6 +566,43 @@ pub(super) mod tests {
         assert_eq!(kept_mixes(connection, day)?, mixes);
         // They are that day's, and no other's.
         assert_eq!(kept_mixes(connection, day.succ_opt().unwrap())?, []);
+        Ok(())
+    }
+
+    #[test]
+    fn a_genre_with_a_tab_a_new_line_or_a_backslash_in_it_is_kept_as_it_is() -> CacheResult<()> {
+        let (_directory, cache, _) = library(&[])?;
+        let connection = cache.connection();
+        let day = NaiveDate::from_ymd_opt(2024, 6, 15).unwrap();
+        let mixes: Vec<Mix> = ["Hip\tHop", "Rock\nPop\r\n", "AC\\DC", "a\\tb\\", "\\\\n\t\\"]
+            .iter()
+            .zip(1..)
+            .map(|(genre, track)| Mix {
+                rule: Rule::Genre((*genre).to_owned()),
+                tracks: vec![track, track + 10],
+                cover: Vec::new(),
+            })
+            .collect();
+
+        keep_mixes(connection, day, &mixes)?;
+
+        assert_eq!(kept_mixes(connection, day)?, mixes);
+        Ok(())
+    }
+
+    #[test]
+    fn mixes_kept_before_their_genres_were_escaped_are_still_read() -> CacheResult<()> {
+        let (_directory, cache, _) = library(&[])?;
+        let connection = cache.connection();
+        let day = NaiveDate::from_ymd_opt(2024, 6, 15).unwrap();
+        set(connection, MIXES, "2024-06-15\ngenre:AC\\DC\t3,1\ndecade:1990\t7")?;
+
+        let kept = kept_mixes(connection, day)?;
+
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].rule, Rule::Genre("AC\\DC".to_owned()));
+        assert_eq!(kept[0].tracks, [3, 1]);
+        assert_eq!(kept[1].rule, Rule::Decade(1990));
         Ok(())
     }
 }
