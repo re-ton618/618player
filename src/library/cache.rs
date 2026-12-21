@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use super::duplicates::{Dismissed, merged_playlist};
 use super::listens::{Listen, ListenEnd, Moment};
@@ -73,6 +73,12 @@ impl Cache {
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;",
         )?;
+        // Every transaction here writes, and the analysis writes too, on a
+        // connection of its own. One begun as a reader fails outright
+        // ("database is locked") when the other connection is writing as
+        // it turns to its first write: waiting could not help it, as what
+        // it read would be stale. Begun as a writer, it waits its turn.
+        connection.set_transaction_behavior(TransactionBehavior::Immediate);
         migrations::migrate(&mut connection)?;
         let mut cache = Self {
             connection,
@@ -2171,6 +2177,40 @@ mod tests {
         assert_eq!(cache.track(keep).unwrap().play_count, 5);
         assert_eq!(cache.playlist_tracks(both)?, [other, keep]);
         assert!(cache.track(copy).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_listen_is_kept_though_another_connection_writes_while_it_is_recorded() -> CacheResult<()> {
+        let (directory, mut cache, folder) = library()?;
+        let root = directory.path();
+        let scanned = scan(&mut cache, folder, root, vec![file(root, "a.flac", 10, None)]);
+        let id = scanned.changed[0].id;
+
+        // A connection of its own, as the analysis has, in the middle of
+        // a write that ends while the listen waits for its turn.
+        let other = Connection::open(root.join("library.sqlite3"))?;
+        other.execute_batch(
+            "BEGIN IMMEDIATE; INSERT INTO settings (key, value) VALUES ('other', 'writing');",
+        )?;
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            other.execute_batch("COMMIT")
+        });
+        cache.record_listen(&Listen {
+            track_id: id,
+            started: Moment {
+                utc_ms: 1_000,
+                offset_min: 0,
+            },
+            heard_ms: 30_000,
+            counted: true,
+            end: Some(ListenEnd::Finished),
+        })?;
+        writer.join().expect("the other connection wrote")?;
+
+        assert_eq!(cache.track(id).unwrap().play_count, 1);
+        assert_eq!(cache.listens_since(0)?.len(), 1);
         Ok(())
     }
 
