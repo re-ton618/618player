@@ -210,6 +210,14 @@ pub(crate) struct Line {
     pub(crate) said: SharedString,
 }
 
+/// How far the library is with the files a save sent it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Progress {
+    /// How many of them it has done with, written or not.
+    done: usize,
+    total: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Editor {
     /// What it is open on, as its title says it.
@@ -227,6 +235,8 @@ pub(super) struct Editor {
     cover_refused: Option<String>,
     /// The files that were not sent to be written, and why.
     skipped: Vec<Line>,
+    /// How far the save is, while there is one.
+    progress: Progress,
     report: Vec<Line>,
 }
 
@@ -464,6 +474,7 @@ fn open(model: &mut Model, heading: Option<String>, tracks: Vec<i64>, several: b
         cover: CoverChange::Keep,
         cover_refused: None,
         skipped: Vec::new(),
+        progress: Progress { done: 0, total: 0 },
         report: Vec::new(),
     });
     vec![Effect::InspectTags(Reading { request, paths })]
@@ -520,7 +531,22 @@ fn save(model: &mut Model) -> Vec<Effect> {
         return Vec::new();
     }
     editor.stage = Stage::Saving;
+    editor.progress = Progress {
+        done: 0,
+        total: edits.len(),
+    };
     vec![Effect::Library(LibraryCommand::WriteTags(edits))]
+}
+
+/// The library is `done` files into a write of `total`: the editor says
+/// so while that write is its own.
+pub(super) fn writing(model: &mut Model, done: usize, total: usize) {
+    if let Some(editor) = model.tag_editor.editor.as_mut()
+        && editor.stage == Stage::Saving
+        && editor.progress.total == total
+    {
+        editor.progress.done = done.min(total);
+    }
 }
 
 /// The library wrote tags, for the editor or for whoever else asked: the
@@ -833,7 +859,13 @@ impl Editor {
     pub(crate) fn status(&self) -> (String, bool) {
         match self.stage {
             Stage::Reading => return ("Reading the tags\u{2026}".to_owned(), false),
-            Stage::Saving => return ("Writing\u{2026}".to_owned(), false),
+            Stage::Saving => {
+                let said = match self.progress {
+                    Progress { done: 0, .. } => "Writing\u{2026}".to_owned(),
+                    Progress { done, total } => format!("Writing {done} of {total}\u{2026}"),
+                };
+                return (said, false);
+            }
             Stage::Done => {
                 let written = self.report.iter().filter(|line| line.written).count();
                 let said = match (written, self.report.len()) {
@@ -976,6 +1008,34 @@ mod tests {
 
     fn told(app: &mut Model, files: Vec<TagsWritten>) -> Vec<Effect> {
         update_app(app, AppMessage::LibraryEvent(LibraryEvent::TagsWritten(files)))
+    }
+
+    fn told_writing(app: &mut Model, done: usize, total: usize) {
+        let event = LibraryEvent::TagsWriting { done, total };
+        let _ = update_app(app, AppMessage::LibraryEvent(event));
+    }
+
+    #[test]
+    fn a_save_says_how_many_of_its_files_are_written_so_far() {
+        let mut app = app(3);
+        opened_on_album(
+            &mut app,
+            ["One", "Two", "Three"].map(|title| readable(tags(title, "Singer", None))),
+        );
+        // Nothing is being written yet: nothing is said of it.
+        told_writing(&mut app, 1, 3);
+        assert_eq!(editor(&app).status(), (String::new(), false));
+
+        type_in(&mut app, Field::Album, "New Album");
+        assert_eq!(sent(&send(&mut app, Message::SavePressed)).len(), 3);
+        assert_eq!(editor(&app).status(), ("Writing\u{2026}".to_owned(), false));
+        told_writing(&mut app, 1, 3);
+        assert_eq!(editor(&app).status(), ("Writing 1 of 3\u{2026}".to_owned(), false));
+        // A write of other files than these is not this save's.
+        told_writing(&mut app, 4, 5);
+        assert_eq!(editor(&app).status(), ("Writing 1 of 3\u{2026}".to_owned(), false));
+        told_writing(&mut app, 3, 3);
+        assert_eq!(editor(&app).status(), ("Writing 3 of 3\u{2026}".to_owned(), false));
     }
 
     #[test]

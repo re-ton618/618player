@@ -883,6 +883,9 @@ impl Model {
                 LibraryEvent::DuplicatesMerged(merged) => {
                     return duplicates::merged(self, *merged);
                 }
+                LibraryEvent::TagsWriting { done, total } => {
+                    tag_editor::writing(self, done, total);
+                }
                 LibraryEvent::TagsWritten(written) => {
                     return tag_editor::written(self, written);
                 }

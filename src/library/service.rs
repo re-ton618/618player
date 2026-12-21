@@ -121,6 +121,7 @@ fn run(
         watcher,
         pending: Pending::default(),
         jobs: VecDeque::new(),
+        writes: VecDeque::new(),
         identity: None,
         unsettled: true,
         emit,
@@ -136,8 +137,8 @@ fn run(
     service.settle();
 
     while service.listening {
-        // With tags left to read nothing is waited for.
-        let wait = if !service.jobs.is_empty() {
+        // With tags left to read or to write nothing is waited for.
+        let wait = if service.busy() {
             Duration::ZERO
         } else if let Some(due) = service.pending.due() {
             due.saturating_duration_since(Instant::now())
@@ -147,7 +148,7 @@ fn run(
         let mut input = match inputs.recv_timeout(wait) {
             Ok(input) => Some(input),
             Err(RecvTimeoutError::Timeout) => {
-                if service.jobs.is_empty() && service.pending.due().is_none() {
+                if !service.busy() && service.pending.due().is_none() {
                     service.check_folders();
                 }
                 None
@@ -176,6 +177,7 @@ fn run(
         {
             service.rescan(dirty);
         }
+        service.write_next();
         service.read_batch();
         service.settle();
     }
@@ -190,6 +192,10 @@ struct Service<E> {
     /// Tracks whose tags are to be read, a batch at a time between
     /// whatever else is asked.
     jobs: VecDeque<i64>,
+    /// Tags that are to be written, a file at a time between whatever
+    /// else is asked: what each [`LibraryCommand::WriteTags`] asked, in
+    /// the order they came.
+    writes: VecDeque<Writing>,
     /// What tells the songs of the library apart, from when its
     /// duplicates are first asked for, and kept true from then on: made
     /// once, here, off the UI thread.
@@ -206,7 +212,22 @@ struct Service<E> {
     analyser: Option<Analyser>,
 }
 
+/// The edits of one [`LibraryCommand::WriteTags`], while they are written.
+struct Writing {
+    left: std::vec::IntoIter<TagEdit>,
+    /// What became of those that are done, in the order they were asked.
+    written: Vec<TagsWritten>,
+    /// The folders of the files that were written, to look at again.
+    folders: Vec<PathBuf>,
+}
+
 impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
+    /// Whether tags are left to read or to write: work that goes on
+    /// between whatever else is asked.
+    fn busy(&self) -> bool {
+        !self.jobs.is_empty() || !self.writes.is_empty()
+    }
+
     fn emit(&mut self, event: LibraryEvent) {
         if !(self.emit)(event) {
             self.listening = false;
@@ -308,7 +329,11 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
                     analyser.force();
                 }
             }
-            LibraryCommand::WriteTags(edits) => self.write_tags(edits),
+            LibraryCommand::WriteTags(edits) => self.writes.push_back(Writing {
+                written: Vec::with_capacity(edits.len()),
+                left: edits.into_iter(),
+                folders: Vec::new(),
+            }),
         }
     }
 
@@ -400,15 +425,19 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
         }));
     }
 
-    /// Writes each of `edits` into its track's file, and takes the files
-    /// that were written as they are now: the tracks they were, their tags
-    /// due to be read. On this thread, so that no scan sees a file half
-    /// done; the watcher tells of the same files later, and finds nothing
-    /// new.
-    fn write_tags(&mut self, edits: Vec<TagEdit>) {
-        let mut written = Vec::with_capacity(edits.len());
-        let mut folders: Vec<PathBuf> = Vec::new();
-        for TagEdit { track, edit } in edits {
+    /// Writes the next edit that waits into its track's file and tells
+    /// how far its command is. With the last of a command, takes the
+    /// files that were written as they are now (the tracks they were,
+    /// their tags due to be read) and tells what became of every edit.
+    /// One file a pass, so that whatever else is asked is not kept
+    /// waiting; on this thread, so that no scan sees a file half done. A
+    /// scan between two files finds those already written, and the look
+    /// at the end, like the watcher's later, finds nothing new of them.
+    fn write_next(&mut self) {
+        let Some(writing) = self.writes.front_mut() else {
+            return;
+        };
+        if let Some(TagEdit { track, edit }) = writing.left.next() {
             let path = self
                 .cache
                 .track(track)
@@ -422,21 +451,28 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
             };
             if result == Ok(Outcome::Written)
                 && let Some(folder) = path.as_deref().and_then(Path::parent)
-                && !folders.iter().any(|known| known == folder)
+                && !writing.folders.iter().any(|known| known == folder)
             {
-                folders.push(folder.to_path_buf());
+                writing.folders.push(folder.to_path_buf());
             }
-            written.push(TagsWritten {
+            writing.written.push(TagsWritten {
                 track,
                 path: path.unwrap_or_default(),
                 result,
                 cover_changed: edit.changes_cover(),
             });
+            let done = writing.written.len();
+            let total = done + writing.left.len();
+            self.emit(LibraryEvent::TagsWriting { done, total });
         }
-        if !folders.is_empty() {
-            self.rescan(Dirty::Directories(folders));
+        if self.writes.front().is_some_and(|writing| writing.left.len() == 0)
+            && let Some(Writing { written, folders, .. }) = self.writes.pop_front()
+        {
+            if !folders.is_empty() {
+                self.rescan(Dirty::Directories(folders));
+            }
+            self.emit(LibraryEvent::TagsWritten(written));
         }
-        self.emit(LibraryEvent::TagsWritten(written));
     }
 
     /// The listening stats of `period`, up to now.
@@ -742,6 +778,8 @@ mod tests {
         merged: Option<Merged>,
         /// What it told of the tags it was asked to write.
         written: Vec<TagsWritten>,
+        /// How far it told the writing was: how many done, of how many.
+        writing: Vec<(usize, usize)>,
     }
 
     impl Following {
@@ -769,6 +807,7 @@ mod tests {
                 duplicates: None,
                 merged: None,
                 written: Vec::new(),
+                writing: Vec::new(),
             }
         }
 
@@ -829,6 +868,7 @@ mod tests {
                 LibraryEvent::Duplicates(found) => self.duplicates = Some(*found),
                 LibraryEvent::DuplicatesMerged(merged) => self.merged = Some(*merged),
                 LibraryEvent::TagsWritten(written) => self.written.extend(written),
+                LibraryEvent::TagsWriting { done, total } => self.writing.push((done, total)),
                 LibraryEvent::Complete
                 | LibraryEvent::Stats(_)
                 | LibraryEvent::Exported(_)
@@ -1188,6 +1228,111 @@ mod tests {
         );
         assert_eq!(fs::read(&paths[1]).unwrap(), untouched);
         library.stop();
+    }
+
+    /// A folder of `count` tagged files in `music`, in the order of their
+    /// names.
+    fn batch(music: &Path, count: usize) -> Vec<PathBuf> {
+        let folder = music.join("first");
+        (0..count)
+            .map(|index| tagged(&folder, &format!("batch{index:02}.flac")))
+            .collect()
+    }
+
+    /// An edit of each of `paths`' tracks that gives it another album.
+    fn another_album(library: &Following, paths: &[PathBuf]) -> Vec<TagEdit> {
+        use crate::library::tag_writer::{Change, Edit};
+
+        let edit = Edit {
+            album: Change::Set("New Album".into()),
+            ..Edit::default()
+        };
+        paths
+            .iter()
+            .map(|path| TagEdit {
+                track: library.tracks.values().find(|track| track.path == *path).unwrap().id,
+                edit: edit.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_writing_of_a_batch_is_told_file_by_file_up_to_its_size() {
+        let (home, music) = music();
+        let paths = batch(&music, 3);
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| library.present().len() == 7);
+
+        // The last of them is a file the library has not.
+        let mut edits = another_album(&library, &paths);
+        let mut missing = edits[0].clone();
+        missing.track = i64::MAX;
+        edits.push(missing);
+        library.send(LibraryCommand::WriteTags(edits));
+        library.until_told("the tags written", |library| !library.written.is_empty());
+
+        assert_eq!(library.writing, [(1, 4), (2, 4), (3, 4), (4, 4)]);
+        assert_eq!(library.written.len(), 4);
+        library.stop();
+    }
+
+    #[test]
+    fn what_is_asked_while_tags_are_written_is_answered_before_they_all_are() {
+        use crate::library::Period;
+
+        let (home, music) = music();
+        let paths = batch(&music, 24);
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| library.present().len() == 28);
+
+        library.send(LibraryCommand::WriteTags(another_album(&library, &paths)));
+        library.send(LibraryCommand::Stats(Period::Week));
+        let deadline = Instant::now() + PATIENCE;
+        let mut answered_after = None;
+        while library.written.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match library.events.recv_timeout(left) {
+                Ok(LibraryEvent::Stats(_)) => {
+                    answered_after = Some(library.writing.last().map_or(0, |&(done, _)| done));
+                }
+                Ok(event) => library.take("the tags written", event),
+                Err(_) => panic!("the tags written: not in time"),
+            }
+        }
+
+        assert!(
+            answered_after.is_some_and(|done| done < paths.len()),
+            "the stats were answered after {answered_after:?} of {} files",
+            paths.len()
+        );
+        assert_eq!(library.written.len(), paths.len());
+        library.stop();
+    }
+
+    #[test]
+    fn a_stop_while_tags_are_written_leaves_the_files_not_yet_written_as_they_were() {
+        let (home, music) = music();
+        let paths = batch(&music, 48);
+        let untouched = fs::read(&paths[0]).unwrap();
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| library.present().len() == 52);
+
+        library.send(LibraryCommand::WriteTags(another_album(&library, &paths)));
+        library.stop();
+        while let Ok(event) = library.events.try_recv() {
+            library.take("the stop", event);
+        }
+
+        // The file in hand was finished, and none after it begun.
+        let done = library.writing.last().map_or(0, |&(done, _)| done);
+        assert!(done < paths.len(), "all {done} were written before the stop");
+        assert!(library.written.is_empty());
+        for path in &paths[done..] {
+            assert_eq!(fs::read(path).unwrap(), untouched, "{}", path.display());
+        }
+        for path in &paths[..done] {
+            assert_ne!(fs::read(path).unwrap(), untouched, "{}", path.display());
+        }
     }
 
     #[test]
