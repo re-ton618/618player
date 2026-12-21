@@ -1,9 +1,9 @@
-//! The Sleep Timer tab: one piece, as the Mornye tab's. While a timer is
-//! armed, what it will do and when, counting down, beside the cell that
-//! calls it off; under that, the rows that set one, which takes the place
-//! of the one armed: a few lengths to press, a field for any number of
-//! minutes, a field for a time on the clock, and what the timer does when
-//! it is due. The timer is the app's ([`crate::app::sleep_timer`]): this
+//! The Sleep Timer tab: one piece, as the Mornye tab's. The rows that set
+//! a timer, which takes the place of the one armed: a few lengths to
+//! press, a field for any number of minutes, a field for a time on the
+//! clock, and what the timer does when it is due. Under them, while a
+//! timer is armed, what it will do and when, counting down, beside the
+//! cell that calls it off. The timer is the app's ([`crate::app::sleep_timer`]): this
 //! tab sets it and watches.
 
 use nsh_base::{ButtonElement, input, theme};
@@ -93,20 +93,16 @@ pub(super) fn sleep_timer() -> impl IntoElement {
         .w_full()
         .max_w(px(PIECE_MAX_WIDTH))
         .bg(move || theme().card)
-        .border_1()
+        // The rows own the lines under them: the last one's is the piece's.
+        .border_t_1()
+        .border_l_1()
+        .border_r_1()
         .border_color(border)
-        .child(armed(store))
         .child(lengths)
         .child(minutes)
         .child(time)
         .child(then)
-        .child(
-            // The rows own the lines under them: the piece's is under this.
-            ui::strip(
-                "The timer goes on with this tab closed, fades what plays out over its last \
-                 seconds, and is not kept when the app closes.",
-            ),
-        );
+        .child(armed(store));
 
     scroll().flex_1().min_h(px(0.0)).child(
         view()
@@ -118,15 +114,17 @@ pub(super) fn sleep_timer() -> impl IntoElement {
 }
 
 /// What the armed timer will do and when, beside the cell that calls it
-/// off; that none is set, otherwise.
+/// off; nothing while none is set.
 fn armed(store: Store) -> View {
     let border = move || theme().border;
     let status = store.select(sleep_timer::status);
     let is_armed = computed(move || status.with(Option::is_some));
     let said = move || SharedString::from(status.get().unwrap_or_default());
 
-    view().w_full().flex_shrink_0().child(
-        when(is_armed, move || {
+    view()
+        .w_full()
+        .flex_shrink_0()
+        .child(when(is_armed, move || {
             view()
                 .w_full()
                 .min_h(px(ui::ROW_HEIGHT))
@@ -155,13 +153,7 @@ fn armed(store: Store) -> View {
                     .border_l_1()
                     .border_color(border),
                 )
-        })
-        .otherwise(move || {
-            ui::strip("No sleep timer is set.")
-                .border_b_1()
-                .border_color(border)
-        }),
-    )
+        }))
 }
 
 /// A row of the form with a field: what is typed sets a timer once `read`
