@@ -46,6 +46,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::{kept, MOST_TITLE};
 use crate::library::{known_ms, stands_in, Folded, MatchLevel, MetadataState, Track, TrackIdentity};
 use crate::platform::room::{Mine, Recording, Song};
 
@@ -67,10 +68,17 @@ pub(super) fn named(track: &Track) -> Option<TrackIdentity> {
 /// What tells the recording `track` is of, to a host asked to queue it.
 pub(super) fn recording(track: &Track) -> Recording {
     let read = track.metadata_state == MetadataState::Ready;
+    // A track that names an artist shows it: the host has it by that.
+    let credited = read && track.artist.is_none();
     Recording {
         isrc: track.isrc.clone().filter(|_| read),
         recording_id: track.recording_id.clone().filter(|_| read),
         duration_ms: track.duration_ms.filter(|_| read),
+        // No longer than the name it stands in for.
+        artist: credited
+            .then(|| TrackIdentity::of(track).artist)
+            .flatten()
+            .map(|artist| kept(&artist, MOST_TITLE)),
     }
 }
 
@@ -109,7 +117,7 @@ pub(super) fn asked(song: &Song, recording: &Recording) -> TrackIdentity {
         isrc: recording.isrc.clone(),
         recording_id: recording.recording_id.clone(),
         title: song.title.clone(),
-        artist: named(&song.artist),
+        artist: recording.artist.clone().or_else(|| named(&song.artist)),
         album: named(&song.album),
         duration_ms: recording.duration_ms,
     }
@@ -322,6 +330,7 @@ mod tests {
             isrc: Some("USRC17607839".to_owned()),
             recording_id: None,
             duration_ms: Some(215_000),
+            artist: None,
         };
         let told = asked(&song, &recording);
         assert_eq!(told.isrc, recording.isrc);
@@ -335,6 +344,41 @@ mod tests {
         own.isrc = recording.isrc.clone();
         assert_eq!(own.level(&told), Some(MatchLevel::Exact));
         assert_eq!(own.level(&asked(&song, &Recording::default())), Some(MatchLevel::Weak));
+    }
+
+    #[test]
+    fn a_track_that_names_only_its_albums_artist_is_asked_for_by_that_one() {
+        // The guest's track shows no artist, and neither does the
+        // host's copy of it: both are matched by their album's.
+        let mut theirs = one(1);
+        theirs.artist = None;
+        theirs.album_artist = Some("Someone".to_owned());
+        let mut held = theirs.clone();
+        held.id = 2;
+        let (song, recording) = (Song::of(&theirs), recording(&theirs));
+        assert_eq!(song.artist, "");
+        assert_eq!(recording.artist.as_deref(), Some("Someone"));
+        assert_eq!(held.level(&asked(&song, &recording)), Some(MatchLevel::Strong));
+        // So is the host's copy that names the artist itself.
+        assert_eq!(one(2).level(&asked(&song, &recording)), Some(MatchLevel::Strong));
+        // A guest from before this said none: no song the library can
+        // tell by its names.
+        let unsaid = Recording {
+            artist: None,
+            ..recording.clone()
+        };
+        assert_eq!(held.level(&asked(&song, &unsaid)), None);
+
+        // A track that names its artist is asked for by the one it
+        // shows, and one whose album is of several by none.
+        assert_eq!(self::recording(&one(1)).artist, None);
+        theirs.album_artist = Some("Various Artists".to_owned());
+        assert_eq!(self::recording(&theirs).artist, None);
+        // Nor is anything told of a track whose tags are still to be
+        // read.
+        theirs.album_artist = Some("Someone".to_owned());
+        theirs.metadata_state = MetadataState::Pending;
+        assert_eq!(self::recording(&theirs), Recording::default());
     }
 
     #[test]

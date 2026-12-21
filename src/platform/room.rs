@@ -169,14 +169,18 @@ pub(crate) struct Requested {
     pub(crate) recording: Recording,
 }
 
-/// What tells the recording a track is of beyond its names, as far as the
-/// track says: for whoever is told to see whether it has the same one.
+/// What tells the recording a track is of beyond the names it shows, as
+/// far as the track says: for whoever is told to see whether it has the
+/// same one.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Recording {
     pub(crate) isrc: Option<String>,
     /// Its MusicBrainz recording id.
     pub(crate) recording_id: Option<String>,
     pub(crate) duration_ms: Option<u64>,
+    /// The artist it is matched by, of a track that shows none: its
+    /// album's ([`TrackIdentity::artist`]).
+    pub(crate) artist: Option<String>,
 }
 
 /// A file of this player's own library that is the song a room plays: as
