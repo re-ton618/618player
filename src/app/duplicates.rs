@@ -73,7 +73,8 @@ pub(super) enum Message {
     /// The user is sure.
     Confirmed(Vec<Merge>),
     /// The files of these tracks were removed, and those of the others
-    /// were not, each with why.
+    /// were not, each with why: the library is told of those, which are
+    /// tracks of their own again.
     FilesRemoved {
         gone: Vec<i64>,
         left: Vec<(i64, String)>,
@@ -82,9 +83,8 @@ pub(super) enum Message {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct State {
-    found: Arc<Duplicates>,
-    /// The library told its duplicates at least once.
-    known: bool,
+    /// What the library found last; nothing until it first told.
+    found: Option<Arc<Duplicates>>,
     /// They were asked for and are not back yet.
     asked: bool,
     /// The library changed since those shown were found.
@@ -102,16 +102,24 @@ pub(super) struct State {
     chosen: (usize, u64),
     /// Copies are being removed: nothing else is until they are.
     removing: bool,
-    /// The copies the library would not let go of the removal under way.
-    refused: Vec<(i64, Refusal)>,
+    /// Why the library would not let go of each copy it kept back of the
+    /// removal under way.
+    refused: Vec<Refusal>,
     /// What came of the last removal.
     said: Option<String>,
 }
 
 impl State {
-    /// What the library found last; nothing until it first told.
     pub(super) fn found(&self) -> Option<&Arc<Duplicates>> {
-        self.known.then_some(&self.found)
+        self.found.as_ref()
+    }
+
+    /// The groups that were found, a kind at a time: those that are
+    /// surely one song, then, told as such, those that only may be.
+    fn kinds(&self) -> impl Iterator<Item = (bool, &[DuplicateGroup])> {
+        self.found
+            .iter()
+            .flat_map(|found| [(false, &found.sure[..]), (true, &found.possible[..])])
     }
 
     pub(super) fn lines(&self) -> &[Line] {
@@ -136,10 +144,11 @@ impl State {
     }
 
     pub(super) fn group(&self, key: Key) -> Option<&DuplicateGroup> {
+        let found = self.found.as_ref()?;
         let groups = if key.possible {
-            &self.found.possible
+            &found.possible
         } else {
-            &self.found.sure
+            &found.sure
         };
         groups.get(*self.places.get(&key)?)
     }
@@ -176,7 +185,7 @@ impl State {
     /// Whether to ask the library for its duplicates now: those shown are
     /// behind, or there are none, and none are on their way.
     pub(super) fn ask(&mut self) -> bool {
-        if self.asked || self.removing || (self.known && !self.stale) {
+        if self.asked || self.removing || (self.found.is_some() && !self.stale) {
             return false;
         }
         self.asked = true;
@@ -188,16 +197,14 @@ impl State {
     /// holds while the group has the copies it had.
     fn answered(&mut self, found: Box<Duplicates>, size_of: impl Fn(i64) -> u64) {
         self.asked = false;
-        self.known = true;
-        self.found = Arc::from(found);
+        let found: Arc<Duplicates> = Arc::from(found);
         self.places.clear();
-        for (possible, groups) in [(false, &self.found.sure), (true, &self.found.possible)] {
+        for (possible, groups) in [(false, &found.sure), (true, &found.possible)] {
             for (at, group) in groups.iter().enumerate() {
                 let first = group.first();
                 self.places.insert(Key { possible, first }, at);
             }
         }
-        let found = Arc::clone(&self.found);
         let places = &self.places;
         self.marks.retain(|key, mark| {
             let groups = if key.possible {
@@ -209,34 +216,50 @@ impl State {
                 .get(key)
                 .is_some_and(|&at| sorted(&groups[at].tracks) == mark.of)
         });
-        self.lay_out(size_of);
+        self.found = Some(found);
+        self.lay_out();
+        self.count(size_of);
     }
 
-    /// Makes the lines of what was found, and counts what is chosen.
-    fn lay_out(&mut self, size_of: impl Fn(i64) -> u64) {
-        let found = Arc::clone(&self.found);
+    /// Makes the lines of what was found. They are the same whatever is
+    /// chosen: only what is found, and whether the groups that only may
+    /// be one song are listed, changes them.
+    fn lay_out(&mut self) {
         let mut lines = Vec::new();
-        let mut going: HashSet<i64> = HashSet::new();
-        for (possible, groups) in [(false, &found.sure), (true, &found.possible)] {
+        for (possible, groups) in self.kinds() {
             if groups.is_empty() {
                 continue;
             }
             lines.push(Line::Section { possible });
-            let listed = !possible || self.possible_shown;
+            if possible && !self.possible_shown {
+                continue;
+            }
             for group in groups {
                 let key = Key {
                     possible,
                     first: group.first(),
                 };
-                if listed {
-                    lines.push(Line::Group(key));
-                    lines.extend((0..group.tracks.len()).map(|copy| Line::Copy(key, copy)));
-                }
+                lines.push(Line::Group(key));
+                lines.extend((0..group.tracks.len()).map(|copy| Line::Copy(key, copy)));
+            }
+        }
+        self.lines = lines;
+    }
+
+    /// Counts what is chosen. A copy that is in a group of each kind is
+    /// counted once.
+    fn count(&mut self, size_of: impl Fn(i64) -> u64) {
+        let mut going: HashSet<i64> = HashSet::new();
+        for (possible, groups) in self.kinds() {
+            for group in groups {
+                let key = Key {
+                    possible,
+                    first: group.first(),
+                };
                 let chosen = group.tracks.iter().filter(|&&track| self.goes(key, group, track));
                 going.extend(chosen);
             }
         }
-        self.lines = lines;
         self.chosen = (going.len(), going.iter().map(|&track| size_of(track)).sum());
     }
 
@@ -285,6 +308,7 @@ impl State {
         if !shown {
             self.marks.retain(|key, _| !key.possible);
         }
+        self.lay_out();
     }
 
     /// What is chosen, as the library is asked to do it: of each group
@@ -300,7 +324,7 @@ impl State {
         let mut merges = Vec::new();
         let mut asked: HashSet<i64> = HashSet::new();
         let mut left = 0;
-        for (possible, groups) in [(false, &self.found.sure), (true, &self.found.possible)] {
+        for (possible, groups) in self.kinds() {
             if possible && !self.possible_shown {
                 continue;
             }
@@ -369,36 +393,43 @@ fn where_left(count: usize) -> &'static str {
     }
 }
 
-/// Whether an open room may be reading the file of `track`, which is
-/// then left where it is. A host sends the files of what its queue plays
-/// and of what follows; a guest sends those it asked its host to queue,
-/// which this player keeps by their paths alone, so while one is still
-/// asked for or being sent every file stays.
-fn held(model: &Model, track: i64) -> bool {
-    match model.room.stage() {
-        Stage::Hosting => model
-            .queue
-            .entries()
-            .iter()
-            .any(|entry| entry.track_id == track),
-        Stage::Guest => model
-            .room
-            .asked_for()
-            .iter()
-            .any(|own| matches!(own.answer, Answer::Asked | Answer::Sending(_))),
-        Stage::Outside | Stage::Opening | Stage::Asking => false,
-    }
+/// Tells whether an open room may be reading the file of a track, which
+/// is then left where it is. A host sends the files of what its queue
+/// plays and of what follows; a guest sends those it asked its host to
+/// queue, which this player keeps by their paths alone, so while one is
+/// still asked for or being sent every file stays.
+///
+/// The queue is gone through here, once, for however many tracks are
+/// asked about.
+fn held(model: &Model) -> impl Fn(i64) -> bool {
+    let (every, queued): (bool, HashSet<i64>) = match model.room.stage() {
+        Stage::Hosting => {
+            let queued = model.queue.entries().iter().map(|entry| entry.track_id);
+            (false, queued.collect())
+        }
+        Stage::Guest => {
+            let sending = model
+                .room
+                .asked_for()
+                .iter()
+                .any(|own| matches!(own.answer, Answer::Asked | Answer::Sending(_)));
+            (sending, HashSet::new())
+        }
+        Stage::Outside | Stage::Opening | Stage::Asking => (false, HashSet::new()),
+    };
+    move |track| every || queued.contains(&track)
 }
 
 /// `merges` without the copies an open room may be reading, and how many
 /// those are.
 fn unheld(model: &Model, merges: Vec<Merge>) -> (Vec<Merge>, usize) {
+    let held = held(model);
     let mut left = 0;
     let merges = merges
         .into_iter()
         .filter_map(|mut merge| {
             let before = merge.remove.len();
-            merge.remove.retain(|seen| !held(model, seen.id));
+            merge.remove.retain(|seen| !held(seen.id));
             left += before - merge.remove.len();
             (!merge.remove.is_empty()).then_some(merge)
         })
@@ -415,10 +446,10 @@ fn size_of(model: &Model) -> impl Fn(i64) -> u64 + '_ {
     }
 }
 
-/// Lays the lines out again after what is chosen or shown changed.
-fn lay_out(model: &mut Model) {
+/// Counts what is chosen again after it changed.
+fn recount(model: &mut Model) {
     let mut state = std::mem::take(&mut model.duplicates);
-    state.lay_out(size_of(model));
+    state.count(size_of(model));
     model.duplicates = state;
 }
 
@@ -428,18 +459,18 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     match message {
         Message::PossibleShown(shown) => {
             model.duplicates.show_possible(shown);
-            lay_out(model);
+            recount(model);
         }
         Message::CopyPressed(key, track) => {
             if !model.duplicates.removing {
                 model.duplicates.toggle(key, track);
-                lay_out(model);
+                recount(model);
             }
         }
         Message::KeepAllPressed(key) => {
             if !model.duplicates.removing {
                 model.duplicates.keep_all(key);
-                lay_out(model);
+                recount(model);
             }
         }
         Message::NotDuplicatesPressed(key) => {
@@ -459,7 +490,7 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
                 return Vec::new();
             }
             let track = |id: i64| model.playable(id).map(|position| &model.tracks[position]);
-            let (merges, left) = model.duplicates.merges(track, |id| held(model, id));
+            let (merges, left) = model.duplicates.merges(track, held(model));
             let going: Vec<i64> = merges
                 .iter()
                 .flat_map(|merge| merge.remove.iter().map(|seen| seen.id))
@@ -495,7 +526,14 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
             model.duplicates.removing = true;
             return vec![Effect::Library(LibraryCommand::MergeDuplicates(merges))];
         }
-        Message::FilesRemoved { gone, left } => return files_removed(model, gone, left),
+        Message::FilesRemoved { gone, left } => {
+            let stayed: Vec<i64> = left.iter().map(|(track, _)| *track).collect();
+            let mut effects = files_removed(model, gone, left, None);
+            if !stayed.is_empty() {
+                effects.push(Effect::Library(LibraryCommand::DuplicatesLeft(stayed)));
+            }
+            return effects;
+        }
     }
     Vec::new()
 }
@@ -525,18 +563,19 @@ pub(super) fn merged(model: &mut Model, merged: Merged) -> Vec<Effect> {
     }
     let current = model.queue.current().map(|entry| entry.track_id);
     let mut effects = Vec::new();
-    for removal in &removals {
-        model.queue.repoint(removal.track, removal.into);
-    }
-    if removals.iter().any(|removal| Some(removal.track) == current) {
+    // No copy that goes is a copy that stays (`duplicates::checked`
+    // refuses those), so one look per entry leads it all the way.
+    let into: HashMap<i64, i64> = removals
+        .iter()
+        .map(|removal| (removal.track, removal.into))
+        .collect();
+    model.queue.repoint(&into);
+    if current.is_some_and(|current| into.contains_key(&current)) {
         effects.extend(play_kept_copy(model));
     }
-    model.duplicates.refused = refused;
+    model.duplicates.refused = refused.into_iter().map(|(_, why)| why).collect();
     if removals.is_empty() {
-        let left = failed
-            .map(|error| vec![(0, format!("the library did not take it ({error})"))])
-            .unwrap_or_default();
-        effects.extend(files_removed(model, Vec::new(), left));
+        effects.extend(files_removed(model, Vec::new(), Vec::new(), failed));
         return effects;
     }
     model.mark_stale(super::Listing::MostPlayed);
@@ -571,38 +610,60 @@ fn play_kept_copy(model: &mut Model) -> Vec<Effect> {
     effects
 }
 
+/// " 2 copies left where they are: {reason}." for each reason there is,
+/// in the order they first come.
+fn say_left<Reason: AsRef<str>>(said: &mut String, reasons: impl Iterator<Item = Reason>) {
+    let mut counted: Vec<(Reason, usize)> = Vec::new();
+    for reason in reasons {
+        match counted.iter_mut().find(|(known, _)| known.as_ref() == reason.as_ref()) {
+            Some((_, count)) => *count += 1,
+            None => counted.push((reason, 1)),
+        }
+    }
+    for (reason, count) in counted {
+        let reason = reason.as_ref();
+        said.push_str(&format!(" {} left {}: {reason}.", copies(count), where_left(count)));
+    }
+}
+
 /// The removal ended: the tracks whose files are gone go absent, as one
-/// deleted from its menu does, and what came of it all is said.
-fn files_removed(model: &mut Model, gone: Vec<i64>, left: Vec<(i64, String)>) -> Vec<Effect> {
+/// deleted from its menu does, and what came of it all is said. The
+/// copies `left` were merged and their files stayed; with `failed`, why
+/// the library merged nothing.
+fn files_removed(
+    model: &mut Model,
+    gone: Vec<i64>,
+    left: Vec<(i64, String)>,
+    failed: Option<String>,
+) -> Vec<Effect> {
     let freed: u64 = gone.iter().map(|&id| size_of(model)(id)).sum();
     let mut effects = Vec::new();
     for &track in &gone {
         effects.extend(model.file_deleted(track));
     }
     let refused = std::mem::take(&mut model.duplicates.refused);
-    let mut said = match gone.len() {
-        0 => "No copy was removed.".to_owned(),
-        count => format!(
+    let mut said = match (gone.len(), failed) {
+        (0, None) => "No copy was removed.".to_owned(),
+        (0, Some(error)) => {
+            format!("No copy was removed: the library did not take it ({error}).")
+        }
+        (count, _) => format!(
             "Removed {}, freeing {}. What was theirs in playlists, play counts and listening \
              history is now with the copies that stayed.",
             copies(count),
             super::view::file_size(freed)
         ),
     };
-    let reasons = refused
-        .iter()
-        .map(|(_, why)| why.said().to_owned())
-        .chain(left.into_iter().map(|(_, why)| why));
-    let mut counted: Vec<(String, usize)> = Vec::new();
-    for reason in reasons {
-        match counted.iter_mut().find(|(known, _)| *known == reason) {
-            Some((_, count)) => *count += 1,
-            None => counted.push((reason, 1)),
-        }
+    // Those left by the disk were merged before, those the library
+    // refused were not: they are told apart.
+    if !left.is_empty() {
+        say_left(&mut said, left.into_iter().map(|(_, why)| why));
+        said.push_str(
+            " What was theirs in playlists, play counts and listening history is with the \
+             copies that stayed all the same.",
+        );
     }
-    for (reason, count) in counted {
-        said.push_str(&format!(" {} left {}: {reason}.", copies(count), where_left(count)));
-    }
+    say_left(&mut said, refused.iter().map(|why| why.said()));
     let state = &mut model.duplicates;
     state.said = Some(said);
     state.removing = false;
@@ -957,7 +1018,63 @@ mod tests {
         assert!(app.tracks[1].present);
         assert_eq!(
             app.duplicates.said(),
-            Some("No copy was removed. 1 copy left where it is: the system has no trash here.")
+            Some(
+                "No copy was removed. 1 copy left where it is: the system has no trash here. \
+                 What was theirs in playlists, play counts and listening history is with the \
+                 copies that stayed all the same."
+            )
+        );
+    }
+
+    #[test]
+    fn the_library_is_told_of_exactly_the_copies_whose_files_were_left() {
+        let mut app = app();
+        tell(&mut app, vec![group(MatchLevel::Strong, &[1, 2, 3])], Vec::new());
+        let told = |effects: Vec<Effect>| -> Vec<Vec<i64>> {
+            effects
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    Effect::Library(LibraryCommand::DuplicatesLeft(tracks)) => Some(tracks),
+                    _ => None,
+                })
+                .collect()
+        };
+        let done = Message::FilesRemoved {
+            gone: vec![2],
+            left: vec![(3, "the system has no trash here".to_owned())],
+        };
+        assert_eq!(told(press(&mut app, done)), [vec![3]]);
+        // Where their history went is said right after them.
+        let said = app.duplicates.said().unwrap();
+        assert!(
+            said.ends_with(
+                "1 copy left where it is: the system has no trash here. What was theirs in \
+                 playlists, play counts and listening history is with the copies that stayed \
+                 all the same."
+            ),
+            "{said}"
+        );
+
+        // With none left the library is told nothing, nor is it of the
+        // copies it refused itself, which it never merged.
+        let done = Message::FilesRemoved {
+            gone: vec![3],
+            left: Vec::new(),
+        };
+        assert!(told(press(&mut app, done)).is_empty());
+        let merged = Merged {
+            refused: vec![(2, Refusal::Changed)],
+            failed: Some("disk full".to_owned()),
+            ..Merged::default()
+        };
+        let event = LibraryEvent::DuplicatesMerged(Box::new(merged));
+        assert!(told(app_update(&mut app, AppMessage::LibraryEvent(event))).is_empty());
+        assert_eq!(
+            app.duplicates.said(),
+            Some(
+                "No copy was removed: the library did not take it (disk full). 1 copy left \
+                 where it is: its file changed since it was scanned."
+            )
         );
     }
 

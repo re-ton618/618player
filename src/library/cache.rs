@@ -438,6 +438,16 @@ impl Cache {
         id
     }
 
+    /// The files of `tracks`, copies merged in this run, were not removed
+    /// after all: each is a track of its own again, and a listen of it
+    /// from here on is its own. What was given to the copy that stays
+    /// stays there.
+    pub(super) fn duplicates_left(&mut self, tracks: &[i64]) {
+        for track in tracks {
+            self.merged_into.remove(track);
+        }
+    }
+
     /// Gives what belongs to each first track of `pairs` to the second, a
     /// copy of its song that stays, all or nothing:
     ///
@@ -471,29 +481,27 @@ impl Cache {
                 write_playlist(&transaction, playlist.id, &merged)?;
             }
         }
-        for &(from, into) in &pairs {
-            transaction.execute(
-                "UPDATE OR IGNORE listens SET track_id = ?2 WHERE track_id = ?1",
-                params![from, into],
-            )?;
-            let stayed: u32 = transaction.query_row(
-                "SELECT COUNT(*) FROM listens WHERE track_id = ?1 AND counted",
-                [from],
-                |row| row.get(0),
-            )?;
-            let count = |plays: &HashMap<i64, u32>, id: i64| {
-                plays.get(&id).copied().unwrap_or(self.tracks[&id].play_count)
-            };
-            let stayed = stayed.min(count(&plays, from));
-            let moved = count(&plays, from) - stayed;
-            plays.insert(into, count(&plays, into).saturating_add(moved));
-            plays.insert(from, stayed);
-        }
-        for (id, count) in &plays {
-            transaction.execute(
-                "UPDATE tracks SET play_count = ?2 WHERE id = ?1",
-                params![id, count],
-            )?;
+        {
+            let mut give = transaction
+                .prepare("UPDATE OR IGNORE listens SET track_id = ?2 WHERE track_id = ?1")?;
+            let mut count_stayed = transaction
+                .prepare("SELECT COUNT(*) FROM listens WHERE track_id = ?1 AND counted")?;
+            for &(from, into) in &pairs {
+                give.execute(params![from, into])?;
+                let stayed: u32 = count_stayed.query_row([from], |row| row.get(0))?;
+                let count = |plays: &HashMap<i64, u32>, id: i64| {
+                    plays.get(&id).copied().unwrap_or(self.tracks[&id].play_count)
+                };
+                let stayed = stayed.min(count(&plays, from));
+                let moved = count(&plays, from) - stayed;
+                plays.insert(into, count(&plays, into).saturating_add(moved));
+                plays.insert(from, stayed);
+            }
+            let mut set_plays =
+                transaction.prepare("UPDATE tracks SET play_count = ?2 WHERE id = ?1")?;
+            for (id, count) in &plays {
+                set_plays.execute(params![id, count])?;
+            }
         }
         transaction.commit()?;
         let mut changed = Vec::new();
@@ -2163,6 +2171,59 @@ mod tests {
         assert_eq!(cache.track(keep).unwrap().play_count, 5);
         assert_eq!(cache.playlist_tracks(both)?, [other, keep]);
         assert!(cache.track(copy).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_merged_copy_whose_file_was_left_is_listened_to_as_itself_again() -> CacheResult<()> {
+        let (directory, mut cache, folder) = library()?;
+        let root = directory.path();
+        let files = ["keep.flac", "copy.mp3"];
+        let scanned = scan(
+            &mut cache,
+            folder,
+            root,
+            (0u64..).zip(files).map(|(at, name)| file(root, name, 10 + at, None)).collect(),
+        );
+        let id = |name: &str| {
+            scanned.changed.iter().find(|track| track.path.ends_with(name)).unwrap().id
+        };
+        let (keep, copy) = (id(files[0]), id(files[1]));
+        let heard = |track_id: i64, at: i64| Listen {
+            track_id,
+            started: Moment {
+                utc_ms: at,
+                offset_min: 0,
+            },
+            heard_ms: 30_000,
+            counted: true,
+            end: Some(ListenEnd::Finished),
+        };
+        let of = |cache: &Cache, track: i64| -> CacheResult<Vec<i64>> {
+            let listens = cache.listens_since(0)?;
+            let of = listens.iter().filter(|listen| listen.track_id == track);
+            Ok(of.map(|listen| listen.started.utc_ms).collect())
+        };
+        cache.record_listen(&heard(copy, 1_000))?;
+        cache.merge_duplicates(&[(copy, keep)])?;
+        // Until its file is known to be left, the copy is taken for gone.
+        cache.record_listen(&heard(copy, 2_000))?;
+        assert_eq!(of(&cache, keep)?, [1_000, 2_000]);
+
+        cache.duplicates_left(&[copy]);
+        cache.record_listen(&heard(copy, 3_000))?;
+        // What was given stays given; what is heard of it now is its own.
+        assert_eq!(of(&cache, keep)?, [1_000, 2_000]);
+        assert_eq!(of(&cache, copy)?, [3_000]);
+        assert_eq!(cache.track(keep).unwrap().play_count, 2);
+        assert_eq!(cache.track(copy).unwrap().play_count, 1);
+
+        drop(cache);
+        let cache = Cache::open_at(&directory.path().join("library.sqlite3"))?;
+        assert_eq!(of(&cache, keep)?, [1_000, 2_000]);
+        assert_eq!(of(&cache, copy)?, [3_000]);
+        assert_eq!(cache.track(keep).unwrap().play_count, 2);
+        assert_eq!(cache.track(copy).unwrap().play_count, 1);
         Ok(())
     }
 

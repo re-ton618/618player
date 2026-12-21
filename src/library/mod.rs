@@ -132,6 +132,10 @@ pub(crate) enum LibraryCommand {
     /// is told back as [`LibraryEvent::DuplicatesMerged`]; removing their
     /// files is the app's.
     MergeDuplicates(Vec<Merge>),
+    /// The files of these copies, merged before, were not removed after
+    /// all: each is a track of its own again, and what is heard of it
+    /// from here on is its own.
+    DuplicatesLeft(Vec<i64>),
     /// Looks, for each of these songs another player names, for the track
     /// of the library that is queued in its place
     /// ([`identity::IdentityIndex::held`]); told back as [`LibraryEvent::Held`]
