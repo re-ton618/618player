@@ -879,7 +879,13 @@ impl Model {
                 LibraryEvent::TagsWritten(written) => {
                     return tag_editor::written(self, written);
                 }
-                LibraryEvent::Failed(error) => crate::platform::report_error(&format!("Library failed: {error}")),
+                LibraryEvent::Failed(error) => {
+                    crate::platform::report_error(&format!("Library failed: {error}"));
+                    // Whatever it failed at, no tab waits for it: the
+                    // Duplicates tab was told in `update`.
+                    self.stats.failed();
+                    self.mixes.failed();
+                }
             },
             Message::SearchChanged(query) => {
                 if self.search_query == query {
@@ -1840,6 +1846,7 @@ impl Model {
     /// are not up to date.
     fn sync_stats(&mut self) -> Option<Effect> {
         if !self.tabs.shows(tabs::Kind::Stats) {
+            self.stats.hidden();
             return None;
         }
         let today = (self.clock)().local().date();
@@ -1851,7 +1858,12 @@ impl Model {
     /// Asks the library for its duplicates while the Duplicates tab shows
     /// and those it shows are behind.
     fn sync_duplicates(&mut self) -> Option<Effect> {
-        (self.tabs.shows(tabs::Kind::Duplicates) && self.duplicates.ask())
+        if !self.tabs.shows(tabs::Kind::Duplicates) {
+            self.duplicates.hidden();
+            return None;
+        }
+        self.duplicates
+            .ask()
             .then_some(Effect::Library(LibraryCommand::FindDuplicates))
     }
 

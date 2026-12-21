@@ -60,6 +60,10 @@ pub(super) struct State {
     awaited: Arc<[Awaited]>,
     /// The day whose mixes were asked for and are not back yet.
     asked: Option<NaiveDate>,
+    /// The library failed while they were asked for: they are asked for
+    /// again once they are behind anew or the tab is shown again, and
+    /// not before.
+    failed: bool,
     /// The day the mixes shown are of; none until they are first back.
     day: Option<NaiveDate>,
     /// The library changed, or more of it is analysed, since the mixes
@@ -140,16 +144,31 @@ impl State {
     }
 
     /// The day to make the mixes of now, if they are not shown as they
-    /// are `today` and none are on their way.
+    /// are `today`, none are on their way and the library did not just
+    /// fail at them.
     pub(super) fn ask(&mut self, today: NaiveDate) -> Option<NaiveDate> {
         let shown = self.day == Some(today) && !self.stale;
-        if self.asked.is_some() || shown {
+        if self.asked.is_some() || shown || (self.failed && !self.stale) {
             return None;
         }
         self.asked = Some(today);
         self.stale = false;
         self.analysed = self.progress.map_or(0, |progress| progress.analysed);
         Some(today)
+    }
+
+    /// The library failed at something, for all the tab knows at the
+    /// mixes it was asked for: they are waited for no more.
+    pub(super) fn failed(&mut self) {
+        self.failed |= self.asked.take().is_some();
+    }
+
+    /// Neither the tab nor a mix shows: shown again, it asks for what
+    /// the library failed at.
+    pub(super) fn hidden(&mut self) {
+        if std::mem::take(&mut self.failed) {
+            self.stale = true;
+        }
     }
 
     /// The library's mixes came back, of the tracks `track` finds. Whether
@@ -160,6 +179,7 @@ impl State {
         track: impl Fn(i64) -> Option<&'a Track> + Copy,
     ) -> bool {
         self.asked = None;
+        self.failed = false;
         self.day = Some(mixes.day);
         self.tiles = mixes.mixes.iter().map(|mix| tile(mix, track)).collect();
         self.awaited = mixes.awaited.into();
@@ -201,6 +221,7 @@ pub(super) fn rows(model: &Model) -> Vec<usize> {
 /// one of them is open, and they are not up to date.
 pub(super) fn sync(model: &mut Model) -> Option<Effect> {
     if !model.tabs.shows(tabs::Kind::Mixes) && model.mixes.opened().is_none() {
+        model.mixes.hidden();
         return None;
     }
     let today = (model.clock)().local().date();
@@ -492,6 +513,40 @@ mod tests {
         let _ = press(&mut app, Message::Closed);
         assert!(app.mixes.opened().is_none());
         assert!(listed(&app).is_empty());
+    }
+
+    #[test]
+    fn mixes_the_library_failed_at_are_not_waited_for_nor_asked_for_again_until_it_changes() {
+        let mut app = app(3);
+        app.clock = || Moment {
+            utc_ms: 1_718_487_000_000,
+            offset_min: 120,
+        };
+        let open = || AppMessage::Tabs(tabs::Message::Open(tabs::Kind::Mixes));
+        let failed = || AppMessage::LibraryEvent(LibraryEvent::Failed("disk I/O error".to_owned()));
+        let complete = || AppMessage::LibraryEvent(LibraryEvent::Complete);
+        assert_eq!(mixes_asked(&app_update(&mut app, open())), [day(15)]);
+
+        // Not asked again by itself, whatever is dispatched.
+        assert!(mixes_asked(&app_update(&mut app, failed())).is_empty());
+        assert!(mixes_asked(&app_update(&mut app, AppMessage::PromptCancelled)).is_empty());
+        assert!(mixes_asked(&app_update(&mut app, failed())).is_empty());
+        // The library changed: asked again, once.
+        assert_eq!(mixes_asked(&app_update(&mut app, complete())), [day(15)]);
+        assert!(mixes_asked(&app_update(&mut app, AppMessage::PromptCancelled)).is_empty());
+
+        // It fails again; hidden and shown again, the tab asks again.
+        let _ = app_update(&mut app, failed());
+        let close = AppMessage::Tabs(tabs::Message::Close(tabs::Kind::Mixes));
+        assert!(mixes_asked(&app_update(&mut app, close)).is_empty());
+        assert_eq!(mixes_asked(&app_update(&mut app, open())), [day(15)]);
+
+        // What failed was something else: the mixes come, and are taken.
+        let _ = app_update(&mut app, failed());
+        assert!(mixes_asked(&app_update(&mut app, two_mixes())).is_empty());
+        assert_eq!(app.mixes.tiles().len(), 2);
+        assert!(mixes_asked(&app_update(&mut app, AppMessage::PromptCancelled)).is_empty());
+        assert_eq!(mixes_asked(&app_update(&mut app, complete())), [day(15)]);
     }
 
     #[test]
