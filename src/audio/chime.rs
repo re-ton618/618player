@@ -34,30 +34,23 @@ impl Chime {
         }
     }
 
-    /// The chime's place in [`DECODED`]; the match keeps it in step with
-    /// the variants and [`Chime::COUNT`] bounds it at compile time.
-    const fn slot(self) -> usize {
+    /// Where the chime is kept decoded for the output it last played on,
+    /// so that playing it again costs no decode.
+    fn kept(self) -> &'static Mutex<Option<Decoded>> {
+        static JOIN_REQUEST: Mutex<Option<Decoded>> = Mutex::new(None);
+        static LEFT: Mutex<Option<Decoded>> = Mutex::new(None);
         match self {
-            Self::JoinRequest => 0,
-            Self::Left => 1,
+            Self::JoinRequest => &JOIN_REQUEST,
+            Self::Left => &LEFT,
         }
     }
-
-    const COUNT: usize = 2;
 }
-
-const _: () =
-    assert!(Chime::JoinRequest.slot() < Chime::COUNT && Chime::Left.slot() < Chime::COUNT);
 
 /// A chime's samples in the output format it was last played in.
 struct Decoded {
     format: Format,
     samples: Arc<[f32]>,
 }
-
-/// Each chime decoded once for the output it last played on, so playing it
-/// again costs no decode.
-static DECODED: Mutex<[Option<Decoded>; Chime::COUNT]> = Mutex::new([None, None]);
 
 /// The gain `volume` (in percent) plays at, or `None` when it would not be
 /// heard.
@@ -131,13 +124,12 @@ fn play_now(chime: Chime, gain: f32) -> Result<(), String> {
 /// The chime's frames in the output's layout, decoded on the first play in
 /// that layout and shared after.
 fn decoded(chime: Chime, to: Format) -> Result<Arc<[f32]>, String> {
-    let mut cache = DECODED.lock().unwrap_or_else(PoisonError::into_inner);
-    let entry = &mut cache[chime.slot()];
-    if let Some(decoded) = entry.as_ref().filter(|decoded| decoded.format == to) {
+    let mut kept = chime.kept().lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(decoded) = kept.as_ref().filter(|decoded| decoded.format == to) {
         return Ok(Arc::clone(&decoded.samples));
     }
     let samples: Arc<[f32]> = decode(chime, to)?.into();
-    *entry = Some(Decoded {
+    *kept = Some(Decoded {
         format: to,
         samples: Arc::clone(&samples),
     });
