@@ -1,6 +1,8 @@
 //! What the Mixes tab shows: the mixes the library made for the day, the
 //! one open over the window, and how far the analysis they wait for is.
 
+use std::sync::Arc;
+
 use chrono::NaiveDate;
 use nsh_core::prelude::SharedString;
 
@@ -13,10 +15,12 @@ use crate::library::{Activity, Awaited, Mix, Mixes, Progress, Rule, Track};
 const ASKED_EVERY: usize = 25;
 const ASKED_EVERY_SHARE: usize = 20;
 
-/// A mix of the grid: what its tile shows.
+/// A mix of the grid: what its tile shows. Its rule and its covers are
+/// shared, as its lines are: a view that follows them copies none of them
+/// each time the model changes.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Tile {
-    pub(super) rule: Rule,
+    pub(super) rule: Arc<Rule>,
     pub(super) title: SharedString,
     /// What the mix is made of, in a line.
     pub(super) about: SharedString,
@@ -24,7 +28,7 @@ pub(super) struct Tile {
     /// long they play.
     pub(super) detail: SharedString,
     /// The covers of up to four of its tracks, off different albums.
-    pub(super) covers: Vec<Source>,
+    pub(super) covers: Arc<[Source]>,
     /// Its tracks, in its order.
     tracks: Vec<i64>,
 }
@@ -32,8 +36,9 @@ pub(super) struct Tile {
 #[derive(Debug, Clone, Default)]
 pub(super) struct State {
     tiles: Vec<Tile>,
-    /// The mixes that have too little to be made of, the fullest first.
-    awaited: Vec<Awaited>,
+    /// The mixes that have too little to be made of, the fullest first:
+    /// shared, as a tile's covers are.
+    awaited: Arc<[Awaited]>,
     /// The day whose mixes were asked for and are not back yet.
     asked: Option<NaiveDate>,
     /// The day the mixes shown are of; none until they are first back.
@@ -54,7 +59,7 @@ impl State {
         &self.tiles
     }
 
-    pub(super) fn awaited(&self) -> &[Awaited] {
+    pub(super) fn awaited(&self) -> &Arc<[Awaited]> {
         &self.awaited
     }
 
@@ -75,7 +80,7 @@ impl State {
     }
 
     fn tile(&self, rule: &Rule) -> Option<&Tile> {
-        self.tiles.iter().find(|tile| tile.rule == *rule)
+        self.tiles.iter().find(|tile| *tile.rule == *rule)
     }
 
     /// The tracks of the mix of `rule`, in its order.
@@ -138,7 +143,7 @@ impl State {
         self.asked = None;
         self.day = Some(mixes.day);
         self.tiles = mixes.mixes.iter().map(|mix| tile(mix, track)).collect();
-        self.awaited = mixes.awaited;
+        self.awaited = mixes.awaited.into();
         let gone = self
             .opened
             .as_ref()
@@ -166,7 +171,7 @@ fn tile<'a>(mix: &Mix, track: impl Fn(i64) -> Option<&'a Track>) -> Tile {
         ));
     }
     Tile {
-        rule: mix.rule.clone(),
+        rule: Arc::new(mix.rule.clone()),
         title: mix.rule.title().into(),
         about: mix.rule.about().into(),
         detail: detail.into(),
