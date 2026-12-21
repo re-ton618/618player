@@ -575,6 +575,51 @@ fn a_folder_that_takes_no_file_is_said_to_before_anything_is_tried() {
     assert_eq!(names(&folder), ["tagged.flac"]);
 }
 
+#[test]
+fn a_folder_is_tried_once_for_all_the_files_inspected_in_it() {
+    let (folder, first) = copy("tagged.flac");
+    let second = folder.path().join("tone.mp3");
+    fs::copy(fixture("tone.mp3"), &second).unwrap();
+    let (other, third) = copy("tagged.ogg");
+    let mut tried = Vec::new();
+
+    let inspected = inspect_with(&[first, second, third], |path| {
+        let folder = path.parent().unwrap().to_path_buf();
+        let why = format!("{} takes no file.", folder.display());
+        tried.push(folder);
+        Some(why)
+    });
+
+    let folders = [folder.path(), other.path()].map(|folder| fs::canonicalize(folder).unwrap());
+    assert_eq!(tried, folders);
+    // What a folder said holds for every file in it.
+    let said: Vec<_> = inspected
+        .into_iter()
+        .map(|inspected| inspected.unwrap().unwritable.unwrap())
+        .collect();
+    let [here, there] = folders.map(|folder| format!("{} takes no file.", folder.display()));
+    assert_eq!(said, [here.clone(), here, there]);
+}
+
+#[test]
+fn a_copy_is_known_by_its_name_whatever_its_file_is_called() {
+    let folder = tempdir().unwrap();
+    // Longer than a copy's name keeps of it.
+    let long = format!("{}.flac", "ö".repeat(100));
+    for name in ["a.flac", ".hidden.b.flac", long.as_str()] {
+        let path = folder.path().join(name);
+        fs::write(&path, [1]).unwrap();
+
+        let scratch = replace::Scratch::copy_of(&path).unwrap();
+
+        assert!(is_copy(scratch.path()), "{}", scratch.path().display());
+        assert!(!is_copy(&path), "{name}");
+    }
+    for name in ["a.618tag", ".a.flac.618tag", "a.flac.12-3.618tag", ".a.flac.12-x.618tag"] {
+        assert!(!is_copy(&folder.path().join(name)), "{name}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_written_file_keeps_its_permissions_and_a_link_to_it_stays_a_link() {

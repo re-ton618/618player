@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// What a copy's name ends with: no kind of file the library takes for a
 /// track, so that one a crash left is nobody's.
 pub(super) const SCRATCH_EXTENSION: &str = "618tag";
+/// The bytes of a file's own name that a copy's name keeps, at most.
+const MOST_KEPT: usize = 120;
 
 static MADE: AtomicU64 = AtomicU64::new(0);
 
@@ -23,7 +25,7 @@ fn beside(target: &Path) -> PathBuf {
     // A name is 255 bytes at most where it is short: the file's own gives
     // way to what makes this one's unique.
     let mut kept = name.as_str();
-    while kept.len() > 120 {
+    while kept.len() > MOST_KEPT {
         let mut end = kept.len() - 1;
         while !kept.is_char_boundary(end) {
             end -= 1;
@@ -37,9 +39,29 @@ fn beside(target: &Path) -> PathBuf {
     ))
 }
 
-/// Why the file at `path` cannot be replaced, when that can be told
-/// without replacing it: the file says it is read-only, or its folder
-/// takes no new file (a read-only mount, a folder of another user's).
+/// The process that made the copy named `name`, when `name` is one
+/// [`beside`] gives; none of any other name, however close.
+pub(super) fn maker(name: &str) -> Option<u32> {
+    let rest = name
+        .strip_prefix('.')?
+        .strip_suffix(SCRATCH_EXTENSION)?
+        .strip_suffix('.')?;
+    let (kept, made) = rest.rsplit_once('.')?;
+    let (process, count) = made.split_once('-')?;
+    // A number as it is written out: digits, with no zero before them.
+    let written = |number: &str| {
+        number.bytes().all(|byte| byte.is_ascii_digit())
+            && (number.len() == 1 || !number.starts_with('0'))
+    };
+    if kept.len() > MOST_KEPT || !written(process) || !written(count) {
+        return None;
+    }
+    count.parse::<u64>().ok()?;
+    process.parse().ok()
+}
+
+/// Why the file at `path` cannot be replaced, when the file says so
+/// itself: it is read-only, or no file at all.
 pub(super) fn unwritable(path: &Path) -> Option<String> {
     if cfg!(target_os = "android") {
         return Some("This player cannot write to a phone's music.".to_owned());
@@ -54,7 +76,14 @@ pub(super) fn unwritable(path: &Path) -> Option<String> {
     if metadata.permissions().readonly() {
         return Some("The file is read-only.".to_owned());
     }
-    // Only making a file there tells whether one can be made.
+    None
+}
+
+/// Why no copy can be made beside the file at `path`, when none can: its
+/// folder takes no new file (a read-only mount, a folder of another
+/// user's). Only making a file there tells, so one is made and taken
+/// away again.
+pub(super) fn folder_unwritable(path: &Path) -> Option<String> {
     let probe = beside(path);
     match OpenOptions::new().write(true).create_new(true).open(&probe) {
         Ok(file) => {
@@ -62,8 +91,22 @@ pub(super) fn unwritable(path: &Path) -> Option<String> {
             let _ = fs::remove_file(&probe);
             None
         }
-        Err(error) => Some(format!("Its folder cannot be written to: {error}")),
+        Err(error) => Some(folder_said(&error)),
     }
+}
+
+/// Why a copy was not made, when the folder it was to be in is why: what
+/// [`folder_unwritable`] says of that folder, had it been asked.
+pub(super) fn refused_by_folder(error: &io::Error) -> Option<String> {
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    )
+    .then(|| folder_said(error))
+}
+
+fn folder_said(error: &io::Error) -> String {
+    format!("Its folder cannot be written to: {error}")
 }
 
 /// A copy of a file beside it, which goes when this does unless it was

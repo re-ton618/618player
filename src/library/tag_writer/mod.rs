@@ -19,7 +19,7 @@
 //! is turned into one of another kind or version, and what this knows
 //! nothing of is written back as it was read. A file whose tags cannot be
 //! written back whole is not written at all ([`WriteError::Unwritable`]),
-//! and [`inspect`] says so before anyone types.
+//! and [`inspect_all`] says so before anyone types.
 
 mod audio;
 mod formats;
@@ -27,9 +27,10 @@ mod replace;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The bytes of a cover that is embedded, at most: what a FLAC picture
@@ -251,7 +252,7 @@ pub(crate) struct Tags {
     pub(crate) cover: bool,
 }
 
-/// A file as [`inspect`] found it.
+/// A file as [`inspect_all`] found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Inspected {
     pub(crate) tags: Tags,
@@ -291,22 +292,72 @@ impl fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
-/// What the file at `path` says in the fields an [`Edit`] names, and
-/// whether it can be written; or why it cannot even be read. Writes
-/// nothing to the file; it does try its folder, by making a file there
-/// and taking it away.
+/// What each of the files at `paths` says in the fields an [`Edit`]
+/// names, and whether it can be written; or why it cannot even be read.
+/// Writes nothing to the files; it does try their folders, by making a
+/// file there and taking it away: each folder once, however many of the
+/// files are in it.
+pub(crate) fn inspect_all(paths: &[PathBuf]) -> Vec<Result<Inspected, String>> {
+    inspect_with(paths, replace::folder_unwritable)
+}
+
+/// [`inspect_all`] of one file.
+#[cfg(test)]
 pub(crate) fn inspect(path: &Path) -> Result<Inspected, String> {
+    inspected(path, &mut Folders::new(), &mut replace::folder_unwritable)
+}
+
+/// What the folders tried so far said: why each takes no file, when it
+/// takes none.
+type Folders = HashMap<PathBuf, Option<String>>;
+
+/// [`inspect_all`], with the trying of a folder given: `try_folder` is
+/// asked of a file whose folder was not tried yet.
+fn inspect_with(
+    paths: &[PathBuf],
+    mut try_folder: impl FnMut(&Path) -> Option<String>,
+) -> Vec<Result<Inspected, String>> {
+    let mut folders = Folders::new();
+    paths
+        .iter()
+        .map(|path| inspected(path, &mut folders, &mut try_folder))
+        .collect()
+}
+
+fn inspected(
+    path: &Path,
+    folders: &mut Folders,
+    try_folder: &mut impl FnMut(&Path) -> Option<String>,
+) -> Result<Inspected, String> {
     guarded(|| {
         let real = std::fs::canonicalize(path).map_err(|error| error.to_string())?;
         let kind = formats::kind(&real)?;
         let (loaded, lossy) = formats::load(&real, kind)?;
-        let unwritable = replace::unwritable(&real).or(lossy);
+        let unwritable = replace::unwritable(&real)
+            .or_else(|| {
+                let folder = real.parent().unwrap_or(&real);
+                folders
+                    .entry(folder.to_path_buf())
+                    .or_insert_with(|| try_folder(&real))
+                    .clone()
+            })
+            .or(lossy);
         Ok(Inspected {
             tags: loaded.tags(),
             unwritable,
         })
     })
     .unwrap_or_else(|| Err("Its tags cannot be read.".to_owned()))
+}
+
+/// Whether `path` is named as the copies [`write`] makes beside the files
+/// it writes, and [`inspect_all`] beside those it tries: what comes and
+/// goes under such a name is no track, and no folder of them.
+pub(crate) fn is_copy(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(replace::maker)
+        .is_some()
 }
 
 /// Changes the tags of the file at `path` as `edit` says, and nothing
@@ -361,7 +412,13 @@ fn written(
         return Err(WriteError::Unwritable(why));
     }
 
-    let mut scratch = replace::Scratch::copy_of(&real).map_err(failed)?;
+    // Whether the folder takes a copy is told by making it there.
+    let mut scratch = replace::Scratch::copy_of(&real).map_err(|error| {
+        match replace::refused_by_folder(&error) {
+            Some(why) => WriteError::Unwritable(why),
+            None => failed(error),
+        }
+    })?;
     loaded
         .save(scratch.file())
         .map_err(|error| WriteError::Failed(error.to_string()))?;

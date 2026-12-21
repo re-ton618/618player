@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
 use super::scanner::is_supported_audio;
+use super::tag_writer;
 
 /// How long nothing more has to change before what changed is scanned: a
 /// copy or a tagger's save is many notifications in a row.
@@ -100,13 +101,16 @@ impl Watcher {
 }
 
 /// The folder to scan again for a change at `path`: an audio file's own,
-/// a folder itself. A path that is gone may have been a folder of tracks.
-/// Other files (covers, a tagger's temporary files) change nothing.
+/// a folder itself. A path that is gone may have been a folder of tracks,
+/// unless it is named as the tag writer's copies are, which come and go
+/// with every file it tries or writes. Other files (covers, a tagger's
+/// temporary files) change nothing.
 fn changed_directory(path: &Path) -> Option<PathBuf> {
     if is_supported_audio(path) && !path.is_dir() {
         return path.parent().map(Path::to_path_buf);
     }
-    (path.is_dir() || !path.exists()).then(|| path.to_path_buf())
+    let gone = || !path.exists() && !tag_writer::is_copy(path);
+    (path.is_dir() || gone()).then(|| path.to_path_buf())
 }
 
 /// What is to be scanned once the changes have gone quiet.
@@ -260,6 +264,22 @@ mod tests {
         // Gone: it may have been a folder.
         let gone = folder.path().join("gone");
         assert_eq!(changed_directory(&gone), Some(gone));
+    }
+
+    #[test]
+    fn a_copy_the_tag_writer_took_away_is_no_folder_that_went() {
+        let folder = tempfile::tempdir().unwrap();
+        let album = folder.path().join("album");
+        std::fs::create_dir(&album).unwrap();
+
+        // Gone, as every copy is once its file is written or only tried.
+        let copy = album.join(".1.flac.4242-7.618tag");
+        assert_eq!(changed_directory(&copy), None);
+        // No other name that is gone is taken for a copy's.
+        for name in ["1.618tag", ".1.flac.618tag", "1.flac.4242-7.618tag"] {
+            let gone = album.join(name);
+            assert_eq!(changed_directory(&gone), Some(gone), "{name}");
+        }
     }
 
     #[test]
