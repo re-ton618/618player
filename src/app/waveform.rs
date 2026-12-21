@@ -4,10 +4,10 @@
 //! which are the views' and not the model's, as the lists' covers are
 //! ([`Waveforms`]).
 //!
-//! A shape is read of a whole file by one thread, one file at a time
-//! ([`Reader`]), and kept as a file once it is ([`cache`]). Only the track
-//! the bar shows is read: a track that follows it ends the read of the
-//! one before, and what comes of a read is shown for the file it was
+//! A shape is read of a whole file off the engine's thread, one file at
+//! a time ([`load`]), and kept as a file once it is ([`cache`]). Only the
+//! track the bar shows is read: a track that follows it ends the read of
+//! the one before, and what comes of a read is shown for the file it was
 //! read of and no other.
 //!
 //! The bar of a guest that shows its room's track stays a line
@@ -16,15 +16,15 @@
 
 mod cache;
 
+use std::convert::Infallible;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use nsh_core::prelude::*;
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use super::Model;
 use crate::audio::waveform::{self, Shape};
@@ -33,7 +33,7 @@ use crate::library::Track;
 type StoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const HEADER: &str = "618player-waveform-v1";
-/// How long the reader decodes before it rests, and it rests as long: at
+/// How long a read decodes before it rests, and it rests as long: at
 /// most half of one core is its, whatever else wants one.
 const WORK_SLICE: Duration = Duration::from_millis(8);
 
@@ -130,214 +130,95 @@ pub(super) fn source(model: &Model) -> Option<Source> {
     model.current_track().map(Source::of)
 }
 
-/// What came of reading a file's shape.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Outcome {
-    Ready(Rc<Shape>),
-    /// It has none that can be drawn: its bar stays a line.
-    Missing,
-}
+/// A file whose shape was read, and the shape (none: it has none that
+/// can be drawn, and its bar stays a line).
+type Read = (Source, Option<Rc<Shape>>);
 
-/// What a change of the file the bar shows asks of the reader.
-#[derive(Debug, PartialEq, Eq)]
-enum Ask {
-    /// Nothing: its shape is here, or is being read.
-    Nothing,
-    Read(Source),
-    /// No shape is wanted: what is being read is not, any more.
-    Stop,
-}
-
-/// The one shape that is here or awaited: the bar shows one track.
-#[derive(Default)]
-struct Shown {
-    /// The file the bar shows.
-    wanted: Option<Source>,
-    /// What came of reading it, once something has.
-    outcome: Option<Outcome>,
-}
-
-impl Shown {
-    /// Takes note that the bar shows `source` now. The shape of the file
-    /// it showed before is let go at once.
-    fn want(&mut self, source: Option<&Source>) -> Ask {
-        if self.wanted.as_ref() == source {
-            return Ask::Nothing;
-        }
-        self.wanted = source.cloned();
-        self.outcome = None;
-        source.map_or(Ask::Stop, |source| Ask::Read(source.clone()))
-    }
-
-    /// A read of `source` ended with `shape` (none: it has none). True
-    /// when that is the file the bar still shows; of any other it is
-    /// forgotten.
-    fn finish(&mut self, source: &Source, shape: Option<Shape>) -> bool {
-        if self.wanted.as_ref() != Some(source) {
-            return false;
-        }
-        self.outcome = Some(shape.map_or(Outcome::Missing, |shape| Outcome::Ready(Rc::new(shape))));
-        true
-    }
-
-    /// The shape of `source`, when it is the one here.
-    fn shape(&self, source: &Source) -> Option<Rc<Shape>> {
-        match (&self.wanted, &self.outcome) {
-            (Some(wanted), Some(Outcome::Ready(shape))) if wanted == source => Some(shape.clone()),
-            _ => None,
-        }
-    }
-}
-
-/// The shape the seek bar draws, and the reads that bring it.
+/// The shape the seek bar draws, and what the reads that bring it share.
 #[derive(Clone, Copy)]
 pub(super) struct Waveforms {
-    shown: Stored<Shown>,
-    /// Counts the reads that ended: what draws a shape reads it again.
-    read: Signal<u64>,
-    /// Started with the first shape asked for: none for a user who never
-    /// asks for waveforms.
-    reader: Stored<Option<Reader>>,
-    /// Where the reader tells what it read.
-    told: Stored<UnboundedSender<(Source, Option<Shape>)>>,
+    kept: Stored<Kept>,
 }
 
+/// How many shapes the cache keeps ([`cache::count`]), counted by the
+/// first read: none is for a user who never asks for waveforms. Held by
+/// the read that runs, so one file is read at a time.
+type Kept = Arc<Mutex<Option<usize>>>;
+
 impl Waveforms {
-    /// Made once, by the store: what it hears of the reader ends with the
-    /// owner that makes it.
+    /// Made once, by the store: the count outlives the views that read.
     pub(super) fn new() -> Self {
-        let (told, mut reports) = unbounded_channel::<(Source, Option<Shape>)>();
-        let waveforms = Self {
-            shown: stored(Shown::default()),
-            read: signal(0),
-            reader: stored(None),
-            told: stored(told),
-        };
-        spawn(async move {
-            while let Some((source, shape)) = reports.recv().await {
-                if waveforms.shown.with(|shown| shown.finish(&source, shape)) {
-                    waveforms.read.update(|count| *count += 1);
-                }
-            }
-        });
-        waveforms
+        Self {
+            kept: stored(Kept::default()),
+        }
     }
 
     /// The shape of `source` as it comes: none until it is read, none for
-    /// a file that has none, and never that of a file `source` named
-    /// before. Asks for it whenever `source` changes.
+    /// a file that has none, and never that of another file `source`
+    /// named before. Read whenever `source` changes, in place of what was
+    /// being read, and by nothing once the current owner is gone.
     pub(super) fn shape(self, source: Memo<Option<Source>>) -> Memo<Option<Rc<Shape>>> {
-        effect(move || {
-            let ask = source.with(|source| self.shown.with(|shown| shown.want(source.as_ref())));
-            match ask {
-                Ask::Nothing => {}
-                Ask::Read(source) => self.ask(Some(source)),
-                Ask::Stop => self.ask(None),
-            }
-        });
+        let folder = cache::folder();
+        let read = resource(
+            move || source.get(),
+            move |source: Source, _| {
+                let read = self
+                    .kept
+                    .with(|kept| load(folder.clone(), kept.clone(), source.clone()));
+                async move { Ok::<Read, Infallible>((source, read.await.map(Rc::new))) }
+            },
+        );
         computed(move || {
-            self.read.get();
-            source.with(|source| {
-                let source = source.as_ref()?;
-                self.shown.with(|shown| shown.shape(source))
-            })
+            source.with(|source| read.with(|read| shown(read, source.as_ref()?)))
         })
     }
+}
 
-    /// Has the reader read `source` in place of what it reads (none:
-    /// nothing).
-    fn ask(self, source: Option<Source>) {
-        self.reader.with(|reader| {
-            if reader.is_none() && source.is_none() {
-                return;
-            }
-            let told = self.told.with(|told| told.clone());
-            reader
-                .get_or_insert_with(|| {
-                    Reader::spawn(cache::folder(), move |source, shape| {
-                        told.send((source, shape)).is_ok()
-                    })
-                })
-                .ask(source);
-        });
+/// The shape of `source`, when `read` is of it: a resource keeps what it
+/// read last while it reads the next, and that is of another file.
+fn shown(read: Option<&Read>, source: &Source) -> Option<Rc<Shape>> {
+    match read {
+        Some((of, shape)) if of == source => shape.clone(),
+        _ => None,
     }
 }
 
-/// What the reader's thread is told: the file to read next, which takes
-/// the place of one that waits, and the ticket of the last file asked
-/// for, by which a read knows it is no longer wanted.
-struct Desk {
-    next: Mutex<Option<(u64, Source)>>,
-    asked: Condvar,
-    latest: AtomicU64,
+/// Tells a read that it is no longer wanted, when what awaited it goes.
+struct Awaited(Arc<AtomicBool>);
+
+impl Drop for Awaited {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
-/// The thread that reads shapes, one file at a time: from the cache when
-/// it was read before, else by decoding all of it, slowly
-/// ([`WORK_SLICE`]). It decodes with a decoder of its own and shares
-/// nothing with the engine's thread, which plays on while it reads.
-struct Reader {
-    desk: Arc<Desk>,
-}
-
-impl Reader {
-    /// Shapes are kept in `folder`. `emit` is called with each file read
-    /// that is still the one wanted, and with what it has for a shape,
-    /// until it tells there is nobody left to hear of one.
-    fn spawn(
-        folder: PathBuf,
-        emit: impl Fn(Source, Option<Shape>) -> bool + Send + 'static,
-    ) -> Self {
-        let desk = Arc::new(Desk {
-            next: Mutex::new(None),
-            asked: Condvar::new(),
-            latest: AtomicU64::new(0),
-        });
-        let shared = desk.clone();
-        let run = move || {
-            let mut kept = cache::count(&folder);
-            loop {
-                let (ticket, source) = {
-                    let mut next = shared.next.lock().unwrap_or_else(PoisonError::into_inner);
-                    loop {
-                        if let Some(job) = next.take() {
-                            break job;
-                        }
-                        next = shared
-                            .asked
-                            .wait(next)
-                            .unwrap_or_else(PoisonError::into_inner);
-                    }
-                };
-                let wanted = || shared.latest.load(Ordering::Acquire) == ticket;
-                let Some(shape) = shape_of(&folder, &mut kept, &source, wanted) else {
-                    continue;
-                };
-                if wanted() && !emit(source, shape) {
-                    return;
-                }
-            }
-        };
-        if let Err(error) = std::thread::Builder::new()
-            .name("waveform".to_owned())
-            .spawn(run)
-        {
-            crate::platform::report_error(&format!("Waveform thread failed to start: {error}"));
+/// Reads the shape of `source` on a thread that may block, at once: from
+/// the cache in `folder` when it was read before, else by decoding all of
+/// it, slowly ([`WORK_SLICE`]), with a decoder of its own that shares
+/// nothing with the engine's thread, which plays on meanwhile. None for a
+/// file that has none.
+///
+/// The thread is not stopped by dropping what this returns, so it is
+/// told: the read ends at its next packet, and one that had not begun
+/// reads nothing. The one after it waits for that, with `kept`.
+fn load(folder: PathBuf, kept: Kept, source: Source) -> impl Future<Output = Option<Shape>> {
+    let wanted = Arc::new(AtomicBool::new(true));
+    let awaited = Awaited(wanted.clone());
+    let read = blocking(move || {
+        let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let wanted = || wanted.load(Ordering::Acquire);
+        if !wanted() {
+            return None;
         }
-        Self { desk }
-    }
-
-    /// Reads `source` next, in place of what is read or waits (none:
-    /// reads nothing).
-    fn ask(&self, source: Option<Source>) {
-        let mut next = self
-            .desk
-            .next
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let ticket = self.desk.latest.fetch_add(1, Ordering::AcqRel) + 1;
-        *next = source.map(|source| (ticket, source));
-        self.desk.asked.notify_one();
+        let kept = kept.get_or_insert_with(|| cache::count(&folder));
+        shape_of(&folder, kept, &source, wanted).flatten()
+    });
+    async move {
+        let _awaited = awaited;
+        read.await.unwrap_or_else(|error| {
+            crate::platform::report_error(&format!("Waveform read failed: {error}"));
+            None
+        })
     }
 }
 
@@ -383,8 +264,6 @@ fn shape_of(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
-
     use tempfile::tempdir;
 
     use super::*;
@@ -543,60 +422,19 @@ mod tests {
     #[test]
     fn a_shape_shows_for_the_file_it_was_read_of_and_no_other() {
         let (first, second) = (file("/music/first.flac"), file("/music/second.flac"));
-        let mut shown = Shown::default();
-        assert_eq!(shown.want(Some(&first)), Ask::Read(first.clone()));
-        // Asked for again while it is read: once is enough.
-        assert_eq!(shown.want(Some(&first)), Ask::Nothing);
-        assert_eq!(shown.shape(&first), None);
-        assert!(shown.finish(&first, Some(flat(7))));
-        assert_eq!(shown.shape(&first).as_deref(), Some(&flat(7)));
-        assert_eq!(shown.shape(&second), None);
-
-        // The next track: the first one's shape is gone before the
-        // second's is read, and a late word of the first changes nothing.
-        assert_eq!(shown.want(Some(&second)), Ask::Read(second.clone()));
-        assert_eq!(shown.shape(&first), None);
-        assert_eq!(shown.shape(&second), None);
-        assert!(!shown.finish(&first, Some(flat(7))));
-        assert_eq!(shown.shape(&second), None);
-        assert!(shown.finish(&second, Some(flat(9))));
-        assert_eq!(shown.shape(&second).as_deref(), Some(&flat(9)));
-
-        // Back to the first: read again (from the cache, by the reader).
-        assert_eq!(shown.want(Some(&first)), Ask::Read(first.clone()));
-        assert_eq!(shown.shape(&first), None);
-    }
-
-    #[test]
-    fn a_file_written_again_is_another_file() {
-        let old = file("/music/song.flac");
-        let new = Source {
+        assert_eq!(shown(None, &first), None);
+        let read = (first.clone(), Some(Rc::new(flat(7))));
+        assert_eq!(shown(Some(&read), &first).as_deref(), Some(&flat(7)));
+        // The next track, while its own is read: the first one's is gone.
+        assert_eq!(shown(Some(&read), &second), None);
+        // A file written again is another file.
+        let again = Source {
             modified_ns: 2,
-            ..old.clone()
+            ..first.clone()
         };
-        let mut shown = Shown::default();
-        shown.want(Some(&old));
-        shown.finish(&old, Some(flat(7)));
-        assert_eq!(shown.want(Some(&new)), Ask::Read(new.clone()));
-        assert_eq!(shown.shape(&new), None);
-        assert_eq!(shown.shape(&old), None);
-    }
-
-    #[test]
-    fn no_file_stops_the_read_and_a_file_without_a_shape_stays_a_line() {
-        let first = file("/music/first.flac");
-        let mut shown = Shown::default();
-        assert_eq!(shown.want(None), Ask::Nothing);
-        shown.want(Some(&first));
-        assert_eq!(shown.want(None), Ask::Stop);
-        assert!(!shown.finish(&first, Some(flat(7))));
-        assert_eq!(shown.shape(&first), None);
-
-        shown.want(Some(&first));
-        assert!(shown.finish(&first, None));
-        assert_eq!(shown.shape(&first), None);
-        // Not read over and over: it is known to have none.
-        assert_eq!(shown.want(Some(&first)), Ask::Nothing);
+        assert_eq!(shown(Some(&read), &again), None);
+        // A file without a shape stays a line.
+        assert_eq!(shown(Some(&(first.clone(), None)), &first), None);
     }
 
     #[test]
@@ -647,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn the_reader_reads_the_last_file_asked_for() {
+    fn a_read_that_is_awaited_no_longer_ends_and_the_next_is_read() {
         let directory = tempdir().unwrap();
         let folder = directory.path().join("waveforms");
         // Ten minutes, which takes a while to read, and a second.
@@ -655,21 +493,27 @@ mod tests {
         let short = sound(directory.path(), "short.wav", 8_000, 2_000);
         let missing = file("/nowhere/missing.flac");
 
-        let (told, reports) = mpsc::channel();
-        let reader = Reader::spawn(folder.clone(), move |source, shape| {
-            told.send((source, shape)).is_ok()
-        });
-        reader.ask(Some(long.clone()));
-        reader.ask(Some(missing.clone()));
-        reader.ask(Some(short.clone()));
-        let wait = Duration::from_secs(30);
-        let (source, shape) = reports.recv_timeout(wait).unwrap();
-        // Whatever of the long one was read by then, nothing is told of
-        // it, nor of the one that never got its turn.
-        assert_eq!(source, short);
-        assert!(shape.is_some());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _context = runtime.enter();
+        let kept = Kept::default();
+        let read = |source: &Source| load(folder.clone(), kept.clone(), source.clone());
+        // The long one is let go once its read has begun, which holds
+        // the count from then on; the next one before its turn came.
+        let begun = read(&long);
+        while kept.try_lock().is_ok() {
+            std::thread::yield_now();
+        }
+        drop(begun);
+        drop(read(&missing));
+        // The short one waits for what was read of the long one by then
+        // to end: nothing is kept of that.
+        assert!(runtime.block_on(read(&short)).is_some());
+        assert_eq!(cache::load(&folder, &long), None);
+        assert!(cache::load(&folder, &short).is_some());
+        assert_eq!(*kept.lock().unwrap(), Some(1));
 
-        reader.ask(Some(missing.clone()));
-        assert_eq!(reports.recv_timeout(wait).unwrap(), (missing, None));
+        assert_eq!(runtime.block_on(read(&missing)), None);
     }
 }

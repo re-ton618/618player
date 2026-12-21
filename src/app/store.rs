@@ -39,7 +39,7 @@ pub(crate) struct Store {
     thumbnails: Thumbnails,
     /// The covers of the Albums tab's tiles.
     album_covers: Thumbnails,
-    /// The shape of the track the seek bar shows.
+    /// What the reads of the shape the seek bar shows share.
     waveforms: Waveforms,
     /// The root's owner, which the store was made under: what its effects
     /// start lives as long as it does.
