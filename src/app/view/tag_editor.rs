@@ -79,6 +79,12 @@ fn of<T: Clone + PartialEq + 'static>(
     })
 }
 
+/// Something of the editor as it is now, read once; `otherwise` once it
+/// is closed.
+fn now<T>(store: Store, otherwise: T, read: impl FnOnce(&Editor) -> T) -> T {
+    store.peek(|model| model.tag_editor.editor().map_or(otherwise, read))
+}
+
 fn send(store: Store, message: EditorMessage) {
     store.dispatch(Message::TagEditor(message));
 }
@@ -111,7 +117,7 @@ fn editor(store: Store) -> impl IntoElement {
     });
 
     // What it is open on stays while it is open.
-    let title = of(store, String::new(), Editor::title).get_untracked();
+    let title = now(store, String::new(), Editor::title);
     let shown = of(store, Shown::Report, |editor| match editor.stage() {
         Stage::Reading => Shown::Reading,
         Stage::Editing | Stage::Saving => Shown::Form,
@@ -260,14 +266,16 @@ fn editor(store: Store) -> impl IntoElement {
 
 /// What cannot be written, the fields, and the cover's line.
 fn form(store: Store) -> impl IntoElement {
-    let fields: Vec<Field> = of(store, Vec::new(), |editor| editor.fields().collect())
-        .get_untracked();
+    let fields: Vec<Field> = now(store, Vec::new(), |editor| editor.fields().collect());
     let notice = of(store, None, Editor::notice);
     let noticed = computed(move || notice.with(Option::is_some));
-    let said = computed(move || SharedString::from(notice.get().unwrap_or_default()));
+    let said = computed(move || notice.get().unwrap_or_default());
+    // Read of the model once for all the rows, which each follow these.
+    let invalid = of(store, None, Editor::invalid);
+    let locked = of(store, true, |editor| !editor.editable());
     let first = fields.first().copied();
     let rows = fields.into_iter().fold(view().w_full(), |rows, field| {
-        rows.child(field_row(store, field, Some(field) == first))
+        rows.child(field_row(store, field, Some(field) == first, invalid, locked))
     });
     view()
         .w_full()
@@ -277,7 +285,7 @@ fn form(store: Store) -> impl IntoElement {
                 .border_color(move || theme().border)
         }))
         .child(rows)
-        .child(cover_row(store))
+        .child(cover_row(store, locked))
 }
 
 /// A row's label cell: muted, in the accent when Save changes what it
@@ -315,15 +323,21 @@ fn row() -> View {
 }
 
 /// A tag's row: its name, and the field that holds what the files say of
-/// it until something else is typed.
-fn field_row(store: Store, field: Field, focused: bool) -> impl IntoElement {
+/// it until something else is typed. `invalid` is the field that cannot
+/// be saved as it is written, `locked` whether nothing can be typed.
+fn field_row(
+    store: Store,
+    field: Field,
+    focused: bool,
+    invalid: Memo<Option<Field>>,
+    locked: Memo<bool>,
+) -> impl IntoElement {
     let value = of(store, String::new(), move |editor| editor.text(field).to_owned());
     let placeholder = of(store, String::new(), move |editor| {
         editor.placeholder(field).to_owned()
     });
     let touched = of(store, false, move |editor| editor.touched(field));
-    let invalid = of(store, false, move |editor| editor.invalid() == Some(field));
-    let locked = of(store, true, |editor| !editor.editable());
+    let invalid = computed(move || invalid.get() == Some(field));
     let entry = input()
         .value(value)
         .on_change(move |text: &str| send(store, EditorMessage::Typed(field, text.to_owned())))
@@ -354,12 +368,11 @@ fn field_row(store: Store, field: Field, focused: bool) -> impl IntoElement {
 
 /// The cover's row: whether the files have one or what is to become of
 /// it, and the cells that pick another, remove it, or leave it.
-fn cover_row(store: Store) -> impl IntoElement {
+fn cover_row(store: Store, locked: Memo<bool>) -> impl IntoElement {
     let border = move || theme().border;
     let said = of(store, String::new(), Editor::cover_said);
     let said = computed(move || SharedString::from(said.get()));
     let touched = of(store, false, Editor::cover_touched);
-    let locked = of(store, true, |editor| !editor.editable());
     let unremovable = of(store, true, |editor| {
         !editor.editable() || !editor.cover_removable()
     });
@@ -400,7 +413,7 @@ fn cover_row(store: Store) -> impl IntoElement {
 /// What became of each file: its name over what was done or why nothing
 /// was, those that were not written first and in the warning color.
 fn report(store: Store) -> impl IntoElement {
-    let lines = of(store, Vec::new(), |editor| editor.report().to_vec()).get_untracked();
+    let lines = now(store, Vec::new(), |editor| editor.report().to_vec());
     lines.into_iter().fold(view().w_full(), |list, line| {
         let Line {
             name,
