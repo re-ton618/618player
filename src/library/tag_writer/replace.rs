@@ -6,12 +6,17 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// What a copy's name ends with: no kind of file the library takes for a
 /// track, so that one a crash left is nobody's.
 pub(super) const SCRATCH_EXTENSION: &str = "618tag";
 /// The bytes of a file's own name that a copy's name keeps, at most.
 const MOST_KEPT: usize = 120;
+/// How long a copy of another process's making is left alone: whoever
+/// makes one writes it and puts it in its file's place well within this,
+/// so one not written for as long is one a crash left.
+const ABANDONED_AFTER: Duration = Duration::from_secs(15 * 60);
 
 static MADE: AtomicU64 = AtomicU64::new(0);
 
@@ -58,6 +63,31 @@ pub(super) fn maker(name: &str) -> Option<u32> {
     }
     count.parse::<u64>().ok()?;
     process.parse().ok()
+}
+
+/// Takes the file at `path` away when it is a copy a crash left beside a
+/// file: named as only [`beside`] names, by another process than this
+/// one, and not written since longer than a copy in the making ever is.
+/// Nothing else is taken away, and a copy that does not go stays.
+pub(crate) fn remove_abandoned_copy(path: &Path) {
+    let made_elsewhere = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(maker)
+        .is_some_and(|maker| maker != std::process::id());
+    if !made_elsewhere {
+        return;
+    }
+    // A time yet to come is no age: such a copy stays.
+    let abandoned = fs::symlink_metadata(path)
+        .ok()
+        .filter(Metadata::is_file)
+        .and_then(|metadata| metadata.modified().ok())
+        .and_then(|written| written.elapsed().ok())
+        .is_some_and(|age| age > ABANDONED_AFTER);
+    if abandoned {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// Why the file at `path` cannot be replaced, when the file says so

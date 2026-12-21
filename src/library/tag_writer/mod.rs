@@ -13,7 +13,8 @@
 //! it was), and only then puts the copy in the file's place, in one step
 //! of the file system. Whatever fails before that step leaves the file as
 //! it was; so does a crash, which leaves only a copy the library takes for
-//! no track of its own (`.618tag`).
+//! no track of its own (`.618tag`) and takes away at a later scan, once
+//! it is plainly nobody's ([`remove_abandoned_copy`]).
 //!
 //! The tags are changed in the form the file has them (`formats`): no tag
 //! is turned into one of another kind or version, and what this knows
@@ -32,6 +33,8 @@ use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+pub(crate) use replace::remove_abandoned_copy;
 
 /// The bytes of a cover that is embedded, at most: what a FLAC picture
 /// block holds, less what else is in one.
