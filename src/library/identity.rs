@@ -5,11 +5,11 @@
 //! the tags it is matched by and its duration; no path and no row id, so
 //! that one player can tell it to another. It holds the tags as they are
 //! written, not folded: two builds that fold differently still agree on
-//! what they were told. [`TrackIdentity::compare`] grades two of them, and
-//! an [`IdentityIndex`] answers for a whole library, by lookup
-//! ([`IdentityIndex::matches`]) or as sets ([`IdentityIndex::groups`]).
-//! Folding is most of the work of a comparison: whoever compares one song
-//! with many folds each once ([`Folded`]).
+//! what they were told. Two of them are graded once they are folded
+//! ([`Folded::compare`]), which is most of the work: whoever compares one
+//! song with many folds each once. An [`IdentityIndex`] answers for a
+//! whole library, by lookup ([`IdentityIndex::matches`]) or as sets
+//! ([`IdentityIndex::groups`]).
 //!
 //! # The levels
 //!
@@ -222,8 +222,9 @@ impl TrackIdentity {
         }
     }
 
-    /// How surely this and `other` are the same song; nothing when they
-    /// are not, as far as can be told.
+    /// How surely this and `other` are the same song, each folded for
+    /// this once ([`Folded::compare`]).
+    #[cfg(test)]
     pub(crate) fn compare(&self, other: &Self) -> Option<MatchLevel> {
         self.folded().compare(&other.folded())
     }
@@ -243,6 +244,7 @@ impl TrackIdentity {
 
     /// The folded artist and title the song is matched by, on two lines;
     /// nothing for a song that can only be matched by its identifiers.
+    #[cfg(test)]
     pub(crate) fn match_key(&self) -> Option<String> {
         match_key(self.artist.as_deref(), &self.title)
     }
@@ -371,6 +373,7 @@ impl IdentityIndex {
 
     /// The other tracks of the library that are the song of its track
     /// `id`, as [`Self::matches`] tells them.
+    #[cfg(test)]
     pub(crate) fn matches_of(&self, id: i64) -> Vec<TrackMatch> {
         self.tracks
             .get(&id)
@@ -581,8 +584,8 @@ impl Folded {
         }
     }
 
-    /// How surely this and `other` are the same song, as
-    /// [`TrackIdentity::compare`] tells.
+    /// How surely this and `other` are the same song; nothing when they
+    /// are not, as far as can be told.
     pub(crate) fn compare(&self, other: &Self) -> Option<MatchLevel> {
         let same = |left: &Option<String>, right: &Option<String>| left.is_some() && left == right;
         let differ = |left: &Option<String>, right: &Option<String>| matches!((left, right), (Some(left), Some(right)) if left != right);

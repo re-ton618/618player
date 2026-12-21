@@ -1223,7 +1223,7 @@ mod tests {
         use lofty::config::WriteOptions;
         use lofty::tag::{ItemKey, Tag, TagExt, TagType};
 
-        use crate::library::{IdentityIndex, MatchLevel, TrackIdentity};
+        use crate::library::MatchLevel;
 
         let (home, music) = music();
         // One recording in two folders, told by its ISRC alone.
