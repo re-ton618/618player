@@ -111,7 +111,9 @@ const FRAMES_WAITING: usize = 64;
 /// ones after are not said.
 const MOST_UNSAID: usize = 256;
 /// The files a guest holds of a room at once, at most: as with their bytes
-/// ([`MOST_ARRIVED`]), those that arrived first make way.
+/// ([`MOST_ARRIVED`]), those that arrived first make way. And, apart from
+/// those, the tracks it plays its own copy of, of which it holds no bytes
+/// but what it was told of them: past as many, the first offered is let go.
 const MOST_FILES: usize = 256;
 /// The streams a host takes a fetched file on at once, a part of the file
 /// each: one stream is sent no faster than its window lets it be
@@ -2213,6 +2215,14 @@ async fn listen(
                 if heard.send(Heard::Owned { track, source }).is_err() {
                     break;
                 }
+                // The host withdraws none it plays of its own, and they
+                // make way for no file: they make way for each other.
+                let kept = [stand.map(|stand| stand.track), following];
+                if let Some(gone) = own_past_most(&tracks, &arrived, kept) {
+                    arrived.retain(|&had| had != gone);
+                    drop_file(&mut tracks, &files, gone);
+                    let _ = heard.send(Heard::Withdrawn(gone));
+                }
             }
             _ = ping.tick() => {
                 // A named track its player said nothing of is wanted.
@@ -2287,6 +2297,20 @@ fn check(taking: &mut Taking, track: u32, did: &UnboundedSender<Did>) {
         let whole = hash_of(&path).is_ok_and(|hash| hash == said);
         let _ = did.send(Did::Checked { track, whole });
     });
+}
+
+/// The track a guest lets go once it plays its own copy of more than a
+/// room has files ([`MOST_FILES`]): the first offered of them that is
+/// none of `kept`, the one that plays and the one that follows.
+fn own_past_most(
+    tracks: &HashMap<u32, Taking>,
+    arrived: &VecDeque<u32>,
+    kept: [Option<u32>; 2],
+) -> Option<u32> {
+    let own = |track: &u32| tracks.get(track).is_some_and(|taking| taking.whose == Whose::Own);
+    let mut owned = arrived.iter().filter(|&track| own(track));
+    let gone = owned.clone().find(|&&track| !kept.contains(&Some(track))).copied();
+    gone.filter(|_| owned.nth(MOST_FILES).is_some())
 }
 
 /// Takes what arrived of a track's file away: nothing reads it any more.
@@ -3731,6 +3755,33 @@ mod tests {
         assert!(matches!(ada.heard().await, Heard::Offered { .. }));
         let files = MOST_FILES + usize::try_from(NAMED_AT_ONCE).unwrap();
         assert_eq!(std::fs::read_dir(&room).unwrap().count(), files);
+    }
+
+    #[test]
+    fn a_guest_lets_go_the_first_track_it_plays_of_its_own_past_as_many_as_a_room_has_files() {
+        let folder = tempfile::tempdir().unwrap();
+        let most = u32::try_from(MOST_FILES).unwrap();
+        let taking = |track: u32, whose| Taking {
+            source: Arriving::create(folder.path().join(track.to_string()), 1).unwrap(),
+            stream: 0,
+            coming: false,
+            asked: Instant::now(),
+            hash: None,
+            checking: false,
+            whose,
+        };
+        // The host's file that arrived first, then as many of her own as
+        // a room has files: none is let go.
+        let arrived: VecDeque<u32> = (0..=most).collect();
+        let mut tracks: HashMap<u32, Taking> = HashMap::from([(0, taking(0, Whose::Hosts))]);
+        tracks.extend((1..=most).map(|track| (track, taking(track, Whose::Own))));
+        assert_eq!(own_past_most(&tracks, &arrived, [None, None]), None);
+
+        // One more is the host's file played of her own after all: the
+        // first of her own goes, unless it plays or follows.
+        tracks.get_mut(&0).unwrap().whose = Whose::Own;
+        assert_eq!(own_past_most(&tracks, &arrived, [None, None]), Some(0));
+        assert_eq!(own_past_most(&tracks, &arrived, [Some(1), Some(0)]), Some(2));
     }
 
     #[test]
