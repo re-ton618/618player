@@ -532,7 +532,7 @@ mod tests {
     #[test]
     fn the_rest_after_a_track_is_not_waited_out_when_the_analysis_is_dropped() -> CacheResult<()> {
         /// As long as the stand-in takes, so as long as the rest after it.
-        const TAKES: Duration = Duration::from_secs(1);
+        const TAKES: Duration = Duration::from_millis(500);
         fn slow(path: &Path, leave: &dyn Fn() -> bool) -> Result<Features, Failure> {
             std::thread::sleep(TAKES);
             ready(path, leave)
@@ -549,7 +549,7 @@ mod tests {
         }
         let began = Instant::now();
         drop(analyser);
-        assert!(began.elapsed() < TAKES / 2, "it did not wait the rest out");
+        assert!(began.elapsed() < TAKES / 5, "it did not wait the rest out");
         assert_eq!(rows(&database), 1);
         Ok(())
     }

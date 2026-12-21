@@ -885,7 +885,22 @@ fn a_written_file_keeps_its_permissions_and_a_link_to_it_stays_a_link() {
 
 #[cfg(unix)]
 #[test]
-fn a_written_file_keeps_its_group() {
+fn a_written_file_keeps_its_owner_and_group() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (_folder, path) = copy("tagged.flac");
+    let was = fs::metadata(&path).unwrap();
+
+    assert_eq!(write(&path, &whole()), Ok(Outcome::Written));
+
+    let now = fs::metadata(&path).unwrap();
+    assert_eq!((now.uid(), now.gid()), (was.uid(), was.gid()));
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "needs a user in two groups"]
+fn a_written_file_keeps_a_group_a_new_file_would_not_get() {
     use std::os::unix::fs::{MetadataExt as _, chown};
 
     let (_folder, path) = copy("tagged.flac");
@@ -896,11 +911,8 @@ fn a_written_file_keeps_its_group() {
     let other = String::from_utf8_lossy(&groups.stdout)
         .split_whitespace()
         .filter_map(|group| group.parse::<u32>().ok())
-        .find(|&group| group != made_with);
-    let Some(other) = other else {
-        eprintln!("skipped: this user is in one group only, and has no other to give a file");
-        return;
-    };
+        .find(|&group| group != made_with)
+        .expect("this user is in a second group");
     chown(&path, None, Some(other)).unwrap();
 
     assert_eq!(write(&path, &whole()), Ok(Outcome::Written));

@@ -1523,12 +1523,23 @@ mod tests {
         use crate::library::Period;
 
         let (home, music) = music();
-        let paths = batch(&music, 24);
-        let mut library = Following::start(home.path(), &music);
-        library.until("the first scan", |library| library.present().len() == 28);
+        let paths = batch(&music, 3);
+        // The library is held at the first file until the stats are
+        // asked: they are asked with two files left to write.
+        let (reached, at_first) = mpsc::channel();
+        let (go_on, resumed) = mpsc::channel::<()>();
+        let mut library = Following::start_with(home.path(), &music, move |event| {
+            if matches!(event, LibraryEvent::TagsWriting { done: 1, .. }) {
+                let _ = reached.send(());
+                let _ = resumed.recv_timeout(PATIENCE);
+            }
+        });
+        library.until("the first scan", |library| library.present().len() == 7);
 
         library.send(LibraryCommand::WriteTags(another_album(&library, &paths)));
+        at_first.recv_timeout(PATIENCE).expect("the first file is written");
         library.send(LibraryCommand::Stats(Period::Week));
+        go_on.send(()).unwrap();
         let deadline = Instant::now() + PATIENCE;
         let mut answered_after = None;
         while library.written.is_empty() {
@@ -1542,11 +1553,8 @@ mod tests {
             }
         }
 
-        assert!(
-            answered_after.is_some_and(|done| done < paths.len()),
-            "the stats were answered after {answered_after:?} of {} files",
-            paths.len()
-        );
+        // Before the next file, not after the last.
+        assert_eq!(answered_after, Some(1));
         assert_eq!(library.written.len(), paths.len());
         library.stop();
     }
@@ -1565,10 +1573,12 @@ mod tests {
             library.take("the stop", event);
         }
 
-        // The file in hand was finished, and none after it begun.
+        // However far it came before the stop: the file in hand was
+        // finished and none after it begun, and nothing is told as
+        // written unless all of it was.
         let done = library.writing.last().map_or(0, |&(done, _)| done);
-        assert!(done < paths.len(), "all {done} were written before the stop");
-        assert!(library.written.is_empty());
+        let told = if done == paths.len() { done } else { 0 };
+        assert_eq!(library.written.len(), told);
         for path in &paths[done..] {
             assert_eq!(fs::read(path).unwrap(), untouched, "{}", path.display());
         }
