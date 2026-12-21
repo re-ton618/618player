@@ -575,13 +575,13 @@ fn save(model: &mut Model) -> Vec<Effect> {
 }
 
 /// The library is `done` files into a write of `total`: the editor says
-/// so while that write is its own.
+/// so while it saves, as every write is its own then; nothing else has
+/// tags written, and it does not close before its save has ended.
 pub(super) fn writing(model: &mut Model, done: usize, total: usize) {
     if let Some(editor) = model.tag_editor.editor.as_mut()
         && editor.stage == Stage::Saving
-        && editor.progress.total == total
     {
-        editor.progress.done = done.min(total);
+        editor.progress = Progress { done, total };
     }
 }
 
@@ -1119,9 +1119,6 @@ mod tests {
         assert_eq!(sent(&send(&mut app, Message::SavePressed)).len(), 3);
         assert_eq!(editor(&app).status(), status("Writing\u{2026}", false));
         told_writing(&mut app, 1, 3);
-        assert_eq!(editor(&app).status(), status("Writing 1 of 3\u{2026}", false));
-        // A write of other files than these is not this save's.
-        told_writing(&mut app, 4, 5);
         assert_eq!(editor(&app).status(), status("Writing 1 of 3\u{2026}", false));
         told_writing(&mut app, 3, 3);
         assert_eq!(editor(&app).status(), status("Writing 3 of 3\u{2026}", false));
