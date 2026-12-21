@@ -168,14 +168,27 @@ pub(super) fn estimate(excerpts: &[&[f32]], rate: f32, flux: f32) -> Option<Esti
     if flux < LEAST_FLUX {
         return None;
     }
-    let whole = of(excerpts, rate)?;
-    if excerpts.len() < 2 {
-        return Some(whole);
-    }
-    // Each on its own: a tempo they do not share is less sure.
-    let agreed = excerpts
+    // What each comes round by is worked out once, and what all do
+    // together is the sum of it.
+    let alone: Vec<Vec<f64>> = excerpts
         .iter()
-        .filter_map(|excerpt| of(&[excerpt], rate))
+        .filter_map(|excerpt| products(excerpt, rate))
+        .collect();
+    let (first, others) = alone.split_first()?;
+    if others.is_empty() {
+        return of(first, rate);
+    }
+    let mut together = first.clone();
+    for other in others {
+        for (sum, product) in together.iter_mut().zip(other) {
+            *sum += product;
+        }
+    }
+    let whole = of(&together, rate)?;
+    // Each on its own: a tempo they do not share is less sure.
+    let agreed = alone
+        .iter()
+        .filter_map(|alone| of(alone, rate))
         .all(|alone| gap(alone.bpm, whole.bpm) <= AGREEMENT);
     Some(Estimate {
         confidence: if agreed {
@@ -198,10 +211,16 @@ pub(super) fn gap(a: f32, b: f32) -> f32 {
     2f32.powf(off) - 1.0
 }
 
-fn of(excerpts: &[&[f32]], rate: f32) -> Option<Estimate> {
-    let (shortest, longest) = (rate * 60.0 / FASTEST_BPM, rate * 60.0 / SLOWEST_BPM);
-    let most = (longest * TEETH.len() as f32).ceil() as usize + 2;
-    let correlation = autocorrelation(excerpts, most, (LEAST_SECONDS * rate) as usize)?;
+/// The longest lag a tempo is looked for at, in envelope samples.
+fn longest(rate: f32) -> f32 {
+    rate * 60.0 / SLOWEST_BPM
+}
+
+/// The tempo of onsets that come round as `products` say
+/// ([`products`]), of one excerpt or of several added up.
+fn of(products: &[f64], rate: f32) -> Option<Estimate> {
+    let (shortest, longest) = (rate * 60.0 / FASTEST_BPM, longest(rate));
+    let correlation = autocorrelation(products)?;
     let at = |lag: f32| -> f32 {
         let below = lag.floor() as usize;
         let share = lag - below as f32;
@@ -249,37 +268,42 @@ fn of(excerpts: &[&[f32]], rate: f32) -> Option<Estimate> {
     })
 }
 
-/// How alike the onsets are to themselves `lag` values on, for every lag
-/// up to `most`: 1 at none, 0 where they have nothing to do with each
-/// other. Of all the excerpts together; none when none is `least` long.
-fn autocorrelation(excerpts: &[&[f32]], most: usize, least: usize) -> Option<Vec<f32>> {
-    let mut sums = vec![0.0f64; most + 1];
-    let mut told = false;
-    for excerpt in excerpts {
-        if excerpt.len() < least.max(2) {
-            continue;
-        }
-        told = true;
-        for (lag, sum) in sums.iter_mut().enumerate() {
-            if lag >= excerpt.len() {
-                break;
-            }
-            let pairs = excerpt.len() - lag;
-            let product: f64 = excerpt[..pairs]
-                .iter()
-                .zip(&excerpt[lag..])
-                .map(|(a, b)| f64::from(*a) * f64::from(*b))
-                .sum();
-            // As many pairs as lag 0 has: a long lag is not told lower
-            // for having fewer.
-            *sum += product * excerpt.len() as f64 / pairs as f64;
-        }
-    }
-    let power = sums[0];
-    if !told || power <= f64::EPSILON {
+/// The onsets of `excerpt` times themselves `lag` values on, summed, for
+/// every lag a tempo's teeth are asked at; none when it is too short to
+/// tell a tempo from. This is the costly part of a tempo: once an
+/// excerpt.
+fn products(excerpt: &[f32], rate: f32) -> Option<Vec<f64>> {
+    let most = (longest(rate) * TEETH.len() as f32).ceil() as usize + 2;
+    if excerpt.len() < ((LEAST_SECONDS * rate) as usize).max(2) {
         return None;
     }
-    Some(sums.iter().map(|sum| (sum / power) as f32).collect())
+    let mut sums = vec![0.0f64; most + 1];
+    for (lag, sum) in sums.iter_mut().enumerate() {
+        if lag >= excerpt.len() {
+            break;
+        }
+        let pairs = excerpt.len() - lag;
+        let product: f64 = excerpt[..pairs]
+            .iter()
+            .zip(&excerpt[lag..])
+            .map(|(a, b)| f64::from(*a) * f64::from(*b))
+            .sum();
+        // As many pairs as lag 0 has: a long lag is not told lower
+        // for having fewer.
+        *sum = product * excerpt.len() as f64 / pairs as f64;
+    }
+    Some(sums)
+}
+
+/// How alike the onsets are to themselves `lag` values on, for every lag
+/// `products` has: 1 at none, 0 where they have nothing to do with each
+/// other. None of onsets that are as good as none.
+fn autocorrelation(products: &[f64]) -> Option<Vec<f32>> {
+    let power = *products.first()?;
+    if power <= f64::EPSILON {
+        return None;
+    }
+    Some(products.iter().map(|sum| (sum / power) as f32).collect())
 }
 
 /// `lag` moved onto the peaks its multiples are nearest: the further
@@ -333,6 +357,36 @@ mod tests {
         assert!((gap(100.0, 110.0) - 0.1).abs() < 0.001);
         assert!((gap(110.0, 200.0) - 0.1).abs() < 0.001);
         assert!(gap(0.0, 120.0).is_infinite());
+    }
+
+    /// Twenty seconds of onsets, one every `period` values and a weaker
+    /// one half-way, as [`onsets`] gives them: less their mean.
+    fn pulses(period: usize) -> Vec<f32> {
+        let raw: Vec<f32> = (0..3445)
+            .map(|at| match at % period {
+                0 => 1.0,
+                at if at == period / 2 => 0.3,
+                _ => 0.0,
+            })
+            .collect();
+        let level = mean(&raw);
+        raw.iter().map(|value| value - level).collect()
+    }
+
+    #[test]
+    fn two_excerpts_tell_the_tempo_and_how_sure_it_is_to_the_last_bit() {
+        // What was told when each excerpt's products were worked out
+        // twice, once with the other's and once alone: the sums are
+        // added in the same order now, so not a bit differs.
+        const RATE: f32 = 22_050.0 / HOP as f32;
+        let told = |a: usize, b: usize| {
+            let estimate = estimate(&[&pulses(a), &pulses(b)], RATE, 1.0).expect("a tempo");
+            (estimate.bpm.to_bits(), estimate.confidence.to_bits())
+        };
+        // Two that agree (120.166794 at 0.4843682), and two that do not
+        // (84.72312 at 0.3409532).
+        assert_eq!(told(86, 87), (0x42f0_5566, 0x3ef7_ff1c));
+        assert_eq!(told(86, 61), (0x42a9_723d, 0x3eae_916b));
     }
 
     #[test]
