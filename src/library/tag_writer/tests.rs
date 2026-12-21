@@ -63,6 +63,11 @@ fn cover(name: &str) -> Cover {
     Cover::read(&fixture(name)).unwrap()
 }
 
+/// [`inspect_all`] of one file.
+fn inspect(path: &Path) -> Result<Inspected, String> {
+    inspect_all(&[path.to_path_buf()]).remove(0)
+}
+
 fn tags(path: &Path) -> Tags {
     let inspected = inspect(path).unwrap();
     assert_eq!(inspected.unwritable, None, "{}", path.display());
@@ -77,9 +82,20 @@ fn everything(path: &Path) -> Vec<String> {
     loaded.snapshot()
 }
 
-fn sound(path: &Path) -> [u8; 32] {
+/// Whether the file at `path` sounds as the file that held `before` did,
+/// as the writer itself tells.
+fn sounds_as(before: &[u8], path: &Path) -> bool {
     let extension = path.extension().and_then(|extension| extension.to_str());
-    audio::digest(path, extension).unwrap()
+    audio::same(before, path, extension)
+}
+
+/// A copy of the file at `target` beside it, whole: what a write that
+/// dies before its last step leaves.
+fn copy_beside(target: &Path) -> replace::Scratch {
+    let original = fs::read(target).unwrap();
+    let mut scratch = replace::Scratch::empty(target).unwrap();
+    scratch.holding(&original).end().unwrap();
+    scratch
 }
 
 /// Where in the file at `path` a byte of its sound is: one in the middle
@@ -177,12 +193,12 @@ fn differing(before: &[String], after: &[String]) -> (Vec<String>, Vec<String>) 
 fn every_field_is_written_to_every_kind_of_file_and_read_back() {
     for name in PLAIN.iter().chain(&TAGGED) {
         let (folder, path) = copy(name);
-        let sounded = sound(&path);
+        let before = fs::read(&path).unwrap();
 
         assert_eq!(write(&path, &whole()), Ok(Outcome::Written), "{name}");
 
         assert_eq!(tags(&path), whole_tags(), "{name}");
-        assert_eq!(sound(&path), sounded, "{name}");
+        assert!(sounds_as(&before, &path), "{name}");
         assert_eq!(names(&folder), [name.to_string()], "{name}");
         // The same asked again finds it all said.
         let written = fs::read(&path).unwrap();
@@ -458,7 +474,7 @@ fn a_cover_is_set_replaced_and_removed() {
     for name in PLAIN.iter().chain(&TAGGED) {
         let (_folder, path) = copy(name);
         let said = tags(&path);
-        let sounded = sound(&path);
+        let before = fs::read(&path).unwrap();
         let with = |cover| Edit {
             cover,
             ..Edit::default()
@@ -483,7 +499,7 @@ fn a_cover_is_set_replaced_and_removed() {
         if *name != "tagged.wav" {
             assert_eq!(tags(&path), said, "{name}");
         }
-        assert_eq!(sound(&path), sounded, "{name}");
+        assert!(sounds_as(&before, &path), "{name}");
     }
 }
 
@@ -582,9 +598,11 @@ fn a_write_that_fails_at_the_last_step_leaves_the_file_as_it_was() {
         let (folder, path) = copy(name);
         let before = fs::read(&path).unwrap();
 
-        let failed = write_with(&path, &whole(), || (), |_, _| {
-            Err(std::io::Error::other("the disk is full"))
-        });
+        let hooks = Hooks {
+            put: &|_, _| Err(std::io::Error::other("the disk is full")),
+            ..Hooks::default()
+        };
+        let failed = write_with(&path, &whole(), &hooks);
 
         assert_eq!(failed, Err(WriteError::Failed("the disk is full".to_owned())), "{name}");
         assert_eq!(fs::read(&path).unwrap(), before, "{name}");
@@ -597,7 +615,11 @@ fn a_write_that_gives_up_leaves_the_file_as_it_was() {
     let (folder, path) = copy("tagged.flac");
     let before = fs::read(&path).unwrap();
 
-    let failed = write_with(&path, &whole(), || (), |_, _| panic!("gave up"));
+    let hooks = Hooks {
+        put: &|_, _| panic!("gave up"),
+        ..Hooks::default()
+    };
+    let failed = write_with(&path, &whole(), &hooks);
 
     assert!(matches!(failed, Err(WriteError::Failed(_))));
     assert_eq!(fs::read(&path).unwrap(), before);
@@ -614,17 +636,15 @@ fn a_copy_that_does_not_sound_as_its_file_does_is_not_put_in_its_place() {
             ..Edit::default()
         };
 
-        let failed = write_through(
-            &path,
-            &edit,
-            |copy| {
+        let hooks = Hooks {
+            copied: &|copy| {
                 let mut bytes = fs::read(copy).unwrap();
                 bytes[a_byte_of_sound(copy)] ^= 0x10;
                 fs::write(copy, bytes).unwrap();
             },
-            || (),
-            |from, to| fs::rename(from, to),
-        );
+            ..Hooks::default()
+        };
+        let failed = write_with(&path, &edit, &hooks);
 
         assert_eq!(
             failed,
@@ -728,7 +748,7 @@ fn a_copy_a_crash_left_is_no_track_of_the_library() {
 
     let (folder, path) = copy("tagged.flac");
     // What is there when the player dies before the last step.
-    let scratch = replace::Scratch::copy_of(&path).unwrap();
+    let scratch = copy_beside(&path);
     let left = scratch.path().to_path_buf();
     std::mem::forget(scratch);
     assert!(left.exists());
@@ -746,14 +766,11 @@ fn a_file_that_changes_while_it_is_written_is_not_replaced() {
     let other = fs::read(fixture("tone.flac")).unwrap();
     // Another program writes the file once the copy is made of it as it
     // was: what that program wrote stays.
-    let racing = path.clone();
-    let theirs = other.clone();
-    let refused = write_with(
-        &path,
-        &whole(),
-        move || fs::write(&racing, &theirs).unwrap(),
-        |from, to| fs::rename(from, to),
-    );
+    let hooks = Hooks {
+        meanwhile: &|| fs::write(&path, &other).unwrap(),
+        ..Hooks::default()
+    };
+    let refused = write_with(&path, &whole(), &hooks);
 
     assert_eq!(
         refused,
@@ -839,7 +856,7 @@ fn a_copy_is_known_by_its_name_whatever_its_file_is_called() {
         let path = folder.path().join(name);
         fs::write(&path, [1]).unwrap();
 
-        let scratch = replace::Scratch::copy_of(&path).unwrap();
+        let scratch = copy_beside(&path);
 
         assert!(is_copy(scratch.path()), "{}", scratch.path().display());
         assert!(!is_copy(&path), "{name}");
