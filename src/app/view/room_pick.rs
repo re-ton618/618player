@@ -4,7 +4,7 @@
 //! A press picks, and closes it: nothing is asked twice. Escape, a press
 //! outside it and its close cell close it with nothing picked.
 
-use nsh_base::{button, dialog, input, theme};
+use nsh_base::{button, input, theme};
 use nsh_core::prelude::*;
 
 use super::track_list::track_list;
@@ -14,24 +14,15 @@ use crate::app::room::{Message as RoomMessage, Picking};
 use crate::app::store::{store, Store};
 use crate::app::Message;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
-use crate::ui::{caption, chrome_button, strip, Icon, Tone};
+use crate::ui::{caption, chrome_button, strip, window_panel, Icon, PanelFit, Tone};
 
 const SONG_TITLE: &str = "Choose a song to have the host queue";
 const PLAYLIST_TITLE: &str = "Choose a playlist to share with the host";
-/// The panel a track is picked from: at most this wide and this tall, and
-/// clear of the window's edges by its margin (less in a window as narrow
-/// as a phone's).
+/// The panel a track is picked from: at most this wide and this tall.
 const PANEL_MAX_WIDTH: f32 = 920.0;
 const PANEL_MAX_HEIGHT: f32 = 720.0;
-const PANEL_MARGIN: f32 = 32.0;
-const NARROW_PANEL_MARGIN: f32 = 8.0;
-/// A window narrower than this has no room for the search beside the
-/// title: it goes under it.
-const NARROW_WINDOW: f32 = 600.0;
 /// The panel a playlist is picked from: at most this wide.
 const LIST_MAX_WIDTH: f32 = 420.0;
-/// What the window shows through the backdrop.
-const BACKDROP_OPACITY: f32 = 0.6;
 /// A row of the header under its bottom line: the title's, and the
 /// search's where it has one of its own.
 const HEADER_HEIGHT: f32 = 40.0;
@@ -69,15 +60,6 @@ fn close(store: Store) -> impl Fn() + Copy + 'static {
     move || store.dispatch(Message::Room(RoomMessage::PickClosed))
 }
 
-/// How far a panel stays from the edges of a window this wide.
-fn margin(width: f32) -> f32 {
-    if width < NARROW_WINDOW {
-        NARROW_PANEL_MARGIN
-    } else {
-        PANEL_MARGIN
-    }
-}
-
 /// The library over the window, to pick a track from: its header, the
 /// search at its left edge, the title and the cell that closes it, over
 /// the tracks, listed as the library's are. In a narrow window the search
@@ -85,27 +67,6 @@ fn margin(width: f32) -> f32 {
 /// window has room for: a library is longer than any.
 fn songs(store: Store) -> impl IntoElement {
     let border = move || theme().border;
-    // The room the window has, once it is laid out.
-    let room = signal((0.0f32, 0.0f32));
-    let narrow = computed(move || {
-        let (width, _) = room.get();
-        width > 0.0 && width < NARROW_WINDOW
-    });
-    let width = computed(move || {
-        let (room, _) = room.get();
-        if room <= 0.0 {
-            return PANEL_MAX_WIDTH;
-        }
-        (room - 2.0 * margin(room)).clamp(0.0, PANEL_MAX_WIDTH)
-    });
-    let height = computed(move || {
-        let (across, room) = room.get();
-        if room <= 0.0 {
-            return PANEL_MAX_HEIGHT;
-        }
-        (room - 2.0 * margin(across)).clamp(0.0, PANEL_MAX_HEIGHT)
-    });
-
     let query = store.select(|model| model.room.pick_query().to_owned());
     let search = move || {
         let field = input()
@@ -137,27 +98,30 @@ fn songs(store: Store) -> impl IntoElement {
             )
             .child(field)
     };
-    let header = dynamic(move || {
-        if narrow.get() {
-            view()
-                .w_full()
-                .flex_shrink_0()
-                .child(bar().child(titled(SONG_TITLE)).child(closing(store)))
-                .child(bar().child(search().flex_1().min_w(px(0.0))))
-                .into_element()
-        } else {
-            let search = search()
-                .w(px(SEARCH_WIDTH))
-                .flex_shrink_0()
-                .border_r_1()
-                .border_color(border);
-            bar()
-                .child(search)
-                .child(titled(SONG_TITLE))
-                .child(closing(store))
-                .into_element()
-        }
-    });
+    // A narrow window has no room for the search beside the title.
+    let header = move |narrow: Memo<bool>| {
+        dynamic(move || {
+            if narrow.get() {
+                view()
+                    .w_full()
+                    .flex_shrink_0()
+                    .child(bar().child(titled(SONG_TITLE)).child(closing(store)))
+                    .child(bar().child(search().flex_1().min_w(px(0.0))))
+                    .into_element()
+            } else {
+                let search = search()
+                    .w(px(SEARCH_WIDTH))
+                    .flex_shrink_0()
+                    .border_r_1()
+                    .border_color(border);
+                bar()
+                    .child(search)
+                    .child(titled(SONG_TITLE))
+                    .child(closing(store))
+                    .into_element()
+            }
+        })
+    };
     let none = store.select(|model| model.rows(Listing::Request).is_empty());
     let tracks = dynamic(move || {
         if none.get() {
@@ -167,15 +131,18 @@ fn songs(store: Store) -> impl IntoElement {
         }
     });
 
-    let panel = view()
-        .w(move || px(width.get()))
-        .h(move || px(height.get()))
-        .bg(move || theme().background)
-        .border_1()
-        .border_color(border)
-        .child(header)
-        .child(tracks);
-    over(store, SONG_TITLE, room, panel)
+    let panel = move |PanelFit { width, height, narrow }: PanelFit| {
+        view()
+            .w(move || px(width.get()))
+            .h(move || px(height.get()))
+            .bg(move || theme().background)
+            .border_1()
+            .border_color(border)
+            .child(header(narrow))
+            .child(tracks)
+    };
+    let most = (PANEL_MAX_WIDTH, PANEL_MAX_HEIGHT);
+    window_panel((SONG_TITLE, "Close"), close(store), most, panel)
 }
 
 /// This player's playlists over the window, to pick one from: the title
@@ -184,21 +151,6 @@ fn songs(store: Store) -> impl IntoElement {
 /// taller than the window has room for.
 fn playlists(store: Store) -> impl IntoElement {
     let border = move || theme().border;
-    let room = signal((0.0f32, 0.0f32));
-    let width = computed(move || {
-        let (room, _) = room.get();
-        if room <= 0.0 {
-            return LIST_MAX_WIDTH;
-        }
-        (room - 2.0 * margin(room)).clamp(0.0, LIST_MAX_WIDTH)
-    });
-    let height = computed(move || {
-        let (across, room) = room.get();
-        if room <= 0.0 {
-            return PANEL_MAX_HEIGHT;
-        }
-        (room - 2.0 * margin(across)).clamp(0.0, PANEL_MAX_HEIGHT)
-    });
     let entries = store.select(|model| {
         model
             .playlists
@@ -220,21 +172,24 @@ fn playlists(store: Store) -> impl IntoElement {
             .into_element()
     });
 
-    let panel = view()
-        .w(move || px(width.get()))
-        .max_h(move || px(height.get()))
-        .bg(move || theme().background)
-        .border_1()
-        .border_color(border)
-        .child(bar().child(titled(PLAYLIST_TITLE)).child(closing(store)))
-        .child(
-            scroll()
-                .w_full()
-                .flex_shrink(1.0)
-                .min_h(px(0.0))
-                .child(rows),
-        );
-    over(store, PLAYLIST_TITLE, room, panel)
+    let panel = move |PanelFit { width, height, .. }: PanelFit| {
+        view()
+            .w(move || px(width.get()))
+            .max_h(move || px(height.get()))
+            .bg(move || theme().background)
+            .border_1()
+            .border_color(border)
+            .child(bar().child(titled(PLAYLIST_TITLE)).child(closing(store)))
+            .child(
+                scroll()
+                    .w_full()
+                    .flex_shrink(1.0)
+                    .min_h(px(0.0))
+                    .child(rows),
+            )
+    };
+    let most = (LIST_MAX_WIDTH, PANEL_MAX_HEIGHT);
+    window_panel((PLAYLIST_TITLE, "Close"), close(store), most, panel)
 }
 
 /// A playlist to pick: its name, and at the row's end how many tracks it
@@ -323,43 +278,4 @@ fn closing(store: Store) -> impl IntoElement {
     .w(px(HEADER_HEIGHT))
     .border_l_1()
     .border_color(move || theme().border)
-}
-
-/// `panel` in the window's middle, over a backdrop: Escape and a press
-/// outside it close it. `room` is told the room the window has, once it
-/// is laid out; `label` names the dialog.
-fn over(
-    store: Store,
-    label: &'static str,
-    room: Signal<(f32, f32)>,
-    panel: View,
-) -> impl IntoElement {
-    let close = close(store);
-    dialog()
-        .animation(ModalAnimation::Fade)
-        .label(label)
-        .on_cancel(close)
-        .child(
-            view()
-                .flex_1()
-                .w_full()
-                .h_full()
-                .items_center()
-                .justify_center()
-                .on_layout(move |frame: &Bounds<Points>| {
-                    room.set((frame.size.width.0, frame.size.height.0));
-                })
-                .child(
-                    button()
-                        .absolute()
-                        .top(px(0.0))
-                        .bottom(px(0.0))
-                        .left(px(0.0))
-                        .right(px(0.0))
-                        .bg(move || theme().background.opacity(BACKDROP_OPACITY))
-                        .accessibility_label("Close")
-                        .on_press(close),
-                )
-                .child(panel),
-        )
 }

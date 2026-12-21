@@ -8,7 +8,7 @@
 //! that did not write every file stays, to say which were written and why
 //! the others were not.
 
-use nsh_base::{button, dialog, input, theme};
+use nsh_base::{input, theme};
 use nsh_core::prelude::*;
 
 use crate::app::store::{store, Store};
@@ -17,18 +17,14 @@ use crate::app::Message;
 use super::BAR_ICON_SIZE;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
-    Icon, Tone, caption, chrome_accent_button, chrome_button, chrome_text_button, hint, strip,
-    warning_strip,
+    Icon, PanelFit, Tone, caption, chrome_accent_button, chrome_button, chrome_text_button, hint,
+    strip, warning_strip, window_panel,
 };
 
 const LABEL: &str = "Edit tags";
-/// The panel: at most this wide and this tall, and clear of the window's
-/// edges by its margin (less in a window as narrow as a phone's).
+/// The panel: at most this wide and this tall.
 const PANEL_MAX_WIDTH: f32 = 520.0;
 const PANEL_MAX_HEIGHT: f32 = 720.0;
-const PANEL_MARGIN: f32 = 32.0;
-const NARROW_PANEL_MARGIN: f32 = 8.0;
-const NARROW_WINDOW: f32 = 600.0;
 /// The title, 28 and its bottom line, as section titles are; the cell
 /// that closes the editor is a square of it.
 const TITLE_CELL: f32 = 28.0;
@@ -46,8 +42,6 @@ const FIELD_MAX_LENGTH: u32 = 500;
 /// A line of the report: the file's name over what became of it.
 const REPORT_PADDING_Y: f32 = 6.0;
 const REPORT_TEXT_SIZE: f32 = 11.0;
-/// What the window shows through the backdrop.
-const BACKDROP_OPACITY: f32 = 0.6;
 
 /// What the panel holds, by the editor's stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,29 +86,6 @@ fn send(store: Store, message: EditorMessage) {
 fn editor(store: Store) -> impl IntoElement {
     let border = move || theme().border;
     let close = move || send(store, EditorMessage::Closed);
-    // The room the window has, once it is laid out.
-    let room = signal((0.0f32, 0.0f32));
-    let margin = |width: f32| {
-        if width < NARROW_WINDOW {
-            NARROW_PANEL_MARGIN
-        } else {
-            PANEL_MARGIN
-        }
-    };
-    let width = computed(move || {
-        let (room, _) = room.get();
-        if room <= 0.0 {
-            return PANEL_MAX_WIDTH;
-        }
-        (room - 2.0 * margin(room)).clamp(0.0, PANEL_MAX_WIDTH)
-    });
-    let height = computed(move || {
-        let (across, room) = room.get();
-        if room <= 0.0 {
-            return PANEL_MAX_HEIGHT;
-        }
-        (room - 2.0 * margin(across)).clamp(0.0, PANEL_MAX_HEIGHT)
-    });
 
     // What it is open on stays while it is open.
     let title = now(store, String::new(), Editor::title);
@@ -170,95 +141,71 @@ fn editor(store: Store) -> impl IntoElement {
             )
     };
 
-    let panel = view()
-        .w(move || px(width.get()))
-        .max_h(move || px(height.get()))
-        .bg(move || theme().popover)
-        // Every row owns the line under it: the last one's is the panel's.
-        .border_t_1()
-        .border_l_1()
-        .border_r_1()
-        .border_color(border)
-        .child(
-            view()
-                .h(px(TITLE_HEIGHT))
-                .flex_shrink_0()
-                .flex_row()
-                .bg(move || theme().card)
-                .border_b_1()
-                .border_color(border)
-                .child(
-                    // Cut short where it is longer than the row, with the
-                    // whole of it in a tooltip.
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .h_full()
-                        .justify_center()
-                        .px(px(FIELD_PADDING))
-                        .role(AccessibilityRole::Header)
-                        .tooltip(hint(SharedString::from(title.clone())))
-                        .child(
-                            caption(title.to_uppercase(), TITLE_TEXT_SIZE)
-                                .letter_spacing(AbsoluteLength::from(px(TITLE_LETTER_SPACING)))
-                                .text_color(move || theme().muted_foreground),
-                        ),
-                )
-                .child(
-                    chrome_button(Icon::Close, BAR_ICON_SIZE, "Close", Tone::Danger, close)
-                        .w(px(TITLE_CELL))
-                        .h_full()
-                        .flex_shrink_0()
-                        .border_l_1()
-                        .border_color(border),
-                ),
-        )
-        .child(
-            scroll()
-                .w_full()
-                .flex_shrink(1.0)
-                .min_h(px(0.0))
-                .child(body),
-        )
-        .child(dynamic(move || {
-            status.get().map(|Status { said, warning }| {
-                let line = if warning {
-                    warning_strip(said)
-                } else {
-                    strip(said)
-                };
-                line.border_b_1().border_color(border)
-            })
-        }))
-        .child(when(changed, save));
-
-    dialog()
-        .animation(ModalAnimation::Fade)
-        .label(LABEL)
-        .on_cancel(close)
-        .child(
-            view()
-                .flex_1()
-                .w_full()
-                .h_full()
-                .items_center()
-                .justify_center()
-                .on_layout(move |frame: &Bounds<Points>| {
-                    room.set((frame.size.width.0, frame.size.height.0));
+    let panel = move |PanelFit { width, height, .. }: PanelFit| {
+        view()
+            .w(move || px(width.get()))
+            .max_h(move || px(height.get()))
+            .bg(move || theme().popover)
+            // Every row owns the line under it: the last one's is the panel's.
+            .border_t_1()
+            .border_l_1()
+            .border_r_1()
+            .border_color(border)
+            .child(
+                view()
+                    .h(px(TITLE_HEIGHT))
+                    .flex_shrink_0()
+                    .flex_row()
+                    .bg(move || theme().card)
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        // Cut short where it is longer than the row, with the
+                        // whole of it in a tooltip.
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .justify_center()
+                            .px(px(FIELD_PADDING))
+                            .role(AccessibilityRole::Header)
+                            .tooltip(hint(SharedString::from(title.clone())))
+                            .child(
+                                caption(title.to_uppercase(), TITLE_TEXT_SIZE)
+                                    .letter_spacing(AbsoluteLength::from(px(TITLE_LETTER_SPACING)))
+                                    .text_color(move || theme().muted_foreground),
+                            ),
+                    )
+                    .child(
+                        chrome_button(Icon::Close, BAR_ICON_SIZE, "Close", Tone::Danger, close)
+                            .w(px(TITLE_CELL))
+                            .h_full()
+                            .flex_shrink_0()
+                            .border_l_1()
+                            .border_color(border),
+                    ),
+            )
+            .child(
+                scroll()
+                    .w_full()
+                    .flex_shrink(1.0)
+                    .min_h(px(0.0))
+                    .child(body),
+            )
+            .child(dynamic(move || {
+                status.get().map(|Status { said, warning }| {
+                    let line = if warning {
+                        warning_strip(said)
+                    } else {
+                        strip(said)
+                    };
+                    line.border_b_1().border_color(border)
                 })
-                .child(
-                    button()
-                        .absolute()
-                        .top(px(0.0))
-                        .bottom(px(0.0))
-                        .left(px(0.0))
-                        .right(px(0.0))
-                        .bg(move || theme().background.opacity(BACKDROP_OPACITY))
-                        .accessibility_label("Cancel")
-                        .on_press(close),
-                )
-                .child(panel),
-        )
+            }))
+            .child(when(changed, save))
+    };
+    let most = (PANEL_MAX_WIDTH, PANEL_MAX_HEIGHT);
+    window_panel((LABEL, "Cancel"), close, most, panel)
 }
 
 /// What cannot be written, the fields, and the cover's line.
