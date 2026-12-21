@@ -21,16 +21,14 @@
 //! next launch, hours or days later, would stop music nobody remembers
 //! having set it for.
 //!
-//! The ticks come from a thread of the timer's own ([`Ticker`]), as what
-//! the engine tells does, so they come while the window is not drawn too.
+//! The ticks come from an interval of the engine's ([`bind`]): the engine's
+//! thread wakes for it whether the window is drawn or not.
 
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::offset::LocalResult;
 use chrono::{DateTime, Local, NaiveTime, TimeZone};
 use nsh_core::prelude::*;
-use tokio::sync::mpsc::unbounded_channel;
 
 use super::dates::Hours;
 use super::store::Store;
@@ -77,7 +75,7 @@ pub(super) enum Message {
     /// The user chose what a timer does: the armed one too.
     ActionChosen(Action),
     CancelPressed,
-    /// The ticker's word that it is time to look at the clock.
+    /// The interval's word that it is time to look at the clock.
     Tick,
 }
 
@@ -376,75 +374,19 @@ fn says(action: Action, due: NaiveTime, hours: Hours, left_s: u64) -> String {
     format!("{doing} at {} (in {})", hours.write(due), time_left(left_s))
 }
 
-/// What tells the timer to look at the clock, from a thread of its own: at
-/// the pace it is set, and not at all while that is [`Pace::Idle`], where
-/// the thread waits to be told otherwise.
-struct Ticker {
-    pace: Arc<(Mutex<Pace>, Condvar)>,
-}
-
-impl Ticker {
-    /// `emit` is called for each tick, until it tells there is nobody left
-    /// to hear one.
-    fn spawn(emit: impl Fn() -> bool + Send + 'static) -> Self {
-        let pace = Arc::new((Mutex::new(Pace::Idle), Condvar::new()));
-        let shared = pace.clone();
-        let run = move || {
-            let (pace, changed) = &*shared;
-            let mut now = pace.lock().unwrap_or_else(PoisonError::into_inner);
-            loop {
-                let Some(period) = now.period() else {
-                    now = changed.wait(now).unwrap_or_else(PoisonError::into_inner);
-                    continue;
-                };
-                let (held, waited) = changed
-                    .wait_timeout(now, period)
-                    .unwrap_or_else(PoisonError::into_inner);
-                now = held;
-                // A pace that changed meanwhile starts its own wait.
-                if waited.timed_out() && now.period() == Some(period) && !emit() {
-                    return;
-                }
-            }
-        };
-        if let Err(error) = std::thread::Builder::new()
-            .name("sleep-timer".to_owned())
-            .spawn(run)
-        {
-            crate::platform::report_error(&format!("Sleep timer thread failed to start: {error}"));
-        }
-        Self { pace }
-    }
-
-    fn set(&self, pace: Pace) {
-        let (held, changed) = &*self.pace;
-        *held.lock().unwrap_or_else(PoisonError::into_inner) = pace;
-        changed.notify_all();
-    }
-}
-
 /// Has the timer of `store`'s model told to look at the clock, at the pace
-/// it asks for. The ticker's thread is started with the first timer set.
+/// it asks for: by an interval at that pace, and none while it is
+/// [`Pace::Idle`]. The interval is the effect's task: the effect, running
+/// again for another pace, ends the one before. Ticks a busy UI let pile up
+/// are one look at the clock.
 pub(super) fn bind(store: Store) {
     let pace = store.select(|model| model.sleep_timer.pace());
-    let (ticks, mut ticked) = unbounded_channel();
-    spawn(async move {
-        while ticked.recv().await.is_some() {
-            // Ticks a busy UI let pile up are one look at the clock.
-            while ticked.try_recv().is_ok() {}
-            store.dispatch(super::Message::SleepTimer(Message::Tick));
-        }
-    });
-    let ticker: std::cell::OnceCell<Ticker> = std::cell::OnceCell::new();
     effect(move || {
-        let pace = pace.get();
-        if pace == Pace::Idle && ticker.get().is_none() {
-            return;
+        if let Some(period) = pace.get().period() {
+            set_interval(period, move || {
+                store.dispatch(super::Message::SleepTimer(Message::Tick));
+            });
         }
-        let ticks = ticks.clone();
-        ticker
-            .get_or_init(|| Ticker::spawn(move || ticks.send(()).is_ok()))
-            .set(pace);
     });
 }
 
@@ -1034,20 +976,5 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[0] >= pair[1] && pair[0] - pair[1] <= 2)
         );
-    }
-
-    #[test]
-    fn the_ticker_ticks_at_its_pace_and_rests_while_idle() {
-        let (ticks, ticked) = std::sync::mpsc::channel();
-        let ticker = Ticker::spawn(move || ticks.send(()).is_ok());
-        // Idle: nothing comes.
-        assert!(ticked.recv_timeout(Duration::from_millis(300)).is_err());
-        ticker.set(Pace::Fading);
-        assert!(ticked.recv_timeout(Duration::from_secs(5)).is_ok());
-        assert!(ticked.recv_timeout(Duration::from_secs(5)).is_ok());
-        ticker.set(Pace::Idle);
-        // One that was already on its way may still come.
-        let _ = ticked.recv_timeout(Duration::from_millis(300));
-        assert!(ticked.recv_timeout(Duration::from_millis(400)).is_err());
     }
 }
