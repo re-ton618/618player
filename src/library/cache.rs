@@ -481,29 +481,27 @@ impl Cache {
                 write_playlist(&transaction, playlist.id, &merged)?;
             }
         }
-        for &(from, into) in &pairs {
-            transaction.execute(
-                "UPDATE OR IGNORE listens SET track_id = ?2 WHERE track_id = ?1",
-                params![from, into],
-            )?;
-            let stayed: u32 = transaction.query_row(
-                "SELECT COUNT(*) FROM listens WHERE track_id = ?1 AND counted",
-                [from],
-                |row| row.get(0),
-            )?;
-            let count = |plays: &HashMap<i64, u32>, id: i64| {
-                plays.get(&id).copied().unwrap_or(self.tracks[&id].play_count)
-            };
-            let stayed = stayed.min(count(&plays, from));
-            let moved = count(&plays, from) - stayed;
-            plays.insert(into, count(&plays, into).saturating_add(moved));
-            plays.insert(from, stayed);
-        }
-        for (id, count) in &plays {
-            transaction.execute(
-                "UPDATE tracks SET play_count = ?2 WHERE id = ?1",
-                params![id, count],
-            )?;
+        {
+            let mut give = transaction
+                .prepare("UPDATE OR IGNORE listens SET track_id = ?2 WHERE track_id = ?1")?;
+            let mut count_stayed = transaction
+                .prepare("SELECT COUNT(*) FROM listens WHERE track_id = ?1 AND counted")?;
+            for &(from, into) in &pairs {
+                give.execute(params![from, into])?;
+                let stayed: u32 = count_stayed.query_row([from], |row| row.get(0))?;
+                let count = |plays: &HashMap<i64, u32>, id: i64| {
+                    plays.get(&id).copied().unwrap_or(self.tracks[&id].play_count)
+                };
+                let stayed = stayed.min(count(&plays, from));
+                let moved = count(&plays, from) - stayed;
+                plays.insert(into, count(&plays, into).saturating_add(moved));
+                plays.insert(from, stayed);
+            }
+            let mut set_plays =
+                transaction.prepare("UPDATE tracks SET play_count = ?2 WHERE id = ?1")?;
+            for (id, count) in &plays {
+                set_plays.execute(params![id, count])?;
+            }
         }
         transaction.commit()?;
         let mut changed = Vec::new();

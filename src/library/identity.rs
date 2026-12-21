@@ -281,6 +281,17 @@ pub(crate) struct MatchGroup {
     pub(crate) tracks: Vec<i64>,
 }
 
+/// The library as sets of tracks that are one song, told twice from one
+/// walk of it ([`IdentityIndex::grouped`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Grouped {
+    /// The sets tied by matches of [`MatchLevel::Strong`] at least.
+    pub(crate) strong: Vec<MatchGroup>,
+    /// The sets tied by any match: those of `strong`, grown and joined
+    /// by the matches of [`MatchLevel::Weak`].
+    pub(crate) weak: Vec<MatchGroup>,
+}
+
 /// The songs of a library, by what they are matched by: its present
 /// tracks by ISRC, by recording id and by match key. Asking it takes as
 /// long as the few tracks that share one of the three, not the library.
@@ -388,7 +399,32 @@ impl IdentityIndex {
     /// A set is everything that is tied together, so at
     /// [`MatchLevel::Weak`] a track with no duration ties every track of
     /// its key into one set, whatever their durations.
+    #[cfg(test)]
     pub(crate) fn groups(&self, at_least: MatchLevel) -> Vec<MatchGroup> {
+        let mut ties = self.ties(at_least < MatchLevel::Exact);
+        if at_least == MatchLevel::Weak {
+            ties.join_weak();
+        }
+        ties.groups()
+    }
+
+    /// The sets of [`Self::groups`] at [`MatchLevel::Strong`] and at
+    /// [`MatchLevel::Weak`], for one walk of the library: the second are
+    /// the first with the weak matches joined in.
+    pub(crate) fn grouped(&self) -> Grouped {
+        let mut ties = self.ties(true);
+        let strong = ties.groups();
+        ties.join_weak();
+        Grouped {
+            strong,
+            weak: ties.groups(),
+        }
+    }
+
+    /// Ties the library's tracks by their identifiers and, when `keyed`,
+    /// by their keys as well: the sure matches at once, the weak ones
+    /// set aside.
+    fn ties(&self, keyed: bool) -> Ties {
         let mut ids: Vec<i64> = self.tracks.keys().copied().collect();
         ids.sort_unstable();
         let position: HashMap<i64, usize> = ids
@@ -405,8 +441,8 @@ impl IdentityIndex {
                 sets.join(position[&pair[0]], position[&pair[1]], MatchLevel::Exact);
             }
         }
-        if at_least < MatchLevel::Exact {
-            let mut weak = Vec::new();
+        let mut weak = Vec::new();
+        if keyed {
             for bucket in self.by_key.values().filter(|bucket| bucket.len() > 1) {
                 // By duration, the unknown first: a track is only compared
                 // with those close enough to match.
@@ -431,31 +467,8 @@ impl IdentityIndex {
                     }
                 }
             }
-            if at_least == MatchLevel::Weak {
-                for (left, right) in weak {
-                    sets.join(left, right, MatchLevel::Weak);
-                }
-            }
         }
-
-        let mut groups: HashMap<usize, MatchGroup> = HashMap::new();
-        for (position, &id) in ids.iter().enumerate() {
-            let root = sets.root(position);
-            groups
-                .entry(root)
-                .or_insert_with(|| MatchGroup {
-                    level: sets.level[root],
-                    tracks: Vec::new(),
-                })
-                .tracks
-                .push(id);
-        }
-        let mut groups: Vec<MatchGroup> = groups
-            .into_values()
-            .filter(|group| group.tracks.len() > 1)
-            .collect();
-        groups.sort_unstable_by_key(|group| group.tracks[0]);
-        groups
+        Ties { ids, sets, weak }
     }
 
     fn insert(&mut self, track: &Track) {
@@ -500,6 +513,48 @@ impl IdentityIndex {
             .collect();
         matches.sort_unstable_by_key(|found| (Reverse(found.level), found.track_id));
         matches
+    }
+}
+
+/// The library's tracks as their matches tie them: the sure ones joined
+/// into sets, the weak ones still to be.
+struct Ties {
+    /// The ids of the tracks, in their order: a track is its place here.
+    ids: Vec<i64>,
+    sets: Sets,
+    /// The pairs that match at [`MatchLevel::Weak`].
+    weak: Vec<(usize, usize)>,
+}
+
+impl Ties {
+    /// Joins what only matches weakly as well.
+    fn join_weak(&mut self) {
+        for (left, right) in std::mem::take(&mut self.weak) {
+            self.sets.join(left, right, MatchLevel::Weak);
+        }
+    }
+
+    /// The sets as they are now, in the order of their first tracks; a
+    /// track tied to no other is in none.
+    fn groups(&mut self) -> Vec<MatchGroup> {
+        let mut groups: HashMap<usize, MatchGroup> = HashMap::new();
+        for (position, &id) in self.ids.iter().enumerate() {
+            let root = self.sets.root(position);
+            groups
+                .entry(root)
+                .or_insert_with(|| MatchGroup {
+                    level: self.sets.level[root],
+                    tracks: Vec::new(),
+                })
+                .tracks
+                .push(id);
+        }
+        let mut groups: Vec<MatchGroup> = groups
+            .into_values()
+            .filter(|group| group.tracks.len() > 1)
+            .collect();
+        groups.sort_unstable_by_key(|group| group.tracks[0]);
+        groups
     }
 }
 

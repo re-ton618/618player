@@ -184,8 +184,9 @@ pub(crate) fn find(
         });
         kept
     };
-    let sure = ordered(index.groups(MatchLevel::Strong), false);
-    let possible = ordered(index.groups(MatchLevel::Weak), true);
+    let grouped = index.grouped();
+    let sure = ordered(grouped.strong, false);
+    let possible = ordered(grouped.weak, true);
     found.sure = sure;
     found.possible = possible;
     found
