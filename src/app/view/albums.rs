@@ -5,7 +5,7 @@
 
 use std::ops::RangeInclusive;
 
-use nsh_base::{button, dialog, theme};
+use nsh_base::{button, theme};
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
@@ -20,7 +20,8 @@ use crate::app::thumbnails::Source;
 use crate::app::{tag_editor, Message};
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
-    caption, chrome_button, menu_divider, menu_row, strip, subject_menu, Icon, Tone, SHOW_IN_FOLDER,
+    caption, chrome_button, menu_divider, menu_row, strip, subject_menu, window_panel, Icon,
+    PanelFit, Tone, SHOW_IN_FOLDER,
 };
 
 /// The block under a tile's cover: the album's name over who is on it,
@@ -35,16 +36,10 @@ pub(super) const ARTISTS_TEXT_SIZE: f32 = 10.0;
 /// square cover is narrower by.
 pub(super) const TILE_EXTRA: f32 = INFO_HEIGHT + CHROME_BORDER_WIDTH;
 
-/// The open album's panel: at most this wide, and clear of the window's
-/// edges by its margin (less in a window as narrow as a phone's).
+/// The open album's panel: at most this wide.
 const PANEL_MAX_WIDTH: f32 = 920.0;
-const PANEL_MARGIN: f32 = 32.0;
-const NARROW_PANEL_MARGIN: f32 = 8.0;
-const NARROW_WINDOW: f32 = 600.0;
 /// The tracks the panel has room for at least, however few the album has.
 const MIN_ROWS: usize = 4;
-/// What the window shows through the backdrop.
-const BACKDROP_OPACITY: f32 = 0.6;
 /// The panel's header: what the album tells of itself, inset 16 across,
 /// 14 down, with its bottom line; its cover, where it shows one, a square
 /// as tall.
@@ -292,71 +287,27 @@ pub(super) fn overlay(
     close: impl Fn() + Copy + 'static,
     header: View,
 ) -> impl IntoElement {
-    let (label, close_label) = labels;
     let rows = store.select(move |model| model.rows(listing).len());
     let density = store.select(|model| model.list_preferences.density);
-    // The room the window has, once it is laid out.
-    let room = signal((0.0f32, 0.0f32));
-    let margin = move |width: f32| {
-        if width < NARROW_WINDOW {
-            NARROW_PANEL_MARGIN
-        } else {
-            PANEL_MARGIN
-        }
+    // The panel has no most of its own down the window: its tracks say
+    // how tall it is.
+    let most = (PANEL_MAX_WIDTH, f32::INFINITY);
+    let panel = move |PanelFit { width, height: room, .. }: PanelFit| {
+        let height = computed(move || {
+            let listed = rows.get().max(MIN_ROWS) as f32 * row_height(density.get());
+            let wanted = HEADER_HEIGHT + TITLES_HEIGHT + listed + 3.0 * CHROME_BORDER_WIDTH;
+            wanted.min(room.get())
+        });
+        view()
+            .w(move || px(width.get()))
+            .h(move || px(height.get()))
+            .bg(move || theme().background)
+            .border_1()
+            .border_color(move || theme().border)
+            .child(header)
+            .child(track_list(listing))
     };
-    let width = computed(move || {
-        let (room, _) = room.get();
-        if room <= 0.0 {
-            return PANEL_MAX_WIDTH;
-        }
-        (room - 2.0 * margin(room)).clamp(0.0, PANEL_MAX_WIDTH)
-    });
-    let height = computed(move || {
-        let listed = rows.get().max(MIN_ROWS) as f32 * row_height(density.get());
-        let wanted = HEADER_HEIGHT + TITLES_HEIGHT + listed + 3.0 * CHROME_BORDER_WIDTH;
-        let (across, room) = room.get();
-        if room <= 0.0 {
-            return wanted;
-        }
-        wanted.min((room - 2.0 * margin(across)).max(0.0))
-    });
-
-    let panel = view()
-        .w(move || px(width.get()))
-        .h(move || px(height.get()))
-        .bg(move || theme().background)
-        .border_1()
-        .border_color(move || theme().border)
-        .child(header)
-        .child(track_list(listing));
-
-    dialog()
-        .animation(ModalAnimation::Fade)
-        .label(label)
-        .on_cancel(close)
-        .child(
-            view()
-                .flex_1()
-                .w_full()
-                .h_full()
-                .items_center()
-                .justify_center()
-                .on_layout(move |frame: &Bounds<Points>| {
-                    room.set((frame.size.width.0, frame.size.height.0));
-                })
-                .child(
-                    button()
-                        .absolute()
-                        .top(px(0.0))
-                        .bottom(px(0.0))
-                        .left(px(0.0))
-                        .right(px(0.0))
-                        .bg(move || theme().background.opacity(BACKDROP_OPACITY))
-                        .accessibility_label(close_label)
-                        .on_press(close),
-                )
-                .child(panel),
-        )
+    window_panel(labels, close, most, panel)
 }
 
 /// What the open album tells of itself, on `card` with its bottom line:

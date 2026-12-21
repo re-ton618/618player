@@ -22,7 +22,7 @@
 //! narrow, and no taller than the tab leaves them room for: a list that is
 //! longer scrolls in its piece.
 
-use nsh_base::{button, input, theme};
+use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
 use super::mornye::{action, names, row};
@@ -32,7 +32,6 @@ use crate::app::room::{
 use crate::app::store::{store, Store};
 use crate::app::Message;
 use crate::platform::room::Song;
-use crate::theme as tokens;
 use crate::ui::{self, hint, Icon, Tone};
 
 /// A piece: at most this wide and, beside another, at least this wide;
@@ -336,33 +335,15 @@ fn field(
     on_change: impl Fn(&str) + 'static,
     on_submit: impl Fn() + 'static,
 ) -> View {
-    let typed = input()
-        .value(value)
-        .on_change(move |text: &str| {
-            value.set(text.to_owned());
-            on_change(text);
-        })
-        .on_submit(move |_: &str| on_submit())
-        .select_text_on_focus(true)
-        .max_length(most)
-        .placeholder(placeholder)
-        .placeholder_color(|| color(tokens::text_faint()))
-        .caret_color(|| color(theme().primary))
-        .selection_color(|| color(theme().card).blend(color(theme().primary.opacity(0.35))))
-        .flex_1()
-        .min_w(px(0.0))
-        .text_size(px(TEXT_SIZE))
-        .text_color(move || theme().foreground);
-
-    view()
-        .flex_1()
-        .min_w(px(0.0))
-        .h_full()
-        .flex_row()
-        .items_center()
-        .px(px(CELL_PADDING))
-        .focus_within(|s| s.bg(move || theme().background))
-        .child(typed)
+    let field = ui::Field {
+        typed: value,
+        placeholder,
+        most,
+        auto_focus: false,
+        select_on_focus: true,
+        edged: false,
+    };
+    ui::field(field, on_change, on_submit)
 }
 
 /// A room is being opened, or its host asked: what is waited for, and the

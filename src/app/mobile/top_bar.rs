@@ -7,7 +7,7 @@ use crate::app::store::store;
 use crate::app::tabs::{Half, Kind, Message as TabMessage};
 use crate::app::Message;
 use crate::theme as tokens;
-use crate::ui::{chrome_button, Icon, Tone};
+use crate::ui::{chrome_button, selection, Icon, Tone};
 
 /// The search field's inset, and the room between its icon and its text.
 const SEARCH_PADDING: f32 = 14.0;
@@ -57,7 +57,7 @@ pub(super) fn top_bar(split: Signal<Split>) -> impl IntoElement {
         .placeholder("Search tracks, artists, albums")
         .placeholder_color(|| color(tokens::text_faint()))
         .caret_color(|| color(theme().primary))
-        .selection_color(|| color(theme().popover).blend(color(theme().primary.opacity(0.35))))
+        .selection_color(|| selection(theme().popover))
         .flex_1()
         .min_w(px(0.0))
         .text_size(px(SEARCH_TEXT_SIZE))

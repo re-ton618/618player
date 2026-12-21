@@ -15,7 +15,8 @@ use crate::theme as tokens;
 #[cfg(not(target_os = "macos"))]
 use crate::ui::chrome_glyph;
 use crate::ui::{
-    bar_menu, chrome_button, chrome_text_glyph, menu_divider, menu_line, menu_row, Icon, Tone,
+    bar_menu, chrome_button, chrome_text_glyph, menu_divider, menu_line, menu_row, selection,
+    Icon, Tone,
 };
 
 /// The search cell, its edges included.
@@ -66,7 +67,7 @@ pub(super) fn top_bar() -> impl IntoElement {
         .placeholder("Search tracks, artists, albums")
         .placeholder_color(|| color(tokens::text_faint()))
         .caret_color(|| color(theme().primary))
-        .selection_color(|| color(theme().popover).blend(color(theme().primary.opacity(0.35))))
+        .selection_color(|| selection(theme().popover))
         .flex_1()
         .min_w(px(0.0))
         .text_size(px(SEARCH_TEXT_SIZE))

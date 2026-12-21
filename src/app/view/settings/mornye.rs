@@ -195,7 +195,7 @@ fn field(
         .placeholder(placeholder)
         .placeholder_color(|| color(tokens::text_faint()))
         .caret_color(|| color(theme().primary))
-        .selection_color(|| color(theme().background).blend(color(theme().primary.opacity(0.35))))
+        .selection_color(|| ui::selection(theme().background))
         .flex_1()
         .min_w(px(0.0))
         .text_size(px(FIELD_TEXT_SIZE))

@@ -958,7 +958,7 @@ fn typed_slider_row(
         .on_blur(move || left())
         .label(slide.name)
         .caret_color(|| color(theme().primary))
-        .selection_color(|| color(theme().background).blend(color(theme().primary.opacity(0.35))))
+        .selection_color(|| ui::selection(theme().background))
         .w_full()
         .text_size(px(CELL_TEXT_SIZE))
         .text_color(move || theme().foreground);
@@ -1401,7 +1401,7 @@ fn keep_row(store: Store) -> View {
         .placeholder("Preset name")
         .placeholder_color(|| color(tokens::text_faint()))
         .caret_color(|| color(theme().primary))
-        .selection_color(|| color(theme().background).blend(color(theme().primary.opacity(0.35))))
+        .selection_color(|| ui::selection(theme().background))
         .flex_1()
         .min_w(px(0.0))
         .text_size(px(CELL_TEXT_SIZE))

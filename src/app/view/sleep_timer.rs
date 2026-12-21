@@ -6,7 +6,7 @@
 //! cell that calls it off. The timer is the app's ([`crate::app::sleep_timer`]): this
 //! tab sets it and watches.
 
-use nsh_base::{ButtonElement, input, theme};
+use nsh_base::{ButtonElement, theme};
 use nsh_core::prelude::*;
 
 use super::BAR_ICON_SIZE;
@@ -15,7 +15,6 @@ use crate::app::dates::Hours;
 use crate::app::sleep_timer::{self, Action, MOST_MINUTES, Message as TimerMessage, When};
 use crate::app::store::{Store, store};
 use crate::app::tabs::{Kind, Message as TabMessage};
-use crate::theme as tokens;
 use crate::ui::{self, Icon, Tone, chrome_button, hint};
 
 /// The piece: at most this wide, with this much around it.
@@ -170,34 +169,17 @@ fn entry(
             set(when);
         }
     };
-    let field = input()
-        .value(typed)
-        .on_change(move |text: &str| typed.set(text.to_owned()))
-        .on_submit(move |_: &str| enter())
-        .max_length(ENTRY_LENGTH)
-        .placeholder(placeholder)
-        .placeholder_color(|| color(tokens::text_faint()))
-        .caret_color(|| color(theme().primary))
-        .selection_color(|| color(theme().card).blend(color(theme().primary.opacity(0.35))))
-        .flex_1()
-        .min_w(px(0.0))
-        .text_size(px(TEXT_SIZE))
-        .text_color(move || theme().foreground);
+    let field = ui::Field {
+        typed,
+        placeholder,
+        most: ENTRY_LENGTH,
+        auto_focus: false,
+        select_on_focus: false,
+        edged: true,
+    };
 
     ui::label_column_row(name)
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .h_full()
-                .flex_row()
-                .items_center()
-                .px(px(FIELD_PADDING))
-                .border_l_1()
-                .border_color(move || theme().border)
-                .focus_within(|s| s.bg(move || theme().background))
-                .child(field),
-        )
+        .child(ui::field(field, |_| {}, enter))
         .child(
             ui::accent_button("Set", enter)
                 .w(px(SET_WIDTH))

@@ -6,7 +6,7 @@
 //! found, each with the cell that has Mornye fetch it. Mornye does the
 //! fetching: this tab asks and watches.
 
-use nsh_base::{ButtonElement, button, input, theme};
+use nsh_base::{ButtonElement, button, theme};
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
@@ -111,21 +111,14 @@ fn manager(store: Store) -> View {
         }
     };
 
-    let field = input()
-        .value(typed)
-        .on_change(move |text: &str| typed.set(text.to_owned()))
-        .on_submit(move |_: &str| enter())
-        .auto_focus(true)
-        .select_text_on_focus(true)
-        .max_length(ENTRY_LENGTH)
-        .placeholder("Search for a track, or paste a link")
-        .placeholder_color(|| color(tokens::text_faint()))
-        .caret_color(|| color(theme().primary))
-        .selection_color(|| color(theme().card).blend(color(theme().primary.opacity(0.35))))
-        .flex_1()
-        .min_w(px(0.0))
-        .text_size(px(TEXT_SIZE))
-        .text_color(move || theme().foreground);
+    let field = ui::Field {
+        typed,
+        placeholder: "Search for a track, or paste a link",
+        most: ENTRY_LENGTH,
+        auto_focus: true,
+        select_on_focus: true,
+        edged: false,
+    };
     // As tall as a track's row, its cell as wide as a row's last: the
     // piece's right edge is one column of cells.
     let entry = view()
@@ -133,17 +126,7 @@ fn manager(store: Store) -> View {
         .h(px(TRACK_HEIGHT))
         .flex_shrink_0()
         .flex_row()
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .h_full()
-                .flex_row()
-                .items_center()
-                .px(px(CELL_PADDING))
-                .focus_within(|s| s.bg(move || theme().background))
-                .child(field),
-        )
+        .child(ui::field(field, |_| {}, enter))
         .child(
             action("Search", true, enter)
                 .w(px(ACTION_WIDTH))
