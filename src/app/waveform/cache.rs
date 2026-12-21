@@ -11,7 +11,7 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
 
@@ -21,11 +21,17 @@ use crate::audio::waveform::{BUCKETS, Shape};
 /// What a shape's file begins with: a later version's is not read.
 const MAGIC: &[u8; 8] = b"618WAVE1";
 const EXTENSION: &str = "wave";
+/// What a shape's file is called while it is written.
+const PART: &str = "part";
 /// The shapes kept at most: 2 KB each, 8 MB of them.
 const MOST_KEPT: usize = 4096;
 /// How many fewer than that are left when the oldest are let go, so that
-/// they are not counted again at each shape kept.
+/// the folder is not listed again at each shape kept.
 const SLACK: usize = 256;
+/// How old a file left half written is before it is removed: a shape is
+/// written in far less, so none this old is still being written, by this
+/// run or another.
+const ABANDONED: Duration = Duration::from_secs(60);
 /// The bytes of a file's name that tell its source apart, in hex.
 const NAME_BYTES: usize = 16;
 
@@ -78,52 +84,90 @@ pub(super) fn load(folder: &Path, source: &Source) -> Option<Shape> {
     Some(shape)
 }
 
-/// Keeps `shape` as that of `source` in `folder`, and lets the least
-/// lately shown go once there are too many.
-pub(super) fn save(folder: &Path, source: &Source, shape: &Shape) -> io::Result<()> {
+/// How many shapes `folder` keeps, once the least lately shown beyond
+/// [`MOST_KEPT`] and what runs that ended left half written are gone.
+/// Listed when the reader starts: [`save`] keeps the count after.
+pub(super) fn count(folder: &Path) -> usize {
+    match prune(folder, MOST_KEPT, SLACK) {
+        Ok(kept) => kept,
+        Err(error) => {
+            if error.kind() != io::ErrorKind::NotFound {
+                eprintln!("Waveform cache listing failed: {error}");
+            }
+            0
+        }
+    }
+}
+
+/// Keeps `shape` as that of `source` in `folder`, which `kept` shapes
+/// were counted in ([`count`]), and lets the least lately shown go once
+/// there are too many: only then is the folder listed.
+pub(super) fn save(
+    folder: &Path,
+    source: &Source,
+    shape: &Shape,
+    kept: &mut usize,
+) -> io::Result<()> {
     fs::create_dir_all(folder)?;
     let mut bytes = Vec::with_capacity(MAGIC.len() + 2 * BUCKETS);
     bytes.extend(MAGIC);
     for level in shape.levels() {
         bytes.extend(level.to_le_bytes());
     }
-    // Whole or not at all: a run that is killed leaves no half of one.
+    // Whole or not at all: a run that is killed leaves no half of one
+    // under its name, and what it leaves beside it a listing removes.
     let path = folder.join(name(source));
-    let writing = path.with_extension(format!("{}.part", std::process::id()));
+    let writing = path.with_extension(format!("{}.{PART}", std::process::id()));
     fs::write(&writing, bytes)?;
     if let Err(error) = fs::rename(&writing, &path) {
         let _ = fs::remove_file(&writing);
         return Err(error);
     }
-    prune(folder, MOST_KEPT, SLACK)
+    // One more even where it took the place of one: the folder is then
+    // listed, and counted again, a little early.
+    *kept += 1;
+    if *kept > MOST_KEPT {
+        *kept = prune(folder, MOST_KEPT, SLACK)?;
+    }
+    Ok(())
 }
 
 /// Lets the least lately shown shapes of `folder` go, down to `slack`
-/// fewer than `most`, once there are more than `most`. What is no shape
-/// is left alone.
-fn prune(folder: &Path, most: usize, slack: usize) -> io::Result<()> {
+/// fewer than `most`, once there are more than `most`, and removes what
+/// was left half written ([`ABANDONED`]). What is neither is left alone.
+/// Returns how many shapes are left.
+fn prune(folder: &Path, most: usize, slack: usize) -> io::Result<usize> {
     let mut kept = Vec::new();
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some(EXTENSION) {
+        let part = match path.extension().and_then(|extension| extension.to_str()) {
+            Some(EXTENSION) => false,
+            Some(PART) => true,
+            _ => continue,
+        };
+        let modified = entry.metadata().and_then(|metadata| metadata.modified());
+        if part {
+            let abandoned = modified
+                .as_ref()
+                .is_ok_and(|when| when.elapsed().is_ok_and(|age| age > ABANDONED));
+            if abandoned {
+                let _ = fs::remove_file(path);
+            }
             continue;
         }
-        let shown = entry
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        kept.push((shown, path));
+        kept.push((modified.unwrap_or(SystemTime::UNIX_EPOCH), path));
     }
     if kept.len() <= most {
-        return Ok(());
+        return Ok(kept.len());
     }
     kept.sort();
-    let going = kept.len() - most.saturating_sub(slack);
+    let left = most.saturating_sub(slack);
+    let going = kept.len() - left;
     for (_, path) in kept.into_iter().take(going) {
         let _ = fs::remove_file(path);
     }
-    Ok(())
+    Ok(left)
 }
 
 #[cfg(test)]
@@ -194,7 +238,8 @@ mod tests {
         let song = source("/music/song.flac", 1_000, 5);
         assert_eq!(load(&folder, &song), None);
 
-        save(&folder, &song, &shape(3)).unwrap();
+        let mut kept = 0;
+        save(&folder, &song, &shape(3), &mut kept).unwrap();
         assert_eq!(load(&folder, &song), Some(shape(3)));
         // Written again since: its shape is not the one kept.
         assert_eq!(load(&folder, &source("/music/song.flac", 1_000, 6)), None);
@@ -203,7 +248,7 @@ mod tests {
 
         // Kept again, the newer one is what is read; nothing half written
         // is left beside it.
-        save(&folder, &song, &shape(7)).unwrap();
+        save(&folder, &song, &shape(7), &mut kept).unwrap();
         assert_eq!(load(&folder, &song), Some(shape(7)));
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
     }
@@ -213,7 +258,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let folder = directory.path();
         let song = source("/music/song.flac", 1_000, 5);
-        save(folder, &song, &shape(1)).unwrap();
+        save(folder, &song, &shape(1), &mut 0).unwrap();
         let path = folder.join(name(&song));
         let whole = fs::read(&path).unwrap();
         assert_eq!(whole.len(), MAGIC.len() + 2 * BUCKETS);
@@ -241,25 +286,43 @@ mod tests {
         let songs: Vec<Source> = (0..10)
             .map(|id| source("/music/song.flac", id, 5))
             .collect();
+        let mut kept = 0;
         for (at, song) in songs.iter().enumerate() {
-            save(folder, song, &shape(1)).unwrap();
+            save(folder, song, &shape(1), &mut kept).unwrap();
             shown_at(&folder.join(name(song)), at as u64);
         }
         fs::write(folder.join("notes.txt"), b"not a shape").unwrap();
 
         // As many as may be kept: none goes.
-        prune(folder, 10, 3).unwrap();
+        assert_eq!(prune(folder, 10, 3).unwrap(), 10);
         assert_eq!(shapes_in(folder), 10);
 
         // The first is shown again, and is the newest now.
         assert!(load(folder, &songs[0]).is_some());
         // One too many: down to three fewer than the most, oldest first.
-        prune(folder, 9, 3).unwrap();
+        assert_eq!(prune(folder, 9, 3).unwrap(), 6);
         assert_eq!(shapes_in(folder), 6);
         for (at, song) in songs.iter().enumerate() {
             let kept = folder.join(name(song)).exists();
             assert_eq!(kept, at == 0 || at >= 5, "song {at}");
         }
         assert!(folder.join("notes.txt").exists());
+    }
+
+    #[test]
+    fn what_a_run_left_half_written_goes_and_what_is_being_written_stays() {
+        let directory = tempdir().unwrap();
+        let folder = directory.path();
+        save(folder, &source("/music/song.flac", 1, 5), &shape(1), &mut 0).unwrap();
+        let left = folder.join(format!("{}.1.{PART}", "a".repeat(2 * NAME_BYTES)));
+        let writing = folder.join(format!("{}.2.{PART}", "b".repeat(2 * NAME_BYTES)));
+        fs::write(&left, b"half").unwrap();
+        fs::write(&writing, b"half").unwrap();
+        shown_at(&left, 0);
+
+        assert_eq!(count(folder), 1);
+        assert!(!left.exists());
+        assert!(writing.exists());
+        assert_eq!(shapes_in(folder), 1);
     }
 }
