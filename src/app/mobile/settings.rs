@@ -52,9 +52,7 @@ fn index(store: Store, pages: Pages) -> impl IntoElement {
 /// sections, which scroll. Only the index sets the category, and the page
 /// is made again each time it opens from there.
 fn page(store: Store, pages: Pages) -> View {
-    let category = store
-        .select(|model| model.settings_category)
-        .get_untracked();
+    let category = store.peek(|model| model.settings_category);
     view()
         .flex_1()
         .min_h(px(0.0))
