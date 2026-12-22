@@ -1,18 +1,8 @@
-Daily mixes, a tag editor, a duplicate finder, a sleep timer, a waveform seek bar, and updates from inside the app.
+Lighter on memory: covers, long sessions and large libraries take less of it.
 
-- Mixes: a new Mixes tab of playlists made for you, the same all day and new the next: On Repeat, More Like Lately, Dig Up, Fresh In, two genre mixes, Calm, Energy, Running, Focus, a decade and Unheard. A mix shows once it has songs enough, and the tab says what each still waits for
-- Mixes: your tracks are analysed once in the background (tempo, loudness, brightness, energy, key) for the mixes by sound. It works slowly, carries on across restarts and can be paused; on Android it runs only while charging unless you start it
-- Tag editor: Edit Tags in a track's menu, an album's menu and Song Information changes a track's title, artist, album, album artist, genre, date, track and disc numbers, composer and cover. An album or a playlist is edited by the tags its tracks share. Nothing is written before Save (Windows and Linux; not on Android)
-- Duplicates: a new Duplicates tab (also in Settings > Library) groups the copies of one song, each with its format, quality, size, length, album and folder. Sure matches come first with the best copy suggested to keep; possible ones are apart and never chosen for you
-- Duplicates: removing asks once, saying how many files go, how much room they free and whether they go to the Trash or are deleted for good. The removed copy's places in playlists, its listens and its plays go to the copy that stays
-- Sleep timer: a new Sleep Timer tab pauses after so many minutes or at a time on the clock, or pauses and closes the app (pause only on Android). The volume fades out over the last eight seconds, and a crescent shows in the top bar while a timer is set
-- Seek bar: Settings > Appearance > Playback bar > Seek bar offers Waveform, the track's loudness from start to end, beside Line as before
-- Themes: Match album art (Settings > Appearance) draws the theme whose colors suit the cover of what plays, as light or dark as the one you chose
-- Visualizer: a new Topo style, a topographic map that moves with the music, is the style the app starts with; a note under the style's name says to scroll for the others
-- Updates: Settings > About checks for a new version, shows its changelog, downloads it and restarts into it. Check automatically: Off, 1 h, 6 h, 12 h or 24 h (1 h at first)
-- Settings: back up your settings, share them and import them from Settings > About
-- Settings > Debug: collect debug information (off at first) and copy it into a bug report. Nothing is noted while it is off, and nothing is written out
-- Listen Together: a guest whose library has the room's track plays its own copy in step with the room, and nothing is sent for it (Settings > Playback > Play my own copy of a room's track). A host that already has the song a guest asks to queue plays its own
-- Listen Together: a sound plays for the host when someone asks to join and when a guest leaves
-- Fixed a listen that was sometimes not recorded while the library was busy
-- Good to know: a room between this version and 0.1.14 works as before, with every file sent; a file longer than six hours keeps the line seek bar
+- Memory: the lists and the Albums tab keep their covers compressed, and pictures no longer on screen are let go of sooner. On the Linux computer it was measured on, the Library, Queue and Albums tabs take 31 to 45% less memory than in 0.1.15
+- Memory: it levels off as you listen. After 600 track changes on that computer the app took about 170 MB, where 0.1.15 took 479 MB and was still growing
+- Memory: a large library takes less, and one that was just scanned is no longer kept in memory twice until the next start
+- With no sound output on the computer, the app no longer keeps a processor core busy
+- Visualizer: Nebula and Bloom take less of the processor while nothing plays
+- Linux: the install script downloads a smaller archive, about 18 MB in place of 24
