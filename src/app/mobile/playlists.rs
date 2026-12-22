@@ -165,19 +165,22 @@ fn row(store: Store, pages: Pages, entry: Entry) -> impl IntoElement {
         pages.open(KIND);
     });
 
-    subject_menu(open)
-        .child(
-            menu_row("Rename\u{2026}", move || {
-                store.dispatch(Message::RenamePlaylistPressed(id));
-            })
-            .h(px(MENU_ROW_HEIGHT)),
-        )
-        .child(
-            menu_row("Delete\u{2026}", move || {
-                confirm_delete(store, id, name.clone(), || ());
-            })
-            .h(px(MENU_ROW_HEIGHT)),
-        )
+    subject_menu(open, move |menu| {
+        let name = name.clone();
+        menu
+            .child(
+                menu_row("Rename\u{2026}", move || {
+                    store.dispatch(Message::RenamePlaylistPressed(id));
+                })
+                .h(px(MENU_ROW_HEIGHT)),
+            )
+            .child(
+                menu_row("Delete\u{2026}", move || {
+                    confirm_delete(store, id, name.clone(), || ());
+                })
+                .h(px(MENU_ROW_HEIGHT)),
+            )
+    })
 }
 
 /// The chosen playlist's page: the bar back to the index, whose ⋯ renames

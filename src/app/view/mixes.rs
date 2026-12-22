@@ -351,31 +351,33 @@ fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl
         .child(art)
         .child(info);
 
-    subject_menu(face)
-        .child(menu_row("Open", move || ask(&MixesMessage::Pressed)))
-        .child(menu_divider())
-        .child(menu_row("Play", move || {
-            ask(&|rule| MixesMessage::PlayPressed {
-                rule,
-                shuffled: false,
-            })
-        }))
-        .child(menu_row("Shuffle", move || {
-            ask(&|rule| MixesMessage::PlayPressed {
-                rule,
-                shuffled: true,
-            })
-        }))
-        .child(menu_row("Play Next", move || {
-            ask(&|rule| MixesMessage::QueuePressed { rule, next: true })
-        }))
-        .child(menu_row("Add to Queue", move || {
-            ask(&|rule| MixesMessage::QueuePressed { rule, next: false })
-        }))
-        .child(menu_divider())
-        .child(menu_row("Save as Playlist…", move || {
-            ask(&MixesMessage::SavePressed)
-        }))
+    subject_menu(face, move |menu| {
+        menu
+            .child(menu_row("Open", move || ask(&MixesMessage::Pressed)))
+            .child(menu_divider())
+            .child(menu_row("Play", move || {
+                ask(&|rule| MixesMessage::PlayPressed {
+                    rule,
+                    shuffled: false,
+                })
+            }))
+            .child(menu_row("Shuffle", move || {
+                ask(&|rule| MixesMessage::PlayPressed {
+                    rule,
+                    shuffled: true,
+                })
+            }))
+            .child(menu_row("Play Next", move || {
+                ask(&|rule| MixesMessage::QueuePressed { rule, next: true })
+            }))
+            .child(menu_row("Add to Queue", move || {
+                ask(&|rule| MixesMessage::QueuePressed { rule, next: false })
+            }))
+            .child(menu_divider())
+            .child(menu_row("Save as Playlist…", move || {
+                ask(&MixesMessage::SavePressed)
+            }))
+    })
 }
 
 /// What a tile says of its mix, and the rule a press on it asks by: all a

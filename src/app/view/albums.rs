@@ -230,28 +230,30 @@ fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl
         .child(art)
         .child(info);
 
-    subject_menu(face)
-        .child(menu_row("Open", move || ask(&Message::AlbumPressed)))
-        .child(menu_divider())
-        .child(menu_row("Play", move || ask(&Message::AlbumPlayPressed)))
-        .child(menu_row("Play Next", move || {
-            ask(&|album| Message::AlbumQueuePressed { album, next: true })
-        }))
-        .child(menu_row("Add to Queue", move || {
-            ask(&|album| Message::AlbumQueuePressed { album, next: false })
-        }))
-        .when_some(SHOW_IN_FOLDER, |menu, label| {
-            menu.child(menu_divider()).child(menu_row(label, move || {
-                ask(&Message::ShowAlbumInFolderPressed)
+    subject_menu(face, move |menu| {
+        menu
+            .child(menu_row("Open", move || ask(&Message::AlbumPressed)))
+            .child(menu_divider())
+            .child(menu_row("Play", move || ask(&Message::AlbumPlayPressed)))
+            .child(menu_row("Play Next", move || {
+                ask(&|album| Message::AlbumQueuePressed { album, next: true })
             }))
-        })
-        // The tags its tracks share: no list selects several tracks, so
-        // an album or a playlist is what several are edited by.
-        .when(tag_editor::OFFERED, |menu| {
-            menu.child(menu_row("Edit Tags\u{2026}", move || {
-                ask(&|album| Message::TagEditor(tag_editor::Message::AlbumPressed(album)))
+            .child(menu_row("Add to Queue", move || {
+                ask(&|album| Message::AlbumQueuePressed { album, next: false })
             }))
-        })
+            .when_some(SHOW_IN_FOLDER, |menu, label| {
+                menu.child(menu_divider()).child(menu_row(label, move || {
+                    ask(&Message::ShowAlbumInFolderPressed)
+                }))
+            })
+            // The tags its tracks share: no list selects several tracks, so
+            // an album or a playlist is what several are edited by.
+            .when(tag_editor::OFFERED, |menu| {
+                menu.child(menu_row("Edit Tags\u{2026}", move || {
+                    ask(&|album| Message::TagEditor(tag_editor::Message::AlbumPressed(album)))
+                }))
+            })
+    })
 }
 
 /// The open album, while the model has one.

@@ -170,19 +170,21 @@ fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl
         .child(art)
         .child(info);
 
-    subject_menu(face)
-        .child(menu_row("Open", move || ask(&Message::ArtistPressed)))
-        .child(menu_divider())
-        .child(menu_row("Play", move || ask(&Message::ArtistPlayPressed)))
-        .child(menu_row("Play Next", move || {
-            ask(&|artist| Message::ArtistQueuePressed { artist, next: true })
-        }))
-        .child(menu_row("Add to Queue", move || {
-            ask(&|artist| Message::ArtistQueuePressed {
-                artist,
-                next: false,
-            })
-        }))
+    subject_menu(face, move |menu| {
+        menu
+            .child(menu_row("Open", move || ask(&Message::ArtistPressed)))
+            .child(menu_divider())
+            .child(menu_row("Play", move || ask(&Message::ArtistPlayPressed)))
+            .child(menu_row("Play Next", move || {
+                ask(&|artist| Message::ArtistQueuePressed { artist, next: true })
+            }))
+            .child(menu_row("Add to Queue", move || {
+                ask(&|artist| Message::ArtistQueuePressed {
+                    artist,
+                    next: false,
+                })
+            }))
+    })
 }
 
 /// The open artist, while the model has one.

@@ -253,77 +253,80 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
         return line.into_element();
     }
 
-    let playlists = store.select(|model| {
-        model
-            .playlists
-            .list()
-            .iter()
-            .map(|playlist| (playlist.id, SharedString::from(playlist.name.clone())))
-            .collect::<Vec<_>>()
-    });
-    let add_to_playlist = menu_submenu("Add to Playlist")
-        .child(menu_row("New Playlist\u{2026}", move || {
-            ask(&|id| Message::NewPlaylistPressed(vec![id]))
-        }))
-        .child(when(
-            move || playlists.with(|list| !list.is_empty()),
-            menu_divider,
-        ))
-        .child(each(
-            playlists,
-            |entry: &(i64, SharedString)| entry.clone(),
-            move |entry, _| {
-                let (playlist, name) = entry.get_untracked();
-                menu_row(name, move || {
-                    ask(&|track| Message::AddToPlaylistPressed { playlist, track })
-                })
-            },
-        ));
-
-    let menu = subject_menu(line)
-        .child(menu_row("Play Next", move || {
-            ask(&Message::PlayNextPressed)
-        }))
-        .child(menu_row("Add to Queue", move || {
-            ask(&Message::AddToQueuePressed)
-        }))
-        .child(menu_divider())
-        .child(add_to_playlist)
-        .when(listing == Listing::Playlist, |menu| {
-            menu.child(menu_row("Remove from Playlist", move || {
-                ask(&Message::RemoveFromPlaylistPressed)
-            }))
-        })
-        .when_some(SHOW_IN_FOLDER, |menu, label| {
-            menu.child(menu_divider()).child(menu_row(label, move || {
-                ask(&Message::ShowTrackInFolderPressed)
-            }))
-        });
-    // Not for a file that is gone or one a room put here, and not on a
-    // phone, whose music this player cannot write.
-    let menu = menu.when(tag_editor::OFFERED, |menu| {
-        let editable = store.select(move |model| {
+    subject_menu(line, move |menu| {
+        let playlists = store.select(|model| {
             model
-                .listed_track(listing, at.index())
-                .is_some_and(tag_editor::offered)
+                .playlists
+                .list()
+                .iter()
+                .map(|playlist| (playlist.id, SharedString::from(playlist.name.clone())))
+                .collect::<Vec<_>>()
         });
-        menu.child(when(editable, move || {
-            menu_row("Edit Tags\u{2026}", move || {
-                ask(&|id| Message::TagEditor(tag_editor::Message::TrackPressed(id)))
+        let add_to_playlist = menu_submenu("Add to Playlist")
+            .child(menu_row("New Playlist\u{2026}", move || {
+                ask(&|id| Message::NewPlaylistPressed(vec![id]))
+            }))
+            .child(when(
+                move || playlists.with(|list| !list.is_empty()),
+                menu_divider,
+            ))
+            .child(each(
+                playlists,
+                |entry: &(i64, SharedString)| entry.clone(),
+                move |entry, _| {
+                    let (playlist, name) = entry.get_untracked();
+                    menu_row(name, move || {
+                        ask(&|track| Message::AddToPlaylistPressed { playlist, track })
+                    })
+                },
+            ));
+
+        let menu = menu
+            .child(menu_row("Play Next", move || {
+                ask(&Message::PlayNextPressed)
+            }))
+            .child(menu_row("Add to Queue", move || {
+                ask(&Message::AddToQueuePressed)
+            }))
+            .child(menu_divider())
+            .child(add_to_playlist)
+            .when(listing == Listing::Playlist, |menu| {
+                menu.child(menu_row("Remove from Playlist", move || {
+                    ask(&Message::RemoveFromPlaylistPressed)
+                }))
             })
-        }))
-    });
-    // Last, as it is the one that cannot be taken back; a phone deletes
-    // no files. Its label follows the choice in Settings.
-    #[cfg(not(target_os = "android"))]
-    let menu = {
-        let deletion = store.select(|model| model.deletion);
-        menu.child(dynamic(move || {
-            menu_row(deletion.get().action(), move || {
-                ask(&Message::DeleteFilePressed)
-            })
-            .into_element()
-        }))
-    };
-    menu.into_element()
+            .when_some(SHOW_IN_FOLDER, |menu, label| {
+                menu.child(menu_divider()).child(menu_row(label, move || {
+                    ask(&Message::ShowTrackInFolderPressed)
+                }))
+            });
+        // Not for a file that is gone or one a room put here, and not on a
+        // phone, whose music this player cannot write.
+        let menu = menu.when(tag_editor::OFFERED, |menu| {
+            let editable = store.select(move |model| {
+                model
+                    .listed_track(listing, at.index())
+                    .is_some_and(tag_editor::offered)
+            });
+            menu.child(when(editable, move || {
+                menu_row("Edit Tags\u{2026}", move || {
+                    ask(&|id| Message::TagEditor(tag_editor::Message::TrackPressed(id)))
+                })
+            }))
+        });
+        // Last, as it is the one that cannot be taken back; a phone deletes
+        // no files. Its label follows the choice in Settings.
+        #[cfg(not(target_os = "android"))]
+        let menu = {
+            let deletion = store.select(|model| model.deletion);
+            menu.child(dynamic(move || {
+                menu_row(deletion.get().action(), move || {
+                    ask(&Message::DeleteFilePressed)
+                })
+                .into_element()
+            }))
+        };
+        menu
+    })
+    .into_element()
 }

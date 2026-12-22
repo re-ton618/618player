@@ -121,10 +121,32 @@ pub(crate) fn bar_menu(trigger: impl IntoElement) -> MenuElement {
         .trigger(trigger)
 }
 
+/// The rows of a [`subject_menu`] as they are given.
+pub(crate) struct MenuRows(Vec<AnyElement>);
+
+impl MenuRows {
+    pub(crate) fn child(mut self, row: impl IntoElement) -> Self {
+        self.0.push(row.into_element());
+        self
+    }
+}
+
+impl FluentBuilder for MenuRows {}
+
 /// A menu about `subject`, which the secondary button opens where the
-/// pointer is; the caller gives it its rows ([`menu_row`]).
-pub(crate) fn subject_menu(subject: impl IntoElement) -> ContextMenuElement {
-    context_menu().popup_style(panel).trigger(subject)
+/// pointer is, of the rows `rows` gives it ([`menu_row`]). They are made
+/// each time it opens and go as it closes: every row of a list has a menu,
+/// and hardly any is ever opened.
+pub(crate) fn subject_menu(
+    subject: impl IntoElement,
+    rows: impl Fn(MenuRows) -> MenuRows + 'static,
+) -> ContextMenuElement {
+    context_menu()
+        .popup_style(panel)
+        .trigger(subject)
+        .child(dynamic(move || {
+            untracked(|| rows(MenuRows(Vec::new())).0)
+        }))
 }
 
 fn panel(style: StyleRefinement) -> StyleRefinement {
