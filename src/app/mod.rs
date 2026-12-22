@@ -2020,7 +2020,10 @@ impl Model {
                 Some(&position) => {
                     // Counts only grow: a change told before a listen
                     // reached the library does not take it back.
-                    track.play_count = track.play_count.max(self.tracks[position].play_count);
+                    let counted = self.tracks[position].play_count;
+                    if counted > track.play_count {
+                        track.play_count = counted;
+                    }
                     self.tracks[position] = track;
                 }
                 None => {

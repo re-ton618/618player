@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// What an album without an album artist of its own is filed under, once
 /// its tracks disagree about who made it.
@@ -111,8 +113,31 @@ pub(crate) struct FileRecord {
     pub(crate) present: bool,
 }
 
+/// A track of the library: a handle of its [`Fields`]. The library's thread
+/// and the app's model each hold every track, and share the fields until
+/// one of them writes to its own, which is then a copy.
 #[derive(Debug, Clone)]
-pub(crate) struct Track {
+pub(crate) struct Track(Arc<Fields>);
+
+impl Deref for Track {
+    type Target = Fields;
+
+    fn deref(&self) -> &Fields {
+        &self.0
+    }
+}
+
+impl DerefMut for Track {
+    /// Copies the fields when they are shared: not to be asked for a write
+    /// that changes nothing.
+    fn deref_mut(&mut self) -> &mut Fields {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+/// What is known of a [`Track`].
+#[derive(Debug, Clone)]
+pub(crate) struct Fields {
     pub(crate) id: i64,
     pub(crate) folder_id: Option<i64>,
     pub(crate) path: PathBuf,
@@ -150,11 +175,13 @@ pub(crate) struct Track {
     /// How many times the track was listened to: played for at least the
     /// share of it the user set.
     pub(crate) play_count: u32,
-    search_key: String,
-    title_key: String,
-    artist_key: String,
-    album_key: String,
-    album_identity: String,
+    /// The title, the artist, the album and the rest that is searched, in
+    /// lower case, a line each; and where the first three end.
+    search_key: Box<str>,
+    title_end: usize,
+    artist_end: usize,
+    album_end: usize,
+    album_identity: Box<str>,
 }
 
 impl Track {
@@ -173,7 +200,7 @@ impl Track {
         metadata_state: MetadataState,
         metadata_error: Option<String>,
     ) -> Self {
-        let mut track = Self {
+        let mut fields = Fields {
             id: file.id,
             folder_id: file.folder_id,
             path: file.path,
@@ -207,16 +234,18 @@ impl Track {
             metadata_state,
             metadata_error,
             play_count: 0,
-            search_key: String::new(),
-            title_key: String::new(),
-            artist_key: String::new(),
-            album_key: String::new(),
-            album_identity: String::new(),
+            search_key: Box::default(),
+            title_end: 0,
+            artist_end: 0,
+            album_end: 0,
+            album_identity: Box::default(),
         };
-        track.set_metadata(metadata);
-        track
+        fields.set_metadata(metadata);
+        Self(Arc::new(fields))
     }
+}
 
+impl Fields {
     pub(crate) fn apply(&mut self, update: TrackUpdate) {
         debug_assert_eq!(self.id, update.id);
         self.metadata_state = update.metadata_state;
@@ -269,15 +298,15 @@ impl Track {
     }
 
     pub(crate) fn title_key(&self) -> &str {
-        &self.title_key
+        &self.search_key[..self.title_end]
     }
 
     pub(crate) fn artist_key(&self) -> &str {
-        &self.artist_key
+        &self.search_key[self.title_end + 1..self.artist_end]
     }
 
     pub(crate) fn album_key(&self) -> &str {
-        &self.album_key
+        &self.search_key[self.artist_end + 1..self.album_end]
     }
 
     /// Names the album the track is of: equal for two tracks of one
@@ -318,21 +347,26 @@ impl Track {
     }
 
     fn rebuild_keys(&mut self) {
-        self.title_key = self.title.to_lowercase();
-        self.artist_key = self.artist.as_deref().unwrap_or_default().to_lowercase();
-        self.album_key = self.album.as_deref().unwrap_or_default().to_lowercase();
-        self.album_identity = album_identity(self);
         let lowered = |value: &Option<String>| value.as_deref().unwrap_or_default().to_lowercase();
-        self.search_key = [
-            self.title_key.as_str(),
-            &self.artist_key,
-            &self.album_key,
-            &lowered(&self.album_artist),
-            &lowered(&self.genre),
-            &lowered(&self.composer),
-            &self.relative_path.to_string_lossy().to_lowercase(),
-        ]
-        .join("\n");
+        let mut key = self.title.to_lowercase();
+        self.title_end = key.len();
+        key.push('\n');
+        key.push_str(&lowered(&self.artist));
+        self.artist_end = key.len();
+        key.push('\n');
+        key.push_str(&lowered(&self.album));
+        self.album_end = key.len();
+        for rest in [
+            lowered(&self.album_artist),
+            lowered(&self.genre),
+            lowered(&self.composer),
+            self.relative_path.to_string_lossy().to_lowercase(),
+        ] {
+            key.push('\n');
+            key.push_str(&rest);
+        }
+        self.search_key = key.into_boxed_str();
+        self.album_identity = album_identity(self).into_boxed_str();
     }
 }
 
@@ -348,23 +382,23 @@ impl Track {
 ///
 /// The last rule is what keeps an untagged compilation one album rather
 /// than one per track artist, and two same-titled albums apart.
-fn album_identity(track: &Track) -> String {
-    if track.album_key.is_empty() {
+fn album_identity(track: &Fields) -> String {
+    let album = track.album_key();
+    if album.is_empty() {
         return String::new();
     }
     if let Some(release) = &track.release_id {
         return format!("release\n{}", release.to_lowercase());
     }
     if let Some(artist) = &track.album_artist {
-        return format!("artist\n{}\n{}", artist.to_lowercase(), track.album_key);
+        return format!("artist\n{}\n{album}", artist.to_lowercase());
     }
     if track.compilation {
-        return format!("compilation\n{}", track.album_key);
+        return format!("compilation\n{album}");
     }
     format!(
-        "folder\n{}\n{}",
+        "folder\n{}\n{album}",
         album_folder(&track.path).to_string_lossy().to_lowercase(),
-        track.album_key
     )
 }
 
