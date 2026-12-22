@@ -73,19 +73,7 @@ fn note(said: std::fmt::Arguments<'_>) {
 }
 
 pub(super) fn run(commands: Receiver<Command>, emit: impl FnMut(Event) -> bool, clock: Clock) {
-    let mut engine = Engine {
-        emit,
-        listening: true,
-        output: None,
-        session: None,
-        stream: None,
-        playing: false,
-        gain: 1.0,
-        curve: Curve::FLAT,
-        rest_at: None,
-        opened_at: None,
-        clock,
-    };
+    let mut engine = Engine::new(emit, clock);
 
     while engine.listening {
         let command = match engine.wait() {
@@ -308,6 +296,22 @@ struct Next {
 }
 
 impl<E: FnMut(Event) -> bool> Engine<E> {
+    fn new(emit: E, clock: Clock) -> Self {
+        Self {
+            emit,
+            listening: true,
+            output: None,
+            session: None,
+            stream: None,
+            playing: false,
+            gain: 1.0,
+            curve: Curve::FLAT,
+            rest_at: None,
+            opened_at: None,
+            clock,
+        }
+    }
+
     fn emit(&mut self, event: Event) {
         if !(self.emit)(event) {
             self.listening = false;
@@ -605,11 +609,13 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
         self.tell_clock();
         crate::diagnostics::audio_tick();
 
-        if let (Some(at), Some(output)) = (self.rest_at, &self.output)
-            && at <= Instant::now()
-        {
-            output.rest();
+        // Over with even where there is no output to rest: what stays due
+        // is never waited for, and the thread would run without a pause.
+        if self.rest_at.is_some_and(|at| at <= Instant::now()) {
             self.rest_at = None;
+            if let Some(output) = &self.output {
+                output.rest();
+            }
         }
     }
 
@@ -1436,6 +1442,17 @@ mod tests {
     /// The frames of each of the two files the tone is cut into: not a
     /// whole number of its waves, so the cut is mid-wave.
     const HALF: usize = 30_000;
+
+    #[test]
+    fn with_no_output_a_stopped_engine_waits_for_a_command() {
+        let mut engine = Engine::new(|_| true, Clock::default());
+        engine.silence();
+        engine.rest_at = Some(Instant::now());
+
+        engine.advance();
+
+        assert_eq!(engine.wait(), None);
+    }
 
     /// A 440 Hz tone at half scale, as 16-bit samples.
     fn tone(frames: usize, rate: u32) -> Vec<i16> {
