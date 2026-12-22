@@ -164,6 +164,9 @@ jobs:
           [ -n "$rpm" ] || { echo "nsh package wrote no .rpm"; exit 1; }
           mkdir -p dist
           cp "$archive" dist/
+          # The same archive over a quarter smaller, for the install script;
+          # the app updates itself from the .tar.gz, all nsh's updater reads.
+          gzip -dc "$archive" | xz -9 > "dist/618player-$version-linux-x86_64.tar.xz"
           cp "$deb" "dist/618player-$version-linux-amd64.deb"
           cp "$rpm" "dist/618player-$version-linux-x86_64.rpm"
           ls -l dist

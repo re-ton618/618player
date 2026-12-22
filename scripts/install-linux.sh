@@ -72,7 +72,8 @@ if [ -n "$missing" ]; then
   exit 1
 fi
 
-# The release's archive: the one the app also updates from.
+# The release's archive: the smaller one where the release has it (since
+# 0.1.16) and the system reads it, else the one the app updates from.
 if [ -n "${VERSION:-}" ]; then
   version="${VERSION#v}"
 else
@@ -80,15 +81,23 @@ else
     sed -n 's/.*"tag_name": *"v\{0,1\}\([^"]*\)".*/\1/p' | head -n1)
   [ -n "$version" ] || fail "could not find the newest release of $repo"
 fi
-archive="$name-$version-linux-x86_64.tar.gz"
+archive="$name-$version-linux-x86_64.tar"
 url="https://github.com/$repo/releases/download/v$version/$archive"
+if command -v xz >/dev/null 2>&1 && curl -fsIL "$url.xz" >/dev/null 2>&1; then
+  packed=xz
+else
+  packed=gz
+fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
 say "Downloading 618 Player $version"
-curl -fL --progress-bar -o "$tmp/$archive" "$url" ||
-  fail "$url has no Linux build (releases before Linux support have none)"
-tar -xzf "$tmp/$archive" -C "$tmp"
+curl -fL --progress-bar -o "$tmp/$archive" "$url.$packed" ||
+  fail "$url.$packed has no Linux build (releases before Linux support have none)"
+case "$packed" in
+  xz) xz -dc "$tmp/$archive" ;;
+  gz) gzip -dc "$tmp/$archive" ;;
+esac | tar -xf - -C "$tmp"
 [ -x "$tmp/$name/$name" ] || fail "the archive holds no $name/$name"
 
 # Replaced whole: nothing of an older version stays beside the new one.
