@@ -814,16 +814,16 @@ impl Model {
                     return effects;
                 }
                 LibraryEvent::Folders(folders) => self.folders = folders,
-                LibraryEvent::MetadataBatch(updates) => {
+                LibraryEvent::MetadataBatch(tracks) => {
                     let current = self.queue.current().map(|entry| entry.track_id);
                     let mut current_track_updated = false;
 
-                    for update in updates {
-                        let update_id = update.id;
-                        if let Some(&position) = self.track_positions.get(&update_id) {
-                            self.tracks[position].apply(update);
+                    for track in tracks {
+                        let id = track.id;
+                        if let Some(&position) = self.track_positions.get(&id) {
+                            self.take_track(position, track);
                             self.retagged = true;
-                            current_track_updated |= Some(update_id) == current;
+                            current_track_updated |= Some(id) == current;
                         }
                     }
 
@@ -2015,17 +2015,9 @@ impl Model {
     /// Takes tracks that are new or differ from what the library told
     /// before: moved, changed, back or gone absent.
     fn merge_tracks(&mut self, tracks: Vec<Track>) -> Vec<Effect> {
-        for mut track in tracks {
+        for track in tracks {
             match self.track_positions.get(&track.id) {
-                Some(&position) => {
-                    // Counts only grow: a change told before a listen
-                    // reached the library does not take it back.
-                    let counted = self.tracks[position].play_count;
-                    if counted > track.play_count {
-                        track.play_count = counted;
-                    }
-                    self.tracks[position] = track;
-                }
+                Some(&position) => self.take_track(position, track),
                 None => {
                     self.track_positions.insert(track.id, self.tracks.len());
                     self.tracks.push(track);
@@ -2034,6 +2026,18 @@ impl Model {
         }
         self.tracks_changed();
         self.reconcile_current_track()
+    }
+
+    /// Puts `track`, as the library has it now, in place of the one at
+    /// `position`.
+    fn take_track(&mut self, position: usize, mut track: Track) {
+        // Counts only grow: a change told before a listen reached the
+        // library does not take it back.
+        let counted = self.tracks[position].play_count;
+        if counted > track.play_count {
+            track.play_count = counted;
+        }
+        self.tracks[position] = track;
     }
 
     /// Where the track of this id is in `tracks`, when its file is there.
@@ -2723,7 +2727,8 @@ mod tests {
         let complete = || Message::LibraryEvent(LibraryEvent::Complete);
 
         // Tags come in without moving a row, until the scan ends.
-        let read = crate::library::test_update(1, "Zebra");
+        let mut read = app.tracks[0].clone();
+        read.apply(crate::library::test_update(1, "Zebra"));
         let batch = Message::LibraryEvent(LibraryEvent::MetadataBatch(vec![read]));
         let _ = update(&mut app, batch);
         assert_eq!(listed(&app), [1, 2, 3]);

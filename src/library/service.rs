@@ -23,7 +23,7 @@ use super::scanner::{self, DiscoveredTrack, is_within};
 use super::stats::{self, Period, Report};
 use super::watcher::{Change, Dirty, Pending, Watcher};
 use super::tag_writer::{self, Outcome, WriteError};
-use super::{Folder, LibraryCommand, LibraryEvent, TagEdit, TagsWritten, TrackUpdate};
+use super::{Folder, LibraryCommand, LibraryEvent, TagEdit, TagsWritten, Track, TrackUpdate};
 use crate::audio::analysis;
 
 const METADATA_BATCH_SIZE: usize = 64;
@@ -760,13 +760,17 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
         let updates = extract_batch(&jobs);
         match self.cache.store_updates(&updates) {
             Ok(()) => {
+                let read: Vec<Track> = updates
+                    .iter()
+                    .filter_map(|update| self.cache.track(update.id).cloned())
+                    .collect();
                 if let Some(index) = &mut self.identity {
-                    for track in updates.iter().filter_map(|update| self.cache.track(update.id)) {
+                    for track in &read {
                         index.update(track);
                     }
                 }
                 self.unsettled = true;
-                self.emit(LibraryEvent::MetadataBatch(updates));
+                self.emit(LibraryEvent::MetadataBatch(read));
             }
             Err(error) => self.fail(error),
         }
@@ -948,12 +952,10 @@ mod tests {
                         self.tracks.insert(track.id, track);
                     }
                 }
-                LibraryEvent::MetadataBatch(updates) => {
-                    self.read += updates.len();
-                    for update in updates {
-                        if let Some(track) = self.tracks.get_mut(&update.id) {
-                            track.apply(update);
-                        }
+                LibraryEvent::MetadataBatch(tracks) => {
+                    self.read += tracks.len();
+                    for track in tracks {
+                        self.tracks.insert(track.id, track);
                     }
                 }
                 LibraryEvent::Folders(folders) => self.folders = folders,

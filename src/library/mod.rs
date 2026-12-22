@@ -188,7 +188,8 @@ pub(crate) enum LibraryEvent {
     Folders(Vec<Folder>),
     /// Tracks that are new, moved, changed, back or gone absent since.
     Changed(Vec<Track>),
-    MetadataBatch(Vec<TrackUpdate>),
+    /// Tracks whose tags were just read.
+    MetadataBatch(Vec<Track>),
     /// Every playlist, by name: at once, and whenever one changes.
     Playlists(Vec<Playlist>),
     /// The library is as the disk is, and every tag is read; until the
