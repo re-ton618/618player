@@ -2,7 +2,9 @@
 //! of the Albums tab: read from a file's tags and scaled off the UI thread,
 //! then kept, a cover an album. They are the views' and not the model's: a
 //! row asks for the one it shows ([`Thumbnails::cover`]), and nothing else
-//! knows of them. Each size has a cache of its own ([`Limits`]).
+//! knows of them. Each size has a cache of its own ([`Limits`]). They are
+//! kept encoded, and only the ones on screen are held as pixels, by the
+//! views that show them.
 //!
 //! A cover is read once, and kept until the tag editor writes a cover
 //! into a file: those the file was shown under are forgotten then
@@ -16,7 +18,7 @@ use std::path::PathBuf;
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
-use crate::library::{self, Thumbnail, Track};
+use crate::library::{self, Track};
 
 /// What a cache of covers holds, and how it reads them.
 #[derive(Debug, Clone, Copy)]
@@ -35,7 +37,7 @@ pub(super) struct Limits {
 
 impl Limits {
     /// The covers of the lists' rows: a detailed row's at two and a half
-    /// pixels a point, 37 KB each.
+    /// pixels a point.
     pub(super) const ROWS: Self = Self {
         side: 96,
         kept: 512,
@@ -43,7 +45,7 @@ impl Limits {
         waiting: 128,
     };
     /// The covers of the Albums tab's tiles: a large tile's at a pixel a
-    /// point, 262 KB each; as many kept and waited for as a large window
+    /// point; as many kept and waited for as a large window
     /// of small tiles shows at once.
     pub(super) const TILES: Self = Self {
         side: 256,
@@ -369,13 +371,11 @@ impl Thumbnails {
         while let Some(Source { key, path }) = self.cache.with(Cache::next) {
             self.owner.run(|| {
                 spawn(async move {
-                    let result = blocking(move || library::load_embedded_thumbnail(&path, side))
+                    let result = blocking(move || library::load_embedded_cover(&path, side))
                         .await
                         .unwrap_or_else(|error| Err(error.to_string()));
                     let cover = match result {
-                        Ok(cover) => cover.map(|Thumbnail { side, rgba }| {
-                            ImageSrc::rgba(side, side, rgba)
-                        }),
+                        Ok(cover) => cover.map(ImageSrc::from),
                         Err(error) => {
                             eprintln!("Cover thumbnail failed: {error}");
                             None

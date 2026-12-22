@@ -21,6 +21,10 @@ use crate::library::{self, Library, tag_writer};
 use crate::platform::mornye;
 use crate::platform::room::Link;
 
+/// The bytes of decoded pictures kept, the ones on screen (which always
+/// are) among them; a picture costs its pixels and their copy on the GPU.
+const MOST_PICTURES: usize = 64 << 20;
+
 #[derive(Clone, Copy)]
 pub(crate) struct Store {
     model: Signal<Model>,
@@ -50,6 +54,10 @@ impl Store {
     /// Made once, by the root: restores the workspace and the session,
     /// and starts the player and the library.
     pub(crate) fn new() -> Self {
+        // Pictures no view shows any more: nsh keeps up to 256 MB of them,
+        // which the covers of what was played fill over a day.
+        let pictures = nsh_core::image::budget();
+        pictures.set_limit(pictures.limit().min(MOST_PICTURES));
         let (events, mut reports) = unbounded_channel();
         let (library_events, mut library_reports) = unbounded_channel();
         let (room_events, mut room_reports) = unbounded_channel();

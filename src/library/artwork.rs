@@ -39,6 +39,42 @@ pub(crate) fn load_embedded_thumbnail(path: &Path, side: u32) -> Result<Option<T
     thumbnail(picture.data(), side).map(Some)
 }
 
+/// The embedded cover of `path` scaled to a square of `side` pixels, as a
+/// `data:` URI an image view can show: a tenth of its pixels' bytes or
+/// less, for the lists to keep many of. The view decodes the ones on
+/// screen.
+pub(crate) fn load_embedded_cover(path: &Path, side: u32) -> Result<Option<String>, String> {
+    load_embedded_thumbnail(path, side)?
+        .map(encoded_cover)
+        .transpose()
+}
+
+/// `cover` as a `data:` URI: a JPEG, or a PNG when some of it is
+/// see-through, which a JPEG cannot be.
+fn encoded_cover(Thumbnail { side, rgba }: Thumbnail) -> Result<String, String> {
+    /// High enough that a small cover shows no trace of it.
+    const QUALITY: u8 = 90;
+
+    let opaque = rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255);
+    let picture = image::RgbaImage::from_raw(side, side, rgba).ok_or("a cover cut short")?;
+    let mut written = Vec::new();
+    if opaque {
+        let picture = image::DynamicImage::ImageRgba8(picture).into_rgb8();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut written, QUALITY)
+            .encode_image(&picture)
+            .map_err(|error| error.to_string())?;
+        Ok(jpeg_data_uri(&written))
+    } else {
+        picture
+            .write_to(
+                &mut std::io::Cursor::new(&mut written),
+                image::ImageFormat::Png,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(data_uri("image/png", &written))
+    }
+}
+
 /// The embedded cover of `path` as it is sent to another player: a JPEG of
 /// a square of `side` pixels, written smaller until it is no more than
 /// `most` bytes. None for a track without a cover, and for one whose cover
@@ -289,6 +325,27 @@ mod tests {
         // One that fits in no way is none, and one cut short an error.
         assert_eq!(jpeg(side, rgba, 16), Ok(None));
         assert!(jpeg(side, vec![0; 7], 64 * 1024).is_err());
+    }
+
+    #[test]
+    fn a_kept_cover_is_a_small_jpeg_and_a_see_through_one_stays_see_through() {
+        let side = 64;
+        let cover = |alpha: u8| Thumbnail {
+            side,
+            rgba: [200, 40, 90, alpha].repeat((side * side) as usize),
+        };
+
+        let uri = encoded_cover(cover(255)).unwrap();
+        assert!(uri.starts_with("data:image/jpeg;base64,"));
+        assert!(uri.len() < (side * side * 4) as usize / 8);
+        let read = data_uri_thumbnail(&uri, side).unwrap();
+        for (read, wrote) in read.rgba.iter().zip([200u8, 40, 90, 255].iter().cycle()) {
+            assert!(read.abs_diff(*wrote) <= 3, "{read} for {wrote}");
+        }
+
+        let uri = encoded_cover(cover(128)).unwrap();
+        assert!(uri.starts_with("data:image/png;base64,"));
+        assert_eq!(data_uri_thumbnail(&uri, side).unwrap(), cover(128));
     }
 
     #[test]
