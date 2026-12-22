@@ -38,9 +38,6 @@ use styles::design;
 
 /// At rest, how often to look for something playing.
 const IDLE_POLL: Duration = Duration::from_millis(120);
-/// At rest, how often a style that idles is drawn again: it moves too
-/// slowly to need every display frame.
-const IDLE_FRAME: Duration = Duration::from_millis(33);
 /// After the output last played something, how long what it played still
 /// counts as playing: its callback may not run every display frame.
 const STILL_FRESH: Duration = Duration::from_millis(100);
@@ -254,12 +251,10 @@ fn listen(picture: Signal<Picture>, style: Signal<Style>, named_until: Signal<Op
         loop {
             let resting = picture.with_untracked(Picture::at_rest);
             let idles = design(style.get_untracked()).idles;
-            if !resting {
-                next_frame().await;
-            } else if idles {
-                timer(IDLE_FRAME).await;
+            if resting {
+                timer(idles.unwrap_or(IDLE_POLL)).await;
             } else {
-                timer(IDLE_POLL).await;
+                next_frame().await;
             }
             let now = Instant::now();
             if named_until
@@ -277,7 +272,7 @@ fn listen(picture: Signal<Picture>, style: Signal<Style>, named_until: Signal<Op
             let fresh = played_at.is_some_and(|at| now.duration_since(at) < STILL_FRESH);
             let step = now.duration_since(last).as_secs_f32().min(LONGEST_STEP);
             last = now;
-            if resting && !fresh && !idles {
+            if resting && !fresh && idles.is_none() {
                 continue;
             }
             let news = fresh.then_some(usize::try_from(news).unwrap_or(WINDOW));

@@ -3,6 +3,7 @@
 //! barely.
 
 use std::f32::consts::TAU;
+use std::time::Duration;
 
 use nsh_core::prelude::*;
 
@@ -11,7 +12,7 @@ use super::Design;
 use crate::app::visualizer::BANDS;
 
 pub(super) static DESIGN: Design = Design {
-    idles: true,
+    idles: Some(Duration::from_millis(100)),
     ..Design::new(include_str!("nebula.wgsl"), sketch)
 };
 

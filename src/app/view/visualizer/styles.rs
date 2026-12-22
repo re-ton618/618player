@@ -8,6 +8,8 @@
 //! A new style is a module here with its `DESIGN`, a line in [`design`],
 //! and a [`Style`] to choose it by.
 
+use std::time::Duration;
+
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
@@ -42,9 +44,11 @@ pub(super) struct Design {
     /// Its picture on the CPU: a simpler one of the same.
     pub(super) sketch: fn(Painter, &Scene<'_>) -> Painter,
     /// With nothing playing it still moves, barely: a cloud that drifts, a
-    /// field that stirs, by the picture's clocks. Another stands as silence
-    /// draws it until something plays.
-    pub(super) idles: bool,
+    /// field that stirs, by the picture's clocks. Drawn again this often,
+    /// which is less than every display frame: as seldom as its motion
+    /// allows without showing steps. Another stands as silence draws it
+    /// until something plays.
+    pub(super) idles: Option<Duration>,
 }
 
 impl Design {
@@ -58,7 +62,7 @@ impl Design {
             prelude: String::new,
             backdrop: || None,
             sketch,
-            idles: false,
+            idles: None,
         }
     }
 }

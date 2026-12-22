@@ -17,6 +17,7 @@
 //! [`Picture::gusts`]: crate::app::visualizer::Picture::gusts
 
 use std::f32::consts::TAU;
+use std::time::Duration;
 
 use nsh_core::prelude::*;
 
@@ -46,7 +47,7 @@ pub(super) static DESIGN: Design = Design {
         ("BLOOM_DOWN", BLOOM_DOWN),
         ("BLOOM_HUES", BLOOM_HUES),
     ],
-    idles: true,
+    idles: Some(Duration::from_millis(100)),
     ..Design::new(include_str!("bloom.wgsl"), sketch)
 };
 

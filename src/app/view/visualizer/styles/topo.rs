@@ -17,6 +17,7 @@
 //! it faint. With nothing playing the land drifts on, barely.
 
 use std::f32::consts::TAU;
+use std::time::Duration;
 
 use nsh_core::prelude::*;
 
@@ -90,7 +91,7 @@ pub(super) static DESIGN: Design = Design {
         ("TOPO_HILL_LEAST", TOPO_HILL_LEAST),
     ],
     integers: &[("TOPO_INDEX", TOPO_INDEX)],
-    idles: true,
+    idles: Some(Duration::from_millis(33)),
     ..Design::new(include_str!("topo.wgsl"), sketch)
 };
 

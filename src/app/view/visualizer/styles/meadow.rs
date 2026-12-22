@@ -40,6 +40,7 @@
 //! averages to the field's.
 
 use std::f32::consts::TAU;
+use std::time::Duration;
 
 use nsh_core::prelude::*;
 
@@ -96,7 +97,7 @@ pub(super) static DESIGN: Design = Design {
     ],
     prelude: || field::wgsl() + &glyphs::wgsl(),
     backdrop: field::picture,
-    idles: true,
+    idles: Some(Duration::from_millis(33)),
     ..Design::new(include_str!("meadow.wgsl"), sketch)
 };
 
