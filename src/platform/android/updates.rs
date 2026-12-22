@@ -23,8 +23,9 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::platform::updates::{self as shared, Available, Found, Origin, Release, Step};
 
-pub(crate) const RELAUNCH: &str = "Install";
-pub(crate) const DOWNLOAD_AND_RELAUNCH: &str = "Download & install";
+/// The system installs, and only once the user confirms.
+pub(crate) const INSTALLS_ON_QUIT: bool = false;
+pub(crate) const LATER: &str = "Later";
 pub(crate) const INSTALL_HINT: Option<&str> = Some(
     "Android asks you to confirm the update. The first time, it asks to let the app install \
      apps: turn on \u{201c}Allow from this source\u{201d}, then go back. The app closes while \
@@ -79,8 +80,8 @@ pub(in crate::platform) fn check(origin: Origin) {
             Ok(Found::Newer(available)) => {
                 let update = update(&available);
                 clean(update.apk.as_ref().map(|apk| apk.sha256.as_str()));
-                if origin == Origin::Background && skipped().as_deref() == Some(&available.version)
-                {
+                let skipped = skipped().as_deref() == Some(&available.version);
+                if origin == Origin::Background && skipped {
                     shared::settle(Step::Idle);
                     return;
                 }
@@ -95,6 +96,7 @@ pub(in crate::platform) fn check(origin: Origin) {
                     notes: available.notes,
                     // A page opens; the app installs only an APK it checked.
                     installable: update.apk.is_some(),
+                    ignored: skipped,
                 };
                 FOUND.with(|found| *found.borrow_mut() = Some(update));
                 shared::found(release, origin, ready);
@@ -105,7 +107,7 @@ pub(in crate::platform) fn check(origin: Origin) {
                 shared::settle(Step::Newest);
             }
             Ok(Found::Unconfigured) => shared::settle(Step::Unavailable),
-            Err(error) => shared::failed(format!("the check failed: {error}")),
+            Err(error) => shared::check_failed(&error),
         }
     });
 }
@@ -163,7 +165,7 @@ pub(in crate::platform) fn download() {
         while let Some(event) = heard.recv().await {
             match event {
                 Event::Progress(received, total) => shared::progress(received, total.or(size)),
-                Event::Done(Ok(())) => return shared::downloaded(),
+                Event::Done(Ok(())) => return shared::ready(),
                 Event::Done(Err(error)) => {
                     return shared::failed(format!(
                         "the download failed: {error}. Downloading again goes on from where it stopped."

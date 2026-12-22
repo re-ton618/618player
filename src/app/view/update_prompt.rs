@@ -1,14 +1,16 @@
-//! The prompt that offers an update a check of the app's found, in the
-//! look of the app's other prompts: a panel over the window with the version
-//! offered (and the one installed), what changed, and a row of cells that
-//! says what became of it. Download fills the version's box as the update
-//! arrives, then Restart finishes it; Download & restart does both. Escape, a press outside it and Later close it; what it
-//! offered stays on the version's row in Settings > About.
+//! The prompt that offers an update a check found, in the look of the app's
+//! other prompts: a panel over the window with the version offered (and the
+//! one installed), what changed, and a row of cells: Ignore, Restart later,
+//! Install now. The version's box fills as the update downloads. Escape and
+//! a press outside close it and answer nothing; the version's row in
+//! Settings > About opens it again.
 
 use nsh_base::{button, dialog, theme};
 use nsh_core::prelude::*;
 
-use crate::platform::updates::{DOWNLOAD_AND_RELAUNCH, Feed, INSTALL_HINT, RELAUNCH, Step};
+use crate::platform::updates::{
+    Feed, INSTALL_HINT, INSTALLS_ON_QUIT, LATER, State, Step, Then,
+};
 use crate::ui::{self, chrome_accent_button, chrome_text_button, hint};
 
 const PANEL_WIDTH: f32 = 460.0;
@@ -142,16 +144,9 @@ fn prompt(feed: Feed) -> impl IntoElement {
         .bg(move || theme().background)
         .child(notes_view(release.notes.as_deref()));
 
-    // What became of the update, at the left of the cells: the step
-    // after a download, or why it failed (whole in its tooltip).
-    let said = move || {
-        SharedString::from(state.with(|state| match &state.step {
-            Step::Ready => format!("Downloaded. {RELAUNCH} to finish updating."),
-            Step::Installing => "Installing\u{2026}".to_owned(),
-            Step::Failed(error) => format!("The update failed: {error}"),
-            _ => String::new(),
-        }))
-    };
+    // What becomes of the update, at the left of the cells; why it failed is
+    // whole in its tooltip.
+    let said = move || SharedString::from(state.with(outcome));
     let status = dynamic(move || {
         let line = view()
             .flex_1()
@@ -185,39 +180,39 @@ fn prompt(feed: Feed) -> impl IntoElement {
         button.border_l_1().border_color(border).into_element()
     };
     let ignore = dynamic(move || {
-        (phase.get() == Phase::Offered).then(|| {
+        let offered = match phase.get() {
+            Phase::Offered | Phase::Ready | Phase::Failed => true,
+            // Android's download goes on without the app.
+            Phase::Downloading => INSTALLS_ON_QUIT,
+            Phase::Quiet | Phase::Installing => false,
+        };
+        offered.then(|| {
             chrome_text_button("Ignore", move || feed.skip())
                 .border_r_1()
                 .border_color(border)
         })
     });
     let actions = dynamic(move || {
-        let later = move || cell(chrome_text_button("Later", move || feed.later()));
+        let close = move |label| cell(chrome_text_button(label, move || feed.dismiss()));
         match phase.get() {
-            Phase::Offered if installable => vec![
-                later(),
-                cell(chrome_text_button("Download", move || feed.download())),
-                cell(chrome_accent_button(DOWNLOAD_AND_RELAUNCH, move || {
-                    feed.download_and_relaunch()
-                })),
-            ],
-            Phase::Offered => vec![
-                later(),
-                cell(chrome_accent_button("Open Download Page", move || {
+            Phase::Offered if !installable => vec![
+                close("Later"),
+                cell(chrome_accent_button("Open download page", move || {
                     feed.download()
                 })),
             ],
-            Phase::Downloading | Phase::Quiet => {
-                vec![cell(chrome_text_button("Hide", move || feed.later()))]
-            }
-            Phase::Ready => vec![
-                later(),
-                cell(chrome_accent_button(RELAUNCH, move || feed.relaunch())),
+            Phase::Downloading if !INSTALLS_ON_QUIT => vec![close("Hide")],
+            Phase::Offered | Phase::Downloading | Phase::Ready => vec![
+                cell(chrome_text_button(LATER, move || feed.later())),
+                cell(chrome_accent_button("Install now", move || {
+                    feed.install_now()
+                })),
             ],
+            Phase::Quiet => vec![close("Hide")],
             Phase::Installing => Vec::new(),
             Phase::Failed => vec![
-                cell(chrome_text_button("Close", move || feed.later())),
-                cell(chrome_accent_button("Try Again", move || feed.download())),
+                close("Close"),
+                cell(chrome_accent_button("Try again", move || feed.download())),
             ],
         }
     });
@@ -243,7 +238,7 @@ fn prompt(feed: Feed) -> impl IntoElement {
     dialog()
         .animation(ModalAnimation::Fade)
         .label("Software Update")
-        .on_cancel(move || feed.later())
+        .on_cancel(move || feed.dismiss())
         .child(
             view()
                 .flex_1()
@@ -260,11 +255,23 @@ fn prompt(feed: Feed) -> impl IntoElement {
                         .left(px(0.0))
                         .right(px(0.0))
                         .bg(move || theme().background.opacity(BACKDROP_OPACITY))
-                        .accessibility_label("Later")
-                        .on_press(move || feed.later()),
+                        .accessibility_label("Close")
+                        .on_press(move || feed.dismiss()),
                 )
                 .child(panel),
         )
+}
+
+/// What becomes of the update, in the prompt.
+fn outcome(state: &State) -> String {
+    match (&state.step, state.then) {
+        (Step::Downloading { .. }, Then::Relaunch) => "Installs once downloaded".to_owned(),
+        // On the desktop the cells say it all.
+        (Step::Ready, _) if !INSTALLS_ON_QUIT => "Downloaded".to_owned(),
+        (Step::Installing, _) => "Installing\u{2026}".to_owned(),
+        (Step::Failed(error), _) => format!("The update failed: {error}"),
+        _ => String::new(),
+    }
 }
 
 /// A download's figures: "3.2 MB of 18.4 MB  ·  2.1 MB/s".
@@ -315,7 +322,7 @@ fn megabytes(bytes: u64) -> String {
 }
 
 /// "3.2 MB of 18.4 MB", or what is here while the total is unknown.
-pub(in crate::app) fn progress_label(received: u64, total: Option<u64>) -> String {
+fn progress_label(received: u64, total: Option<u64>) -> String {
     match total {
         Some(total) => format!("{} of {}", megabytes(received), megabytes(total)),
         None => megabytes(received),
@@ -324,7 +331,7 @@ pub(in crate::app) fn progress_label(received: u64, total: Option<u64>) -> Strin
 
 /// What changed, as the release's Markdown says it, in the app's type: its
 /// headings, its list items behind a bullet, and its paragraphs.
-pub(in crate::app) fn notes_view(notes: Option<&str>) -> View {
+fn notes_view(notes: Option<&str>) -> View {
     let blocks = notes.map(blocks).unwrap_or_default();
     let mut column = view()
         .w_full()

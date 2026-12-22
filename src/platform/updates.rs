@@ -2,12 +2,17 @@
 //! `"updater"` (the `latest.json` of the newest GitHub Release, signed with
 //! the update key) for a newer version.
 //!
-//! Where a check comes from decides what the user sees ([`Origin`]). One the
-//! app makes (at launch, then as often as Settings > About says) shows
-//! nothing unless it finds a version the user did not ignore, which the
-//! app's prompt offers (`app::view::update_prompt`). One the user asks for
-//! shows what it found on the version's row in Settings > About, and the
-//! row's cells take it on: Download, Download & restart, Ignore.
+//! A version found is offered in the app's prompt, with what changed
+//! (`app::view::update_prompt`): Ignore, Restart later, Install now. A check
+//! of the app's (at launch, then as often as Settings > About says) offers
+//! it once a run and not once ignored; one the user asks for always does
+//! ([`Origin`]).
+//!
+//! With automatic installs on ([`State::automatic`], the default) a version
+//! found also downloads and installs as the app quits, whatever the prompt
+//! is answered but Ignore, which drops it again. With them off nothing
+//! downloads before a press, and a version left unanswered is offered again
+//! at the next launch.
 //!
 //! What a check found and how far its update is lives in [`State`], the same
 //! on every system. How an update arrives does not: on the desktop nsh's
@@ -35,10 +40,10 @@ mod desktop;
 #[cfg(not(target_os = "android"))]
 use desktop as backend;
 
-/// What finishes an update once it is downloaded, the cell that downloads
-/// and then does that, and what the user is told first (Android's
+/// Whether an update can install as the app quits, the prompt's cell that
+/// puts it off, and what the user is told before it installs (Android's
 /// installer asks to be let in).
-pub(crate) use backend::{DOWNLOAD_AND_RELAUNCH, INSTALL_HINT, RELAUNCH};
+pub(crate) use backend::{INSTALL_HINT, INSTALLS_ON_QUIT, LATER};
 
 /// How often the schedule looks whether a check is due.
 const TICK: Duration = Duration::from_secs(60);
@@ -51,11 +56,11 @@ const HEADER: &str = "618player-updates-v1";
 /// Who asked for a check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Origin {
-    /// The app, at launch or on the schedule: nothing shows unless it finds
-    /// a version the user did not ignore, which the prompt offers.
+    /// The app, at launch or on the schedule: the prompt offers a version
+    /// the user did not ignore, once a run.
     Background,
-    /// The user, in Settings > About: what it finds shows on the version's
-    /// row, and nothing over the app.
+    /// The user, in Settings > About: the prompt offers what it finds, and
+    /// the version's row says it when there is nothing.
     User,
 }
 
@@ -80,7 +85,8 @@ pub(crate) enum Step {
         /// Bytes a second, once measured; `0` until then.
         rate: u64,
     },
-    /// Downloaded and checked: [`RELAUNCH`] finishes it.
+    /// Downloaded and checked; on the desktop unpacked too, and installed as
+    /// the app quits ([`Then::OnQuit`]).
     Ready,
     /// Being installed; the app starts again once it is. (Android's
     /// installer is the system's: the app stays ready behind it.)
@@ -101,8 +107,11 @@ pub(crate) struct Release {
     pub(crate) version: String,
     /// What changed, as Markdown.
     pub(crate) notes: Option<String>,
-    /// Whether the app installs it itself; else Download opens its page.
+    /// Whether the app installs it itself; else its page opens.
     pub(crate) installable: bool,
+    /// Whether the user ignored it before: only their own check finds it
+    /// then, and it does not install by itself.
+    pub(crate) ignored: bool,
 }
 
 /// How often the app checks by itself, as the user chose in Settings >
@@ -161,6 +170,19 @@ impl Interval {
     }
 }
 
+/// What follows a download.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Then {
+    /// Nothing: the user is asked.
+    #[default]
+    Wait,
+    /// The update installs at once (Install now).
+    Relaunch,
+    /// The update installs as the app quits (Restart later, or by itself),
+    /// where it can ([`INSTALLS_ON_QUIT`]).
+    OnQuit,
+}
+
 /// An update, as the views show it ([`Feed::state`]).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct State {
@@ -169,13 +191,52 @@ pub(crate) struct State {
     pub(crate) release: Option<Release>,
     /// Whether the prompt shows over the app.
     pub(crate) prompt: bool,
-    /// Whether the update finishes as soon as it is downloaded
-    /// ([`DOWNLOAD_AND_RELAUNCH`]).
-    pub(crate) then_relaunch: bool,
+    /// What follows the download.
+    pub(crate) then: Then,
     /// How often the app checks (the app's feed only).
     pub(crate) interval: Interval,
+    /// Whether a version found downloads, and installs as the app quits,
+    /// unless the user ignores it.
+    pub(crate) automatic: bool,
     /// Where the download's speed was last measured from.
     mark: Option<(Instant, u64)>,
+}
+
+impl State {
+    /// A check found `release`: the prompt offers it, but to a check of the
+    /// app's only once a run. `ready`: it is downloaded already.
+    fn found(&mut self, release: Release, origin: Origin, ready: bool) {
+        let told = self
+            .release
+            .as_ref()
+            .is_some_and(|known| known.version == release.version);
+        self.release = Some(release);
+        self.step = if ready { Step::Ready } else { Step::Found };
+        if origin == Origin::User || !told {
+            self.prompt = true;
+        }
+    }
+
+    /// Whether the version found installs without a press.
+    fn installs_itself(&self) -> bool {
+        INSTALLS_ON_QUIT
+            && self.automatic
+            && self.step == Step::Found
+            && self
+                .release
+                .as_ref()
+                .is_some_and(|release| release.installable && !release.ignored)
+    }
+
+    /// A check ended at `step` without a version to offer: one an earlier
+    /// check found is still offered.
+    fn unfound(&mut self, step: Step) {
+        self.step = if self.release.is_some() {
+            Step::Found
+        } else {
+            step
+        };
+    }
 }
 
 /// Whose update a view shows and its cells act on.
@@ -202,10 +263,15 @@ impl Feed {
     }
 
     /// Checks for a newer version, as [`Origin`] says. An update on its
-    /// way stands; one offered and put off is offered again by the app's
-    /// next check.
+    /// way stands, and so does the prompt while it is open: the schedule
+    /// checks once it is closed.
     pub(crate) fn check(self, origin: Origin) {
-        let step = self.state().with_untracked(|state| state.step.clone());
+        let (step, asking) = self
+            .state()
+            .with_untracked(|state| (state.step.clone(), state.prompt));
+        if asking && origin == Origin::Background {
+            return;
+        }
         match step {
             Step::Checking | Step::Installing | Step::Downloading { .. } | Step::Ready => return,
             Step::Found if origin == Origin::User => return,
@@ -214,13 +280,20 @@ impl Feed {
         LAST.set(Some(Instant::now()));
         self.state().update(|state| {
             state.step = Step::Checking;
-            state.then_relaunch = false;
+            state.then = Then::Wait;
         });
         backend::check(origin);
     }
 
+    /// Opens the prompt for the version found.
+    pub(crate) fn show(self) {
+        self.state()
+            .update(|state| state.prompt = state.release.is_some());
+    }
+
     /// Downloads the update found (or opens its page where the app does
-    /// not install it), again after a download failed.
+    /// not install it), again after a download failed; [`State::then`]
+    /// follows.
     pub(crate) fn download(self) {
         let offered = self.state().with_untracked(|state| {
             state.release.is_some() && matches!(state.step, Step::Found | Step::Failed(_))
@@ -232,25 +305,23 @@ impl Feed {
         backend::download();
     }
 
-    /// Downloads the update found, then finishes it at once.
-    pub(crate) fn download_and_relaunch(self) {
-        self.state().update(|state| state.then_relaunch = true);
-        self.download();
-    }
-
-    /// Finishes the downloaded update: on the desktop the app quits and
-    /// starts again in it; on Android the system's installer asks.
-    pub(crate) fn relaunch(self) {
+    /// Installs the update as soon as it is downloaded, now if it is: on
+    /// the desktop the app quits and starts again in it; on Android the
+    /// system's installer asks.
+    pub(crate) fn install_now(self) {
+        self.state().update(|state| state.then = Then::Relaunch);
         if self
             .state()
-            .with_untracked(|state| state.step != Step::Ready)
+            .with_untracked(|state| state.step == Step::Ready)
         {
-            return;
+            backend::relaunch();
+        } else {
+            self.download();
         }
-        backend::relaunch();
     }
 
-    /// Ignores the version offered: checks of the app's no longer offer it.
+    /// Ignores the version offered: checks of the app's no longer offer it,
+    /// and what is downloaded of it does not install.
     pub(crate) fn skip(self) {
         if let Some(release) = self.state().with_untracked(|state| state.release.clone()) {
             backend::skip(&release.version);
@@ -258,33 +329,40 @@ impl Feed {
         self.state().update(|state| {
             state.prompt = false;
             state.release = None;
-            state.then_relaunch = false;
+            state.then = Then::Wait;
             state.step = Step::Idle;
         });
     }
 
-    /// Closes the prompt; what it offered stays on the version's row.
-    pub(crate) fn later(self) {
+    /// Closes the prompt, answering nothing: the version's row opens it
+    /// again.
+    pub(crate) fn dismiss(self) {
         self.state().update(|state| state.prompt = false);
+    }
+
+    /// Closes the prompt and has the update install as the app quits,
+    /// downloading it first; where the app does not install it itself, only
+    /// closes the prompt.
+    pub(crate) fn later(self) {
+        self.dismiss();
+        let installable = self
+            .state()
+            .with_untracked(|state| state.release.as_ref().is_some_and(|r| r.installable));
+        if INSTALLS_ON_QUIT && installable {
+            self.state().update(|state| state.then = Then::OnQuit);
+            self.download();
+        }
     }
 
     // What the backends tell.
 
     /// A check, a download or an install ended at `step`.
     fn settle(self, step: Step) {
-        self.state().update(|state| state.step = step);
-    }
-
-    /// A check found `release`: the prompt offers it to a check of the
-    /// app's, the version's row to the user's. `ready`: it is downloaded
-    /// already.
-    fn found(self, release: Release, origin: Origin, ready: bool) {
         self.state().update(|state| {
-            state.release = Some(release);
-            state.step = if ready { Step::Ready } else { Step::Found };
-            if origin == Origin::Background {
-                state.prompt = true;
+            if step == Step::Newest {
+                state.release = None;
             }
+            state.step = step;
         });
     }
 
@@ -321,21 +399,20 @@ impl Feed {
         });
     }
 
-    /// The download is here and checked: it finishes now when the user
-    /// asked for that.
-    fn downloaded(self) {
+    /// The update is ready: it installs now if the user asked for that.
+    fn ready(self) {
         self.settle(Step::Ready);
-        if self.state().with_untracked(|state| state.then_relaunch) {
-            self.relaunch();
+        if self
+            .state()
+            .with_untracked(|state| state.then == Then::Relaunch)
+        {
+            backend::relaunch();
         }
     }
 
     fn failed(self, error: String) {
         note(&format!("updater: {error}"));
-        self.state().update(|state| {
-            state.step = Step::Failed(error);
-            state.then_relaunch = false;
-        });
+        self.settle(Step::Failed(error));
     }
 }
 
@@ -344,10 +421,12 @@ impl Feed {
 pub(crate) fn start() {
     OWNER.set(Some(Owner::current()));
     backend::install();
-    let interval = saved();
+    reload();
     let app = Feed::App;
-    app.state().update(|state| state.interval = interval);
-    if interval != Interval::Off {
+    if app
+        .state()
+        .with_untracked(|state| state.interval != Interval::Off)
+    {
         app.check(Origin::Background);
     }
     run(async move {
@@ -363,25 +442,36 @@ pub(crate) fn start() {
     });
 }
 
-/// Takes up how often the app checks as its file says, once settings
-/// were imported over it.
+/// Takes up the user's choices as their file says them, at launch and once
+/// settings were imported over it.
 pub(crate) fn reload() {
-    let interval = saved();
-    Feed::App.state().update(|state| state.interval = interval);
+    let choices = saved();
+    Feed::App.state().update(|state| {
+        state.interval = choices.interval;
+        state.automatic = choices.automatic;
+    });
 }
 
 /// Keeps how often the app checks; a check that is now due starts at the
 /// schedule's next look.
 pub(crate) fn choose(interval: Interval) {
     Feed::App.state().update(|state| state.interval = interval);
-    save(interval);
+    save();
+}
+
+/// Keeps whether updates install by themselves, from the next one found.
+pub(crate) fn choose_automatic(automatic: bool) {
+    Feed::App
+        .state()
+        .update(|state| state.automatic = automatic);
+    save();
 }
 
 /// Runs `task` under the store's owner.
-pub(super) fn run(task: impl Future<Output = ()> + 'static) {
+pub(super) fn run(task: impl Future<Output = ()> + 'static) -> Spawned<()> {
     match OWNER.get() {
-        Some(owner) => owner.run(move || drop(spawn(task))),
-        None => drop(spawn(task)),
+        Some(owner) => owner.run(move || spawn(task)),
+        None => spawn(task),
     }
 }
 
@@ -391,15 +481,31 @@ pub(super) fn settle(step: Step) {
 }
 
 pub(super) fn found(release: Release, origin: Origin, ready: bool) {
-    Feed::App.found(release, origin, ready);
+    let app = Feed::App;
+    app.state()
+        .update(|state| state.found(release, origin, ready));
+    if app.state().with_untracked(State::installs_itself) {
+        app.state().update(|state| state.then = Then::OnQuit);
+        app.download();
+    }
+}
+
+pub(super) fn unfound(step: Step) {
+    Feed::App.state().update(|state| state.unfound(step));
+}
+
+pub(super) fn check_failed(error: &str) {
+    let error = format!("the check failed: {error}");
+    note(&format!("updater: {error}"));
+    unfound(Step::Failed(error));
 }
 
 pub(super) fn progress(received: u64, total: Option<u64>) {
     Feed::App.progress(received, total);
 }
 
-pub(super) fn downloaded() {
-    Feed::App.downloaded();
+pub(super) fn ready() {
+    Feed::App.ready();
 }
 
 pub(super) fn failed(error: String) {
@@ -502,18 +608,37 @@ async fn get(url: String) -> Result<Vec<u8>, String> {
     Ok(response.body)
 }
 
-// How often the app checks, kept beside the workspace.
+// What the user chose, kept beside the workspace.
 
-fn saved() -> Interval {
-    match fs::read_to_string(choice_path()) {
-        Ok(contents) => parse(&contents).unwrap_or_default(),
-        Err(_) => Interval::default(),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Choices {
+    interval: Interval,
+    automatic: bool,
+}
+
+impl Default for Choices {
+    fn default() -> Self {
+        Self {
+            interval: Interval::default(),
+            automatic: true,
+        }
     }
 }
 
-fn save(interval: Interval) {
-    if let Err(error) = save_to(&choice_path(), interval) {
-        note(&format!("updater: how often to check is not kept: {error}"));
+fn saved() -> Choices {
+    match fs::read_to_string(choice_path()) {
+        Ok(contents) => parse(&contents).unwrap_or_default(),
+        Err(_) => Choices::default(),
+    }
+}
+
+fn save() {
+    let choices = Feed::App.state().with_untracked(|state| Choices {
+        interval: state.interval,
+        automatic: state.automatic,
+    });
+    if let Err(error) = save_to(&choice_path(), choices) {
+        note(&format!("updater: the choices are not kept: {error}"));
     }
 }
 
@@ -523,34 +648,119 @@ fn choice_path() -> PathBuf {
         .join("618player/updates-v1.txt")
 }
 
-fn parse(contents: &str) -> Option<Interval> {
+/// Files written until 0.1.16 have no `automatic` line: it is on.
+fn parse(contents: &str) -> Option<Choices> {
     let mut lines = contents.lines();
     if lines.next() != Some(HEADER) {
         return None;
     }
     let hours = lines.next()?.strip_prefix("every=")?.parse().ok()?;
-    Interval::from_hours(hours)
+    Some(Choices {
+        interval: Interval::from_hours(hours)?,
+        automatic: lines.next() != Some("automatic=off"),
+    })
 }
 
-fn save_to(path: &Path, interval: Interval) -> std::io::Result<()> {
+fn save_to(path: &Path, choices: Choices) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, format!("{HEADER}\nevery={}\n", interval.hours()))
+    let hours = choices.interval.hours();
+    let automatic = if choices.automatic { "on" } else { "off" };
+    fs::write(
+        path,
+        format!("{HEADER}\nevery={hours}\nautomatic={automatic}\n"),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn release(version: &str) -> Release {
+        Release {
+            version: version.to_owned(),
+            installable: true,
+            ..Release::default()
+        }
+    }
+
     #[test]
-    fn how_often_to_check_round_trips_and_an_unknown_one_is_the_default() {
+    fn the_prompt_offers_a_version_once_a_run_and_a_different_one_again() {
+        let mut state = State::default();
+        state.found(release("1.1.0"), Origin::Background, false);
+        assert!(state.prompt, "the app's check at launch");
+        state.prompt = false;
+        state.found(release("1.1.0"), Origin::Background, false);
+        assert!(!state.prompt, "closed, and the same version again");
+        assert_eq!(state.step, Step::Found, "About still opens it");
+        state.found(release("1.2.0"), Origin::Background, false);
+        assert!(state.prompt, "a newer one");
+    }
+
+    #[test]
+    fn the_users_check_always_opens_the_prompt() {
+        let mut state = State::default();
+        for _ in 0..2 {
+            state.found(release("1.1.0"), Origin::User, false);
+            assert!(state.prompt);
+            state.prompt = false;
+        }
+        state.found(release("1.1.0"), Origin::Background, false);
+        assert!(!state.prompt, "the user was told of it");
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn a_version_installs_itself_unless_turned_off_ignored_or_not_the_apps_to_install() {
+        let found = |automatic, change: fn(&mut Release)| {
+            let mut state = State {
+                automatic,
+                ..State::default()
+            };
+            let mut release = release("1.1.0");
+            change(&mut release);
+            state.found(release, Origin::User, false);
+            state.installs_itself()
+        };
+        assert!(found(true, |_| {}));
+        assert!(!found(false, |_| {}));
+        assert!(!found(true, |release| release.ignored = true));
+        assert!(!found(true, |release| release.installable = false));
+    }
+
+    #[test]
+    fn a_check_that_fails_keeps_what_an_earlier_one_found() {
+        let failed = || Step::Failed("offline".to_owned());
+        let mut state = State::default();
+        state.unfound(failed());
+        assert_eq!(state.step, failed());
+        state.found(release("1.1.0"), Origin::Background, false);
+        state.unfound(failed());
+        assert_eq!(state.step, Step::Found);
+    }
+
+    #[test]
+    fn the_choices_round_trip_and_an_older_file_installs_automatically() {
         let directory = std::env::temp_dir().join(format!("618-updates-{}", std::process::id()));
         let path = directory.join("nested/updates.txt");
         for interval in Interval::ALL {
-            save_to(&path, interval).unwrap();
-            assert_eq!(parse(&fs::read_to_string(&path).unwrap()), Some(interval));
+            for automatic in [true, false] {
+                let choices = Choices {
+                    interval,
+                    automatic,
+                };
+                save_to(&path, choices).unwrap();
+                assert_eq!(parse(&fs::read_to_string(&path).unwrap()), Some(choices));
+            }
         }
+        assert_eq!(
+            parse(&format!("{HEADER}\nevery=6\n")),
+            Some(Choices {
+                interval: Interval::SixHours,
+                automatic: true,
+            })
+        );
         assert_eq!(parse(&format!("{HEADER}\nevery=5\n")), None);
         assert_eq!(parse("618player-updates-v9\nevery=6\n"), None);
         assert_eq!(Interval::Off.every(), None);

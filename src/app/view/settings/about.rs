@@ -1,59 +1,48 @@
 //! About: the version that runs on a row of its own, which also checks for
-//! a newer one and takes on what it found (Changelog, Ignore, Download,
-//! Download & restart, then Restart) as its progress fills the row; and how
-//! often the app checks by itself.
+//! a newer one, says how far its update is as its progress fills the row, and
+//! opens the prompt that offers it; how often the app checks by itself, and
+//! whether what it finds installs by itself.
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
-use super::{CELL_PADDING, CHOSEN_TINT};
+use super::CELL_PADDING;
 use crate::app::backup::Kind;
 use crate::app::store::Store;
-use crate::app::view::update_prompt::{figures, fraction, notes_view, share, Phase};
+use crate::app::view::update_prompt::{figures, fraction, share};
 use crate::app::Message;
-use crate::platform::updates::{
-    self, Feed, Interval, State, Step, DOWNLOAD_AND_RELAUNCH, RELAUNCH,
-};
+use crate::platform::updates::{self, Feed, Interval, State, Step, Then, INSTALLS_ON_QUIT};
 use crate::theme::CHROME_BORDER_WIDTH;
 use crate::ui::{self, hint, label_column_row, section_title};
 
 /// What a settings row says.
 const SAID_TEXT_SIZE: f32 = 11.0;
 
-/// The cells of a version's row, as its update changes them.
+/// The cell of a version's row, as its update changes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Cells {
+enum Action {
     /// Check for updates.
-    Check {
-        busy: bool,
-    },
-    Offered {
-        installable: bool,
-    },
-    Downloading,
-    Ready,
-    Installing,
-    /// The download or install failed: Try Again.
-    Failed,
+    Check { busy: bool },
+    /// Open the prompt.
+    View,
+    Nothing,
 }
 
-impl Cells {
+impl Action {
     fn of(state: &State) -> Self {
-        let installable = state.release.as_ref().is_some_and(|r| r.installable);
-        match (Phase::of(&state.step), state.release.is_some()) {
-            (Phase::Offered, true) => Self::Offered { installable },
-            (Phase::Downloading, _) => Self::Downloading,
-            (Phase::Ready, _) => Self::Ready,
-            (Phase::Installing, _) => Self::Installing,
-            (Phase::Failed, true) => Self::Failed,
-            _ => Self::Check {
-                busy: state.step == Step::Checking,
+        match &state.step {
+            Step::Installing => Self::Nothing,
+            Step::Found | Step::Downloading { .. } | Step::Ready => Self::View,
+            Step::Failed(_) if state.release.is_some() => Self::View,
+            step => Self::Check {
+                busy: *step == Step::Checking,
             },
         }
     }
 }
 
-/// About: the version's row, then how often the app checks.
+/// About: the version's row, how often the app checks and whether it installs
+/// what it finds, then the settings' way out and back in.
 pub(super) fn page(store: Store) -> View {
     let border = move || theme().border;
     let interval = computed(move || Feed::App.state().with(|state| state.interval));
@@ -70,14 +59,30 @@ pub(super) fn page(store: Store) -> View {
     for every in Interval::ALL {
         schedule = schedule.child(choice(every));
     }
+    let automatic = computed(move || Feed::App.state().with(|state| state.automatic));
+    let install = move |label, on: bool| {
+        ui::choice(
+            label,
+            move || automatic.get() == on,
+            move || updates::choose_automatic(on),
+        )
+        .border_l_1()
+        .border_color(border)
+    };
+    let installs = INSTALLS_ON_QUIT.then(|| {
+        label_column_row("Install automatically")
+            .child(install("Off", false))
+            .child(install("On", true))
+    });
 
     view()
         .w_full()
         .child(section_title("Version"))
-        .child(version_rows(Feed::App, version, move || {
+        .child(version_row(Feed::App, version, move || {
             store.dispatch(Message::CheckForUpdatesPressed)
         }))
         .child(schedule)
+        .children(installs)
         .child(section_title("Settings"))
         .child(settings_row(
             store,
@@ -145,20 +150,16 @@ fn settings_row(
 }
 
 /// A version's row: the version, what its update is and how far, filling
-/// the row as it downloads, and the cells that take it on; under it, while
-/// open, what changed.
-fn version_rows(
+/// the row as it downloads, and the cell that checks or opens the prompt.
+fn version_row(
     feed: Feed,
     version: impl Fn() -> SharedString + Copy + 'static,
     check: impl Fn() + Copy + 'static,
 ) -> View {
     let border = move || theme().border;
     let state = feed.state();
-    let cells = computed(move || state.with(Cells::of));
+    let action = computed(move || state.with(Action::of));
     let failed = computed(move || state.with(|state| matches!(state.step, Step::Failed(_))));
-    let notes_open = signal(false);
-    let found =
-        computed(move || state.with(|state| state.release.as_ref().map(|r| r.version.clone())));
 
     let what = move || {
         state.with(|state| match (&state.step, &state.release) {
@@ -187,53 +188,16 @@ fn version_rows(
         }
     });
 
-    let changelog = move || {
-        ui::button("Changelog", move || {
-            notes_open.update(|open| *open = !*open)
-        })
-        .selected(move || notes_open.get())
-        .style_when(
-            move || notes_open.get(),
-            |s| s.bg(move || theme().primary.opacity(CHOSEN_TINT)),
-        )
-        .border_l_1()
-        .border_color(border)
-        .into_element()
-    };
-    let cell = move |button: nsh_base::ButtonElement| {
-        button.border_l_1().border_color(border).into_element()
-    };
-    let actions = dynamic(move || match cells.get() {
-        Cells::Check { busy } => vec![cell(ui::button("Check for updates", check).disabled(busy))],
-        Cells::Offered { installable: true } => vec![
-            changelog(),
-            cell(ui::button("Ignore", move || feed.skip())),
-            cell(ui::button("Download", move || feed.download())),
-            cell(ui::accent_button(DOWNLOAD_AND_RELAUNCH, move || {
-                feed.download_and_relaunch()
-            })),
-        ],
-        Cells::Offered { installable: false } => vec![
-            changelog(),
-            cell(ui::button("Ignore", move || feed.skip())),
-            cell(ui::accent_button("Open download page", move || {
-                feed.download()
-            })),
-        ],
-        Cells::Downloading => vec![changelog()],
-        Cells::Ready => vec![
-            changelog(),
-            cell(ui::accent_button(RELAUNCH, move || feed.relaunch())),
-        ],
-        Cells::Installing => Vec::new(),
-        Cells::Failed => vec![
-            changelog(),
-            cell(ui::button("Ignore", move || feed.skip())),
-            cell(ui::accent_button("Try again", move || feed.download())),
-        ],
+    let cell = move |button: nsh_base::ButtonElement| button.border_l_1().border_color(border);
+    let actions = dynamic(move || match action.get() {
+        Action::Check { busy } => {
+            Some(cell(ui::button("Check for updates", check).disabled(busy)))
+        }
+        Action::View => Some(cell(ui::accent_button("View update", move || feed.show()))),
+        Action::Nothing => None,
     });
 
-    let row = view()
+    view()
         .w_full()
         .h(px(ui::ROW_HEIGHT + CHROME_BORDER_WIDTH))
         .flex_shrink_0()
@@ -261,27 +225,7 @@ fn version_rows(
                 .justify_center()
                 .child(line),
         )
-        .child(actions);
-
-    let notes = when(
-        move || notes_open.get() && found.get().is_some(),
-        move || {
-            let notes = state.with_untracked(|state| {
-                state
-                    .release
-                    .as_ref()
-                    .and_then(|release| release.notes.clone())
-            });
-            view()
-                .w_full()
-                .bg(move || theme().card)
-                .border_b_1()
-                .border_color(border)
-                .child(notes_view(notes.as_deref()))
-        },
-    );
-
-    view().w_full().child(row).child(notes)
+        .child(actions)
 }
 
 /// What the version's row says of its update.
@@ -299,10 +243,8 @@ fn status(state: &State) -> String {
         Step::Failed(_) => "Update failed".to_owned(),
         Step::Found => format!("{version} available"),
         Step::Downloading { .. } => figures(&state.step),
-        Step::Ready => format!(
-            "{version} downloaded, {} to finish",
-            RELAUNCH.to_lowercase()
-        ),
+        Step::Ready if state.then == Then::OnQuit => format!("{version} installs on restart"),
+        Step::Ready => format!("{version} downloaded"),
     }
 }
 
