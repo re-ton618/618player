@@ -1,8 +1,6 @@
-Lighter on memory: covers, long sessions and large libraries take less of it.
+You always see what an update brings, and choose what happens to it.
 
-- Memory: the lists and the Albums tab keep their covers compressed, and pictures no longer on screen are let go of sooner. On the Linux computer it was measured on, the Library, Queue and Albums tabs take 31 to 45% less memory than in 0.1.15
-- Memory: it levels off as you listen. After 600 track changes on that computer the app took about 170 MB, where 0.1.15 took 479 MB and was still growing
-- Memory: a large library takes less, and one that was just scanned is no longer kept in memory twice until the next start
-- With no sound output on the computer, the app no longer keeps a processor core busy
-- Visualizer: Nebula and Bloom take less of the processor while nothing plays
-- Linux: the install script downloads a smaller archive, about 18 MB in place of 24
+- Updates: fixed updates that installed without showing the prompt, for anyone who had once ticked "Automatically download and install updates in the future" in the old update window
+- Updates: the prompt now has three choices: Ignore, Restart later and Install now (on Android: Ignore, Later and Install now). Ignore stops that version from being offered or installed
+- Updates: a new version downloads by itself and installs when you close the app, and the prompt still shows what changed. To have nothing download before you choose, turn off Settings > About > Install automatically (Windows and Linux)
+- Updates: Check for updates in Settings > About opens the same prompt
