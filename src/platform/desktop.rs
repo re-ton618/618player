@@ -10,7 +10,25 @@ use std::path::PathBuf;
 
 use super::AudioAccess;
 
-pub(crate) fn init() {}
+pub(crate) fn init() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    give_back_large_allocations();
+}
+
+/// Has glibc hand every large allocation back to the system as it is freed.
+/// Left alone it takes the size of the first large one freed as what is
+/// large from then on, up to 32 MB: the pictures covers are decoded to, a
+/// few megabytes each, then come from the heaps of the threads that decode
+/// them, which keep that memory for good.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn give_back_large_allocations() {
+    const LARGE: libc::c_int = 1024 * 1024;
+
+    // SAFETY: `mallopt` sets a parameter of the allocator under its lock.
+    if unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, LARGE) } == 0 {
+        report_error("The allocator refused its threshold");
+    }
+}
 
 /// Where the settings and the session are kept (`618player/` under it).
 pub(crate) fn config_dir() -> Option<PathBuf> {

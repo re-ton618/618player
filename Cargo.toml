@@ -106,6 +106,9 @@ nsh-extra = { version = "0.10.1", features = ["share"] }
 # The system's media controls, an MPRIS player on the session bus
 # (`src/platform/desktop/media/mpris.rs`); GTK's own, so it adds no crate.
 gio = "0.22"
+# Tunes glibc's allocator (`src/platform/desktop.rs`). Already built for
+# nearly everything, so it adds no crate.
+libc = "0.2"
 nsh-platform-linux = { version = "0.10.1", default-features = false, features = ["svg", "updater", "net", "shader", "webp"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

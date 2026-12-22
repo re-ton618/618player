@@ -4317,6 +4317,7 @@ dependencies = [
  "icu_normalizer",
  "image",
  "iroh",
+ "libc",
  "lofty",
  "log",
  "ndk-context",
