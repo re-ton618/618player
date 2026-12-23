@@ -77,16 +77,16 @@ Mesa (AMD, Intel) gives a 4.6 context for the same request, which was
 never affected. Nothing nsh draws uses storage buffers, the one binding
 wgpu-hal cannot set after linking. Checked on an RTX 4090 (driver
 620.73.04): a uniform set each frame reads back as set, where before it
-read `nsh.size.x`. Upstream (`gfx-rs/wgpu` trunk, and 30.0.2 that nsh 0.10
+read `nsh.size.x`. Upstream (`gfx-rs/wgpu` trunk, and 30.0.2 that nsh 0.11
 uses) still has the old test.
 
 ## Where the patch is applied
 
 `.cargo/config.toml`'s `[patch.crates-io]`, not `Cargo.toml`'s: nsh builds
-in a generated workspace (`.nsh/rust`) that ignores the app's own `[patch]`
-tables, so with a patch in `Cargo.toml` only plain `cargo` builds had the
-fix, and `nsh package` (the releases) did not. Check that a build used it:
-`nsh package -v` prints
+in a generated workspace (`.nsh/rust`) that until nsh 0.11 ignored the app's
+own `[patch]` tables, so with a patch in `Cargo.toml` only plain `cargo`
+builds had the fix, and `nsh package` (the releases) did not. Check that a
+build used it: `nsh package -v` prints
 `Compiling wgpu-hal v30.0.2 (…/.patches/wgpu-hal)`;
 without the path, the crates.io copy was built. It is built for every
 target, Android's too.

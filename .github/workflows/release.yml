@@ -37,7 +37,7 @@ permissions:
 env:
   # The nsh CLI that packages the app; raise it on purpose, after trying the
   # new one locally.
-  NSH_VERSION: v0.10.1
+  NSH_VERSION: v0.11.0
   CARGO_TERM_COLOR: always
   # The release profile. The workspace nsh builds the app in (.nsh/rust) sets
   # none and a [profile.release] in Cargo.toml is not seen from it, so cargo
@@ -190,10 +190,12 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      # Platform 36 is what nsh targets and compiles the app against, 35 what
+      # android\build-media.cmd compiles the Java against.
       - name: Install the Android SDK parts
         run: |
           $sdkmanager = "$env:ANDROID_HOME\cmdline-tools\latest\bin\sdkmanager.bat"
-          ("y`n" * 20) | & $sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;$env:NDK_VERSION" | Out-Null
+          ("y`n" * 20) | & $sdkmanager --install "platforms;android-36" "platforms;android-35" "build-tools;35.0.0" "ndk;$env:NDK_VERSION" | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "sdkmanager failed" }
           $ndk = "$env:ANDROID_HOME\ndk\$env:NDK_VERSION"
           if (-not (Test-Path $ndk)) { throw "No NDK at $ndk" }

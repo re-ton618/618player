@@ -1,19 +1,20 @@
-# A crate of nsh 0.10.1's with a fix of ours (`.patches/README.md`):
+# A crate of nsh 0.11.0's with a fix of ours (`.patches/README.md`):
 # - wgpu-hal: on OpenGL below GLSL 4.20 (NVIDIA's driver on Linux gives
 #   wgpu a 3.3 context), a shader's uniforms are bound where it reads them,
 #   so the visualizer no longer stands still.
-# Drop it once a release has its fix. nsh 0.10.1 has the one nsh-engine was
-# patched for until 0.10.0 (the shaders' device on the window's GPU).
+# Drop it once a release has its fix. nsh has had the one nsh-engine was
+# patched for until 0.10.0 (the shaders' device on the window's GPU) since
+# 0.10.1.
 #
 # Never patch a crate the app's Cargo.toml names itself (nsh-core,
 # nsh-platform-*, …): since nsh 0.10 the CLI takes such a crate patched to a
 # path for nsh built from a checkout, and stops every `nsh build`, `run` and
 # `package` with "depends on … at …, which is in no nsh checkout".
 #
-# Here and not in Cargo.toml's `[patch]`: `nsh run` and `nsh package` build
-# in a workspace of their own (`.nsh/rust`), which never copies the app's
-# `[patch]` tables. Cargo reads this file from any directory below the
-# repository, that workspace's included. The path is from the repository's
-# root (the directory holding `.cargo`).
+# Here rather than in Cargo.toml's `[patch]`: `nsh run` and `nsh package`
+# build in a workspace of their own (`.nsh/rust`), which has the app's
+# `[patch]` tables only since nsh 0.11. Cargo reads this file from any
+# directory below the repository, that workspace's included. The path is
+# from the repository's root (the directory holding `.cargo`).
 [patch.crates-io]
 wgpu-hal = { path = ".patches/wgpu-hal" }

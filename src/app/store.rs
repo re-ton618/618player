@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use nsh_base::dock::DockAreaApi;
 use nsh_base::{alert_dialog, DockArea};
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
+use nsh_core::file_dialog::{FileDialog, FileFilter};
 use nsh_core::prelude::*;
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -952,14 +952,13 @@ impl Store {
     /// dialog.
     fn pick_folder(&self) {
         let store = *self;
-        let dialog = OpenDialog::folders()
-            .multiple(true)
+        let dialog = file_dialog()
             .title("Add folder to library")
             .button_label("Add folder");
         spawn(async move {
-            match pick_paths(dialog).await {
+            match dialog.open_folders().await {
                 Ok(picked) => {
-                    for path in picked.into_iter().flatten() {
+                    for path in picked {
                         store.dispatch(Message::FolderPicked(path));
                     }
                 }
@@ -974,13 +973,13 @@ impl Store {
     fn back_up(&self, folders: Vec<std::path::PathBuf>, at: crate::library::Moment) {
         let store = *self;
         let day = at.local().format("%Y-%m-%d");
-        let dialog = SaveDialog::new()
+        let dialog = file_dialog()
             .file_name(format!("618player-settings-{day}.txt"))
             .filter(FileFilter::new("618 Player settings", ["txt"]))
             .title("Back up settings")
             .button_label("Back up");
         spawn(async move {
-            let path = match pick_save_path(dialog).await {
+            let path = match dialog.save_file().await {
                 Ok(Some(path)) => path,
                 Ok(None) => return,
                 Err(error) => {
@@ -999,20 +998,18 @@ impl Store {
     /// off the UI thread. Nothing when the user chose none.
     fn pick_backup(&self) {
         let store = *self;
-        let dialog = OpenDialog::files()
+        let dialog = file_dialog()
             .filter(FileFilter::new("618 Player settings", ["txt"]))
             .title("Import settings")
             .button_label("Import");
         spawn(async move {
-            let path = match pick_paths(dialog).await {
-                Ok(picked) => picked.into_iter().flatten().next(),
+            let path = match dialog.open_file().await {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
                 Err(error) => {
                     store.imported(backup::Kind::Backup, Err(error));
                     return;
                 }
-            };
-            let Some(path) = path else {
-                return;
             };
             let result = blocking(move || {
                 let bundle = backup::read(&backup::read_file(&path)?)?;
@@ -1067,7 +1064,7 @@ impl Store {
     /// sense of. Nothing when the user chose none.
     fn pick_filters(&self) {
         let store = *self;
-        let dialog = OpenDialog::files()
+        let dialog = file_dialog()
             .filter(FileFilter::new("Filter list", ["txt"]))
             .title("Import filters")
             .button_label("Import");
@@ -1103,7 +1100,7 @@ impl Store {
     /// off the UI thread for the tag editor: a cover, or why it is none.
     fn pick_cover(&self, request: u64) {
         let store = *self;
-        let dialog = OpenDialog::files()
+        let dialog = file_dialog()
             .filter(FileFilter::new("Picture", ["png", "jpg", "jpeg"]))
             .title("Choose a cover")
             .button_label("Choose");
@@ -1124,12 +1121,12 @@ impl Store {
 /// None when the user chose none, or the dialog failed (`what` names it
 /// then).
 async fn pick_and_read<T: Send + 'static>(
-    dialog: OpenDialog,
+    dialog: FileDialog,
     what: &'static str,
     read: impl FnOnce(&std::path::Path) -> Result<T, String> + Send + 'static,
 ) -> Option<(String, Result<T, String>)> {
-    let path = match pick_paths(dialog).await {
-        Ok(picked) => picked.into_iter().flatten().next(),
+    let path = match dialog.open_file().await {
+        Ok(picked) => picked,
         Err(error) => {
             crate::platform::report_error(&format!("{what} dialog failed: {error}"));
             None
