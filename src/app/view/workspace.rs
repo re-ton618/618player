@@ -1,6 +1,6 @@
 use nsh_base::dock::{dock_area, DockAreaLayout, DockPanel, DockPlacement, DockTab, PanelId};
 use nsh_base::theme;
-use nsh_core::element::StyleRefinement;
+use nsh_core::element::{watch_measure, StyleRefinement};
 use nsh_core::prelude::*;
 
 use super::track_list::track_list;
@@ -12,6 +12,7 @@ use crate::app::listing::Listing;
 use crate::app::store::{store, Store};
 use crate::app::tabs::{Kind, Message as TabMessage};
 use crate::app::Message;
+use crate::theme::CHROME_BORDER_WIDTH;
 use crate::ui::strip;
 
 /// A tab group's header: its cells are this tall, with its bottom line
@@ -22,6 +23,12 @@ pub(super) const TAB_STRIP_HEIGHT: f32 = 32.0;
 const GROUP_GAP: f32 = REGION_GAP;
 /// The tint over where a dragged tab would land: 15% of the accent.
 const DROP_TINT: f32 = 0.15;
+/// How much the line of the pane in use stands out: 15% of the way from
+/// the line's own lightness to the text's.
+const LIT: f32 = 0.15;
+/// How long that line takes to come and to go, in milliseconds.
+const LIGHT_MS: f32 = 120.0;
+const FADE_MS: f32 = 250.0;
 
 /// The tab groups: one at first, each a bordered region of its own, a
 /// header of tabs over the body of the one it shows. A tab dragged out of
@@ -41,6 +48,7 @@ pub(in crate::app) fn workspace() -> impl IntoElement {
     let tabs = move |message| store.dispatch(Message::Tabs(message));
 
     dock_area()
+        .component_ref(&store.dock())
         .layout(move || layout.get())
         .on_layout_change(move |next: &DockAreaLayout| {
             tabs(TabMessage::Arranged(next.center.clone()))
@@ -56,8 +64,14 @@ pub(in crate::app) fn workspace() -> impl IntoElement {
         .render_tab(move |tab: &DockTab| {
             of_panel(&tab.panel, |kind| tab_strip::tab(store, kind, tab.active))
         })
-        .render_toolbar(|tab: &DockTab| {
-            of_panel(&tab.panel, |kind| add_tab_menu::add_tab_menu(Some(kind)))
+        .render_toolbar(move |tab: &DockTab| {
+            let zoomed = tab.zoomed;
+            of_panel(&tab.panel, |kind| {
+                view()
+                    .flex_row()
+                    .child(add_tab_menu::add_tab_menu(Some(kind)))
+                    .when(zoomed, |bar| bar.child(tab_strip::unzoom(store)))
+            })
         })
         .render_drag_preview(|tab: &DockTab| of_panel(&tab.panel, tab_strip::drag_preview))
         .render_panel(move |panel: &DockPanel| of_panel(&panel.id, |kind| body(store, kind)))
@@ -66,6 +80,7 @@ pub(in crate::app) fn workspace() -> impl IntoElement {
         .min_h(px(0.0))
         // The first workspace takes its proportions from the room it gets.
         .on_layout(move |frame: &Bounds<Points>| {
+            store.laid_out(frame.size);
             if fitting.get_untracked() {
                 tabs(TabMessage::Fit(frame.size.width.0));
             }
@@ -85,6 +100,85 @@ fn group(style: StyleRefinement) -> StyleRefinement {
         .border_color(move || theme().border)
 }
 
+/// The line of the pane a key worked, brighter over its own for a moment
+/// ([`Store::pane_lit`]): the panes' own lines are all of one style. It
+/// covers the window, in whose coordinates the panes are measured, and
+/// takes no presses. A lone pane has none.
+pub(super) fn outlines() -> impl IntoElement {
+    let store = store();
+    let panes = store.select(|model| {
+        let panes = model.tabs.panes();
+        if panes.len() > 1 {
+            panes
+        } else {
+            Vec::new()
+        }
+    });
+    view()
+        .absolute()
+        .top(px(0.0))
+        .bottom(px(0.0))
+        .left(px(0.0))
+        .right(px(0.0))
+        .pointer_events(PointerEvents::None)
+        .child(each(
+            panes,
+            |&(pane, _): &(u64, Kind)| pane,
+            move |pane, _| {
+                let shown = computed(move || pane.get().1);
+                outline(store, shown)
+            },
+        ))
+}
+
+/// The bright line of the pane that shows the tab of `shown`.
+fn outline(store: Store, shown: Memo<Kind>) -> View {
+    let lit = computed(move || store.pane_lit() == Some(shown.get()));
+    // Left, top, width and height of the pane: its body, the header over
+    // it and the line around both.
+    let frame = signal((0.0f32, 0.0f32, 0.0f32, 0.0f32));
+    watch_measure(
+        move || store.pane(shown.get_untracked()).node(),
+        move |body: &Measurement, _| {
+            let header = TAB_STRIP_HEIGHT + CHROME_BORDER_WIDTH;
+            let next = (
+                body.page.x.0 - CHROME_BORDER_WIDTH,
+                body.page.y.0 - header - CHROME_BORDER_WIDTH,
+                body.frame.size.width.0 + 2.0 * CHROME_BORDER_WIDTH,
+                body.frame.size.height.0 + header + 2.0 * CHROME_BORDER_WIDTH,
+            );
+            if frame.get_untracked() != next {
+                frame.set(next);
+            }
+        },
+    );
+    view()
+        .absolute()
+        .left(move || px(frame.get().0))
+        .top(move || px(frame.get().1))
+        .w(move || px(frame.get().2))
+        .h(move || px(frame.get().3))
+        .pointer_events(PointerEvents::None)
+        .border_1()
+        .border_color(lit_line)
+        .opacity(move || if lit.get() { 1.0_f32 } else { 0.0 })
+        .transition_opacity()
+        .duration(move || if lit.get() { LIGHT_MS } else { FADE_MS })
+        .ease_out()
+}
+
+/// The color of the line of the pane in use: the theme's own line, lighter
+/// in a dark theme and darker in a light one. Its hue stays, as a blend
+/// with the text, near white in every dark theme, would gray it.
+fn lit_line() -> Hsla {
+    let line = color(theme().border);
+    let text = color(theme().foreground);
+    Hsla {
+        l: line.l + (text.l - line.l) * LIT,
+        ..line
+    }
+}
+
 /// What `draw` makes of the tab that a panel of the dock area is.
 fn of_panel<E: IntoElement>(panel: &PanelId, draw: impl FnOnce(Kind) -> E) -> AnyElement {
     match Kind::of(panel) {
@@ -94,10 +188,21 @@ fn of_panel<E: IntoElement>(panel: &PanelId, draw: impl FnOnce(Kind) -> E) -> An
 }
 
 /// The body of the tab of `kind`, which fills its group under the header.
-/// A press in it gives its group the focus.
+/// A press in it gives its group the focus, and so do the pointer coming
+/// over it and Tab reaching it: it is a stop of the keyboard's, from which
+/// Tab goes on to what it holds.
 fn body(store: Store, kind: Kind) -> impl IntoElement {
     let shown = store.select(move |model| model.tabs.shows(kind));
     let body = view()
+        .element_ref(&store.pane(kind))
+        .focusable(shown)
+        .on_focus(move || store.dispatch(Message::Tabs(TabMessage::Focus(kind))))
+        .on_mouse_enter(move |event: &MouseEvent| {
+            // Not while a tab or a split is dragged over it.
+            if event.pressed_button.is_none() {
+                store.pane_hovered(kind);
+            }
+        })
         .min_w(px(0.0))
         .min_h(px(0.0))
         .overflow_hidden()

@@ -44,7 +44,7 @@ fn index(store: Store, pages: Pages) -> impl IntoElement {
             .w_full()
             .role(AccessibilityRole::List)
             .label("Settings categories")
-            .children(Category::ALL.into_iter().map(row)),
+            .children(Category::offered().map(row)),
     )
 }
 

@@ -8,6 +8,7 @@ mod format;
 mod mixes;
 mod mornye;
 mod now_playing;
+mod open_view;
 mod playback;
 mod playlist_prompt;
 mod update_prompt;
@@ -85,6 +86,7 @@ pub(crate) fn root() -> impl IntoElement {
                 .child(workspace::workspace())
                 .child(playback::playback_bar()),
         );
+    let root = root.child(workspace::outlines());
     #[cfg(not(target_os = "macos"))]
     let root = root.child(window_frame::resize_edges());
     // The prompt after the album: it may be asked for from the album's
@@ -94,6 +96,7 @@ pub(crate) fn root() -> impl IntoElement {
         .child(mixes::mix_view())
         .child(room_pick::pick_song())
         .child(room_pick::pick_playlist())
+        .child(open_view::open_view())
         .child(tag_editor::tag_editor())
         .child(playlist_prompt::playlist_prompt())
         .child(update_prompt::update_prompt())

@@ -7,6 +7,7 @@ mod albums;
 mod appearance;
 mod artists;
 mod debug;
+mod keybinds;
 mod library;
 mod lists;
 #[cfg(not(target_os = "android"))]
@@ -73,6 +74,7 @@ pub(in crate::app) fn category_page(store: Store, category: Category) -> View {
         Category::Albums => albums::page(store),
         Category::Artists => artists::page(store),
         Category::Appearance => appearance::page(store),
+        Category::Keybinds => keybinds::page(store),
         Category::About => about::page(store),
         Category::Debug => debug::page(),
     }
@@ -93,9 +95,7 @@ fn categories(store: Store) -> View {
         .child(
             scroll().flex_1().min_h(px(0.0)).child(
                 view().w_full().children(
-                    Category::ALL
-                        .into_iter()
-                        .map(|category| category_row(store, category)),
+                    Category::offered().map(|category| category_row(store, category)),
                 ),
             ),
         )

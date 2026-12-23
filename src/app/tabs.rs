@@ -3,13 +3,17 @@
 //! (its layout algebra, `nsh_base::dock`, is plain data). A tab is open once
 //! in the whole workspace.
 
+mod tiling;
+
 use std::fmt;
 
 use nsh_base::dock::{
     DockAreaLayout, DockNode, InsertTarget, NodeId, PaneRef, PaneTree, PanelId, RootKind,
 };
 use nsh_core::element::Placement;
-use nsh_core::geometry::{px, Axis};
+use nsh_core::geometry::{px, Axis, Points, Size};
+
+pub(super) use tiling::Tile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Kind {
@@ -166,6 +170,19 @@ pub(super) enum Message {
     Cycle(Direction),
     /// Closes the focused tab.
     CloseActive,
+    /// Rearranges the panes of a workspace laid out as large as `area`.
+    Tile {
+        tile: Tile,
+        area: Size<Points>,
+    },
+    /// Opens `kind`, or moves it from where it is open, in a pane of its
+    /// own on the half at `side` of the focused one, in a workspace laid
+    /// out as large as `area`.
+    OpenAside {
+        kind: Kind,
+        side: Placement,
+        area: Size<Points>,
+    },
     /// The workspace was laid out this wide: the first workspace gives its
     /// left group a third of it, once.
     Fit(f32),
@@ -198,6 +215,8 @@ pub(super) struct State {
     /// The tab the keyboard acts on and new tabs open beside: one that
     /// shows in its group, or none with no tab open.
     focus: Option<Kind>,
+    /// The group that fills the workspace, while one does: the focused one.
+    zoomed: Option<NodeId>,
     /// The workspace is a phone's ([`Self::stacked`]).
     stacked: bool,
     /// The first workspace, not yet laid out: its left group takes a third
@@ -282,6 +301,7 @@ impl State {
         let mut state = Self {
             tree: PaneTree::from_node(node, RootKind::Split),
             focus: None,
+            zoomed: None,
             stacked: false,
             unfitted: false,
         };
@@ -348,6 +368,25 @@ impl State {
         self.focus
     }
 
+    /// The dock area's id of the group that fills the workspace, while one
+    /// does.
+    pub(super) fn zoomed(&self) -> Option<u64> {
+        self.zoomed.map(NodeId::as_u64)
+    }
+
+    /// The dock area's id of every group, and the tab it shows.
+    pub(super) fn panes(&self) -> Vec<(u64, Kind)> {
+        self.groups()
+            .iter()
+            .filter_map(|group| Some((group.node.as_u64(), group.shown()?)))
+            .collect()
+    }
+
+    /// Whether the tab of `kind` is open, shown or not.
+    pub(super) fn is_open(&self, kind: Kind) -> bool {
+        self.group_of(kind).is_some()
+    }
+
     /// Whether `kind` is the tab its group shows.
     pub(super) fn shows(&self, kind: Kind) -> bool {
         let mut shows = false;
@@ -383,6 +422,10 @@ impl State {
                     self.close(focus);
                 }
             }
+            // A phone's two halves are where they are.
+            Message::Tile { .. } if self.stacked => {}
+            Message::Tile { tile, area } => self.tile(tile, area),
+            Message::OpenAside { kind, side, area } => self.open_aside(kind, side, area),
             Message::Fit(width) => {
                 if self.awaits_fit() && width > 0.0 {
                     let left = (width * DEFAULT_LEFT_SHARE).round();
@@ -394,6 +437,10 @@ impl State {
 
         if self.stacked {
             self.stack();
+        }
+        // What the focus went to is to be seen.
+        if self.zoomed.is_some() && self.zoomed != self.focused_group().map(|group| group.node) {
+            self.zoomed = None;
         }
         Outcome {
             persist: self.tree != before,

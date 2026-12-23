@@ -20,6 +20,8 @@ pub(super) enum Category {
     /// The theme the app is drawn in, and (a computer's) how the playback
     /// bar shows the volume.
     Appearance,
+    /// The keys that tile the panes and work the playback (a computer's).
+    Keybinds,
     /// The app's version, and its updates.
     About,
     /// Debug information, collected once the user turns it on, to copy
@@ -29,16 +31,24 @@ pub(super) enum Category {
 
 impl Category {
     /// Every category, in the order the list shows them.
-    pub(super) const ALL: [Self; 8] = [
+    pub(super) const ALL: [Self; 9] = [
         Self::Library,
         Self::Playback,
         Self::Lists,
         Self::Albums,
         Self::Artists,
         Self::Appearance,
+        Self::Keybinds,
         Self::About,
         Self::Debug,
     ];
+
+    /// The categories there are something to set in: a phone has no keys.
+    pub(super) fn offered() -> impl Iterator<Item = Self> {
+        Self::ALL
+            .into_iter()
+            .filter(|&category| !(cfg!(target_os = "android") && category == Self::Keybinds))
+    }
 
     pub(super) const fn label(self) -> &'static str {
         match self {
@@ -48,6 +58,7 @@ impl Category {
             Self::Albums => "Albums",
             Self::Artists => "Artists",
             Self::Appearance => "Appearance",
+            Self::Keybinds => "Keybinds",
             Self::About => "About",
             Self::Debug => "Debug",
         }
@@ -66,6 +77,7 @@ impl Category {
             }
             Self::Appearance if cfg!(target_os = "android") => "The theme the app is drawn in.",
             Self::Appearance => "The theme, and how the playback bar shows the volume.",
+            Self::Keybinds => "The keys that tile the panes and work the playback.",
             Self::About => "The version that runs, updates, and backing up your settings.",
             Self::Debug => "Debug information to copy into a bug report.",
         }

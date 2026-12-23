@@ -3,6 +3,7 @@ use nsh_core::element::StyleRefinement;
 use nsh_core::prelude::*;
 
 use super::workspace::TAB_STRIP_HEIGHT;
+use crate::app::keybinds::Action;
 use crate::app::store::Store;
 use crate::app::tabs::{Kind, Message as TabMessage};
 use crate::app::Message;
@@ -37,10 +38,9 @@ pub(super) fn tab_bar(style: StyleRefinement) -> StyleRefinement {
 }
 
 /// What a tab shows; it owns its right edge. The one its group shows
-/// takes the body's `background`, the rest stay `card`; the focused one,
-/// which the keyboard acts on, is in the text color, the rest muted.
+/// takes the body's `background` and is in the text color, the rest stay
+/// `card` and muted. Which pane has the focus is the pane's to show.
 pub(super) fn tab(store: Store, kind: Kind, shown: bool) -> impl IntoElement {
-    let focused = store.select(move |model| model.tabs.focus() == Some(kind));
     let tabs = move |message| store.dispatch(Message::Tabs(message));
 
     let label = view()
@@ -55,7 +55,7 @@ pub(super) fn tab(store: Store, kind: Kind, shown: bool) -> impl IntoElement {
                 .text_size(px(TAB_TEXT_SIZE))
                 .number_of_lines(1)
                 .text_color(move || {
-                    if focused.get() {
+                    if shown {
                         theme().foreground
                     } else {
                         theme().muted_foreground
@@ -90,6 +90,21 @@ pub(super) fn tab(store: Store, kind: Kind, shown: bool) -> impl IntoElement {
             )
             .w(px(CLOSE_WIDTH)),
         )
+}
+
+/// The cell of a pane that fills the workspace, which gives the others
+/// their room back.
+pub(super) fn unzoom(store: Store) -> impl IntoElement {
+    chrome_button(
+        Icon::Maximize,
+        CLOSE_ICON_SIZE,
+        "Show all panes",
+        Tone::Accent,
+        move || store.press(Action::Zoom),
+    )
+    .w(px(TAB_STRIP_HEIGHT + 1.0))
+    .border_r_1()
+    .border_color(move || theme().border)
 }
 
 /// A dragged tab's name, following the pointer.

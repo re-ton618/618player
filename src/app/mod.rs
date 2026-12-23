@@ -7,6 +7,7 @@ mod deletion;
 mod duplicates;
 mod equalizer;
 mod input;
+mod keybinds;
 mod layout;
 mod listening;
 mod listing;
@@ -37,6 +38,7 @@ mod waveform;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use nsh_core::geometry::{Points, Size};
 use nsh_core::prelude::SharedString;
 
 use crate::audio;
@@ -124,6 +126,14 @@ pub(crate) struct Model {
     /// Whether the seek bar is drawn as the shape of the track's sound
     /// (the Settings tab).
     waveform: bool,
+    /// The keys that work the workspace and the playback (the Settings
+    /// tab).
+    keybinds: keybinds::Keybinds,
+    /// The action whose key the next keystroke is to be
+    /// ([`Self::rebinding`]).
+    rebinding: Option<keybinds::Action>,
+    /// The list of views a key opened, and where the one picked goes.
+    opening: Option<input::Spot>,
     /// When the settings were last backed up, and what came of the last
     /// backup, import or copy of them (the Settings tab).
     backup: backup::Status,
@@ -210,6 +220,9 @@ impl Default for Model {
             deletion: deletion::Mode::default(),
             volume_style: volume_style::Style::default(),
             waveform: false,
+            keybinds: keybinds::Keybinds::default(),
+            rebinding: None,
+            opening: None,
             backup: backup::Status::default(),
             playback: playback::State::default(),
             equalizer: equalizer::State::default(),
@@ -421,6 +434,21 @@ enum Message {
     VolumeStyleChosen(volume_style::Style),
     /// Whether the seek bar is to be drawn as a waveform (the Settings tab).
     WaveformChosen(bool),
+    /// The keys are to change (the Settings tab).
+    Keybinds(keybinds::Message),
+    /// A key of this action was pressed, the workspace laid out as large
+    /// as `area`.
+    KeyPressed {
+        action: keybinds::Action,
+        area: Size<Points>,
+    },
+    /// A view was picked from the list a key opened.
+    ViewPicked {
+        kind: tabs::Kind,
+        area: Size<Points>,
+    },
+    /// The list of views a key opened is to close, none picked.
+    ViewPickClosed,
     /// The user asked for a newer version of the app (the Settings tab).
     CheckForUpdatesPressed,
     /// The Playlists tab is to show the playlist of this id.
@@ -690,6 +718,17 @@ enum Effect {
     SaveVolumeStyle(volume_style::Style),
     /// Keeps whether the seek bar is a waveform for the next launch.
     SaveWaveform(bool),
+    /// Keeps the user's keys for the next launch.
+    SaveKeybinds(keybinds::Keybinds),
+    /// Gives the pane that shows the tab the keyboard.
+    FocusPane(tabs::Kind),
+    /// Makes the line of the pane that shows the tab bright, for a moment.
+    LightPane(tabs::Kind),
+    /// Gives the search field the keyboard.
+    FocusSearch,
+    /// The dock area's group of this id fills the workspace; with none, no
+    /// group does.
+    ZoomPane(Option<u64>),
     /// Keeps how the Albums tab is shown for the next launch.
     SaveAlbumPreferences(albums::Preferences),
     /// Scrolls the Albums tab's grid to its top.
@@ -1173,11 +1212,11 @@ impl Model {
             Message::EqualizerPresetForgotten(name) => {
                 return self.tune(true, |equalizer| equalizer.forget(&name));
             }
-            Message::Tabs(message) => {
-                if self.tabs.update(message).persist {
-                    return vec![Effect::SaveWorkspace(tab_store::text(&self.tabs))];
-                }
-            }
+            Message::Tabs(message) => return self.arrange(message),
+            Message::Keybinds(message) => return keybinds::handle(self, message),
+            Message::KeyPressed { action, area } => return self.key_pressed(action, area),
+            Message::ViewPicked { kind, area } => return self.view_picked(kind, area),
+            Message::ViewPickClosed => self.opening = None,
             Message::SettingsCategoryPressed(category) => self.settings_category = category,
             Message::ThemeChosen(theme) => {
                 if self.theme != theme {
@@ -1590,6 +1629,28 @@ impl Model {
         effects
     }
 
+    /// Rearranges the workspace: what changed of it is kept and shown.
+    fn arrange(&mut self, message: tabs::Message) -> Vec<Effect> {
+        let zoomed = self.tabs.zoomed();
+        let mut effects = Vec::new();
+        if self.tabs.update(message).persist {
+            effects.push(Effect::SaveWorkspace(tab_store::text(&self.tabs)));
+        }
+        if self.tabs.zoomed() != zoomed {
+            effects.push(Effect::ZoomPane(self.tabs.zoomed()));
+        }
+        effects
+    }
+
+    /// The action the next keystroke is for, while the page that asked for
+    /// it shows: one left behind must not keep the keys from working.
+    fn rebinding(&self) -> Option<keybinds::Action> {
+        self.rebinding.filter(|_| {
+            self.settings_category == settings_tab::Category::Keybinds
+                && self.tabs.shows(tabs::Kind::Settings)
+        })
+    }
+
     /// The paths of the folders the library is made of.
     fn folder_paths(&self) -> Vec<PathBuf> {
         self.folders.iter().map(|folder| folder.path.clone()).collect()
@@ -1610,6 +1671,7 @@ impl Model {
             listen_percent,
             albums,
             artists,
+            keybinds,
             tabs,
             folders,
         } = restored;
@@ -1626,6 +1688,7 @@ impl Model {
         self.deletion = deletion;
         self.volume_style = volume_style;
         self.waveform = waveform;
+        self.keybinds = keybinds;
         self.playback.set_listen_percent(listen_percent);
         self.albums.preferences = albums;
         self.albums.mark_stale();
@@ -1690,6 +1753,7 @@ impl Model {
             deletion: deletion::saved(),
             volume_style: volume_style::saved(),
             waveform: waveform::saved(),
+            keybinds: keybinds::saved(),
             backup: backup::Status {
                 last: backup::last_backup(),
                 said: None,
@@ -5221,6 +5285,7 @@ mod tests {
             listen_percent: app.playback.listen_percent(),
             albums: albums::Preferences::default(),
             artists: artists::Preferences::default(),
+            keybinds: keybinds::Keybinds::default(),
             tabs: None,
             folders: vec![PathBuf::from("/music"), PathBuf::from("/more music")],
         };

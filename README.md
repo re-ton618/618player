@@ -54,7 +54,7 @@ Accuracy matters more than looking good, so the gaps stay in the table. Rows whe
 | Source | Open (GPL-3.0) | Closed, free | Closed, free | Open (EUPL-1.2) |
 | Listen Together | Yes, synced rooms | Not listed | Not listed | Not listed |
 | Equalizer | 5–31 bands, parametric, AutoEq import | 18-band graphic, DSP chain | 10/15-band, DSP plug-ins | 10-band |
-| Tiling layout | Yes (resize, split, place any view) | No | No | No |
+| Tiling layout | Yes (resize, split, place any view), by mouse or keyboard | No | No | No |
 | Tag editing | Yes (desktop) | Yes | Yes | Not listed |
 | Mixes | Yes (daily playlists) | Not listed | Not listed | Not listed |
 | Duplicates | Yes | Not listed | Not listed | Not listed |
@@ -74,6 +74,27 @@ Accuracy matters more than looking good, so the gaps stay in the table. Rows whe
 | Streaming, servers, radio | **No** | Internet radio | Radio, podcasts | Jellyfin, Subsonic, YouTube Music, SoundCloud, Spotify, SMB |
 | CD ripping, converting | **No** | Yes | Yes | CD ripping |
 
+
+## Keyboard
+
+The panes are worked as a tiling window manager works windows. The keys
+come in three presets, Omarchy, i3 and Vim, held with **Ctrl+Shift** (or
+**Alt**, the default on Windows), so they stay clear of your window
+manager's own. Settings > Keybinds switches the preset and the modifier,
+and changes any single key. These are the Omarchy ones:
+
+| Keys | |
+| --- | --- |
+| Ctrl+Shift+arrows | Focus the pane on that side |
+| Ctrl+Shift+Enter, Alt+Shift+Enter | Split right, split down, and pick the view that goes there |
+| Alt+Shift+arrows | Swap the pane with the one on that side |
+| Ctrl+Alt+Shift+arrows | Move the tab to the pane on that side, or into a new one at the edge |
+| Ctrl+Shift+= and −, Alt+Shift+= and − | Wider and narrower, taller and shorter, by 5% |
+| Ctrl+Shift+R | A third, a half, two thirds of the width |
+| Ctrl+Shift+B, J, F | All panes equal, turn the split, fill the workspace |
+| Ctrl+Shift+T, Ctrl+Shift+W, Ctrl+Tab | Open a view, close the tab, next tab |
+| Space, Ctrl+← and →, Shift+← and → | Play or pause, previous and next, back and forward 5 seconds |
+| Ctrl+↑ and ↓, Ctrl+S, Ctrl+R, Ctrl+F | Volume, shuffle, repeat, search (Enter goes back to the pane) |
 
 ## Install
 

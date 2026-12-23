@@ -2,13 +2,17 @@
 //! the effects its updates ask for.
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use nsh_base::alert_dialog;
+use nsh_base::dock::DockAreaApi;
+use nsh_base::{alert_dialog, DockArea};
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 use tokio::sync::mpsc::unbounded_channel;
 
+use super::keybinds::Action;
 use super::room::Message as RoomMessage;
+use super::tabs::Kind;
 use super::thumbnails::{self, Limits, Thumbnails};
 use super::waveform::Waveforms;
 use super::{
@@ -24,6 +28,11 @@ use crate::platform::room::Link;
 /// The bytes of decoded pictures kept, the ones on screen (which always
 /// are) among them; a picture costs its pixels and their copy on the GPU.
 const MOST_PICTURES: usize = 64 << 20;
+/// How long the line of the pane in use stays bright.
+const PANE_LIT: Duration = Duration::from_secs(2);
+/// How long after a key a pane that comes under the pointer was brought
+/// there by the key.
+const PANES_SETTLE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy)]
 pub(crate) struct Store {
@@ -34,6 +43,19 @@ pub(crate) struct Store {
     album_grid: ElementRef,
     /// The Artists tab's grid, which an update may scroll.
     artist_grid: ElementRef,
+    /// The workspace's dock area, each tab's body in it and how large it is
+    /// laid out: what a key acts on.
+    dock: ComponentRef<DockArea>,
+    panes: Stored<[ElementRef; Kind::ALL.len()]>,
+    area: Stored<Size<Points>>,
+    /// The tab whose pane a key just worked, whose line is bright, and how
+    /// many times one was made so: only the last goes out again.
+    pane_lit: Signal<Option<Kind>>,
+    pane_lights: Stored<u64>,
+    /// When a key last worked the workspace.
+    keyed: Stored<Option<Instant>>,
+    /// The search field of the top bar.
+    search: ElementRef,
     player: Stored<audio::Player>,
     library: Stored<Library>,
     session: Stored<session::Writer>,
@@ -79,6 +101,13 @@ impl Store {
             lists: Listing::ALL.map(|_| element_ref()),
             album_grid: element_ref(),
             artist_grid: element_ref(),
+            dock: component_ref(),
+            panes: stored(Kind::ALL.map(|_| element_ref())),
+            area: stored(Size::default()),
+            pane_lit: signal(None),
+            pane_lights: stored(0),
+            keyed: stored(None),
+            search: element_ref(),
             player: stored(player),
             library: stored(Library::spawn(move |event| {
                 library_events.send(event).is_ok()
@@ -111,7 +140,7 @@ impl Store {
         let _ = std::thread::Builder::new()
             .name("room-files".to_owned())
             .spawn(super::room::sweep_files);
-        super::input::bind(move |message| store.dispatch(Message::Tabs(message)));
+        super::input::bind(store);
         super::media_session::bind(store, player_for_media);
         super::sleep_timer::bind(store);
         store.request_audio_access();
@@ -248,6 +277,97 @@ impl Store {
     /// The handle of the Artists tab's grid, which an update may scroll.
     pub(super) fn artist_grid(&self) -> ElementRef {
         self.artist_grid
+    }
+
+    /// The handle of the workspace's dock area.
+    pub(super) fn dock(&self) -> ComponentRef<DockArea> {
+        self.dock
+    }
+
+    /// The handle of the body of the tab of `kind` in the workspace.
+    pub(super) fn pane(&self, kind: Kind) -> ElementRef {
+        self.panes.with(|panes| panes[kind as usize])
+    }
+
+    /// The handle of the search field of the top bar.
+    pub(super) fn search(&self) -> ElementRef {
+        self.search
+    }
+
+    /// The workspace was laid out as large as `area`.
+    pub(super) fn laid_out(&self, area: Size<Points>) {
+        self.area.replace(area);
+    }
+
+    /// A key of `action` was pressed.
+    pub(super) fn press(&self, action: Action) {
+        self.keyed.replace(Some(Instant::now()));
+        let area = self.area.get();
+        self.dispatch(Message::KeyPressed { action, area });
+    }
+
+    /// The view of `kind` was picked from the list a key opened.
+    pub(super) fn pick_view(&self, kind: Kind) {
+        self.keyed.replace(Some(Instant::now()));
+        let area = self.area.get();
+        self.dispatch(Message::ViewPicked { kind, area });
+    }
+
+    /// The tab whose pane has a bright line.
+    pub(super) fn pane_lit(&self) -> Option<Kind> {
+        self.pane_lit.get()
+    }
+
+    /// Makes the line of the pane that shows the tab of `kind` bright, for
+    /// a moment.
+    fn light_pane(&self, kind: Kind) {
+        let store = *self;
+        let light = self.pane_lights.get() + 1;
+        self.pane_lights.replace(light);
+        self.pane_lit.set(Some(kind));
+        self.owner.run(|| {
+            set_timeout(PANE_LIT, move || {
+                if store.pane_lights.get() == light {
+                    store.pane_lit.set(None);
+                }
+            });
+        });
+    }
+
+    /// The pointer came over the pane that shows the tab of `kind`: it gets
+    /// the focus, so that the keys work the pane that is pointed at. Not a
+    /// pane that a key put under a pointer at rest.
+    pub(super) fn pane_hovered(&self, kind: Kind) {
+        let keyed = self.keyed.get();
+        if keyed.is_some_and(|at| at.elapsed() < PANES_SETTLE) {
+            return;
+        }
+        if self.peek(|model| model.tabs.focus()) != Some(kind) {
+            self.dispatch(Message::Tabs(super::tabs::Message::Focus(kind)));
+        }
+    }
+
+    /// Enter in the search field: the focused pane has what it found.
+    pub(super) fn leave_search(&self) {
+        if let Some(kind) = self.peek(|model| model.tabs.focus()) {
+            self.owner.run(|| self.focus_pane(kind));
+        }
+    }
+
+    /// Gives the pane that shows the tab of `kind` the keyboard, on the
+    /// next frame: the pane may be made in this one, and the list it was
+    /// picked from gives the keyboard back as it closes.
+    fn focus_pane(&self, kind: Kind) {
+        let store = *self;
+        request_animation_frame(move |_| {
+            // Where the workspace shows one pane at a time, that one.
+            if let Some(dock) = store.dock.api::<DockAreaApi>()
+                && store.peek(|model| model.tabs.shows(kind))
+            {
+                dock.select_panel(kind.panel());
+            }
+            store.pane(kind).focus();
+        });
     }
 
     /// A derived value of the model; its readers run again only when it
@@ -519,6 +639,15 @@ impl Store {
                 Effect::SaveDeletion(mode) => super::deletion::save(mode),
                 Effect::SaveVolumeStyle(style) => super::volume_style::save(style),
                 Effect::SaveWaveform(shown) => super::waveform::save(shown),
+                Effect::SaveKeybinds(keybinds) => super::keybinds::save(&keybinds),
+                Effect::FocusPane(kind) => self.focus_pane(kind),
+                Effect::LightPane(kind) => self.light_pane(kind),
+                Effect::FocusSearch => self.search.focus(),
+                Effect::ZoomPane(pane) => {
+                    if let Some(dock) = self.dock.api::<DockAreaApi>() {
+                        dock.toggle_zoom(pane);
+                    }
+                }
                 Effect::SaveAlbumPreferences(preferences) => albums::save(preferences),
                 Effect::ScrollAlbumsToTop => {
                     self.album_grid.scroll_to_offset(px(0.0), false);

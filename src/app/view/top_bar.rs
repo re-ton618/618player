@@ -62,8 +62,10 @@ pub(super) fn top_bar() -> impl IntoElement {
 
     let query = store.select(|model| model.search_query.clone());
     let search = input()
+        .element_ref(&store.search())
         .value(query)
         .on_change(move |text: &str| store.dispatch(Message::SearchChanged(text.to_owned())))
+        .on_submit(move |_: &str| store.leave_search())
         .placeholder("Search tracks, artists, albums")
         .placeholder_color(|| color(tokens::text_faint()))
         .caret_color(|| color(theme().primary))

@@ -17,7 +17,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::{albums, artists, dates, deletion, equalizer, lists, tabs, volume_style};
+use super::{albums, artists, dates, deletion, equalizer, keybinds, lists, tabs, volume_style};
 use crate::library::Moment;
 
 const HEADER: &str = "618player-settings-v1";
@@ -65,13 +65,17 @@ struct File {
 /// the session (its tracks are this library's), what played in rooms, the
 /// Mornye paired with (its key), and whether debug information is
 /// collected.
-const FILES: [File; 18] = [
+const FILES: [File; 19] = [
     File {
         name: "theme-v1.txt",
         shared: true,
     },
     File {
         name: "workspace-v2.txt",
+        shared: true,
+    },
+    File {
+        name: "keybinds-v1.txt",
         shared: true,
     },
     File {
@@ -197,6 +201,7 @@ pub(super) struct Restored {
     pub(super) listen_percent: u8,
     pub(super) albums: albums::Preferences,
     pub(super) artists: artists::Preferences,
+    pub(super) keybinds: keybinds::Keybinds,
     pub(super) tabs: Option<tabs::State>,
     pub(super) folders: Vec<PathBuf>,
 }
@@ -349,6 +354,7 @@ pub(super) fn take_up(bundle: &Bundle) -> Result<Restored, String> {
         listen_percent: super::listening::saved(),
         albums: albums::saved(),
         artists: artists::saved(),
+        keybinds: keybinds::saved(),
         tabs,
         folders: present(&bundle.folders),
     })
