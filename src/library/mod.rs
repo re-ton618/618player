@@ -24,6 +24,7 @@ pub(crate) mod received;
 #[cfg(test)]
 mod scale;
 mod scanner;
+mod search;
 mod service;
 mod stats;
 pub(crate) mod tag_writer;
@@ -52,6 +53,7 @@ pub(crate) use identity::{Folded, MatchLevel, TrackIdentity, known_ms, stands_in
 pub(crate) use listens::{Listen, ListenEnd, Moment};
 pub(crate) use scanner::modified_ns;
 pub(crate) use mixes::{Awaited, Mix, Mixes, Rule};
+pub(crate) use search::Search;
 pub(crate) use service::Library;
 pub(crate) use stats::{Bar, Entry, Period, Report};
 pub(crate) use track::{MetadataState, Track, TrackUpdate, VARIOUS_ARTISTS};
