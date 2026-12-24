@@ -4471,6 +4471,124 @@ mod tests {
     }
 
     #[test]
+    fn what_a_guest_added_says_so_until_its_room_is_left() {
+        use crate::platform::room::{
+            test_invite, Command, Event, Heard, Member, Programme, Recording, Requested, Song,
+        };
+
+        /// What the guests were last told of who asked for what plays.
+        fn told(effects: &[Effect]) -> Option<Programme> {
+            room_commands(effects).into_iter().rev().find_map(|command| match command {
+                Command::Tell(told) => Some(told),
+                _ => None,
+            })
+        }
+        /// The queue's tracks, each with who is said to have added it.
+        fn queue(app: &Model) -> Vec<(i64, Option<&str>)> {
+            let entries = app.queue.entries().iter();
+            let adder = |key| app.room.adder(key).map(|member| member.name.as_str());
+            entries.map(|entry| (entry.track_id, adder(entry.key))).collect()
+        }
+        let linked = |heard| Message::Room(room::Message::Linked(Event { session: 1, heard }));
+        // A guest asks for the host's track 5, which its library holds.
+        let asks = |app: &mut Model, peer, request| {
+            let requested = Heard::Requested {
+                peer,
+                request,
+                list: None,
+                tracks: vec![Requested {
+                    song: Song {
+                        title: "Track 005".to_owned(),
+                        artist: "Someone".to_owned(),
+                        album: String::new(),
+                        year: None,
+                    },
+                    size: 9,
+                    recording: Recording::default(),
+                }],
+            };
+            answered(app, linked(requested), vec![Some(5)])
+        };
+
+        let mut app = app_with_tracks(6);
+        let _ = update(&mut app, Message::Room(room::Message::CreatePressed));
+        let _ = update(&mut app, linked(Heard::Opened(Ok(test_invite()))));
+        for (peer, name) in [(1, "Ada"), (2, "Bo")] {
+            let asked = Heard::Asked {
+                peer,
+                name: name.to_owned(),
+                sound: true,
+            };
+            let _ = update(&mut app, linked(asked));
+            let _ = update(&mut app, Message::Room(room::Message::AcceptPressed(peer)));
+            let all = room::Message::QueueingChosen(peer, room::Queueing::All);
+            let _ = update(&mut app, Message::Room(all));
+        }
+        let effects = update(&mut app, Message::TrackPressed(Listing::Library, 1));
+        assert_eq!(told(&effects).and_then(|told| told.by), None);
+        assert!(!app.room.has_added());
+
+        // The same track asked for by two is each one's own, and what the
+        // host puts up next itself is nobody's.
+        let _ = asks(&mut app, 1, 1);
+        let _ = asks(&mut app, 2, 1);
+        let _ = update(&mut app, Message::PlayNextPressed(6));
+        assert!(app.room.has_added());
+        let (ada, bo) = (Some("Ada"), Some("Bo"));
+        let rest = [(2, None), (3, None), (4, None), (5, None), (6, None)];
+        let mut expected = vec![(1, None), (6, None), (5, ada), (5, bo)];
+        expected.extend(rest);
+        assert_eq!(queue(&app), expected);
+        assert_eq!(room::added_by(&app), None);
+
+        // Shuffled and moved about, it is each one's still; and it stays
+        // when who asked leaves the room.
+        let key = app.queue.entries()[3].key;
+        let _ = update(&mut app, Message::QueueMovePressed { key, to: 1 });
+        let _ = update(&mut app, Message::ShufflePressed);
+        let mut marked: Vec<_> = queue(&app).into_iter().filter(|(_, by)| by.is_some()).collect();
+        marked.sort_unstable();
+        assert_eq!(marked, [(5, ada), (5, bo)]);
+        let _ = update(&mut app, Message::ShufflePressed);
+        let _ = update(&mut app, linked(Heard::Left(1)));
+
+        // As each plays the guests are told whose it is, though the track
+        // is the same one.
+        let play = |app: &mut Model, by: &str| {
+            let mut entries = app.queue.entries().iter();
+            let adder = |key| app.room.adder(key).map(|member| member.name.as_str());
+            let key = entries.find(|entry| adder(entry.key) == Some(by)).unwrap().key;
+            let effects = update(app, Message::QueueEntryPressed(key));
+            assert_eq!(room::added_by(app).as_deref(), Some(by));
+            let details = view::current_details(app).unwrap();
+            assert_eq!(details.added.as_deref(), Some(format!("Added by {by}").as_str()));
+            told(&effects).unwrap()
+        };
+        let member = |id, name: &str| Some(Member { id: Some(id), name: name.to_owned() });
+        let first = play(&mut app, "Ada");
+        let second = play(&mut app, "Bo");
+        assert_eq!((first.by, second.by), (member(1, "Ada"), member(2, "Bo")));
+        assert_eq!(first.playing, second.playing);
+        assert_ne!(first.play, second.play);
+
+        // Removed, one is gone; with another queue, all of them.
+        let key = app.queue.current().unwrap().key;
+        let _ = update(&mut app, Message::QueueRemovePressed(key));
+        assert_eq!(app.room.adder(key), None);
+        assert!(app.room.has_added());
+        let effects = update(&mut app, Message::TrackPressed(Listing::Library, 5));
+        assert_eq!(told(&effects).unwrap().by, None);
+        assert!(!app.room.has_added());
+
+        // And it goes with the room, what is queued staying.
+        let _ = asks(&mut app, 2, 2);
+        assert!(app.room.has_added());
+        let _ = update(&mut app, Message::Room(room::Message::LeavePressed));
+        assert!(!app.room.has_added());
+        assert!(queue(&app).iter().all(|(_, by)| by.is_none()));
+    }
+
+    #[test]
     fn a_guest_is_shown_what_the_rooms_track_says_of_itself_where_its_own_was() {
         use crate::audio::{Arriving, Timeline};
         use crate::library::received::{About, Received};

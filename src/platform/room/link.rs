@@ -2677,6 +2677,7 @@ mod tests {
                 year: Some(1997),
             }),
             play: Some(1),
+            by: None,
             people: vec![Member {
                 id: Some(1),
                 name: "Ada".to_owned(),

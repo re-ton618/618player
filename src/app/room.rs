@@ -40,6 +40,11 @@
 //! off the UI thread: an update asks it ([`Command`]) and what it tells
 //! comes back ([`Event`]), each room under a session number of its own, so
 //! that what an earlier room still tells is passed over.
+//!
+//! Who asked for a track is said wherever the room shows it: the host has
+//! it by the queue's entry, which is the same one however the queue is
+//! moved about, and tells it with what plays; a guest has it with what
+//! played. It stays when who asked leaves, and goes with the room.
 
 mod delay;
 mod files;
@@ -49,6 +54,7 @@ mod name;
 mod own;
 mod played;
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -103,6 +109,8 @@ pub(super) const MOST_COVER: usize = 256 * 1024;
 const NOT_AN_INVITE: &str = "That is not a join code.";
 /// What a player that gave no name is called.
 const NAMELESS: &str = "Someone";
+/// What this player is called where it is the one who asked for a track.
+const YOU: &str = "you";
 const NO_SOUND: &str = "This room's host runs an older 618 Player: you see what plays, without \
                         sound.";
 const NOT_PLAYABLE: &str = "This track cannot be played here.";
@@ -170,6 +178,7 @@ impl Programme {
         Self {
             playing: self.playing.map(song),
             play: self.play,
+            by: self.by.map(member),
             people: self.people.into_iter().take(MOST_PEOPLE).map(member).collect(),
         }
     }
@@ -311,6 +320,10 @@ enum Place {
         /// The queue's entries of what the guests asked for, by their
         /// keys, in the order they were queued in: those still to play.
         upcoming: Vec<u64>,
+        /// Who asked for the queue's entries that a guest asked for, by
+        /// their keys: those there are at this revision of the queue.
+        added: HashMap<u64, Member>,
+        added_at: u64,
         /// What songs the link was last told the files it sends are.
         named: Vec<(PathBuf, TrackIdentity)>,
         /// What the guests asked to have queued and the library is still
@@ -373,6 +386,26 @@ struct Hearing {
     /// The songs the host said its tracks are, which this player's
     /// library is still to be looked through for ([`sync`]).
     named: Vec<(u32, TrackIdentity)>,
+}
+
+impl Hearing {
+    /// What the member is called who the host says asked for a track: this
+    /// player is told apart by its number, as names may be alike.
+    fn called(&self, member: &Member) -> String {
+        match member.id {
+            Some(id) if self.me == Some(id) => YOU.to_owned(),
+            _ => member.name.clone(),
+        }
+    }
+}
+
+/// A track that played in a room this player was a guest of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Played {
+    pub(super) song: Song,
+    /// What the guest is called that asked for it, while this player is in
+    /// that room; none for what its host queued itself.
+    pub(super) by: Option<String>,
 }
 
 /// A room's track in the engine, under the ticket it was loaded with.
@@ -801,7 +834,7 @@ pub(super) struct State {
     saved_name: String,
     /// What played in the rooms this player was a guest of, the last
     /// first: what its hosts told, a track once however long it played.
-    played: Vec<Song>,
+    played: Vec<Played>,
     /// Whether what played changed since it was given out to be kept.
     played_changed: bool,
     /// Whether the guests of this player's rooms may keep what plays.
@@ -857,7 +890,7 @@ impl State {
         Self {
             saved_name: name.clone(),
             name,
-            played: played::saved(),
+            played: played::saved().into_iter().map(|song| Played { song, by: None }).collect(),
             keeping: keeping::saved(),
             delay_ms: delay::saved(),
             own: own::saved(),
@@ -1062,7 +1095,7 @@ impl State {
     }
 
     /// What played in the rooms this player was a guest of, the last first.
-    pub(super) fn played(&self) -> &[Song] {
+    pub(super) fn played(&self) -> &[Played] {
         &self.played
     }
 
@@ -1078,7 +1111,7 @@ impl State {
             (cell == Cell::Own || hearing?.keeping).then_some(cell)
         };
         let cell = |song: &Song| cell(song).unwrap_or(Cell::None);
-        self.played.iter().map(cell).collect()
+        self.played.iter().map(|played| cell(&played.song)).collect()
     }
 
     /// Whether the host of the room this player is a guest of lets what
@@ -1249,7 +1282,8 @@ impl State {
     pub(super) fn update(&mut self, message: Message) -> Vec<Effect> {
         let mut effects = self.handle(message);
         if std::mem::take(&mut self.played_changed) {
-            effects.push(Effect::SaveRoomPlayed(self.played.clone()));
+            let songs = self.played.iter().map(|played| played.song.clone());
+            effects.push(Effect::SaveRoomPlayed(songs.collect()));
         }
         effects
     }
@@ -1410,11 +1444,17 @@ impl State {
             (Message::ClearPlayedPressed, place) => {
                 // What plays now has not played out: it stays.
                 let playing = match place {
-                    Place::Guest { told, .. } => told.playing.clone(),
+                    Place::Guest { told, hearing, .. } => {
+                        let by = told.by.as_ref().map(|by| hearing.called(by));
+                        told.playing.clone().map(|song| (song, by))
+                    }
                     _ => None,
                 };
-                let playing = playing.map(|told| self.shown(&told));
-                let left: Vec<Song> = playing.into_iter().collect();
+                let playing = playing.map(|(told, by)| Played {
+                    song: self.shown(&told),
+                    by,
+                });
+                let left: Vec<Played> = playing.into_iter().collect();
                 self.played_changed = self.played != left;
                 self.played = left;
             }
@@ -1547,6 +1587,8 @@ impl State {
                     last_request: 0,
                     fetched: false,
                     upcoming: Vec::new(),
+                    added: HashMap::new(),
+                    added_at: 0,
                     named: Vec::new(),
                     sought: Vec::new(),
                 };
@@ -1695,21 +1737,38 @@ impl State {
                 let uri = |jpeg: Vec<u8>| crate::library::jpeg_data_uri(&jpeg).into();
                 *cover = shown.map(uri);
             }
-            (Heard::Told(programme), Place::Guest { told, cover, .. }) => {
+            (
+                Heard::Told(programme),
+                Place::Guest {
+                    told,
+                    cover,
+                    hearing,
+                    ..
+                },
+            ) => {
                 let programme = programme.kept();
                 // The cover was the last track's: the next one's is shown
                 // once this one is told.
                 if programme.playing != told.playing {
                     *cover = None;
                 }
+                // Let in as what played last still plays, it is the same
+                // row; asked for by another, it is one more.
+                let entering = *told == Programme::default();
                 *told = programme;
+                let by = told.by.as_ref().map(|by| hearing.called(by));
                 // What plays joins what was played as it starts.
                 if let Some(song) = told.playing.clone() {
-                    let shown = self.shown(&song);
-                    if self.played.first() != Some(&shown) {
-                        self.played.insert(0, shown);
-                        self.played.truncate(MOST_PLAYED);
-                        self.played_changed = true;
+                    let song = self.shown(&song);
+                    match self.played.first_mut() {
+                        Some(last) if last.song == song && (entering || last.by == by) => {
+                            last.by = by;
+                        }
+                        _ => {
+                            self.played.insert(0, Played { song, by });
+                            self.played.truncate(MOST_PLAYED);
+                            self.played_changed = true;
+                        }
                     }
                 }
             }
@@ -1899,8 +1958,8 @@ impl State {
         let wanted = copy.keep == Keep::Wanted;
         // Its rows of what played show what the file says.
         if let Some(told) = told.filter(|told| *told != song) {
-            for row in self.played.iter_mut().filter(|row| **row == told) {
-                *row = song.clone();
+            for row in self.played.iter_mut().filter(|row| row.song == told) {
+                row.song = song.clone();
                 self.played_changed = true;
             }
         }
@@ -2164,8 +2223,8 @@ impl State {
         if let Some((Some((read, _)), Some(told))) = copy.map(|copy| (copy.read.take(), copy.told.clone()))
             && read != told
         {
-            for row in self.played.iter_mut().filter(|row| **row == read) {
-                *row = told.clone();
+            for row in self.played.iter_mut().filter(|row| row.song == read) {
+                row.song = told.clone();
                 self.played_changed = true;
             }
         }
@@ -2597,6 +2656,10 @@ impl State {
         self.place = Place::Outside;
         self.picking = None;
         self.said = said;
+        // Who asked for what goes with the room.
+        for played in &mut self.played {
+            played.by = None;
+        }
         if offered {
             vec![Effect::ClearRoomFiles(files::folder(self.session))]
         } else {
@@ -2621,6 +2684,36 @@ impl State {
         }
         *told = Some(now.clone());
         Some(Effect::Room(Command::Tell(now)))
+    }
+
+    /// Who asked for the queue's entry of this key, when that is a guest of
+    /// the room this player hosts, in it still or not.
+    pub(super) fn adder(&self, entry: u64) -> Option<&Member> {
+        match &self.place {
+            Place::Hosting { added, .. } => added.get(&entry),
+            _ => None,
+        }
+    }
+
+    /// Whether anything in the queue was asked for by a guest of the room
+    /// this player hosts.
+    pub(super) fn has_added(&self) -> bool {
+        matches!(&self.place, Place::Hosting { added, .. } if !added.is_empty())
+    }
+
+    /// Forgets who asked for the entries that are in `queue` no more, when
+    /// it changed since that was last looked at.
+    fn settle_added(&mut self, queue: &super::queue::State) {
+        let Place::Hosting { added, added_at, .. } = &mut self.place else {
+            return;
+        };
+        if added.is_empty() || *added_at == queue.revision() {
+            return;
+        }
+        *added_at = queue.revision();
+        let queued = queue.entries().iter().map(|entry| entry.key);
+        let queued: HashSet<u64> = queued.filter(|key| added.contains_key(key)).collect();
+        added.retain(|key, _| queued.contains(key));
     }
 
     /// The number of what plays in the room this player hosts, `listen`
@@ -2759,12 +2852,16 @@ pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
     if model.room.stage() != Stage::Hosting {
         return Vec::new();
     }
+    model.room.settle_added(&model.queue);
     let playing = model.current_track().map(Song::of);
+    let current = model.queue.current().filter(|_| playing.is_some());
+    let by = current.and_then(|entry| model.room.adder(entry.key)).cloned();
     let play = playing.as_ref().and_then(|_| model.room.play_of(model.playback.listen()));
     let guests = model.room.guests().iter();
     let now = Programme {
         playing,
         play,
+        by,
         people: guests
             .map(|guest| Member {
                 id: Some(guest.id),
@@ -2858,7 +2955,7 @@ pub(super) fn take_in(model: &mut Model) -> Vec<Effect> {
         };
         match (known, here) {
             (Some(id), _) => {
-                enqueue(model, id);
+                enqueue(model, key, id);
                 model.room.queued(key, index, id);
             }
             (None, Here::Filed(_)) => waits.push(key),
@@ -2875,13 +2972,20 @@ pub(super) fn take_in(model: &mut Model) -> Vec<Effect> {
     effects
 }
 
-/// Queues the library's track `id` for the guest who asked for it: up
+/// Queues the library's track `id` for the guest who asked for it with the
+/// request of `key`, who is said to have added it from then on: up
 /// next, behind what the guests asked for before it and has not played
 /// yet, and behind what the host itself put up next. Behind everything
 /// queued it would not be heard: a track that is pressed has the whole of
 /// its list queued behind it.
-fn enqueue(model: &mut Model, id: i64) {
-    let Place::Hosting { upcoming, .. } = &mut model.room.place else {
+fn enqueue(model: &mut Model, key: u64, id: i64) {
+    let Place::Hosting {
+        upcoming,
+        added,
+        requests,
+        ..
+    } = &mut model.room.place
+    else {
         return;
     };
     let queue = &mut model.queue;
@@ -2892,6 +2996,13 @@ fn enqueue(model: &mut Model, id: i64) {
     });
     let entry = queue.play_behind(upcoming, id);
     upcoming.push(entry.key);
+    if let Some(asked) = requests.iter().find(|asked| asked.key == key) {
+        let member = Member {
+            id: Some(asked.peer),
+            name: asked.by.clone(),
+        };
+        added.insert(entry.key, member);
+    }
 }
 
 /// Asks the host of the room this player is in to queue the track of its
@@ -2994,6 +3105,21 @@ pub(super) fn showing(model: &Model) -> Option<&Song> {
     } else {
         None
     }
+}
+
+/// What the guest is called that asked for what the playback bar shows, in
+/// the room this player hosts or is a guest of; none for what its host
+/// queued itself, and for a track of a guest's own.
+pub(super) fn added_by(model: &Model) -> Option<String> {
+    if showing(model).is_some() {
+        let Place::Guest { told, hearing, .. } = &model.room.place else {
+            return None;
+        };
+        return told.by.as_ref().map(|by| hearing.called(by));
+    }
+    model.current_track()?;
+    let entry = model.queue.current()?;
+    model.room.adder(entry.key).map(|member| member.name.clone())
 }
 
 /// Whether what the playback bar shows sounds: the room's track for a
@@ -3128,7 +3254,9 @@ pub(super) mod tests {
     /// What `effects` keep of what played, by name.
     fn kept_titles(effects: &[Effect]) -> Option<Vec<&str>> {
         effects.iter().find_map(|effect| match effect {
-            Effect::SaveRoomPlayed(played) => Some(titles(played)),
+            Effect::SaveRoomPlayed(played) => {
+                Some(played.iter().map(|song| song.title.as_str()).collect())
+            }
             _ => None,
         })
     }
@@ -3172,12 +3300,13 @@ pub(super) mod tests {
         Programme {
             playing: Some(song(playing)),
             play: None,
+            by: None,
             people: people.iter().map(|name| Member::unnumbered(name)).collect(),
         }
     }
 
-    fn titles(songs: &[Song]) -> Vec<&str> {
-        songs.iter().map(|song| song.title.as_str()).collect()
+    fn titles(played: &[Played]) -> Vec<&str> {
+        played.iter().map(|played| played.song.title.as_str()).collect()
     }
 
     fn told(room: &State) -> Programme {
@@ -3438,7 +3567,7 @@ pub(super) mod tests {
         hear(&mut room, Heard::Told(nothing));
         hear(&mut room, Heard::Told(programme("One", &["Ada"])));
         assert_eq!(titles(room.played()), ["One", "Two", "One"]);
-        assert_eq!(room.played()[0], song("One"));
+        assert_eq!(room.played()[0].song, song("One"));
 
         // It stays through the room's end, and into the next room.
         hear(&mut room, Heard::Ended("The host closed the room.".to_owned()));
@@ -3467,6 +3596,60 @@ pub(super) mod tests {
         let effects = room.update(Message::ClearPlayedPressed);
         assert_eq!(kept_titles(&effects), Some(Vec::new()));
         assert!(room.played().is_empty());
+    }
+
+    #[test]
+    fn a_guest_sees_who_asked_for_what_played_while_it_is_in_the_room() {
+        fn by(room: &State) -> Vec<(&str, Option<&str>)> {
+            let played = room.played().iter();
+            played.map(|played| (played.song.title.as_str(), played.by.as_deref())).collect()
+        }
+        let told = |playing: &str, by: Option<(u64, &str)>| {
+            Heard::Told(Programme {
+                by: by.map(|(id, name)| Member {
+                    id: Some(id),
+                    name: name.to_owned(),
+                }),
+                ..programme(playing, &["Ada", "Ada"])
+            })
+        };
+        let mut room = guest();
+        // The host's own is nobody's. This player is the room's first
+        // guest: another of its name is not it.
+        hear(&mut room, told("One", None));
+        hear(&mut room, told("Two", Some((1, "Ada"))));
+        hear(&mut room, told("Two", Some((2, "Ada"))));
+        // Told again as someone came in, it is the same row.
+        hear(&mut room, told("Two", Some((2, "Ada"))));
+        let shown = [("Two", Some("Ada")), ("Two", Some("you")), ("One", None)];
+        assert_eq!(by(&room), shown);
+
+        // Cleared, what plays now still says whose it is.
+        let _ = room.update(Message::ClearPlayedPressed);
+        assert_eq!(by(&room), [("Two", Some("Ada"))]);
+
+        // The name is another player's word: no longer than a name is, and
+        // one line.
+        let long = format!("\u{202e}B\no{}", "o".repeat(MOST_NAME));
+        hear(&mut room, told("Three", Some((3, &long))));
+        assert_eq!(by(&room)[0].1, Some(format!("B{}", "o".repeat(MOST_NAME - 1)).as_str()));
+        hear(&mut room, told("Three", Some((3, " "))));
+        assert_eq!(by(&room)[0].1, Some(NAMELESS));
+
+        // It goes with the room. Let in again while that still plays, it
+        // says so again, on the row there is.
+        let before = room.played().len();
+        hear(&mut room, Heard::Ended("The host closed the room.".to_owned()));
+        assert!(by(&room).iter().all(|(_, by)| by.is_none()));
+        let _ = room.update(Message::JoinPressed(invite().to_string()));
+        hear(&mut room, Heard::Joined(Ok(Entered::test("Studio"))));
+        hear(&mut room, told("Three", Some((3, "Bo"))));
+        assert_eq!((room.played().len(), by(&room)[0]), (before, ("Three", Some("Bo"))));
+
+        // By a host from before members had a number, nobody asked.
+        let mut room = guest();
+        hear(&mut room, Heard::Told(programme("One", &["Ada"])));
+        assert_eq!(by(&room), [("One", None)]);
     }
 
     #[test]
@@ -4632,25 +4815,25 @@ pub(super) mod tests {
 
         // Without the host putting anything up next.
         for id in [1, 2, 3] {
-            enqueue(&mut model, id);
+            enqueue(&mut model, 0, id);
         }
         assert_eq!(queued(&model), [10, 1, 2, 3, 20, 30]);
 
         // What the host puts there is ahead of the guests', in its order.
         model.queue.play_next([100]);
-        enqueue(&mut model, 4);
+        enqueue(&mut model, 0, 4);
         model.queue.play_next([101]);
         assert_eq!(queued(&model), [10, 100, 101, 1, 2, 3, 4, 20, 30]);
 
         // One that played or was removed is waited behind no more.
         model.queue.go_to(6);
-        enqueue(&mut model, 5);
+        enqueue(&mut model, 0, 5);
         assert_eq!(queued(&model)[6..], [4, 5, 20, 30]);
         let five = model.queue.entries()[7].key;
         model.queue.remove(five);
         model.queue.play_next([102]);
-        enqueue(&mut model, 6);
-        enqueue(&mut model, 7);
+        enqueue(&mut model, 0, 6);
+        enqueue(&mut model, 0, 7);
         assert_eq!(queued(&model)[6..], [4, 102, 6, 7, 20, 30]);
     }
 

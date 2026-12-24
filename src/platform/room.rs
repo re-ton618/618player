@@ -184,6 +184,9 @@ pub(crate) struct Programme {
     /// what a guest says of it is never taken to be of the next. None while
     /// nothing plays, and by a host from before plays had one.
     pub(crate) play: Option<u64>,
+    /// The guest that asked for what plays, as it was called then: it may
+    /// have left since. None for what the host queued itself.
+    pub(crate) by: Option<Member>,
     /// The guests, the first let in first.
     pub(crate) people: Vec<Member>,
 }
@@ -653,6 +656,7 @@ mod tests {
                 year: Some(1997),
             }),
             play: Some(1),
+            by: None,
             people: vec![Member {
                 id: Some(1),
                 name: "Ada".to_owned(),

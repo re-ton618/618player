@@ -11,7 +11,7 @@ use crate::app::thumbnails::Source;
 use crate::app::Message;
 use crate::library::Track;
 use crate::theme as tokens;
-use crate::ui::{caption, chrome_button, strip, Icon, Tone};
+use crate::ui::{caption, chrome_button, hint, strip, Icon, Tone};
 
 /// The column titles: 28 and their bottom line, as the library's are.
 const HEADER_HEIGHT: f32 = 29.0;
@@ -25,6 +25,11 @@ const HORIZONTAL_PADDING: f32 = 10.0;
 /// The cells that move and remove a row: square to it (a library row,
 /// [`row_height`]), with small glyphs.
 const ACTION_ICON_SIZE: f32 = 10.0;
+/// The cell of the guest who asked for the row's track, before those; and
+/// the line under the track's name that has their name where a phone has no
+/// room for the cell.
+const ADDED_BY_WIDTH: f32 = 96.0;
+const ADDED_BY_TEXT_SIZE: f32 = 9.0;
 
 /// What a queue row shows of its entry: its place, then a cell a column.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -33,6 +38,9 @@ struct Row {
     index: usize,
     number: SharedString,
     cells: Vec<SharedString>,
+    /// The guest of this player's room who asked for it; empty for the
+    /// user's own.
+    added_by: SharedString,
     /// The entry that plays, or would.
     current: bool,
     /// Its file is there: it will be played rather than stepped over.
@@ -44,6 +52,7 @@ impl Row {
         index: usize,
         entry: Entry,
         track: Option<&Track>,
+        added_by: Option<&str>,
         current: bool,
         columns: &[Column],
         dates: dates::Format,
@@ -59,6 +68,7 @@ impl Row {
             index,
             number: (index + 1).to_string().into(),
             cells: columns.iter().map(|&column| cell(column).into()).collect(),
+            added_by: added_by.unwrap_or_default().to_owned().into(),
             current,
             present: track.is_some_and(|track| track.present),
         }
@@ -67,7 +77,10 @@ impl Row {
 
 /// The Queue tab: what plays, in the order it plays, as a list across the
 /// tab; the current entry marked as in the library. A press on a row
-/// plays it; its cells move it up or down and remove it. Rows of another
+/// plays it; its cells move it up or down and remove it. While the guests
+/// of this player's room asked for any of it, a cell before those says who
+/// did, and there is none otherwise; a phone says it under the track's
+/// name. Rows of another
 /// density, or with other columns, are other rows: the list is made again
 /// when the user chooses how it is laid out.
 pub(super) fn queue_list() -> impl IntoElement {
@@ -83,6 +96,8 @@ pub(super) fn queue_list() -> impl IntoElement {
 fn queue(store: Store, layout: Layout) -> View {
     let count = store.select(|model| model.queue.entries().len());
     let empty = computed(move || count.get() == 0);
+    let wide = crate::app::Layout::current() == crate::app::Layout::Desktop;
+    let added = store.select(move |model| wide && model.room.has_added());
     let border = move || theme().border;
     let row_height = row_height(layout.density);
 
@@ -159,12 +174,15 @@ fn queue(store: Store, layout: Layout) -> View {
             header.child(room)
         })
         .child(titles)
+        .child(when(added, move || {
+            added_by_cell().child(title("ADDED BY"))
+        }))
         .child(order)
         .child(clear);
 
     let list = list(
         move || count.get(),
-        move |at| queue_row(store, layout.clone(), at),
+        move |at| queue_row(store, layout.clone(), added, at),
     )
     .estimated_item_size(px(row_height))
     .flex_1();
@@ -181,10 +199,28 @@ fn queue(store: Store, layout: Layout) -> View {
         .child(list)
 }
 
+/// The cell of a row, and of the titles over the rows, that says who asked
+/// for the track.
+fn added_by_cell() -> View {
+    view()
+        .w(px(ADDED_BY_WIDTH))
+        .h_full()
+        .flex_shrink_0()
+        .justify_center()
+        .px(px(HORIZONTAL_PADDING))
+        .border_l_1()
+        .border_color(move || theme().border)
+}
+
 /// A cell of the list: it shows whichever entry it is given, a detailed
 /// one behind its track's cover. The current one is `card` with accent
 /// text; one whose file is gone is faint.
-fn queue_row(store: Store, layout: Layout, at: Position) -> impl IntoElement {
+fn queue_row(
+    store: Store,
+    layout: Layout,
+    added: Memo<bool>,
+    at: Position,
+) -> impl IntoElement {
     let Layout {
         density,
         columns: shown,
@@ -195,15 +231,22 @@ fn queue_row(store: Store, layout: Layout, at: Position) -> impl IntoElement {
         let shown = shown.clone();
         store.select(move |model| {
             let index = at.index();
-            model
-                .queued_track(index)
-                .map(|(entry, track, current)| Row::of(index, entry, track, current, &shown, dates))
+            model.queued_track(index).map(|(entry, track, current)| {
+                let adder = model.room.adder(entry.key).map(|member| member.name.as_str());
+                Row::of(index, entry, track, adder, current, &shown, dates)
+            })
         })
     };
     let current = move || row.with(|row| row.as_ref().is_some_and(|row| row.current));
     let present = move || row.with(|row| row.as_ref().is_none_or(|row| row.present));
     let place = move || row.with_untracked(|row| row.as_ref().map(|row| (row.key, row.index)));
     let border = move || theme().border;
+    let by = move || {
+        let by = row.with(|row| row.as_ref().map(|row| row.added_by.clone()));
+        by.unwrap_or_default()
+    };
+    let narrow = crate::app::Layout::current() == crate::app::Layout::Mobile;
+    let under = computed(move || narrow && !by().is_empty());
 
     // The cell of column `index`; of none, the entry's place. The first
     // column leads.
@@ -228,7 +271,16 @@ fn queue_row(store: Store, layout: Layout, at: Position) -> impl IntoElement {
                     theme().muted_foreground
                 }
             });
-        width.apply(view().h_full().justify_center().child(said))
+        let cell = width.apply(view().h_full().justify_center().child(said));
+        if !leading {
+            return cell;
+        }
+        cell.child(when(under, move || {
+            text(by)
+                .text_size(px(ADDED_BY_TEXT_SIZE))
+                .number_of_lines(1)
+                .text_color(move || theme().muted_foreground)
+        }))
     };
     let cover = cover(store, density, move |model| {
         let (_, track, _) = model.queued_track(at.index())?;
@@ -284,6 +336,20 @@ fn queue_row(store: Store, layout: Layout, at: Position) -> impl IntoElement {
         .border_color(border)
         .style_when(current, |s| s.bg(move || theme().card))
         .child(entry)
+        .child(when(added, move || {
+            added_by_cell().tooltip(hint(by)).child(
+                text(by)
+                    .text_size(px(CELL_TEXT_SIZE))
+                    .number_of_lines(1)
+                    .text_color(move || {
+                        if present() {
+                            theme().muted_foreground
+                        } else {
+                            tokens::text_faint()
+                        }
+                    }),
+            )
+        }))
         .child(action(
             Icon::SortAscending,
             "Move up",

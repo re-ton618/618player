@@ -313,6 +313,7 @@ impl Frame {
                 "is": "told",
                 "playing": programme.playing.as_ref().map(song),
                 "play": programme.play,
+                "by": programme.by.as_ref().map(|by| json!({ "id": by.id, "name": by.name })),
                 // A player from before members had a number reads no
                 // people that are not all names: the numbers go beside
                 // them, in their order.
@@ -453,7 +454,15 @@ impl Frame {
                         name: name.as_str()?.to_owned(),
                     })
                 };
+                // Who is not told by a name is not told.
+                let by = said.get("by").and_then(|by| {
+                    Some(Member {
+                        id: by.get("id").and_then(Value::as_u64),
+                        name: by.get("name")?.as_str()?.to_owned(),
+                    })
+                });
                 Some(Self::Told(Programme {
+                    by: by.filter(|_| playing.is_some()),
                     play: number("play").filter(|_| playing.is_some()),
                     playing,
                     people: people
@@ -855,6 +864,7 @@ mod tests {
             Frame::Told(Programme {
                 playing: Some(song("Thr\u{e9}e")),
                 play: Some(12),
+                by: Some(member(4, "B\u{f6}")),
                 people: vec![member(1, "Ada"), member(4, "B\u{f6}")],
             }),
             Frame::Told(Programme {
@@ -864,6 +874,7 @@ mod tests {
                     ..song("One")
                 }),
                 play: None,
+                by: Some(Member::unnumbered("Cy")),
                 people: vec![Member::unnumbered("Ada")],
             }),
         ];
@@ -1133,6 +1144,7 @@ mod tests {
                         ..song("Thr\u{e9}e")
                     }),
                     play: None,
+                    by: None,
                     people: vec![Member::unnumbered("Ada"), Member::unnumbered("B\u{f6}")],
                 }),
             ),
@@ -1270,8 +1282,9 @@ mod tests {
         let wrote = |wrote: &str| -> Value { serde_json::from_str(wrote).unwrap() };
         // What says nothing new is what 0.1.14 wrote, but for whether
         // own copies are played, which is said to be not, and for the
-        // numbers of members and plays, of which there are none.
-        const BEYOND: [&str; 5] = ["own", "plays", "you", "play", "members"];
+        // numbers of members and plays and for who asked for what plays,
+        // of which there are none.
+        const BEYOND: [&str; 6] = ["own", "plays", "you", "play", "members", "by"];
         let released = wrote_0_1_14();
         let (mut asked, mut requested) = (None, None);
         for (released, frame) in &released {
@@ -1302,10 +1315,12 @@ mod tests {
         let told = Frame::Told(Programme {
             playing: Some(song("One")),
             play: Some(7),
+            by: Some(member(4, "Bo")),
             people: vec![member(1, "Ada"), member(4, "Bo")],
         });
         let told = said(&told);
         assert_eq!((&told["play"], &told["members"]), (&json!(7), &json!([1, 4])));
+        assert_eq!(told["by"], json!({"id": 4, "name": "Bo"}));
         let names = json!({
             "is": "told",
             "playing": {"title": "One", "artist": song("One").artist, "album": "", "year": 1997},
@@ -1368,6 +1383,22 @@ mod tests {
         // One too few, and whose is which is not known.
         assert_eq!(told(r#","play":"7","members":[1]"#), (None, vec![None, None]));
         assert_eq!(told(r#","members":7"#), (None, vec![None, None]));
+
+        // Who asked for what plays is told by a name, or is not told.
+        let by = |playing: &str, by: &str| {
+            let said = format!(r#"{{"is":"told","playing":{playing},"people":[],"by":{by}}}"#);
+            match Frame::read(said.as_bytes()) {
+                Some(Frame::Told(told)) => told.by,
+                other => panic!("not a programme: {other:?}"),
+            }
+        };
+        let one = r#"{"title":"One"}"#;
+        assert_eq!(by(one, r#"{"id":4,"name":"Bo"}"#), Some(member(4, "Bo")));
+        assert_eq!(by(one, r#"{"id":"4","name":"Bo"}"#), Some(Member::unnumbered("Bo")));
+        for odd in ["null", "7", "\"Bo\"", r#"{"id":4}"#, r#"{"id":4,"name":7}"#] {
+            assert_eq!(by(one, odd), None, "{odd}");
+        }
+        assert_eq!(by("null", r#"{"id":4,"name":"Bo"}"#), None);
 
         // A later way of speaking of them is not this one.
         let accepted = |more: &str| {

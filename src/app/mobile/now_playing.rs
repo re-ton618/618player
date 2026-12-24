@@ -1,5 +1,6 @@
 //! The phone's Now Playing sheet, under the tab group: no header, no
-//! tabs. Shut, a bar of the artwork, the track's name and who made it, its
+//! tabs. Shut, a bar of the artwork, the track's name and who made it (and,
+//! in a room, which guest asked for it), its
 //! format's badges and the cell that puts it in a playlist; open, the artwork as large as its
 //! room lets it be over the name. A tap on the artwork blurs it under the
 //! lyrics; a double tap on them takes them away.
@@ -154,10 +155,14 @@ pub(super) fn bar(drag: impl Fn(View) -> View, open: impl Fn() + 'static) -> imp
         .child(dynamic(move || {
             let names = details
                 .get()
-                .map(|details| (details.title.clone(), details.artist.clone()));
+                .map(|details| (details.title, details.artist, details.added));
             match names {
-                Some((title, artist)) => {
+                Some((title, artist, added)) => {
                     let artist = artist.unwrap_or_else(|| SharedString::from("Unknown artist"));
+                    let artist = match added {
+                        Some(added) => format!("{artist} \u{b7} {added}").into(),
+                        None => artist,
+                    };
                     view()
                         .child(
                             text(title)
@@ -601,6 +606,9 @@ fn identity(details: &Details) -> View {
         ))
         .child(line(artist, BYLINE_TEXT_SIZE, FontWeight::NORMAL, muted))
         .when_some(album, View::child)
+        .when_some(details.added.clone(), |lines, added| {
+            lines.child(line(added, BYLINE_TEXT_SIZE, FontWeight::NORMAL, muted))
+        })
         .when_some(format, View::child)
 }
 
