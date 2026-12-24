@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use nsh_core::prelude::SharedString;
 
 use super::thumbnails::Source;
-use crate::library::{Album, Catalog, Track, VARIOUS_ARTISTS};
+use crate::library::{Album, Catalog, Search, Track, VARIOUS_ARTISTS};
 
 type StoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -215,18 +215,14 @@ impl State {
             added: i64,
         }
 
-        let query = query.trim().to_lowercase();
+        let search = Search::of(query);
         let mut found: Vec<Found> = Vec::new();
         for album in catalog.albums() {
             let tracks = tracks_of(album, &track);
             let Some(first) = tracks.first() else {
                 continue;
             };
-            let matches = query.is_empty()
-                || tracks
-                    .iter()
-                    .any(|track| track.search_key().contains(&query));
-            if !matches {
+            if !tracks.iter().any(|track| search.finds(track)) {
                 continue;
             }
             found.push(Found {
@@ -504,6 +500,29 @@ mod tests {
         // An album any of whose tracks the search finds.
         assert_eq!(listed(&mut state, &tracks, " di "), ["Cyan"]);
         assert!(listed(&mut state, &tracks, "nobody").is_empty());
+    }
+
+    #[test]
+    fn an_album_is_found_without_its_accents_and_punctuation_and_one_of_only_those_too() {
+        let tracks = [
+            track(1, "Ágætis byrjun", "Sigur Rós", 1999, 5),
+            track(2, "Svefn-g-englar", "Sigur Rós", 1999, 4),
+            track(3, "Powerage", "AC/DC", 1978, 3),
+            track(4, "!!!", "Chk Chk Chk", 2001, 2),
+            track(5, "!!!", "Chk Chk Chk", 2001, 2),
+            track(6, "???", "Nobody", 2001, 1),
+        ];
+        let mut state = State::default();
+        let mut found = |query: &str| listed(&mut state, &tracks, query);
+        assert_eq!(found("sigur ros"), ["Ágætis byrjun", "Svefn-g-englar"]);
+        assert_eq!(found("Sigur Rós"), ["Ágætis byrjun", "Svefn-g-englar"]);
+        assert_eq!(found("agaetis"), ["Ágætis byrjun"]);
+        assert_eq!(found("svefn g englar"), ["Svefn-g-englar"]);
+        assert_eq!(found("acdc"), ["Powerage"]);
+        assert_eq!(found("ac dc"), ["Powerage"]);
+        // One album of two songs, and not the other of only punctuation.
+        assert_eq!(found("!!!"), ["!!!"]);
+        assert_eq!(found("").len(), 5);
     }
 
     #[test]
