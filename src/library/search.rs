@@ -1,5 +1,6 @@
-//! What a search finds. It passes over accents and punctuation: "sigur
-//! ros" finds "Sigur Rós", and "acdc" finds "AC/DC" as "ac dc" does.
+//! What a search finds. It passes over accents and punctuation, those
+//! typed as those of the tags: "sigur ros" finds "Sigur Rós", "björk"
+//! finds "Bjork", and "acdc" finds "AC/DC" as "ac dc" does.
 //!
 //! Each track keeps what is searched of it folded ([`text_of`]), so that a
 //! keystroke folds what was typed and nothing else. The folded text is
@@ -12,9 +13,8 @@
 //! and by "ac/dc". A space is only ever found by a space or punctuation,
 //! so "therapist" does not find "The Rapist".
 //!
-//! Two searches are looked for as they are typed, but for their case: one
-//! that is only punctuation, of which folding leaves nothing, and one with
-//! an accent in it, as whoever types an accent means it.
+//! A search that is only punctuation, of which folding leaves nothing, is
+//! looked for as it is typed.
 
 use icu_normalizer::ComposingNormalizerBorrowed;
 
@@ -29,7 +29,7 @@ const JOINT: char = '-';
 pub(crate) enum Search {
     /// Nothing was typed: every track is found.
     Everything,
-    /// Looked for in the tags and the path as they are, in lower case.
+    /// Only punctuation: looked for in the tags and the path as they are.
     Typed(String),
     /// Looked for in the folded text.
     Folded(String),
@@ -42,8 +42,8 @@ impl Search {
             return Self::Everything;
         }
         let mut folded = String::with_capacity(typed.len());
-        let accented = fold(&mut folded, &typed, false);
-        if accented || folded.is_empty() {
+        fold(&mut folded, &typed, false);
+        if folded.is_empty() {
             Self::Typed(typed)
         } else {
             Self::Folded(folded)
@@ -71,24 +71,21 @@ pub(super) fn text_of(tags: &str, path: &str) -> String {
     text
 }
 
-/// Adds `text`, which is in lower case, to `folded`; true when that took
-/// an accent off, or spelled out a letter like "ß".
-fn fold(folded: &mut String, text: &str, is_path: bool) -> bool {
+/// Adds `text`, which is in lower case, to `folded`.
+fn fold(folded: &mut String, text: &str, is_path: bool) {
     // Most text, and the same letters decomposed.
     if text.is_ascii() {
         return fold_letters(folded, text.chars(), is_path);
     }
     let mut letters = String::with_capacity(text.len());
-    let accented = fold_letters(&mut letters, decomposed(text).chars(), is_path);
+    fold_letters(&mut letters, decomposed(text).chars(), is_path);
     // What kept its marks is one letter again: "и" does not find "й", nor
     // the beginning of a Korean syllable the whole of it.
     folded.extend(ComposingNormalizerBorrowed::new_nfc().normalize_iter(letters.chars()));
-    accented
 }
 
 /// [`fold`], of decomposed letters.
-fn fold_letters(folded: &mut String, letters: impl Iterator<Item = char>, is_path: bool) -> bool {
-    let mut accented = false;
+fn fold_letters(folded: &mut String, letters: impl Iterator<Item = char>, is_path: bool) {
     // What parts the last letter from the next, when something does.
     let mut gap = None;
     // An accent here is taken off: the letter before is one that does
@@ -100,7 +97,7 @@ fn fold_letters(folded: &mut String, letters: impl Iterator<Item = char>, is_pat
                 folded.push('\n');
                 (gap, bare) = (None, true);
             }
-            '\u{0300}'..='\u{036f}' if bare => accented = true,
+            '\u{0300}'..='\u{036f}' if bare => {}
             letter if is_unseen(letter) => {}
             letter if is_separator(letter) || letter == '\u{2bc}' => {
                 let parts = letter.is_whitespace()
@@ -121,18 +118,13 @@ fn fold_letters(folded: &mut String, letters: impl Iterator<Item = char>, is_pat
                     folded.push(gap);
                 }
                 match plain_letters(letter) {
-                    Some(plain) => {
-                        folded.push_str(plain);
-                        // The other form of a letter is no accent.
-                        accented |= letter != 'ς';
-                    }
+                    Some(plain) => folded.push_str(plain),
                     None => folded.push(letter),
                 }
                 bare = takes_accents_off(letter);
             }
         }
     }
-    accented
 }
 
 /// Whether `text` has `wanted` anywhere in it, both folded.
@@ -232,15 +224,21 @@ mod tests {
     }
 
     #[test]
-    fn a_search_with_an_accent_finds_what_is_written_with_it() {
-        assert!(finds("RÓS", "Sigur Rós"));
-        assert!(finds("ágætis", "Ágætis byrjun"));
-        assert!(finds("straße", "Straße"));
-        assert!(!finds("rós", "Sigur Ros"));
-        assert!(!finds("ágætis", "Agaetis"));
-        // As it was before accents were passed over: punctuation counts.
-        assert!(finds("ró-s", "Ró-s"));
-        assert!(!finds("rós", "Ró-s"));
+    fn a_search_with_an_accent_finds_what_is_written_with_it_and_without() {
+        for (typed, title) in [
+            ("RÓS", "Sigur Rós"),
+            ("rós", "Sigur Ros"),
+            ("ro\u{301}s", "Sigur Rós"),
+            ("Björk", "Bjork"),
+            ("ágætis", "Ágætis byrjun"),
+            ("ágætis", "Agaetis"),
+            ("straße", "Straße"),
+            ("straße", "STRASSE"),
+            ("rós", "Ró-s"),
+            ("ró-s", "Ros"),
+        ] {
+            assert!(finds(typed, title), "{typed} finds {title}");
+        }
     }
 
     #[test]
