@@ -41,6 +41,10 @@ pub(crate) mod presence {
 /// what a search found.
 pub(crate) mod mornye;
 
+/// The key two devices agree on over a code one shows and the other is
+/// typed.
+pub(crate) mod pake;
+
 /// The room friends are let into, and the invite to it.
 pub(crate) mod room;
 
