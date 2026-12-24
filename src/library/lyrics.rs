@@ -2,6 +2,8 @@
 //! from its tags. Timed lines (LRC) are kept with their times, so the
 //! line being sung can be followed; plain text is kept as its lines.
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::Path;
 
 use lofty::config::ParseOptions;
@@ -72,10 +74,44 @@ pub(super) fn tagged(tags: &[Tag], most: usize) -> Option<Lyrics> {
 
 /// An `.lrc` beside the file, its name the file's own.
 fn sidecar(path: &Path) -> Option<Lyrics> {
+    beside(path).map(|(_, lyrics)| lyrics)
+}
+
+/// What the `.lrc` beside the file at `path` says, as it is written and as
+/// it reads; none when there is none or it holds no lyrics.
+pub(super) fn beside(path: &Path) -> Option<(String, Lyrics)> {
     ["lrc", "LRC"].into_iter().find_map(|extension| {
         let bytes = std::fs::read(path.with_extension(extension)).ok()?;
-        parse(&String::from_utf8_lossy(&bytes))
+        let written = String::from_utf8_lossy(&bytes).into_owned();
+        let lyrics = parse(&written)?;
+        Some((written, lyrics))
     })
+}
+
+/// Writes `words` in an `.lrc` beside the song at `path`, and tells whether
+/// lyrics are there now: these, or ones that came meanwhile. No file that
+/// is there is written over, whatever it holds.
+pub(super) fn put_beside(path: &Path, words: &str) -> bool {
+    if beside(path).is_some() {
+        return true;
+    }
+    // A song that is gone has no file its words belong to.
+    if !path.is_file() {
+        return false;
+    }
+    let to = path.with_extension("lrc");
+    let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&to) else {
+        return false;
+    };
+    let written = file
+        .write_all(words.as_bytes())
+        .and_then(|()| file.sync_all());
+    if written.is_err() {
+        // Half a file is no file.
+        drop(file);
+        let _ = std::fs::remove_file(&to);
+    }
+    written.is_ok()
 }
 
 /// LRC when any line is timed, else plain lines; none when it is blank.
@@ -257,5 +293,24 @@ mod tests {
         std::fs::write(dir.path().join("song.lrc"), "[00:01.00]Hello").unwrap();
         let lyrics = load(&track).unwrap().unwrap();
         assert_eq!(texts(&lyrics), [(Some(1_000), "Hello")]);
+    }
+
+    #[test]
+    fn words_are_put_beside_a_song_that_is_there_and_over_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (track, lrc) = (dir.path().join("a.b.flac"), dir.path().join("a.b.lrc"));
+        assert!(!put_beside(&track, "New"), "the song is gone");
+        assert!(!lrc.exists());
+
+        std::fs::write(&track, b"not audio").unwrap();
+        assert!(put_beside(&track, "New"));
+        assert_eq!(std::fs::read_to_string(&lrc).unwrap(), "New");
+        // Lyrics that are there are the song's.
+        assert!(put_beside(&track, "Newer"));
+        assert_eq!(std::fs::read_to_string(&lrc).unwrap(), "New");
+        // A file that holds none is somebody's all the same.
+        std::fs::write(&lrc, "[ar:Only tags]").unwrap();
+        assert!(!put_beside(&track, "Newer"));
+        assert_eq!(std::fs::read_to_string(&lrc).unwrap(), "[ar:Only tags]");
     }
 }

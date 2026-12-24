@@ -13,6 +13,7 @@ mod listening;
 mod listing;
 mod lists;
 mod lyrics;
+mod lyrics_lookup;
 mod media_session;
 mod mixes_tab;
 mod mobile;
@@ -168,6 +169,9 @@ pub(crate) struct Model {
     artists: artists::State,
     /// The current track's lyrics, which the Now Playing tab shows.
     lyrics: lyrics::State,
+    /// Looking them up online for a track that has none (the Settings
+    /// tab turns it on).
+    lyrics_lookup: lyrics_lookup::State,
     /// What the Stats tab shows.
     stats: stats_tab::State,
     /// The songs the library has more than one file of, and what is
@@ -237,6 +241,7 @@ impl Default for Model {
             albums: albums::State::default(),
             artists: artists::State::default(),
             lyrics: lyrics::State::default(),
+            lyrics_lookup: lyrics_lookup::State::default(),
             stats: stats_tab::State::default(),
             duplicates: duplicates::State::default(),
             sleep_timer: sleep_timer::State::default(),
@@ -545,6 +550,9 @@ enum Message {
     FileDeleted(i64),
     /// The Duplicates tab was used, or what it asked for came back.
     Duplicates(duplicates::Message),
+    /// Looking up lyrics was turned on or off (the Settings tab), or what
+    /// it asked for came back.
+    LyricsLookup(lyrics_lookup::Message),
     /// Every setting is to be backed up to a file the user chooses.
     BackUpPressed,
     /// A backup the user chooses is to be taken up.
@@ -580,6 +588,8 @@ enum Effect {
     LoadPlaylistArtwork(playlists::ArtworkRequest),
     /// Reads the current track's lyrics.
     LoadLyrics(lyrics::Request),
+    /// What looking up lyrics asks for.
+    LyricsLookup(lyrics_lookup::Work),
     ScrollToTop(Listing),
     Player(audio::Command),
     /// Plays a short sound that tells the user something happened.
@@ -827,6 +837,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     effects.extend(model.sync_queued());
     effects.extend(model.sync_playlist_artwork());
     effects.extend(model.sync_lyrics());
+    effects.extend(lyrics_lookup::sync(model));
     effects.extend(model.sync_mornye());
     effects.extend(room::sync(model));
     effects.extend(model.save_session(closing));
@@ -918,6 +929,9 @@ impl Model {
                 }
                 LibraryEvent::TagsWritten(written) => {
                     return tag_editor::written(self, written);
+                }
+                LibraryEvent::LyricsLookup { track, lookup } => {
+                    lyrics_lookup::told(self, track, lookup);
                 }
                 LibraryEvent::Failed(error) => {
                     crate::platform::report_error(&format!("Library failed: {error}"));
@@ -1565,6 +1579,7 @@ impl Model {
             }
             Message::FileDeleted(track_id) => return self.file_deleted(track_id),
             Message::Duplicates(message) => return duplicates::update(self, message),
+            Message::LyricsLookup(message) => return lyrics_lookup::update(self, message),
             Message::TagEditor(message) => return tag_editor::update(self, message),
             // The session is given out by `update`, which also waits for
             // the room to be left.
@@ -1747,6 +1762,7 @@ impl Model {
             adaptive_theme: theme.adaptive,
             discord_presence: crate::platform::presence::saved(),
             mornye: mornye::State::restored(),
+            lyrics_lookup: lyrics_lookup::State::restored(),
             room: room::State::restored(),
             list_preferences: lists::saved(),
             dates: dates::saved(),

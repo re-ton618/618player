@@ -483,6 +483,8 @@ fn lyrics_over(store: Store, tapped: impl Fn() + Copy + 'static) -> impl IntoEle
             Shown::Nothing => notice("Nothing is playing."),
             Shown::Reading => notice("Reading lyrics\u{2026}"),
             Shown::Missing => notice("No lyrics for this track."),
+            Shown::LookingUp => notice("Looking for lyrics on LRCLIB\u{2026}"),
+            Shown::Instrumental => notice("This track is instrumental, says LRCLIB."),
             Shown::Unsent => notice("No lyrics came with this track."),
             Shown::Ready(lyrics) => lines(store, lyrics, tapped).into_element(),
         }))
