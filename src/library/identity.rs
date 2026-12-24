@@ -873,7 +873,7 @@ fn closing_of(letters: &[char], start: usize) -> Option<usize> {
 /// Text in Unicode's compatibility decomposition (NFKD), in lower case:
 /// an accented letter as the letter and its accent, a full-width letter
 /// or a ligature as the plain letters.
-fn decomposed(text: &str) -> String {
+pub(super) fn decomposed(text: &str) -> String {
     // An acute accent on its own is an apostrophe badly typed; decomposed
     // it would be a space and an accent.
     let letters = text
@@ -914,12 +914,7 @@ fn fold_text(text: &str) -> String {
         match letter {
             // An accent to take off, or one with no letter to be on.
             '\u{0300}'..='\u{036f}' if bare || run == 0 => {}
-            // Variation selectors, and what is there without being seen.
-            '\u{fe00}'..='\u{fe0f}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{2060}'
-            | '\u{feff}'
-            | '\u{ad}' => {}
+            letter if is_unseen(letter) => {}
             // Apostrophes join: "Don't" is "dont".
             '\'' | '`' | '\u{2bc}' | '\u{2018}' | '\u{2019}' | '\u{2032}' => {}
             // "R.E.M." is "rem"; "Mr. X" is "mr x".
@@ -935,27 +930,13 @@ fn fold_text(text: &str) -> String {
             }
             '\u{0300}'..='\u{036f}' => folded.push(letter),
             letter => {
-                match letter {
-                    'ß' => folded.push_str("ss"),
-                    'æ' => folded.push_str("ae"),
-                    'œ' => folded.push_str("oe"),
-                    'þ' => folded.push_str("th"),
-                    'ø' => folded.push('o'),
-                    'đ' | 'ð' => folded.push('d'),
-                    'ł' => folded.push('l'),
-                    'ħ' => folded.push('h'),
-                    'ı' => folded.push('i'),
-                    'ς' => folded.push('σ'),
-                    letter => folded.push(letter),
+                match plain_letters(letter) {
+                    Some(plain) => folded.push_str(plain),
+                    None => folded.push(letter),
                 }
                 run += 1;
                 last = letter;
-                bare = letter == 'е'
-                    || letter.is_ascii_alphabetic()
-                    || matches!(
-                        letter,
-                        '\u{c0}'..='\u{24f}' | '\u{370}'..='\u{3ff}' | '\u{1e00}'..='\u{1eff}'
-                    );
+                bare = takes_accents_off(letter);
             }
         }
     }
@@ -963,10 +944,47 @@ fn fold_text(text: &str) -> String {
     folded
 }
 
+/// What `letter`, decomposed and in lower case, is folded to, when that
+/// is not itself: those no decomposition takes apart.
+pub(super) fn plain_letters(letter: char) -> Option<&'static str> {
+    Some(match letter {
+        'ß' => "ss",
+        'æ' => "ae",
+        'œ' => "oe",
+        'þ' => "th",
+        'ø' => "o",
+        'đ' | 'ð' => "d",
+        'ł' => "l",
+        'ħ' => "h",
+        'ı' => "i",
+        'ς' => "σ",
+        _ => return None,
+    })
+}
+
+/// Whether `letter` is the same letter without the accents after it: a
+/// Latin or Greek one, or the Cyrillic "е".
+pub(super) fn takes_accents_off(letter: char) -> bool {
+    letter == 'е'
+        || letter.is_ascii_alphabetic()
+        || matches!(
+            letter,
+            '\u{c0}'..='\u{24f}' | '\u{370}'..='\u{3ff}' | '\u{1e00}'..='\u{1eff}'
+        )
+}
+
+/// Variation selectors, and what is there without being seen.
+pub(super) fn is_unseen(letter: char) -> bool {
+    matches!(
+        letter,
+        '\u{fe00}'..='\u{fe0f}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}' | '\u{ad}'
+    )
+}
+
 /// Space and punctuation, of the scripts tags are written in: what parts
 /// two words and is no part of either. Everything else is kept, so that
 /// letters, marks, symbols and emoji of any script are.
-fn is_separator(letter: char) -> bool {
+pub(super) fn is_separator(letter: char) -> bool {
     letter.is_whitespace()
         || letter.is_control()
         || letter.is_ascii_punctuation()
