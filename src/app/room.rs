@@ -814,8 +814,8 @@ pub(super) struct State {
     last_sought: u64,
 }
 
-/// Outside, with no name: one whose guests may keep what plays, and that
-/// plays its own copies.
+/// Outside, with no name: one whose guests only listen to what plays, and
+/// that plays its own copies.
 impl Default for State {
     fn default() -> Self {
         Self {
@@ -826,7 +826,7 @@ impl Default for State {
             saved_name: String::new(),
             played: Vec::new(),
             played_changed: false,
-            keeping: true,
+            keeping: false,
             keep_in: None,
             delay_ms: 0,
             last_ticket: 0,
@@ -3058,7 +3058,7 @@ pub(super) mod tests {
         Effect::Room(Command::Open {
             session,
             name: name.to_owned(),
-            keeping: true,
+            keeping: false,
         })
     }
 
@@ -4180,21 +4180,21 @@ pub(super) mod tests {
         assert_eq!(room.host_note(), None);
 
         // The choice is kept, and told the link while there is a room.
-        assert!(room.keeping());
+        assert!(!room.keeping());
         let chosen = [
-            Effect::SaveRoomKeeping(false),
-            Effect::Room(Command::Keeping(false)),
+            Effect::SaveRoomKeeping(true),
+            Effect::Room(Command::Keeping(true)),
         ];
-        assert_eq!(room.update(Message::KeepingChosen(false)), chosen);
-        assert_eq!(room.update(Message::KeepingChosen(false)), []);
+        assert_eq!(room.update(Message::KeepingChosen(true)), chosen);
+        assert_eq!(room.update(Message::KeepingChosen(true)), []);
         let _ = room.update(Message::LeavePressed);
-        assert_eq!(room.update(Message::KeepingChosen(true)), [Effect::SaveRoomKeeping(true)]);
+        assert_eq!(room.update(Message::KeepingChosen(false)), [Effect::SaveRoomKeeping(false)]);
         // And the next room opens with it.
-        let _ = room.update(Message::KeepingChosen(false));
+        let _ = room.update(Message::KeepingChosen(true));
         let opened = Effect::Room(Command::Open {
             session: 2,
             name: NAMELESS.to_owned(),
-            keeping: false,
+            keeping: true,
         });
         assert_eq!(room.update(Message::CreatePressed), [opened]);
 

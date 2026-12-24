@@ -7,6 +7,7 @@ use nsh_core::prelude::*;
 use super::CELL_PADDING;
 use crate::app::queue::Repeat;
 use crate::app::store::Store;
+use crate::app::view::room::{guests_keep, GUESTS_KEEP};
 use crate::app::Message;
 use crate::theme::CHROME_BORDER_WIDTH;
 use crate::ui::{self, label_column_row, section_title};
@@ -134,21 +135,6 @@ pub(super) fn page(store: Store) -> View {
                     percent.saturating_add(LISTEN_STEP).min(MAX_LISTEN_PERCENT)
                 })),
         );
-    // A room's files are its host's to give: the guests of this player's
-    // rooms keep what plays, or only listen to it.
-    let keeping = store.select(|model| model.room.keeping());
-    let keep = move |label, on: bool| {
-        ui::choice(
-            label,
-            move || keeping.get() == on,
-            move || {
-                let chosen = crate::app::room::Message::KeepingChosen(on);
-                store.dispatch(Message::Room(chosen));
-            },
-        )
-        .border_l_1()
-        .border_color(border)
-    };
     // In another player's room, a track this library has is played from
     // here, or the host's file of it is taken all the same.
     let plays_own = store.select(|model| model.room.plays_own());
@@ -167,9 +153,8 @@ pub(super) fn page(store: Store) -> View {
     let page = page
         .child(section_title("Listen Together"))
         .child(
-            label_column_row("Guests keep tracks")
-                .child(keep("Off", false))
-                .child(keep("On", true)),
+            label_column_row(GUESTS_KEEP)
+                .children(guests_keep(store).map(|cell| cell.border_l_1().border_color(border))),
         )
         .child(
             label_column_row("Play my own copy of a room's track")

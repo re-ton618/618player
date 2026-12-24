@@ -1,8 +1,8 @@
 //! Whether the guests of a room this player hosts may keep what plays in
-//! it: the user's choice in Settings, kept beside the workspace as a line
-//! of text.
+//! it: the user's choice, in Settings and where a room is opened, kept
+//! beside the workspace as a line of text.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::settings::YesOrNo;
 
@@ -16,13 +16,19 @@ const CHOICE: YesOrNo = YesOrNo {
     called: "room keeping",
 };
 
-/// What the user chose last; at first, that they may.
+/// What the user chose last; at first, that they only listen.
 pub(super) fn saved() -> bool {
-    match CHOICE.load_from(&keeping_path()) {
-        Ok(keeping) => keeping.unwrap_or(true),
+    saved_at(&keeping_path())
+}
+
+/// The choice in the file at `path`. Without one, or with one that cannot
+/// be read, the host's files are not given away.
+fn saved_at(path: &Path) -> bool {
+    match CHOICE.load_from(path) {
+        Ok(keeping) => keeping.unwrap_or(false),
         Err(error) => {
             eprintln!("Room keeping restore failed: {error}");
-            true
+            false
         }
     }
 }
@@ -45,14 +51,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_choice_round_trips_and_a_new_file_lets_guests_keep() {
+    fn guests_only_listen_until_the_user_chose_and_a_choice_is_kept() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("nested/keeping.txt");
-        assert_eq!(CHOICE.load_from(&path).unwrap(), None);
+        assert!(!saved_at(&path));
         for keeping in [false, true] {
             CHOICE.save_to(&path, keeping).unwrap();
-            assert_eq!(CHOICE.load_from(&path).unwrap(), Some(keeping));
+            assert_eq!(saved_at(&path), keeping);
         }
+        // A file that says nothing this player knows gives nothing away.
+        std::fs::write(&path, "618player-room-keeping-v9\nguests=keep\n").unwrap();
+        assert!(!saved_at(&path));
         assert!(CHOICE.parse("618player-room-keeping-v9\nguests=keep\n").is_err());
         assert!(CHOICE.parse(&format!("{HEADER}\nguests=all\n")).is_err());
         assert!(CHOICE.parse(&format!("{HEADER}\n")).is_err());

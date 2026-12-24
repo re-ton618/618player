@@ -3578,7 +3578,7 @@ mod tests {
         let opened = Command::Open {
             session: 1,
             name: "Someone".to_owned(),
-            keeping: true,
+            keeping: false,
         };
         assert_eq!(
             update(&mut app, Message::Room(room::Message::CreatePressed)),
