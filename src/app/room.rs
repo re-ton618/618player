@@ -24,7 +24,8 @@
 //! unasked; what is taken is fetched from the guest a file at a time, put
 //! in the host's library beside the tracks it kept, and queued once the
 //! library knows it ([`take_in`]): up next, behind what was asked for
-//! before it. A playlist becomes one of the host's.
+//! before it and what the host put up next. A playlist becomes one of the
+//! host's.
 //!
 //! A file is not sent to a player that has the song ([`own`]). A guest
 //! whose library holds what the room plays is told what song it is, plays
@@ -2835,24 +2836,21 @@ pub(super) fn take_in(model: &mut Model) -> Vec<Effect> {
 
 /// Queues the library's track `id` for the guest who asked for it: up
 /// next, behind what the guests asked for before it and has not played
-/// yet. Behind everything queued it would not be heard: a track that is
-/// pressed has the whole of its list queued behind it.
+/// yet, and behind what the host itself put up next. Behind everything
+/// queued it would not be heard: a track that is pressed has the whole of
+/// its list queued behind it.
 fn enqueue(model: &mut Model, id: i64) {
-    let entry = model.queue.play_next(id);
-    let current = model.queue.current_index();
-    let ahead = |key: &u64| {
-        let index = model.queue.index_of(*key)?;
-        current.is_none_or(|current| index > current).then_some(index)
-    };
     let Place::Hosting { upcoming, .. } = &mut model.room.place else {
         return;
     };
-    upcoming.retain(|key| ahead(key).is_some());
-    let last = upcoming.iter().filter_map(ahead).max();
+    let queue = &mut model.queue;
+    let current = queue.current_index();
+    upcoming.retain(|&key| {
+        let index = queue.index_of(key);
+        index.is_some_and(|index| current.is_none_or(|current| index > current))
+    });
+    let entry = queue.play_behind(upcoming, id);
     upcoming.push(entry.key);
-    if let Some(last) = last {
-        model.queue.move_to(entry.key, last);
-    }
 }
 
 /// Asks the host of the room this player is in to queue the track of its
@@ -4576,6 +4574,41 @@ pub(super) mod tests {
         assert_eq!(room.settle(), []);
         assert_eq!(room.update(Message::RequestDismissed(key)), []);
         assert!(!room.has_requests());
+    }
+
+    #[test]
+    fn what_the_guests_ask_for_keeps_its_order_whatever_the_host_puts_up_next() {
+        let queued = |model: &Model| -> Vec<i64> {
+            model.queue.entries().iter().map(|entry| entry.track_id).collect()
+        };
+        let mut model = Model {
+            room: hosting(),
+            ..Model::default()
+        };
+        model.queue.replace([10, 20, 30], 0);
+
+        // Without the host putting anything up next.
+        for id in [1, 2, 3] {
+            enqueue(&mut model, id);
+        }
+        assert_eq!(queued(&model), [10, 1, 2, 3, 20, 30]);
+
+        // What the host puts there is ahead of the guests', in its order.
+        model.queue.play_next([100]);
+        enqueue(&mut model, 4);
+        model.queue.play_next([101]);
+        assert_eq!(queued(&model), [10, 100, 101, 1, 2, 3, 4, 20, 30]);
+
+        // One that played or was removed is waited behind no more.
+        model.queue.go_to(6);
+        enqueue(&mut model, 5);
+        assert_eq!(queued(&model)[6..], [4, 5, 20, 30]);
+        let five = model.queue.entries()[7].key;
+        model.queue.remove(five);
+        model.queue.play_next([102]);
+        enqueue(&mut model, 6);
+        enqueue(&mut model, 7);
+        assert_eq!(queued(&model)[6..], [4, 102, 6, 7, 20, 30]);
     }
 
     #[test]
