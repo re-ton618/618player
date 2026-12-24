@@ -47,15 +47,16 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use iroh::endpoint::{
-    presets, ApplicationClose, Connection, ConnectionError, Incoming, QuicTransportConfig,
+    presets, ApplicationClose, Builder, Connection, ConnectionError, Incoming, QuicTransportConfig,
     RecvStream, SendStream, VarInt,
 };
-use iroh::{Endpoint, EndpointAddr, EndpointId};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::{channel, unbounded_channel, Sender, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
@@ -325,7 +326,11 @@ async fn room(
         } => {
             let bound = until_left(commands, async {
                 let host = EndpointId::from_bytes(&invite.host).map_err(|_| WRONG.to_owned())?;
-                let endpoint = Endpoint::builder(presets::N0)
+                let host = match nearby() {
+                    Some(at) => EndpointAddr::new(host).with_ip_addr(at),
+                    None => host.into(),
+                };
+                let endpoint = builder()
                     .transport_config(guest_transport())
                     .bind()
                     .await
@@ -347,7 +352,7 @@ async fn room(
                 }
                 Ok(Ok((endpoint, host))) => {
                     let asking = Asking {
-                        host: host.into(),
+                        host,
                         secret: invite.secret,
                         name,
                         patience: CONNECT_TIME,
@@ -409,18 +414,43 @@ async fn until_left<T>(
     }
 }
 
+/// Where a room is opened and looked for on this computer alone, in a build
+/// for working on the app that has `PLAYER618_ROOM_PORT` in its environment:
+/// two players at one desk then meet by that port, and nothing of them
+/// reaches the network. A released build knows of no such thing.
+fn nearby() -> Option<SocketAddr> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let port = std::env::var("PLAYER618_ROOM_PORT").ok()?.parse().ok()?;
+    Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+}
+
+/// What a room's endpoint is made with: n0's lookup and its relays, or
+/// neither where rooms are kept to this computer ([`nearby`]).
+fn builder() -> Builder {
+    match nearby() {
+        Some(_) => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled),
+        None => Endpoint::builder(presets::N0),
+    }
+}
+
 /// A host's endpoint, under a key of its own, once it can be found from
 /// outside; and the secret of its room's invite.
 async fn open() -> Result<(Endpoint, [u8; SECRET_LENGTH]), String> {
     let mut secret = [0; SECRET_LENGTH];
     getrandom::fill(&mut secret)
         .map_err(|error| format!("The system gave no randomness for an invite: {error}"))?;
-    let endpoint = Endpoint::builder(presets::N0)
+    let unopened = |error: &dyn std::fmt::Display| format!("The room could not be opened: {error}");
+    let builder = builder()
         .alpns(vec![ALPN.to_vec()])
-        .transport_config(host_transport())
-        .bind()
-        .await
-        .map_err(|error| format!("The room could not be opened: {error}"))?;
+        .transport_config(host_transport());
+    if let Some(at) = nearby() {
+        let builder = builder.clear_ip_transports().bind_addr(at);
+        let endpoint = builder.map_err(|error| unopened(&error))?.bind().await;
+        return Ok((endpoint.map_err(|error| unopened(&error))?, secret));
+    }
+    let endpoint = builder.bind().await.map_err(|error| unopened(&error))?;
     if timeout(ONLINE_TIME, endpoint.online()).await.is_err() {
         note(format_args!(
             "the room's endpoint reached no relay within {ONLINE_TIME:?}"
@@ -2509,7 +2539,6 @@ fn same(one: &[u8; SECRET_LENGTH], other: &[u8; SECRET_LENGTH]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use iroh::RelayMode;
     use tokio::task::JoinHandle;
 
     use super::super::{Member, Programme, Song};
