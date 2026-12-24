@@ -1,7 +1,8 @@
 //! The Listen Together tab: floating pieces, as the Mornye tab's one. In no
 //! room, Listen Together: the cell that opens a room and the cell that joins
 //! one, which gives way to the row a friend's join code is pasted in, over
-//! what this player is called in a room. Hosting, the room's join code
+//! what this player is called in a room and whether the guests of the one
+//! it opens may keep its tracks. Hosting, the room's join code
 //! beside the cell that copies it and the cell that closes the room, and in
 //! a second piece the room's participants: who asks to be let in and who
 //! is in, each beside what the host may do with them, and what it lets
@@ -22,7 +23,7 @@
 //! narrow, and no taller than the tab leaves them room for: a list that is
 //! longer scrolls in its piece.
 
-use nsh_base::{button, theme};
+use nsh_base::{button, theme, ButtonElement};
 use nsh_core::prelude::*;
 
 use super::mornye::{action, names, row};
@@ -65,6 +66,8 @@ const FAILED_TINT: f32 = 0.12;
 /// a name as long as one is shown.
 const CODE_LENGTH: u32 = 256;
 const NAME_LENGTH: u32 = 40;
+/// What the choice of [`guests_keep`] is called, here and in Settings.
+pub(super) const GUESTS_KEEP: &str = "Guests keep tracks";
 
 /// What the second piece shows, beside the room's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,8 +213,9 @@ fn list(rows: impl IntoElement, most: Option<f32>) -> impl IntoElement {
 
 /// In no room: Listen Together, the cells that open a room and that join
 /// one, or the row a join code is pasted in once that one is pressed; what
-/// this player is called in a room; and why the last room was not opened
-/// or joined, or ended.
+/// this player is called in a room; unless one is being joined, whether
+/// the guests of the one that is opened may keep its tracks; and why the
+/// last room was not opened or joined, or ended.
 fn outside(store: Store, pasted: Signal<String>, joining: Signal<bool>) -> View {
     let border = move || theme().border;
     let name = store.select(|model| model.room.name().to_owned());
@@ -259,9 +263,29 @@ fn outside(store: Store, pasted: Signal<String>, joining: Signal<bool>) -> View 
             }
         }))
         .child(named)
+        .child(when(computed(move || !joining.get()), move || {
+            let [off, on] = guests_keep(store);
+            row(ui::ROW_HEIGHT)
+                .child(label(GUESTS_KEEP))
+                .child(off)
+                .child(on.border_l_1().border_color(border))
+        }))
         .child(when(wrong, move || {
             ui::warning_strip(why).border_t_1().border_color(border)
         }))
+}
+
+/// The cells that choose whether the guests of this player's rooms only
+/// listen to what plays or keep it: a room's files are its host's to give.
+pub(super) fn guests_keep(store: Store) -> [ButtonElement; 2] {
+    let keeping = store.select(|model| model.room.keeping());
+    [("Off", false), ("On", true)].map(|(label, on)| {
+        ui::choice(
+            label,
+            move || keeping.get() == on,
+            move || store.dispatch(Message::Room(RoomMessage::KeepingChosen(on))),
+        )
+    })
 }
 
 /// The row a friend's join code is pasted in, beside the cell that joins
@@ -307,10 +331,10 @@ fn entry(store: Store, pasted: Signal<String>, joining: Signal<bool>) -> View {
 }
 
 /// The cell that names what the rest of its row holds, as wide as a
-/// setting's label, with its right edge.
+/// setting's label, wider when the name needs it, with its right edge.
 fn label(says: &'static str) -> View {
     view()
-        .w(px(ui::LABEL_COLUMN_WIDTH))
+        .min_w(px(ui::LABEL_COLUMN_WIDTH))
         .h_full()
         .flex_shrink_0()
         .px(px(CELL_PADDING))

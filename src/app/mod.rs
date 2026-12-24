@@ -978,7 +978,7 @@ impl Model {
             }
             Message::PlayNextPressed(track_id) => {
                 if self.track_positions.contains_key(&track_id) {
-                    self.queue.play_next(track_id);
+                    self.queue.play_next([track_id]);
                 }
             }
             Message::AddToQueuePressed(track_id) => {
@@ -1729,15 +1729,11 @@ impl Model {
         effects
     }
 
-    /// `listed` plays right after the current track (`next`), in its
-    /// order, or after everything queued.
+    /// `listed` plays, in its order, up next (`next`) or after everything
+    /// queued.
     fn enqueue(&mut self, listed: Vec<i64>, next: bool) {
         if next {
-            // The last first: each goes right behind the current one, so
-            // they come in their order.
-            for &track_id in listed.iter().rev() {
-                self.queue.play_next(track_id);
-            }
+            self.queue.play_next(listed);
         } else {
             for track_id in listed {
                 self.queue.add(track_id);
@@ -3594,7 +3590,7 @@ mod tests {
         let opened = Command::Open {
             session: 1,
             name: "Someone".to_owned(),
-            keeping: true,
+            keeping: false,
         };
         assert_eq!(
             update(&mut app, Message::Room(room::Message::CreatePressed)),
@@ -5845,9 +5841,20 @@ mod tests {
         assert_eq!(queued_ids(&app), [4, 1, 2, 3, 4]);
         assert_eq!(current_id(&app), Some(4));
 
+        // Put up next again, it is behind what was put there before.
+        let _ = update(&mut app, Message::PlayNextPressed(4));
+        let again = Message::AlbumQueuePressed {
+            album: album.clone(),
+            next: true,
+        };
+        let _ = update(&mut app, again);
+        assert_eq!(queued_ids(&app), [4, 1, 2, 3, 4, 1, 2, 3, 4]);
+        let _ = update(&mut app, Message::AlbumPlayPressed(album));
+        assert_eq!(queued_ids(&app), [1, 2, 3]);
+
         // An album the library does not have queues nothing.
         let _ = update(&mut app, Message::AlbumPlayPressed("no such album".into()));
-        assert_eq!(queued_ids(&app), [4, 1, 2, 3, 4]);
+        assert_eq!(queued_ids(&app), [1, 2, 3]);
     }
 
     #[test]
