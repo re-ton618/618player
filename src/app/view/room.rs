@@ -722,7 +722,7 @@ fn label_cell(says: impl Into<SharedString>) -> View {
 fn guest(store: Store, joining: Signal<bool>, beside: bool) -> View {
     let people = store.select(|model| {
         let host = model.room.host().unwrap_or_default().to_owned();
-        (host, model.room.listeners().to_vec())
+        (host, model.room.listeners())
     });
     let rows = dynamic(move || {
         let (host, listeners) = people.get();

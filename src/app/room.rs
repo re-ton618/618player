@@ -62,7 +62,7 @@ use crate::audio::{self, Arriving};
 use crate::library::received::{About, Received};
 use crate::library::{LibraryCommand, Lyrics, Track, TrackIdentity};
 use crate::platform::room::{
-    Command, Entered, Event, Heard, Invite, Programme, Reply, Requested, Song, Timing,
+    Command, Entered, Event, Heard, Invite, Member, Programme, Reply, Requested, Song, Timing,
     MOST_LISTED, MOST_REQUESTS, MOST_TRACK,
 };
 
@@ -163,10 +163,14 @@ impl Programme {
             album: kept(&song.album, MOST_TITLE),
             year: song.year,
         };
-        let people = self.people.iter().take(MOST_PEOPLE);
+        let member = |member: Member| Member {
+            id: member.id,
+            name: called(&kept(&member.name, MOST_NAME)),
+        };
         Self {
             playing: self.playing.map(song),
-            people: people.map(|name| called(&kept(name, MOST_NAME))).collect(),
+            play: self.play,
+            people: self.people.into_iter().take(MOST_PEOPLE).map(member).collect(),
         }
     }
 }
@@ -286,6 +290,9 @@ enum Place {
         guests: Vec<Person>,
         /// What the link was last given to tell the guests.
         told: Option<Programme>,
+        /// The number of what plays among all that played in the room, and
+        /// the listen of this player's it is ([`Self::play_of`]).
+        play: Option<(u64, u64)>,
         /// The track whose cover the guests are shown, or will be once
         /// it is read; none while nothing plays.
         covered: Option<i64>,
@@ -329,6 +336,9 @@ struct Hearing {
     sound: bool,
     /// The host lets what plays be kept.
     keeping: bool,
+    /// This player's own number in the room, when its host tells members
+    /// by theirs.
+    me: Option<u64>,
     /// The files the room sent, the first first.
     copies: Vec<Copy>,
     /// The tracks whose files are too long to be sent, and their bytes.
@@ -928,10 +938,12 @@ impl State {
 
     /// What the guests of the room this player is a guest of are called,
     /// itself among them.
-    pub(super) fn listeners(&self) -> &[String] {
+    pub(super) fn listeners(&self) -> Vec<String> {
         match &self.place {
-            Place::Guest { told, .. } => &told.people,
-            _ => &[],
+            Place::Guest { told, .. } => {
+                told.people.iter().map(|member| member.name.clone()).collect()
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -964,7 +976,7 @@ impl State {
             }
             Place::Guest { host, told, .. } => {
                 let host = [(host.clone(), "Host")];
-                let guests = told.people.iter().map(|name| (name.clone(), ""));
+                let guests = told.people.iter().map(|member| (member.name.clone(), ""));
                 host.into_iter().chain(guests).collect()
             }
             _ => Vec::new(),
@@ -1527,6 +1539,7 @@ impl State {
                     asking: Vec::new(),
                     guests: Vec::new(),
                     told: None,
+                    play: None,
                     covered: None,
                     carried: (None, None),
                     unsent: None,
@@ -1543,6 +1556,7 @@ impl State {
                     host,
                     sound,
                     keeping,
+                    me,
                 } = entered;
                 self.place = Place::Guest {
                     host: called(&kept(&host, MOST_NAME)),
@@ -1551,6 +1565,7 @@ impl State {
                     hearing: Hearing {
                         sound,
                         keeping,
+                        me,
                         // The room takes the player over.
                         tuned: sound,
                         ..Hearing::default()
@@ -2608,6 +2623,24 @@ impl State {
         Some(Effect::Room(Command::Tell(now)))
     }
 
+    /// The number of what plays in the room this player hosts, `listen`
+    /// naming it among this player's own listens
+    /// ([`super::playback::State::listen`]): the next one, when it is
+    /// another than the last.
+    fn play_of(&mut self, listen: u64) -> Option<u64> {
+        let Place::Hosting { play, .. } = &mut self.place else {
+            return None;
+        };
+        match play {
+            Some((last, number)) if *last == listen => Some(*number),
+            _ => {
+                let number = play.map_or(1, |(_, number)| number + 1);
+                *play = Some((listen, number));
+                Some(number)
+            }
+        }
+    }
+
     /// Takes `track` to be the one whose cover the guests are shown, when
     /// this player hosts: whether it was another, or none, until now.
     fn show(&mut self, track: Option<i64>) -> bool {
@@ -2726,10 +2759,18 @@ pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
     if model.room.stage() != Stage::Hosting {
         return Vec::new();
     }
+    let playing = model.current_track().map(Song::of);
+    let play = playing.as_ref().and_then(|_| model.room.play_of(model.playback.listen()));
     let guests = model.room.guests().iter();
     let now = Programme {
-        playing: model.current_track().map(Song::of),
-        people: guests.map(|guest| guest.name.clone()).collect(),
+        playing,
+        play,
+        people: guests
+            .map(|guest| Member {
+                id: Some(guest.id),
+                name: guest.name.clone(),
+            })
+            .collect(),
     };
     // What plays is told before its cover is shown.
     let mut effects: Vec<Effect> = model.room.tell(now).into_iter().collect();
@@ -3130,7 +3171,8 @@ pub(super) mod tests {
     fn programme(playing: &str, people: &[&str]) -> Programme {
         Programme {
             playing: Some(song(playing)),
-            people: people.iter().map(|&name| name.to_owned()).collect(),
+            play: None,
+            people: people.iter().map(|name| Member::unnumbered(name)).collect(),
         }
     }
 
@@ -3355,7 +3397,8 @@ pub(super) mod tests {
                 album: "y".repeat(MOST_TITLE + 1),
                 ..song(&"x".repeat(MOST_TITLE + 1))
             }),
-            people: vec!["Ada".to_owned(); MOST_PEOPLE + 1],
+            people: vec![Member::unnumbered("Ada"); MOST_PEOPLE + 1],
+            ..Programme::default()
         };
         hear(&mut room, Heard::Told(long));
         let playing = room.playing().unwrap();
@@ -3389,8 +3432,8 @@ pub(super) mod tests {
         hear(&mut room, Heard::Told(programme("Two", &["Ada", "Bo"])));
         // Nothing plays for a while, then what played before plays again.
         let nothing = Programme {
-            playing: None,
-            people: vec!["Ada".to_owned()],
+            people: vec![Member::unnumbered("Ada")],
+            ..Programme::default()
         };
         hear(&mut room, Heard::Told(nothing));
         hear(&mut room, Heard::Told(programme("One", &["Ada"])));

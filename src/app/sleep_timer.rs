@@ -761,7 +761,7 @@ mod tests {
                 album: String::new(),
                 year: None,
             }),
-            people: Vec::new(),
+            ..Programme::default()
         });
         let folder = tempfile::tempdir().unwrap();
         let source = Arriving::create(folder.path().join("1"), 1_000).unwrap();

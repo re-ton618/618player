@@ -918,13 +918,14 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
             return;
         }
     };
-    let (name, sound, own) = match Frame::read(&frame) {
+    let (name, sound, own, plays) = match Frame::read(&frame) {
         Some(Frame::Ask {
             secret,
             name,
             sound,
             own,
-        }) if same(&secret, &door.secret) => (name, sound, own),
+            plays,
+        }) if same(&secret, &door.secret) => (name, sound, own, plays),
         _ => {
             note(format_args!(
                 "connection {peer} was turned away: it did not show the room's invite"
@@ -968,13 +969,15 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
     }
 
     note(format_args!(
-        "connection {peer} is let in: guest {peer}, {} sound",
-        if sound { "with" } else { "without" }
+        "connection {peer} is let in: guest {peer}, {} sound, {} plays by number",
+        if sound { "with" } else { "without" },
+        if plays { "knows" } else { "does not know" }
     ));
     let accepted = Frame::Accepted {
         host: door.name.to_string(),
         sound: true,
         keeping: door.said.borrow().keeping,
+        me: Some(peer),
     };
     match send.write_all(&accepted.written()).await {
         Ok(()) => {
@@ -2432,6 +2435,7 @@ async fn enter(
         name,
         sound: true,
         own,
+        plays: true,
     }
     .written();
     send.write_all(&ask).await.map_err(|error| {
@@ -2444,11 +2448,13 @@ async fn enter(
             host,
             sound,
             keeping,
+            me,
         }) => {
             let entered = Entered {
                 host,
                 sound,
                 keeping,
+                me,
             };
             Ok((connection, send, recv, entered))
         }
@@ -2506,7 +2512,7 @@ mod tests {
     use iroh::RelayMode;
     use tokio::task::JoinHandle;
 
-    use super::super::{Programme, Song};
+    use super::super::{Member, Programme, Song};
     use super::*;
 
     const SECRET: [u8; SECRET_LENGTH] = [0x5e; SECRET_LENGTH];
@@ -2618,12 +2624,18 @@ mod tests {
         }
     }
 
-    /// What a guest let into the test's room knows of it.
+    /// What the first guest let into the test's room knows of it.
     fn entered() -> Entered {
+        entered_as(1)
+    }
+
+    /// As `entered`, by the guest of this number.
+    fn entered_as(peer: u64) -> Entered {
         Entered {
             host: "Studio".to_owned(),
             sound: true,
             keeping: true,
+            me: Some(peer),
         }
     }
 
@@ -2635,7 +2647,11 @@ mod tests {
                 album: "Songs".to_owned(),
                 year: Some(1997),
             }),
-            people: vec!["Ada".to_owned()],
+            play: Some(1),
+            people: vec![Member {
+                id: Some(1),
+                name: "Ada".to_owned(),
+            }],
         }
     }
 
@@ -2683,7 +2699,7 @@ mod tests {
             peer: cy_peer,
             accepted: true,
         });
-        assert_eq!(cy.heard().await, Heard::Joined(Ok(entered())));
+        assert_eq!(cy.heard().await, Heard::Joined(Ok(entered_as(cy_peer))));
         assert_eq!(cy.heard().await, Heard::Told(programme("Two")));
         cy.send(Command::Leave);
         assert_eq!(cy.left.await.unwrap(), None);
@@ -2697,7 +2713,7 @@ mod tests {
             peer: di_peer,
             accepted: true,
         });
-        assert_eq!(di.heard().await, Heard::Joined(Ok(entered())));
+        assert_eq!(di.heard().await, Heard::Joined(Ok(entered_as(di_peer))));
         assert_eq!(di.heard().await, Heard::Told(programme("Two")));
         let mut ed = visiting(&address, SECRET, "Ed").await;
         host.asked("Ed").await;
@@ -3146,6 +3162,7 @@ mod tests {
             host: "Studio".to_owned(),
             sound: true,
             keeping: true,
+            me: Some(1),
         };
         send.write_all(&accepted.written()).await.unwrap();
         assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
@@ -3469,7 +3486,7 @@ mod tests {
             peer,
             accepted: true,
         });
-        assert_eq!(bo.heard().await, Heard::Joined(Ok(entered())));
+        assert_eq!(bo.heard().await, Heard::Joined(Ok(entered_as(peer))));
         let mut sent = None;
         loop {
             match heard_of_files(&mut bo).await {
@@ -3537,6 +3554,7 @@ mod tests {
         let (one, one_bytes) = file(folder.path(), "one.flac", 100_000);
         let arrived = folder.path().join("arrived");
         let (mut host, _ada, address, _) = room_that_names(&one, arrived).await;
+        host.send(Command::Tell(programme("One")));
 
         // A player of 0.1.14, by what it says: it asks with sound, and
         // says nothing of own copies.
@@ -3565,6 +3583,11 @@ mod tests {
                     let frame = read(&mut recv, wire::MOST_FRAME).await.unwrap();
                     let said: serde_json::Value = serde_json::from_slice(&frame).unwrap();
                     let kind = said["is"].as_str().unwrap().to_owned();
+                    // It reads no people that are not all names.
+                    if kind == "told" {
+                        assert_eq!(said["people"], serde_json::json!(["Ada"]));
+                        assert_eq!(said["playing"]["title"], "One");
+                    }
                     let done = kind == "sum";
                     kinds.push(kind);
                     if done {
@@ -3590,9 +3613,42 @@ mod tests {
                 bytes
             }
         );
+        assert!(frames.contains(&"told".to_owned()), "{frames:?}");
         assert!(frames.contains(&"offer".to_owned()), "{frames:?}");
         assert!(!frames.contains(&"named".to_owned()), "{frames:?}");
         assert_eq!(file, one_bytes);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_from_before_members_had_numbers_is_heard_as_ever() {
+        let endpoint = local(true).await;
+        let address = endpoint.addr();
+        let mut ada = visiting(&address, SECRET, "Ada").await;
+
+        // A player of 0.1.17, by what it says.
+        let connection = endpoint.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+        let ask = read(&mut recv, MOST_ASK).await.unwrap();
+        assert!(matches!(Frame::read(&ask), Some(Frame::Ask { plays: true, .. })));
+        for said in [
+            r#"{"is":"accepted","host":"Studio","sound":1,"keeping":true}"#,
+            r#"{"is":"told","playing":{"title":"One","artist":"Someone","album":"Songs","year":1997},"people":["Ada"]}"#,
+        ] {
+            let mut written = u32::try_from(said.len()).unwrap().to_be_bytes().to_vec();
+            written.extend_from_slice(said.as_bytes());
+            send.write_all(&written).await.unwrap();
+        }
+        let joined = Entered {
+            me: None,
+            ..entered()
+        };
+        assert_eq!(ada.heard().await, Heard::Joined(Ok(joined)));
+        let told = Programme {
+            play: None,
+            people: vec![Member::unnumbered("Ada")],
+            ..programme("One")
+        };
+        assert_eq!(ada.heard().await, Heard::Told(told));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3613,6 +3669,7 @@ mod tests {
             host: "Studio".to_owned(),
             sound: true,
             keeping: true,
+            me: Some(1),
         };
         send.write_all(&accepted.written()).await.unwrap();
         assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
@@ -3703,6 +3760,7 @@ mod tests {
             host: "Studio".to_owned(),
             sound: true,
             keeping: true,
+            me: Some(1),
         };
         send.write_all(&accepted.written()).await.unwrap();
         assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
