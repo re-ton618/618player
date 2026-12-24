@@ -61,10 +61,21 @@ const PIN_LENGTH: usize = 6;
 const CODE_LENGTH: usize = 8;
 
 const CONNECT: Duration = Duration::from_secs(5);
-/// Mornye resolves a link before it answers: a long playlist takes a while.
+/// How long one connection may take, from the first knock to the end of the
+/// answer. Mornye resolves a link before it answers: a long playlist takes a
+/// while.
 const ANSWER: Duration = Duration::from_secs(90);
+/// How long a whole pairing may take. Mornye looks nothing up for it, and
+/// forgets one that takes 30 seconds.
+const PAIRING_TIME: Duration = Duration::from_secs(20);
 /// The most of an answer that is read.
 const MOST_BYTES: u64 = 1024 * 1024;
+/// The most characters shown or kept of a text Mornye tells.
+const MOST_TEXT: usize = 300;
+/// The most bytes of what Mornye calls itself or a download, and of the key
+/// it gives. These say nothing once cut, so a longer one is not taken.
+const MOST_ID: usize = 200;
+const MOST_KEY: usize = 512;
 /// How long a Mornye that is running takes to say so.
 const KNOCK: Duration = Duration::from_secs(1);
 /// How long Mornye has to open and to share, and how often it is asked.
@@ -136,12 +147,12 @@ pub(crate) fn saved() -> Option<Paired> {
 /// phone, and keeps it for the next launch. Waits for Mornye: off the UI
 /// thread.
 pub(crate) fn pair(address: &str, pin: &str) -> Result<Paired, String> {
-    pair_in(&host_path(), address, pin)
+    pair_in(&host_path(), address, pin, PAIRING_TIME)
 }
 
-/// Pairs, and keeps it at `path`: what was there stays as it is unless
-/// Mornye paired.
-fn pair_in(path: &Path, address: &str, pin: &str) -> Result<Paired, String> {
+/// Pairs within `patience`, and keeps it at `path`: what was there stays as
+/// it is unless Mornye paired.
+fn pair_in(path: &Path, address: &str, pin: &str, patience: Duration) -> Result<Paired, String> {
     let address = authority(address)?;
     let pin = digits(pin)?;
     // The same device to Mornye as before: pairing again replaces its key.
@@ -149,7 +160,7 @@ fn pair_in(path: &Path, address: &str, pin: &str) -> Result<Paired, String> {
         .ok()
         .flatten()
         .map_or_else(new_device, |host| host.device);
-    let host = pair_with(&address, &pin, &device)?;
+    let host = pair_with(&address, &pin, &device, Instant::now() + patience)?;
     save_to(path, &host).map_err(|error| format!("The pairing could not be kept: {error}"))?;
     Ok(host.shown())
 }
@@ -174,10 +185,24 @@ fn digits(typed: &str) -> Result<String, String> {
 /// Forgets the Mornye paired with. Mornye keeps the device until it is
 /// removed there.
 pub(crate) fn forget() {
-    match fs::remove_file(host_path()) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => eprintln!("Mornye pairing removal failed: {error}"),
+    forget_in(&host_path());
+}
+
+/// Removes the pairing at `path`, and what a save that was cut off left
+/// beside it: both hold a key.
+fn forget_in(path: &Path) {
+    for path in [path, &scratch_of(path)] {
+        if let Err(error) = remove(path) {
+            eprintln!("Mornye pairing removal failed: {error}");
+        }
+    }
+}
+
+/// Removes the file at `path`, if there is one.
+fn remove(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
     }
 }
 
@@ -340,6 +365,11 @@ fn parse(contents: &str) -> StoreResult<Host> {
     })
 }
 
+/// Where the pairing of `path` is written before it takes its place.
+fn scratch_of(path: &Path) -> PathBuf {
+    path.with_extension("tmp")
+}
+
 /// Writes the pairing where only the user reads it: it holds the key. The
 /// whole file is on disk beside the old one before it takes its place, so
 /// what fails halfway leaves the pairing there was.
@@ -358,15 +388,16 @@ fn save_to(path: &Path, host: &Host) -> StoreResult<()> {
         "{HEADER}\naddress={address}\nname={name}\nfingerprint={fingerprint}\ndevice={device}\nkey={key}\n"
     );
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    // Made anew each time: one that is there keeps the permissions it has.
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let scratch = path.with_extension("tmp");
-    let written = options
-        .open(&scratch)
+    let scratch = scratch_of(path);
+    let written = remove(&scratch)
+        .and_then(|()| options.open(&scratch))
         .and_then(|mut file| {
             file.write_all(contents.as_bytes())?;
             file.sync_all()
@@ -374,7 +405,7 @@ fn save_to(path: &Path, host: &Host) -> StoreResult<()> {
         .and_then(|()| fs::rename(&scratch, path));
     if written.is_err() {
         // No key is left lying about.
-        let _ = fs::remove_file(&scratch);
+        let _ = remove(&scratch);
     }
     Ok(written?)
 }
@@ -411,18 +442,18 @@ fn new_device() -> String {
     format!("618player-{}", &hex(&Sha256::digest(seed))[..16])
 }
 
-fn pair_with(address: &str, pin: &str, device: &str) -> Result<Host, String> {
+fn pair_with(address: &str, pin: &str, device: &str, until: Instant) -> Result<Host, String> {
     // Whatever answers is listened to: its certificate goes into the
     // exchange, so one in the middle proves nothing.
-    let (mut stream, fingerprint) = open_stream(address, &resolved(address)?, None)?;
+    let (mut stream, fingerprint) = open_stream(address, &resolved(address)?, None, until)?;
     // Mornye takes both halves of a pairing from one address only, and a
     // name may lead to several: all of it goes where the first came through.
-    let at = stream.sock.peer_addr().map_err(|error| error.to_string())?;
+    let at = stream.sock.socket.peer_addr().map_err(|error| error.to_string())?;
     let info = exchange(&mut stream, address, "GET", "/mornye/v1/info", None, None)?;
     let server = server_of(&info, address, &fingerprint)?;
 
     let ask = |path: &str, body: &Value| {
-        let (mut stream, shown) = open_stream(address, &[at], None)?;
+        let (mut stream, shown) = open_stream(address, &[at], None, until)?;
         if shown != fingerprint {
             return Err(ANOTHER_CERTIFICATE.to_owned());
         }
@@ -475,17 +506,20 @@ fn pair_with(address: &str, pin: &str, device: &str) -> Result<Host, String> {
     if finished.text("serverId") != Some(server) {
         return Err("Another Mornye answered halfway. Nothing was paired.".to_owned());
     }
+    // Kept as it is or not at all: a key cut or cleaned opens nothing.
+    let key = finished
+        .text("apiKey")
+        .ok_or("Mornye paired without giving a key.")?;
+    if key.len() > MOST_KEY || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err("Mornye gave a key this app cannot use. Nothing was paired.".to_owned());
+    }
     let named = |answer: &Answer| answer.text("name").map(line).filter(|name| !name.is_empty());
     Ok(Host {
         address: address.to_owned(),
         name: named(&finished)
             .or_else(|| named(&info))
             .unwrap_or_else(|| "Mornye".to_owned()),
-        key: finished
-            .text("apiKey")
-            .map(line)
-            .filter(|key| !key.is_empty())
-            .ok_or("Mornye paired without giving a key.")?,
+        key: key.to_owned(),
         device: device.to_owned(),
         fingerprint,
     })
@@ -496,7 +530,7 @@ fn pair_with(address: &str, pin: &str, device: &str) -> Result<Host, String> {
 fn server_of<'a>(info: &'a Answer, address: &str, fingerprint: &str) -> Result<&'a str, String> {
     let protocol = info.body.get("protocol").and_then(Value::as_u64);
     let (Some(server), Some(own), Some(protocol), 200, None) = (
-        info.text("serverId"),
+        info.text("serverId").filter(|id| id.len() <= MOST_ID),
         info.text("fingerprint"),
         protocol,
         info.status,
@@ -596,7 +630,12 @@ fn downloads_in(host: &Host) -> Result<Vec<Download>, String> {
 /// paired with and with the key it gave.
 fn ask(host: &Host, method: &str, body: Option<&Value>) -> Result<Answer, String> {
     let to = resolved(&host.address)?;
-    let (mut stream, _) = open_stream(&host.address, &to, Some(&host.fingerprint))?;
+    let (mut stream, _) = open_stream(
+        &host.address,
+        &to,
+        Some(&host.fingerprint),
+        Instant::now() + ANSWER,
+    )?;
     let answer = exchange(
         &mut stream,
         &host.address,
@@ -653,9 +692,14 @@ fn downloads_of(told: &Value) -> Vec<Download> {
                 Some("skipped") => Stage::Skipped,
                 _ => Stage::Queued,
             };
+            // Two that are cut could be taken for one.
+            let id = text(item, "id").filter(|_| {
+                let id = item.get("id").and_then(Value::as_str);
+                id.is_some_and(|id| id.len() <= MOST_ID)
+            })?;
             let progress = item.get("progress").and_then(Value::as_f64).unwrap_or(0.0);
             Some(Download {
-                id: text(item, "id")?,
+                id,
                 title: text(item, "title")?,
                 artist: text(item, "artist").unwrap_or_default(),
                 stage,
@@ -670,9 +714,12 @@ fn fingerprint(certificate: &[u8]) -> String {
     hex(&Sha256::digest(certificate))
 }
 
-/// One line of a file: what Mornye told, without what would end it.
+/// One line of a file or a strip: the start of what Mornye told, without
+/// what would end the line.
 fn line(told: &str) -> String {
-    told.chars()
+    told.trim()
+        .chars()
+        .take(MOST_TEXT)
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
         .trim()
@@ -742,12 +789,13 @@ impl ServerCertVerifier for Pinned {
 
 /// Connects to the Mornye at `address`, which is one of `to` ([`resolved`]),
 /// and shakes hands: the stream, and the fingerprint of the certificate it
-/// showed (`pinned`, when one is).
+/// showed (`pinned`, when one is). The stream is good `until` then.
 fn open_stream(
     address: &str,
     to: &[SocketAddr],
     pinned: Option<&str>,
-) -> Result<(StreamOwned<ClientConnection, TcpStream>, String), String> {
+    until: Instant,
+) -> Result<(StreamOwned<ClientConnection, Timed>, String), String> {
     // ring, which nsh already builds. rustls 0.23.48 deprecates it for its
     // lack of post-quantum key exchange, which a certificate pinned on the
     // local network does without; aws-lc-rs would add a C build.
@@ -768,7 +816,7 @@ fn open_stream(
     let mut connection =
         ClientConnection::new(Arc::new(config), name).map_err(|error| error.to_string())?;
 
-    let mut socket = connect(address, to)?;
+    let mut socket = connect(address, to, until)?;
     while connection.is_handshaking() {
         connection
             .complete_io(&mut socket)
@@ -795,16 +843,49 @@ fn resolved(address: &str) -> Result<Vec<SocketAddr>, String> {
 }
 
 /// Connects to the first of `to` that answers.
-fn connect(address: &str, to: &[SocketAddr]) -> Result<TcpStream, String> {
-    let socket = to
-        .iter()
-        .find_map(|to| TcpStream::connect_timeout(to, CONNECT).ok())
-        .ok_or_else(|| unreachable(address))?;
-    socket
-        .set_read_timeout(Some(ANSWER))
-        .and_then(|()| socket.set_write_timeout(Some(ANSWER)))
-        .map_err(|error| error.to_string())?;
-    Ok(socket)
+fn connect(address: &str, to: &[SocketAddr], until: Instant) -> Result<Timed, String> {
+    to.iter()
+        .find_map(|to| {
+            let patience = left(until).ok()?.min(CONNECT);
+            TcpStream::connect_timeout(to, patience).ok()
+        })
+        .map(|socket| Timed { socket, until })
+        .ok_or_else(|| unreachable(address))
+}
+
+/// A socket that is good until a moment, however little comes at a time: a
+/// timeout of the socket's own starts anew with every byte.
+struct Timed {
+    socket: TcpStream,
+    until: Instant,
+}
+
+/// The time there is until then, or that there is none.
+fn left(until: Instant) -> io::Result<Duration> {
+    let left = until.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err(io::ErrorKind::TimedOut.into())
+    } else {
+        Ok(left)
+    }
+}
+
+impl Read for Timed {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.socket.set_read_timeout(Some(left(self.until)?))?;
+        self.socket.read(buffer)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.socket.set_write_timeout(Some(left(self.until)?))?;
+        self.socket.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
 }
 
 /// Why a handshake or a request came to nothing, as the user is told.
@@ -832,10 +913,20 @@ fn unanswered(address: &str, error: &io::Error) -> String {
 
 /// What Mornye answered: its status, and the JSON it said (null when it
 /// said none).
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 struct Answer {
     status: u16,
     body: Value,
+}
+
+/// What it says stays out of what is printed: a pairing's session and key
+/// are in it.
+impl std::fmt::Debug for Answer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Answer")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Answer {
@@ -1132,6 +1223,21 @@ mod tests {
         })
     }
 
+    /// How a server behind `certificate` shakes hands.
+    fn behind(certificate: &[u8], key: &[u8]) -> Arc<ServerConfig> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(certificate.to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+            )
+            .unwrap();
+        Arc::new(config)
+    }
+
     /// Takes `connections` connections and has `answer` answer what each
     /// asks, those from the `other`th on behind [`OTHER_CERTIFICATE`]. Tells
     /// what was asked.
@@ -1140,19 +1246,6 @@ mod tests {
         other: usize,
         mut answer: impl FnMut(&str, &Value) -> (u16, Value) + Send + 'static,
     ) -> (String, thread::JoinHandle<Vec<String>>) {
-        let behind = |certificate: &[u8], key: &[u8]| {
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let config = ServerConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![CertificateDer::from(certificate.to_vec())],
-                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
-                )
-                .unwrap();
-            Arc::new(config)
-        };
         let own = behind(CERTIFICATE, KEY);
         let others = behind(OTHER_CERTIFICATE, OTHER_KEY);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1357,7 +1450,7 @@ mod tests {
         let before = host("192.168.1.20:47710");
         save_to(&path, &before).unwrap();
 
-        let paired = pair_in(&path, &address, "428 113").unwrap();
+        let paired = pair_in(&path, &address, "428 113", PAIRING_TIME).unwrap();
         assert_eq!(
             served.join().unwrap(),
             [
@@ -1419,7 +1512,7 @@ mod tests {
                 meddler(head.split(' ').nth(1).unwrap(), &mut answer);
                 answer
             });
-            let said = pair_in(&path, &address, pin).unwrap_err();
+            let said = pair_in(&path, &address, pin, PAIRING_TIME).unwrap_err();
             assert!(said.contains(why), "{why:?}: {said}");
             assert_eq!(served.join().unwrap(), [INFO, START, FINISH][..asked], "{why}");
             assert_eq!(fs::read(&path).unwrap(), before, "{why}");
@@ -1567,10 +1660,36 @@ mod tests {
             3,
             |path, (_, said)| {
                 if path == FINISH {
-                    said["apiKey"] = json!(" ");
+                    said["apiKey"] = json!("");
                 }
             },
             "without giving a key",
+        );
+        // A key is taken as it is or not at all.
+        for meddler in [
+            (|path, (_, said)| {
+                if path == FINISH {
+                    said["apiKey"] = json!("k".repeat(MOST_KEY + 1));
+                }
+            }) as Meddler,
+            |path, (_, said)| {
+                if path == FINISH {
+                    said["apiKey"] = json!("key\nof-the-test");
+                }
+            },
+            |path, (_, said)| {
+                if path == FINISH {
+                    said["apiKey"] = json!("key-of-the-test ");
+                }
+            },
+        ] {
+            meddled(3, meddler, "a key this app cannot use");
+        }
+        // Who it is goes into the exchange whole, so it is not cut either.
+        meddled(
+            1,
+            |_, (_, said)| said["serverId"] = json!("s".repeat(MOST_ID + 1)),
+            "is not Mornye Link",
         );
         meddled(
             2,
@@ -1618,11 +1737,163 @@ mod tests {
     }
 
     #[test]
+    fn what_mornye_tells_is_shown_and_kept_only_up_to_a_length() {
+        let long = "\u{e9}".repeat(MOST_BYTES as usize / 4);
+        let cut = "\u{e9}".repeat(MOST_TEXT);
+        assert_eq!(line(&format!(" \n {long}")), cut);
+        for error in ["invalid", "internal", "unheard_of"] {
+            let answer = Answer {
+                status: 400,
+                body: json!({ "error": error, "message": long }),
+            };
+            let said = pairing_refusal(&answer).unwrap();
+            assert!(said.contains(&cut), "{error}");
+            assert!(said.chars().count() < MOST_TEXT + 150, "{error}");
+        }
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("mornye.txt");
+        let mut computer = Computer::pairing();
+        let name = long.clone();
+        let (address, served) = serve(3, usize::MAX, move |head, body| {
+            let (status, mut said) = computer.answer(head, body);
+            said["name"] = json!(name);
+            (status, said)
+        });
+        assert_eq!(
+            pair_in(&path, &address, PIN, PAIRING_TIME).unwrap().name,
+            cut
+        );
+        served.join().unwrap();
+        assert_eq!(load_from(&path).unwrap().unwrap().name, cut);
+
+        // Of two ids that begin alike neither may pass for the other: one
+        // that is too long is no download's.
+        let told = json!({ "items": [
+            { "id": "a-1", "title": long, "artist": long },
+            { "id": "i".repeat(MOST_ID + 1), "title": "Second" },
+        ] });
+        let downloads = downloads_of(&told);
+        assert_eq!(downloads.len(), 1);
+        assert_eq!(downloads[0].id, "a-1");
+        assert_eq!(downloads[0].title, cut);
+        assert_eq!(downloads[0].artist, cut);
+    }
+
+    #[test]
+    fn a_host_that_drips_its_bytes_is_given_up_on_when_the_time_is_over() {
+        /// Sends `bytes` one at a time, each long before a read would time
+        /// out, for as long as someone listens.
+        fn drip(stream: &mut impl Write, bytes: &[u8]) {
+            for byte in bytes {
+                if stream.write_all(&[*byte]).and_then(|()| stream.flush()).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        const PATIENCE: Duration = Duration::from_millis(400);
+        // Dripping takes several times that, and then the host hangs up.
+        const DRIPS: usize = 200;
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("mornye.txt");
+
+        // In the handshake: a record that is never whole.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let served = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut record = vec![0u8; DRIPS];
+            record[..5].copy_from_slice(&[0x16, 3, 3, 0x40, 0]);
+            drip(&mut socket, &record);
+        });
+        let slow = |address: &str| format!("Mornye at {address} took too long to answer.");
+        assert_eq!(
+            pair_in(&path, &address, PIN, PATIENCE),
+            Err(slow(&address))
+        );
+        served.join().unwrap();
+
+        // In the answer, once the hands are shaken.
+        let config = behind(CERTIFICATE, KEY);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let served = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let connection = ServerConnection::new(config).unwrap();
+            let mut stream = StreamOwned::new(connection, socket);
+            if asked(&mut stream).is_some() {
+                let mut answer = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+                answer.resize(DRIPS, b' ');
+                drip(&mut stream, &answer);
+            }
+        });
+        assert_eq!(
+            pair_in(&path, &address, PIN, PATIENCE),
+            Err(slow(&address))
+        );
+        served.join().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn what_a_save_that_was_cut_off_left_is_neither_written_into_nor_kept() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("mornye.txt");
+        let scratch = scratch_of(&path);
+        // One anyone may read, and longer than what is written.
+        fs::write(&scratch, "key=left over\n".repeat(100)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&scratch, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let host = host("192.168.1.20:47710");
+        save_to(&path, &host).unwrap();
+        assert_eq!(load_from(&path).unwrap(), Some(host));
+        assert!(!scratch.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        fs::write(&scratch, "key=left over\n").unwrap();
+        forget_in(&path);
+        assert!(!path.exists());
+        assert!(!scratch.exists());
+        // Also when it is all there is.
+        fs::write(&scratch, "key=left over\n").unwrap();
+        forget_in(&path);
+        assert!(!scratch.exists());
+    }
+
+    #[test]
+    fn an_answer_keeps_what_it_says_out_of_what_is_printed() {
+        let answer = Answer {
+            status: 200,
+            body: json!({ "session": "session-1", "apiKey": API_KEY }),
+        };
+        let printed = format!("{answer:?}");
+        assert!(printed.contains("200"), "{printed}");
+        assert!(!printed.contains("session-1"), "{printed}");
+        assert!(!printed.contains(API_KEY), "{printed}");
+    }
+
+    #[test]
     fn a_connection_goes_where_the_name_led_once_and_asks_for_it_no_more() {
         let (address, served) = mornye(1);
         let at = address.parse().unwrap();
         // A name that leads nowhere: only `at` can be what is connected to.
-        let (mut stream, shown) = open_stream("mornye.invalid:47710", &[at], None).unwrap();
+        let (mut stream, shown) = open_stream(
+            "mornye.invalid:47710",
+            &[at],
+            None,
+            Instant::now() + PAIRING_TIME,
+        )
+        .unwrap();
         assert_eq!(shown, fingerprint(CERTIFICATE));
         stream.conn.send_close_notify();
         let _ = stream.flush();
