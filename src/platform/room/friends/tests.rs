@@ -2,6 +2,7 @@
 //! where what is said is all that matters, and over endpoints of this
 //! computer alone where the connection does.
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 use iroh::endpoint::presets;
@@ -749,64 +750,63 @@ async fn a_friend_sees_a_room_that_is_open_and_shown_and_that_it_is_closed() {
     assert!(sam.is_silent(Duration::from_secs(14)).await);
 }
 
-/// Passes on what comes for `door`, from whom it comes and back, and holds it
-/// for `slow` whenever nothing came for a while: where it is reached.
-async fn passes_on(door: std::net::SocketAddr, slow: Duration) -> std::net::SocketAddr {
-    let outside = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let inside = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let at = outside.local_addr().unwrap();
+/// The door of `host`'s room, which takes `slow` milliseconds to answer
+/// whoever knocks: it is told of in no lookup.
+async fn slow_door(host: &Player, slow: Arc<AtomicU64>) -> Endpoint {
+    let door = Board::Folder(PathBuf::new()).endpoint(true).await.unwrap();
+    let (listens, book) = (door.clone(), host.book.clone());
     tokio::spawn(async move {
-        let (mut from, mut last) = (None, None::<Instant>);
-        let (mut out, mut back) = ([0; 2048], [0; 2048]);
-        loop {
-            tokio::select! {
-                Ok((many, who)) = outside.recv_from(&mut out) => {
-                    if last.is_none_or(|last| last.elapsed() > Duration::from_secs(1)) {
-                        tokio::time::sleep(slow).await;
-                    }
-                    (from, last) = (Some(who), Some(Instant::now()));
-                    let _ = inside.send_to(&out[..many], door).await;
-                }
-                Ok((many, _)) = inside.recv_from(&mut back) => {
-                    if let Some(from) = from {
-                        let _ = outside.send_to(&back[..many], from).await;
-                    }
-                }
-            }
+        while let Some(incoming) = listens.accept().await {
+            let (me, book, slow) = (listens.id(), book.clone(), Arc::clone(&slow));
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(slow.load(Relaxed))).await;
+                let connection = incoming.await.ok()?;
+                door::hand(&connection, me, &test_invite(), &book).await?;
+                connection.closed().await;
+                Some(())
+            });
         }
     });
-    at
+    door
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_room_on_screen_is_gone_within_ten_seconds_and_stays_while_its_door_is_only_slow() {
+async fn a_room_on_screen_is_gone_within_ten_seconds_and_there_again_once_its_door_answers() {
     let (ada, sam) = (Player::new(), Player::new());
     befriend(&ada, &sam);
     let ada_id = ada.id();
     let sign = sam.book.get(ada_id).unwrap().sign_of(ada_id).public().to_z32();
-    let (told, seen) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let ada = Side::new(ada, told.path());
-    ada.friends.send(Command::Show(Some(test_invite())));
-    until(|| written(told.path()).iter().any(|said| said.contains("door1"))).await;
-    // Her door is reached another way, which takes its time.
-    let said = std::fs::read_to_string(told.path().join(&sign)).unwrap();
-    let is_address = |line: &&str| line.starts_with("addr=");
-    let door = said.lines().find(is_address).unwrap().trim_start_matches("addr=").to_owned();
-    let slow = passes_on(door.parse().unwrap(), Duration::from_millis(2500)).await;
+    let slow = Arc::new(AtomicU64::new(2500));
+    let door = slow_door(&ada, Arc::clone(&slow)).await;
+    let seen = tempfile::tempdir().unwrap();
     let board = seen.path().join(&sign);
-    std::fs::write(&board, said.replace(&door, &slow.to_string())).unwrap();
+    let address = door.bound_sockets()[0];
+    let said = format!("addr={address}\nuser-data=door1 {}", door.id().to_z32());
+    std::fs::write(&board, said).unwrap();
 
     let mut sam = Side::new(sam, seen.path());
     let _ = sam.heard().await;
     sam.friends.send(Command::Look(true));
-    assert!(matches!(sam.heard().await, Event::Open { .. }));
+    let open = Event::Open {
+        friend: ada_id,
+        invite: test_invite(),
+    };
+    assert_eq!(sam.heard().await, open);
     // Nothing more is read of where the door is: it says there is none.
     std::fs::remove_file(&board).unwrap();
     sam.friends.send(Command::Near(true));
-    assert!(sam.is_silent(Duration::from_secs(20)).await);
+    assert!(sam.is_silent(Duration::from_secs(14)).await);
 
-    ada.friends.send(Command::Show(None));
+    // Too slow once, it is offered again with its next answer.
+    slow.store(5500, Relaxed);
+    assert_eq!(sam.heard().await, Event::Shut(ada_id));
+    slow.store(0, Relaxed);
+    let shut = Instant::now();
+    assert_eq!(sam.heard().await, open);
+    assert!(shut.elapsed() < Duration::from_secs(10), "{:?}", shut.elapsed());
+
     let closed = Instant::now();
+    door.close().await;
     assert_eq!(sam.heard().await, Event::Shut(ada_id));
     assert!(closed.elapsed() < Duration::from_secs(10), "{:?}", closed.elapsed());
 }

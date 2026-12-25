@@ -479,7 +479,8 @@ async fn answer(
     .await;
 }
 
-async fn hand(connection: &Connection, me: EndpointId, invite: &Invite, book: &Book) -> Option<()> {
+/// Hands `invite` to who knocked, if that proves to be a friend.
+pub(super) async fn hand(connection: &Connection, me: EndpointId, invite: &Invite, book: &Book) -> Option<()> {
     let (mut send, mut recv) = connection.accept_bi().await.ok()?;
     let line = Line::of(connection, me, Role::Host, Place::Door)?;
     let mut meeting = Meeting::new(book.clone(), line, "");
