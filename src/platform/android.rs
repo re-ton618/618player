@@ -350,6 +350,37 @@ pub(crate) fn holds_audio_access() -> bool {
     permissions::states(&MUSIC_PERMISSIONS).is_ok_and(|states| states.contains(&Permission::Granted))
 }
 
+/// What Android's settings call the switch that lets the app read the music.
+pub(crate) fn music_access_name() -> &'static str {
+    match version() {
+        Some(..=ANDROID_10) => "Storage",
+        // Android 11, 12 and 12L.
+        Some(30..=32) => "Files and media",
+        _ => "Music and audio",
+    }
+}
+
+/// Whether the user refused `permission` the one time they were asked:
+/// Android would show its prompt once more.
+async fn refused_once(permission: &'static str) -> bool {
+    let refused = nsh_core::element::run_on_main_thread(move || {
+        nsh_android::with_env(|env| -> JniResult<bool> {
+            let Some(activity) = nsh_android::presenting_activity(env)? else {
+                return Ok(false);
+            };
+            let name = JObject::from(env.new_string(permission)?);
+            env.call_method(
+                activity.as_obj(),
+                "shouldShowRequestPermissionRationale",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&name)],
+            )?
+            .z()
+        })
+    });
+    matches!(refused.await, Ok(Ok(true)))
+}
+
 /// The shared Music folder, the library's first.
 pub(crate) fn audio_dir() -> Option<PathBuf> {
     Some(PathBuf::from("/storage/emulated/0/Music"))
@@ -366,16 +397,20 @@ pub(crate) fn export_dir() -> Option<PathBuf> {
 /// (ColorOS) hide the playback notification ([`media`]) of an app without
 /// it, though media notifications are meant to be exempt. And up to Android
 /// 10 for writing to the shared storage, where what is exported goes: it is
-/// let or refused together with reading, in one prompt.
+/// let or refused together with reading, in one prompt. Notifications that
+/// were refused are not asked for again.
 ///
 /// One request, which Android shows as one prompt after the other. Android
 /// shows the prompts only while the app is in front.
 pub(crate) async fn request_audio_access() -> AudioAccess {
     use nsh_android::permissions::{self, Permission};
     const MUSIC: usize = MUSIC_PERMISSIONS.len();
+    const NOTIFICATIONS: &str = "android.permission.POST_NOTIFICATIONS";
     // The music's first.
     let mut wanted = MUSIC_PERMISSIONS.to_vec();
-    wanted.push("android.permission.POST_NOTIFICATIONS");
+    if !refused_once(NOTIFICATIONS).await {
+        wanted.push(NOTIFICATIONS);
+    }
     if version().is_some_and(|version| version <= ANDROID_10) {
         wanted.push("android.permission.WRITE_EXTERNAL_STORAGE");
     }
