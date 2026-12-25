@@ -36,6 +36,19 @@ pub(super) fn length(milliseconds: u64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
+/// A number with its thousands apart: "2,041".
+pub(in crate::app) fn count(number: usize) -> String {
+    let digits = number.to_string();
+    let mut shown = String::with_capacity(digits.len() + digits.len() / 3);
+    for (place, digit) in digits.chars().enumerate() {
+        if place > 0 && (digits.len() - place).is_multiple_of(3) {
+            shown.push(',');
+        }
+        shown.push(digit);
+    }
+    shown
+}
+
 /// Hertz as kilohertz, with only the decimals it needs: "44.1 kHz".
 pub(super) fn sample_rate(hertz: u32) -> String {
     let kilohertz = format!("{:.3}", f64::from(hertz) / 1_000.0);
@@ -95,6 +108,8 @@ mod tests {
         // The middle of November is the same year on every clock.
         let written = timestamp(1_700_000_000 * 1_000_000_000, dates::Format::default());
         assert!(written.is_some_and(|date| date.ends_with(", 2023")));
+        let counts = [0, 12, 999, 1_000, 2_041, 1_234_567].map(count);
+        assert_eq!(counts, ["0", "12", "999", "1,000", "2,041", "1,234,567"]);
         assert_eq!(length(185_999), "3:05");
         assert_eq!(total_duration(35_999), "35 sec");
         assert_eq!(total_duration(48 * 60_000 + 59_000), "48 min");

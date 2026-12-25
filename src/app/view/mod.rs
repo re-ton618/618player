@@ -10,6 +10,7 @@ mod mornye;
 mod now_playing;
 mod open_view;
 mod playback;
+mod playlist_notice;
 mod playlist_prompt;
 mod update_prompt;
 mod playlists;
@@ -33,13 +34,14 @@ mod window_frame;
 mod workspace;
 
 pub(super) use albums::album_view;
-pub(super) use artists::artist_view;
-pub(super) use format::{file_name, file_size, time_left, total_duration};
+pub(super) use artists::{artist_view, genre_view};
+pub(super) use format::{count, file_name, file_size, time_left, total_duration};
 pub(super) use mixes::mix_view;
 pub(super) use playback::progress;
+pub(super) use playlist_notice::playlist_notice;
 pub(super) use playlist_prompt::playlist_prompt;
 pub(super) use update_prompt::update_prompt;
-pub(super) use playlists::{confirm_delete, track_count, year_span};
+pub(super) use playlists::{add_menu, confirm_delete, track_count, year_span, EXPORT};
 pub(super) use room_pick::{pick_playlist, pick_song};
 pub(super) use settings::category_page;
 pub(super) use sleep_timer::{sleep_timer_armed, sleep_timer_cell};
@@ -93,11 +95,13 @@ pub(crate) fn root() -> impl IntoElement {
     // tracks, and goes over it.
     root.child(albums::album_view())
         .child(artists::artist_view())
+        .child(artists::genre_view())
         .child(mixes::mix_view())
         .child(room_pick::pick_song())
         .child(room_pick::pick_playlist())
         .child(open_view::open_view())
         .child(tag_editor::tag_editor())
         .child(playlist_prompt::playlist_prompt())
+        .child(playlist_notice::playlist_notice())
         .child(update_prompt::update_prompt())
 }

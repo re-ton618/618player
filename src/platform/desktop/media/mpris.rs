@@ -14,6 +14,7 @@ use gio::prelude::*;
 use gio::{BusNameOwnerFlags, BusType, DBusConnection, DBusMethodInvocation, DBusNodeInfo};
 
 use super::{NowPlaying, Remote};
+use crate::library::values;
 
 /// The player's name on the bus: a name's parts may not start with a digit.
 const BUS_NAME: &str = "org.mpris.MediaPlayer2.player618";
@@ -143,7 +144,8 @@ impl Shown {
         map.insert("mpris:trackid", object_path(&self.track_id()));
         map.insert("xesam:title", now.title.to_variant());
         if let Some(artist) = &now.artist {
-            map.insert("xesam:artist", vec![artist.clone()].to_variant());
+            let artists: Vec<&str> = values::split(artist).collect();
+            map.insert("xesam:artist", artists.to_variant());
         }
         if let Some(album) = &now.album {
             map.insert("xesam:album", album.to_variant());
@@ -486,4 +488,36 @@ fn micros(ms: u64) -> i64 {
 
 fn log_error(what: &str, error: &glib::Error) {
     eprintln!("Media controls {what}: {error}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn several_artists_are_told_as_a_list_of_them() {
+        let artists = |artist: &str| -> Vec<String> {
+            let shown = Shown {
+                now: Some(NowPlaying {
+                    title: "Song".to_owned(),
+                    artist: Some(artist.to_owned()),
+                    album: None,
+                    path: PathBuf::from("/music/song.flac"),
+                    modified_ns: 0,
+                    duration_ms: None,
+                    position_ms: 0,
+                    playing: false,
+                    waiting: false,
+                }),
+                at: None,
+                track: 1,
+                art: None,
+                art_read: 0,
+            };
+            let told: HashMap<String, Variant> = shown.metadata().get().unwrap();
+            told["xesam:artist"].get().unwrap()
+        };
+        assert_eq!(artists("Björk; Sigur Rós"), ["Björk", "Sigur Rós"]);
+        assert_eq!(artists("AC/DC"), ["AC/DC"]);
+    }
 }

@@ -47,8 +47,8 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::view::{
-    album_view, artist_view, mix_view, pick_playlist, pick_song, playlist_prompt, tag_editor,
-    update_prompt,
+    album_view, artist_view, genre_view, mix_view, pick_playlist, pick_song, playlist_notice,
+    playlist_prompt, tag_editor, update_prompt,
 };
 use pages::Pages;
 use split::Split;
@@ -90,10 +90,12 @@ pub(crate) fn root() -> impl IntoElement {
         )
         .child(album_view())
         .child(artist_view())
+        .child(genre_view())
         .child(mix_view())
         .child(pick_song())
         .child(pick_playlist())
         .child(tag_editor())
         .child(playlist_prompt())
+        .child(playlist_notice())
         .child(update_prompt())
 }

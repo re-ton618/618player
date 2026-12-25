@@ -61,6 +61,22 @@ impl Search {
     }
 }
 
+impl Search {
+    /// Whether `name` has it, for what goes by a name no tag has.
+    pub(crate) fn finds_in(&self, name: &str) -> bool {
+        let name = name.to_lowercase();
+        match self {
+            Self::Everything => true,
+            Self::Typed(typed) => name.contains(typed.as_str()),
+            Self::Folded(wanted) => {
+                let mut folded = String::with_capacity(name.len());
+                fold(&mut folded, &name, false);
+                holds(folded.as_bytes(), wanted.as_bytes())
+            }
+        }
+    }
+}
+
 /// What is searched of a track, folded: `tags` and `path` are in lower
 /// case, a line each, and stay so. The folders of the path are words
 /// apart, as with a space.

@@ -19,11 +19,13 @@ use crate::library::{Search, Track, VARIOUS_ARTISTS};
 type StoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const HEADER: &str = "618player-artists-v1";
-/// The genres the open artist's header names at most.
-const MAX_GENRES: usize = 3;
+/// The genres the open artist's header names at most, and the artists the
+/// open genre's does.
+const MAX_NAMED: usize = 3;
 
-/// Where a credit of featured artists splits: a multi-value tag's
-/// separators, and the words that bring a guest in. Matched lowercased.
+/// Where a credit of featured artists splits: what parts the values of a
+/// tag that has several, and the words that bring a guest in. Matched
+/// lowercased.
 const FEATURE_JOINS: [&str; 20] = [
     "\0",
     ";",
@@ -145,10 +147,12 @@ impl SongOrder {
     }
 }
 
-/// How a credit that names more than one artist is read.
+/// How a credit that names more than one artist is read. Artists a file
+/// has as values of their own ([`Track::artists`]) are each one whatever
+/// the user chose; this is of what one value says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Credits {
-    /// The artist tag is one artist, whatever it says.
+    /// A value of the artist tag is one artist, whatever it says.
     Tagged,
     /// Guests have entries of their own: "A feat. B" and "Song (feat. B)"
     /// are of A and of B; "A & B" stays one.
@@ -210,10 +214,11 @@ impl Default for Preferences {
     }
 }
 
-/// An artist of the grid: what its tile shows.
+/// An artist of the grid, or a genre of the Genres tab's: what its tile
+/// shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Tile {
-    /// What names the artist: their name, lowercased.
+    /// What names it among the others: its name, lowercased.
     pub(super) key: SharedString,
     pub(super) name: SharedString,
     /// "12 songs · 3 albums".
@@ -221,12 +226,13 @@ pub(super) struct Tile {
     pub(super) cover: Source,
 }
 
-/// What the open artist's header tells of them.
+/// What the open artist's header tells of them, or the open genre's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Summary {
     pub(super) name: SharedString,
-    /// What they play the most of: "Rock, Pop"; empty while untold.
-    pub(super) genres: SharedString,
+    /// What an artist plays the most of ("Rock, Pop"), and who a genre has
+    /// the most songs of; empty while untold.
+    pub(super) about: SharedString,
     pub(super) songs: usize,
     pub(super) albums: usize,
     pub(super) duration_ms: u64,
@@ -234,12 +240,19 @@ pub(super) struct Summary {
     pub(super) cover: Source,
 }
 
+/// The choices who a track credits is read by.
+type Read = (Credits, bool);
+
 #[derive(Clone, Default)]
 pub(super) struct State {
     pub(super) preferences: Preferences,
     /// The artists the tab shows: those the search finds, in the order the
     /// user chose. None while they are behind.
     tiles: Vec<Tile>,
+    /// Everyone the tracks credit, read as the tiles were last made, and
+    /// how: a search is of these, and does not read every credit again.
+    /// None once the tracks differ.
+    credited: Option<(Read, Vec<Credited>)>,
     /// The tiles are behind the tracks, the search or the choices: they are
     /// made when the tab shows ([`Self::list`]).
     stale: bool,
@@ -271,6 +284,7 @@ impl State {
     /// tiles and the summary were made of.
     pub(super) fn tracks_changed(&mut self) {
         self.mark_stale();
+        self.credited = None;
         self.stale_summary = self.opened.is_some();
     }
 
@@ -310,51 +324,14 @@ impl State {
     /// that `query` finds (by name, or by any of their songs), in the order
     /// the user chose.
     pub(super) fn list(&mut self, tracks: &[Track], query: &str) {
-        struct Found {
-            tile: Tile,
-            sorted_by: String,
-            songs: usize,
-            added: i64,
-            plays: u64,
-        }
-
-        let search = Search::of(query);
-        let crediting = Crediting::of(&self.preferences);
-        let mut found: Vec<Found> = Vec::new();
-        for artist in credited(tracks, &crediting) {
-            let songs: Vec<&Track> = artist.positions.iter().map(|&at| &tracks[at]).collect();
-            // Their name is in the tags of each of their songs, so what
-            // finds it finds those.
-            if !songs.iter().any(|track| search.finds(track)) {
-                continue;
-            }
-            found.push(Found {
-                tile: Tile {
-                    key: artist.key.clone().into(),
-                    name: artist.name.to_owned().into(),
-                    detail: detail(songs.len(), album_count(&songs)).into(),
-                    cover: cover(&songs),
-                },
-                sorted_by: sort_name(&artist.key),
-                songs: songs.len(),
-                added: songs
-                    .iter()
-                    .map(|track| track.modified_ns)
-                    .max()
-                    .unwrap_or(0),
-                plays: songs.iter().map(|track| u64::from(track.play_count)).sum(),
-            });
-        }
-        // By name first: the other sorts keep it among the artists they
-        // find equal.
-        found.sort_by(|left, right| left.sorted_by.cmp(&right.sorted_by));
-        match self.preferences.order {
-            Order::Name => {}
-            Order::Songs => found.sort_by_key(|found| Reverse(found.songs)),
-            Order::Added => found.sort_by_key(|found| Reverse(found.added)),
-            Order::Plays => found.sort_by_key(|found| Reverse(found.plays)),
-        }
-        self.tiles = found.into_iter().map(|found| found.tile).collect();
+        let read = (self.preferences.credits, self.preferences.album_artists);
+        let (_, found) = match self.credited.take().filter(|(was, _)| *was == read) {
+            Some(credited) => self.credited.insert(credited),
+            None => self
+                .credited
+                .insert((read, credited(tracks, &Crediting::of(&self.preferences)))),
+        };
+        self.tiles = tiles(found, tracks, query, self.preferences.order);
         self.stale = false;
     }
 
@@ -382,18 +359,8 @@ impl State {
         let Some(name) = name else {
             return self.close();
         };
-        self.summary = Some(Summary {
-            name: name.to_owned().into(),
-            genres: genres(&songs).into(),
-            songs: songs.len(),
-            albums: album_count(&songs),
-            duration_ms: songs
-                .iter()
-                .map(|track| track.duration_ms.unwrap_or(0))
-                .sum(),
-            plays: songs.iter().map(|track| u64::from(track.play_count)).sum(),
-            cover: cover(&songs),
-        });
+        let about = commonest(songs.iter().flat_map(|track| track.genres()));
+        self.summary = Some(Summary::of(name, about, &songs));
         false
     }
 
@@ -426,6 +393,75 @@ impl State {
             .as_ref()
             .map_or_else(Vec::new, |key| self.songs(tracks, key))
     }
+}
+
+impl Summary {
+    /// What `songs` come to, those of what is called `name`; not empty.
+    pub(super) fn of(name: &str, about: String, songs: &[&Track]) -> Self {
+        Self {
+            name: name.to_owned().into(),
+            about: about.into(),
+            songs: songs.len(),
+            albums: album_count(songs),
+            duration_ms: songs
+                .iter()
+                .map(|track| track.duration_ms.unwrap_or(0))
+                .sum(),
+            plays: songs.iter().map(|track| u64::from(track.play_count)).sum(),
+            cover: cover(songs),
+        }
+    }
+}
+
+/// The tiles of those of `credited` that `query` finds, by any of their
+/// songs among `tracks` or by their name, in `order`.
+pub(super) fn tiles(
+    credited: &[Credited],
+    tracks: &[Track],
+    query: &str,
+    order: Order,
+) -> Vec<Tile> {
+    struct Found {
+        tile: Tile,
+        sorted_by: String,
+        songs: usize,
+        added: i64,
+        plays: u64,
+    }
+
+    let search = Search::of(query);
+    let mut found: Vec<Found> = Vec::new();
+    for one in credited {
+        let songs: Vec<&Track> = one.positions.iter().map(|&at| &tracks[at]).collect();
+        if !songs.iter().any(|track| search.finds(track)) && !search.finds_in(&one.name) {
+            continue;
+        }
+        found.push(Found {
+            sorted_by: sort_name(&one.key),
+            tile: Tile {
+                key: one.key.clone().into(),
+                name: one.name.clone().into(),
+                detail: detail(songs.len(), album_count(&songs)).into(),
+                cover: cover(&songs),
+            },
+            songs: songs.len(),
+            added: songs
+                .iter()
+                .map(|track| track.modified_ns)
+                .max()
+                .unwrap_or(0),
+            plays: songs.iter().map(|track| u64::from(track.play_count)).sum(),
+        });
+    }
+    // By name first: the other sorts keep it among those they find equal.
+    found.sort_by(|left, right| left.sorted_by.cmp(&right.sorted_by));
+    match order {
+        Order::Name => {}
+        Order::Songs => found.sort_by_key(|found| Reverse(found.songs)),
+        Order::Added => found.sort_by_key(|found| Reverse(found.added)),
+        Order::Plays => found.sort_by_key(|found| Reverse(found.plays)),
+    }
+    found.into_iter().map(|found| found.tile).collect()
 }
 
 /// How the user chose to read who a track credits.
@@ -476,15 +512,16 @@ impl Crediting {
                 names.push((key, name));
             }
         };
-        if let Some(artist) = &track.artist {
+        for artist in track.artists() {
             split(artist, self.joins).into_iter().for_each(&mut add);
         }
-        let filed = track
-            .album_artist
-            .as_deref()
-            .filter(|artist| !artist.trim().eq_ignore_ascii_case(VARIOUS_ARTISTS));
-        if let Some(artist) = filed.filter(|_| self.album_artists) {
-            split(artist, self.joins).into_iter().for_each(&mut add);
+        if self.album_artists {
+            let filed = track
+                .album_artists()
+                .filter(|artist| !artist.eq_ignore_ascii_case(VARIOUS_ARTISTS));
+            for artist in filed {
+                split(artist, self.joins).into_iter().for_each(&mut add);
+            }
         }
         if self.titles {
             featured_in(&track.title).into_iter().for_each(&mut add);
@@ -501,19 +538,20 @@ impl Crediting {
     }
 }
 
-/// An artist, as the tracks credit them.
-struct Credited<'t> {
-    key: String,
+/// An artist, as the tracks credit them; or a genre, as they are of it.
+#[derive(Debug, Clone)]
+pub(super) struct Credited {
+    pub(super) key: String,
     /// How the first of their tracks names them.
-    name: &'t str,
+    pub(super) name: String,
     /// Where their present tracks are in the tracks, in its order.
-    positions: Vec<usize>,
+    pub(super) positions: Vec<usize>,
 }
 
 /// Everyone the present tracks among `tracks` credit, in the order they
 /// first come.
-fn credited<'t>(tracks: &'t [Track], crediting: &Crediting) -> Vec<Credited<'t>> {
-    let mut found: Vec<Credited<'t>> = Vec::new();
+fn credited(tracks: &[Track], crediting: &Crediting) -> Vec<Credited> {
+    let mut found: Vec<Credited> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for (position, track) in tracks.iter().enumerate() {
         if !track.present {
@@ -526,7 +564,7 @@ fn credited<'t>(tracks: &'t [Track], crediting: &Crediting) -> Vec<Credited<'t>>
                     index.insert(key.clone(), found.len());
                     found.push(Credited {
                         key,
-                        name,
+                        name: name.to_owned(),
                         positions: Vec::new(),
                     });
                     found.len() - 1
@@ -651,31 +689,32 @@ fn cover(songs: &[&Track]) -> Source {
     Source::of(songs[chosen])
 }
 
-/// The genres most of `songs` are of, the commonest first.
-fn genres(songs: &[&Track]) -> String {
-    let mut counts: Vec<(String, &str, usize)> = Vec::new();
-    for genre in songs.iter().filter_map(|track| track.genre.as_deref()) {
-        let genre = genre.trim();
-        if genre.is_empty() {
-            continue;
-        }
-        let key = genre.to_lowercase();
-        match counts.iter_mut().find(|(other, _, _)| *other == key) {
-            Some(count) => count.2 += 1,
-            None => counts.push((key, genre, 1)),
-        }
+/// The few of `names` that come the most often, the commonest first,
+/// whatever their case.
+pub(super) fn commonest<'t>(names: impl Iterator<Item = &'t str>) -> String {
+    /// How a name is first spelled, how often it comes, and its place
+    /// among the names, which goes before that of another as common.
+    type Count<'t> = (&'t str, usize, usize);
+    let mut spelled: HashMap<&str, usize> = HashMap::new();
+    let mut keys: HashMap<String, usize> = HashMap::new();
+    let mut counts: Vec<Count<'_>> = Vec::new();
+    for name in names {
+        // A name is put in lower case once for each way it is spelled.
+        let at = *spelled.entry(name).or_insert_with(|| {
+            *keys.entry(name.to_lowercase()).or_insert_with(|| {
+                counts.push((name, 0, counts.len()));
+                counts.len() - 1
+            })
+        });
+        counts[at].1 += 1;
     }
-    counts.sort_by_key(|count| Reverse(count.2));
-    counts
-        .iter()
-        .take(MAX_GENRES)
-        .map(|(_, genre, _)| *genre)
-        .collect::<Vec<_>>()
-        .join(", ")
+    counts.sort_by_key(|&(_, count, at)| (Reverse(count), at));
+    let named: Vec<&str> = counts.iter().take(MAX_NAMED).map(|&(name, ..)| name).collect();
+    named.join(", ")
 }
 
 /// Puts `positions`, of `tracks`, in `order`.
-fn sort_songs(positions: &mut [usize], tracks: &[Track], order: SongOrder) {
+pub(super) fn sort_songs(positions: &mut [usize], tracks: &[Track], order: SongOrder) {
     // An album is as old as the oldest of its songs here.
     let mut years: HashMap<&str, u32> = HashMap::new();
     for &at in positions.iter() {
@@ -960,7 +999,7 @@ mod tests {
         assert_eq!(summary.name, "Ann");
         assert_eq!((summary.songs, summary.albums), (4, 3));
         assert_eq!(summary.duration_ms, 240_000);
-        assert_eq!(summary.genres, "Rock");
+        assert_eq!(summary.about, "Rock");
 
         let ids = |state: &State, tracks: &[Track]| -> Vec<i64> {
             state.rows(tracks).iter().map(|&at| tracks[at].id).collect()
@@ -985,6 +1024,29 @@ mod tests {
         assert!(state.summarize(&tracks));
         assert_eq!(state.opened(), None);
         assert!(!state.close());
+    }
+
+    #[test]
+    fn artists_with_values_of_their_own_are_apart_whatever_the_user_chose() {
+        let mut listed = song(2, "Two", "Ann feat. Bo", "Blue", 1990);
+        let mut update = test_update(2, "Two");
+        update.metadata.artist = Some("Ann feat. Bo".to_owned());
+        update.metadata.artists = Some("Ann; Bo Senior".to_owned());
+        update.metadata.album_artist = Some("Eve".to_owned());
+        update.metadata.album_artists = Some("Eve; Fay".to_owned());
+        listed.apply(update);
+        let tracks = [song(1, "One", "Ann; Cy & Di", "Blue", 1990), listed];
+
+        let mut state = State::default();
+        state.preferences.credits = Credits::Tagged;
+        assert_eq!(names(&mut state, &tracks, ""), ["Ann", "Bo Senior", "Cy & Di"]);
+        assert_eq!(state.songs(&tracks, "ann").len(), 2);
+        assert_eq!(state.songs(&tracks, "bo senior"), [1]);
+        // The choice is of what one value says.
+        state.preferences.credits = Credits::Every;
+        assert_eq!(names(&mut state, &tracks, ""), ["Ann", "Bo Senior", "Cy", "Di"]);
+        state.preferences.album_artists = true;
+        assert_eq!(names(&mut state, &tracks, "fay"), ["Ann", "Bo Senior", "Eve", "Fay"]);
     }
 
     #[test]

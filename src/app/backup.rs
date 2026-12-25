@@ -17,8 +17,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::{albums, artists, dates, deletion, equalizer, keybinds, lists, tabs, volume_style};
-use crate::library::Moment;
+use super::{
+    albums, artists, dates, deletion, equalizer, keybinds, leveling, lists, tabs, volume_style,
+};
+use crate::library::{Leveling, Moment};
 
 const HEADER: &str = "618player-settings-v1";
 /// What starts shared preferences: the bundle, in base64 on one line.
@@ -63,10 +65,11 @@ struct File {
 
 /// The settings' files, and whether a friend may take each up. Left out:
 /// the session (its tracks are this library's), what played in rooms, the
-/// Mornye paired with (its key), whether debug information is collected,
-/// and whether lyrics are looked up online: only its own switch says that
-/// what plays may be sent, so that nothing taken up here turns it on.
-const FILES: [File; 19] = [
+/// Mornye paired with (its key), the output device (this computer's),
+/// whether debug information is collected, and whether lyrics are looked up
+/// online: only its own switch says that what plays may be sent, so that
+/// nothing taken up here turns it on.
+const FILES: [File; 20] = [
     File {
         name: "theme-v1.txt",
         shared: true,
@@ -109,6 +112,10 @@ const FILES: [File; 19] = [
     },
     File {
         name: "equalizer-v1.txt",
+        shared: true,
+    },
+    File {
+        name: "leveling-v1.txt",
         shared: true,
     },
     File {
@@ -199,6 +206,7 @@ pub(super) struct Restored {
     pub(super) volume_style: volume_style::Style,
     pub(super) waveform: bool,
     pub(super) equalizer: equalizer::State,
+    pub(super) leveling: Leveling,
     pub(super) listen_percent: u8,
     pub(super) albums: albums::Preferences,
     pub(super) artists: artists::Preferences,
@@ -352,6 +360,7 @@ pub(super) fn take_up(bundle: &Bundle) -> Result<Restored, String> {
         volume_style: volume_style::saved(),
         waveform: super::waveform::saved(),
         equalizer: equalizer::saved(),
+        leveling: leveling::saved(),
         listen_percent: super::listening::saved(),
         albums: albums::saved(),
         artists: artists::saved(),
@@ -557,6 +566,23 @@ mod tests {
         assert_eq!(backup.files, rooms.map(|(name, contents)| (name, contents.to_owned())));
         let share = read(&collect_from(home.path(), Kind::Share, &[])).unwrap();
         assert_eq!(share.files, []);
+    }
+
+    #[test]
+    fn the_output_device_is_in_no_backup_and_is_taken_up_from_none() {
+        let home = tempdir().unwrap();
+        let contents = "618player-output-device-v1\nid=pulseaudio:usb\nname=Ada's DAC\n";
+        fs::write(home.path().join("output-device-v1.txt"), contents).unwrap();
+        for kind in [Kind::Backup, Kind::Share] {
+            let text = collect_from(home.path(), kind, &[]);
+            assert!(!text.contains("pulseaudio") && !text.contains("DAC"), "{text}");
+            let forged = format!(
+                "{HEADER}\nkind={}\nfile=output-device-v1.txt {}\n{contents}\n",
+                kind.slug(),
+                contents.len()
+            );
+            assert_eq!(read(&forged).unwrap().files, []);
+        }
     }
 
     #[test]

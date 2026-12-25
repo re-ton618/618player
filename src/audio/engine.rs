@@ -17,6 +17,7 @@ use super::arriving::Arriving;
 use super::convert::Converter;
 use super::decoder::{Decoder, Lack};
 use super::equalizer::Curve;
+use super::device::Look;
 use super::output::{Feed, Output};
 use super::{Clock, Command, Event, Format, Heard, Hush, Timeline};
 
@@ -28,6 +29,9 @@ const POSITION_STEP: Duration = Duration::from_millis(200);
 const REST_DELAY: Duration = Duration::from_millis(250);
 /// An output that breaks again this soon after it was opened is given up.
 const REOPEN_INTERVAL: Duration = Duration::from_secs(1);
+/// How often it is looked, while it plays, whether a chosen output device
+/// is still there, where nothing else tells.
+const LOOK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How far ahead of now a room's track is opened: the time it takes to
 /// open it, and for the output to say when it hears it.
@@ -93,25 +97,9 @@ pub(super) fn run(commands: Receiver<Command>, emit: impl FnMut(Event) -> bool, 
             },
         };
 
-        // Everything asked so far. A seek that another seek or a load
-        // follows is skipped: dragging the position asks for many.
+        // Everything asked so far.
         let pending: Vec<Command> = command.into_iter().chain(commands.try_iter()).collect();
-        let last_move = pending.iter().rposition(|command| {
-            matches!(
-                command,
-                Command::Seek { .. }
-                    | Command::Load { .. }
-                    | Command::Cue { .. }
-                    | Command::Stream { .. }
-            )
-        });
-        for (index, command) in pending.into_iter().enumerate() {
-            let superseded = matches!(command, Command::Seek { .. })
-                && last_move.is_some_and(|last| index < last);
-            if !superseded {
-                engine.handle(command);
-            }
-        }
+        engine.handle_all(pending);
 
         engine.advance();
     }
@@ -123,6 +111,15 @@ struct Engine<E> {
     listening: bool,
     /// Opened with the first file, and again when it breaks.
     output: Option<Output>,
+    /// The output device the user chose: none for the system's default,
+    /// which also stands in while the chosen one is not there.
+    device: Option<String>,
+    /// Opens an output: [`Output::open`], but in the tests.
+    open_output: fn(Option<&str>) -> Result<Output, String>,
+    /// When the chosen device was last looked for.
+    looked_at: Option<Instant>,
+    /// That look did not find it.
+    missed: bool,
     session: Option<Session>,
     /// The room's track that is followed, while one is: the session is
     /// then of it.
@@ -145,6 +142,8 @@ struct Engine<E> {
 struct Stream {
     ticket: u64,
     source: Arriving,
+    /// What it plays at ([`Command::Level`]).
+    level: i32,
     /// Where the room is in it.
     timeline: Timeline,
     phase: Phase,
@@ -176,6 +175,7 @@ struct Stream {
 struct Queued {
     ticket: u64,
     source: Arriving,
+    level: i32,
     /// How much of it had arrived when it was last tried to be opened.
     tried: Option<u64>,
 }
@@ -197,11 +197,12 @@ enum Phase {
 }
 
 impl Stream {
-    fn new(ticket: u64, source: Arriving, timeline: Timeline) -> Self {
+    fn new(ticket: u64, source: Arriving, level: i32, timeline: Timeline) -> Self {
         let now = Instant::now();
         Self {
             ticket,
             source,
+            level,
             timeline,
             phase: Phase::Seeking { tried: None },
             since: now,
@@ -224,6 +225,11 @@ impl Stream {
         self.settled = false;
         self.off = None;
         self.off_since = None;
+        // Opened for the session that goes, the queued one is opened again
+        // for the next: nothing more of it may be coming.
+        if let Some(next) = &mut self.next {
+            next.tried = None;
+        }
     }
 }
 
@@ -234,6 +240,10 @@ struct Session {
     /// The file, when it is one of the user's own.
     path: Option<Arc<Path>>,
     decoder: Decoder,
+    /// What the file plays at ([`Command::Level`]).
+    level: i32,
+    /// The feed holds frames at another level than they are to play at.
+    stale: bool,
     /// The decoder reached the end; the feed may still hold frames.
     decoded: bool,
     /// Where in the file the feed's frame `origin` is from.
@@ -290,6 +300,7 @@ struct Pace {
 struct Next {
     ticket: u64,
     decoder: Decoder,
+    level: i32,
     /// The feed's frame its first one is, once it has begun to be decoded.
     start: Option<u64>,
     decoded: bool,
@@ -303,6 +314,10 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             emit,
             listening: true,
             output: None,
+            device: None,
+            open_output: Output::open,
+            looked_at: None,
+            missed: false,
             session: None,
             stream: None,
             playing: false,
@@ -343,9 +358,46 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
         }
     }
 
+    /// Handles all that was asked, in order. A seek that another seek or a
+    /// load follows is skipped: dragging the position asks for many.
+    fn handle_all(&mut self, pending: Vec<Command>) {
+        let last_move = pending.iter().rposition(|command| {
+            matches!(
+                command,
+                Command::Seek { .. }
+                    | Command::Load { .. }
+                    | Command::Cue { .. }
+                    | Command::Stream { .. }
+            )
+        });
+        // As is an output that another is chosen after: each takes a moment
+        // to open.
+        let last_output = pending
+            .iter()
+            .rposition(|command| matches!(command, Command::Output(_)));
+        for (index, command) in pending.into_iter().enumerate() {
+            let last = match command {
+                Command::Seek { .. } => last_move,
+                Command::Output(_) => last_output,
+                _ => None,
+            };
+            let superseded = last.is_some_and(|last| index < last);
+            if !superseded {
+                self.handle(command);
+            } else if let Command::Seek { ticket, .. } = command {
+                // What follows it names the file by it all the same.
+                self.rename(ticket);
+            }
+        }
+    }
+
     fn handle(&mut self, command: Command) {
         match command {
-            Command::Load { ticket, path } => match self.load(ticket, &path) {
+            Command::Load {
+                ticket,
+                path,
+                level,
+            } => match self.load(ticket, &path, level) {
                 Ok(duration) => {
                     self.emit(Event::Started { ticket, duration });
                     self.set_playing(true);
@@ -359,7 +411,8 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                 ticket,
                 path,
                 position,
-            } => match self.load(ticket, &path) {
+                level,
+            } => match self.load(ticket, &path, level) {
                 Ok(duration) => {
                     self.emit(Event::Started { ticket, duration });
                     self.seek(ticket, position);
@@ -371,7 +424,11 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                     self.emit(Event::Failed { ticket, error });
                 }
             },
-            Command::Queue { ticket, path } => self.queue(ticket, &path),
+            Command::Queue {
+                ticket,
+                path,
+                level,
+            } => self.queue(ticket, &path, level),
             Command::Unqueue => self.unqueue(),
             Command::Stream {
                 ticket,
@@ -383,12 +440,13 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                 // The room takes the output over: heard once it arrives.
                 self.playing = true;
                 self.rest_at = None;
-                self.stream = Some(Stream::new(ticket, source, timeline));
+                self.stream = Some(Stream::new(ticket, source, 0, timeline));
             }
             Command::QueueStream { ticket, source } => {
                 let queued = Queued {
                     ticket,
                     source,
+                    level: 0,
                     tried: None,
                 };
                 // The room is in the queued track, into which this player
@@ -411,6 +469,10 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             }
             Command::Follow { ticket, timeline } => self.told(ticket, timeline),
             Command::Play => {
+                // The chosen device may be back, or have gone in the pause.
+                if !self.playing && !self.leave_lost_device() {
+                    self.settle_output();
+                }
                 if let Some(stream) = &mut self.stream {
                     // Back where the room is by now, not where it was left.
                     if !self.playing {
@@ -423,13 +485,19 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                     self.set_playing(true);
                 }
             }
-            Command::Pause => self.set_playing(false),
+            Command::Pause => {
+                self.set_playing(false);
+                // A desktop pauses what plays when its device goes: nothing
+                // looks for that in the pause.
+                self.leave_lost_device();
+            }
             Command::Seek { ticket, position } => {
                 // A room's track is where its host has it.
                 if self.stream.is_none() {
                     self.seek(ticket, position);
                 }
             }
+            Command::Level { ticket, level } => self.level(ticket, level),
             Command::Volume(percent) => {
                 self.gain = super::gain(percent);
                 self.set_loudness();
@@ -444,6 +512,14 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                     output.set_equalizer(curve);
                 }
             }
+            Command::Output(device) => {
+                if self.device != device {
+                    self.device = device;
+                    // A new choice, whatever the output did before it.
+                    self.opened_at = None;
+                    self.settle_output();
+                }
+            }
             Command::Stop => {
                 self.session = None;
                 self.stream = None;
@@ -453,19 +529,22 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
     }
 
     /// Replaces the loaded file, and tells the new one's length.
-    fn load(&mut self, ticket: u64, path: &Path) -> Result<Option<Duration>, String> {
+    fn load(&mut self, ticket: u64, path: &Path, level: i32) -> Result<Option<Duration>, String> {
         self.session = None;
         self.stream = None;
         let decoder = Decoder::open(path)?;
         let duration = decoder.duration();
+        self.settle_output();
         let feed = self.ensure_output()?.begin();
-        self.session = Some(Session::new(ticket, decoder, feed));
+        let mut session = Session::new(ticket, decoder, feed);
+        session.level = level;
+        self.session = Some(session);
         Ok(duration)
     }
 
     /// Has the file at `path` play on when the loaded one ends. One that
     /// does not open is left out: the loaded file then just ends.
-    fn queue(&mut self, ticket: u64, path: &Path) {
+    fn queue(&mut self, ticket: u64, path: &Path, level: i32) {
         if self.stream.is_some() || self.session.as_ref().is_none_or(|session| session.finished) {
             return;
         }
@@ -474,6 +553,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             Ok(decoder) => Some(Next {
                 ticket,
                 decoder,
+                level,
                 start: None,
                 decoded: false,
                 broke: None,
@@ -520,6 +600,50 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             return false;
         };
         session.seek(ticket, position, || output.begin())
+    }
+
+    /// The loaded file goes by `ticket`, of a seek in it that another one
+    /// made needless.
+    fn rename(&mut self, ticket: u64) {
+        if self.stream.is_none()
+            && let Some(session) = &mut self.session
+        {
+            session.ticket = ticket;
+        }
+    }
+
+    /// Has the file loaded or queued with `ticket` play at `level`.
+    fn level(&mut self, ticket: u64, level: i32) {
+        // A room's track is opened again and again: it keeps its level for
+        // the next time, and the queued ones for the first.
+        if let Some(stream) = &mut self.stream {
+            if stream.ticket == ticket {
+                stream.level = level;
+            }
+            for queued in [&mut stream.next, &mut stream.after].into_iter().flatten() {
+                if queued.ticket == ticket {
+                    queued.level = level;
+                }
+            }
+        }
+        if let Some(session) = &mut self.session {
+            session.set_level(ticket, level);
+        }
+    }
+
+    /// Has what the feed holds at another level than it is to play at made
+    /// again from what is heard now: the ring holds seconds of it.
+    fn make_again(&mut self) {
+        let Some(session) = self.session.as_mut().filter(|session| session.stale) else {
+            return;
+        };
+        if let Some(stream) = &mut self.stream {
+            // Opened again where the room is by then.
+            stream.seek();
+            self.session = None;
+        } else if let Some(output) = &self.output {
+            session.make_again(output.format(), || output.begin());
+        }
     }
 
     /// The room's word on where the track loaded or queued with `ticket`
@@ -583,7 +707,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
         if handing {
             stream.ahead = Some((ticket, timeline));
         } else if let Some(next) = stream.next.take() {
-            *stream = Stream::new(next.ticket, next.source, timeline);
+            *stream = Stream::new(next.ticket, next.source, next.level, timeline);
             self.session = None;
             if let Some(output) = &self.output {
                 drop(output.begin());
@@ -594,9 +718,10 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
     /// Fills the ring, reports the position and the end, and looks after
     /// the output.
     fn advance(&mut self) {
-        if self.output.as_ref().is_some_and(Output::failed) {
+        if self.output.as_ref().is_some_and(Output::failed) || self.device_left() {
             self.reopen_output();
         }
+        self.make_again();
 
         if let Some(mut stream) = self.stream.take()
             && self.follow(&mut stream)
@@ -604,13 +729,19 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             self.stream = Some(stream);
         }
 
+        let mut went_on = false;
         if let (Some(session), Some(output)) = (&mut self.session, &self.output) {
             let events = session.advance(output.format());
             for event in events.into_iter().flatten() {
+                went_on |= matches!(event, Event::Started { .. });
                 self.emit(event);
             }
         }
         self.hand_over();
+        // The next track began: the chosen device may be back.
+        if went_on {
+            self.settle_output();
+        }
         self.tell_clock();
         crate::diagnostics::audio_tick();
 
@@ -705,35 +836,14 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                     self.say_waiting(stream, now);
                     return true;
                 }
-                if let Some(next) = &mut stream.next
-                    && session.next.is_none()
-                    && !session.finished
-                    && next.tried != Some(next.source.version())
-                {
-                    next.tried = Some(next.source.version());
-                    match Decoder::open_arriving(&next.source) {
-                        Ok(decoder) => {
-                            session.next = Some(Next {
-                                ticket: next.ticket,
-                                decoder,
-                                start: None,
-                                decoded: false,
-                                broke: None,
-                            });
-                        }
-                        Err(Lack::NotYet) => {}
-                        Err(Lack::Failed(error)) => {
-                            eprintln!("Queued track failed to open: {error}");
-                            // Of a file of this player's own it is told,
-                            // so that the room's is queued in its place.
-                            let (ticket, own) = (next.ticket, next.source.was_here());
-                            stream.next = None;
-                            if own {
-                                self.emit(Event::Failed { ticket, error });
-                            }
-                            return true;
-                        }
+                if let Some(error) = session.queue_arriving(&mut stream.next) {
+                    // Of a file of this player's own it is told, so that
+                    // the room's is queued in its place.
+                    if let Some(next) = stream.next.take().filter(|next| next.source.was_here()) {
+                        let ticket = next.ticket;
+                        self.emit(Event::Failed { ticket, error });
                     }
+                    return true;
                 }
                 let Some(heard) = session.heard_seconds(format, now) else {
                     return true;
@@ -789,7 +899,8 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             Err(Lack::Failed(error)) => return self.give_up(stream, error),
         };
         let duration = decoder.duration();
-        if !std::mem::replace(&mut stream.started, true) {
+        let first = !std::mem::replace(&mut stream.started, true);
+        if first {
             let ticket = stream.ticket;
             self.emit(Event::Started { ticket, duration });
         }
@@ -822,12 +933,18 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                 return true;
             }
         };
+        // Not each time it is opened again, which a device that breaks is
+        // one cause of.
+        if first {
+            self.settle_output();
+        }
         let output = match self.ensure_output() {
             Ok(output) => output,
             Err(error) => return self.give_up(stream, error),
         };
         let format = output.format();
         let mut session = Session::new(stream.ticket, decoder, output.begin());
+        session.level = stream.level;
         session.hold(landed, format);
         output.set_playing(true);
         self.rest_at = None;
@@ -889,6 +1006,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
         );
         stream.ticket = next.ticket;
         stream.source = next.source;
+        stream.level = next.level;
         stream.timeline = timeline;
         stream.next = stream.after.take();
         stream.started = true;
@@ -926,16 +1044,130 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
     /// The output, opened when there is none or it broke.
     fn ensure_output(&mut self) -> Result<&Output, String> {
         if self.output.as_ref().is_none_or(Output::failed) {
-            self.output = None;
-            let output = Output::open()?;
-            output.set_gain(self.loudness());
-            output.set_equalizer(self.curve);
-            self.opened_at = Some(Instant::now());
-            self.output = Some(output);
+            self.close_output();
+            let output = self.open_somewhere()?;
+            self.adopt(output);
         }
         self.output
             .as_ref()
             .ok_or_else(|| "no audio output".to_owned())
+    }
+
+    /// An output on the chosen device or, when that is not there, on the
+    /// system's default.
+    fn open_somewhere(&self) -> Result<Output, String> {
+        if let Some(device) = &self.device {
+            match (self.open_output)(Some(device)) {
+                Ok(output) => return Ok(output),
+                Err(error) => note(format_args!("the chosen output is not there: {error}")),
+            }
+        }
+        (self.open_output)(None)
+    }
+
+    /// `output` is the one from now on.
+    fn adopt(&mut self, output: Output) {
+        self.close_output();
+        output.set_gain(self.loudness());
+        output.set_equalizer(self.curve);
+        let now = Instant::now();
+        self.opened_at = Some(now);
+        self.looked_at = Some(now);
+        self.missed = false;
+        let opened = output.opened().clone();
+        self.output = Some(output);
+        self.emit(Event::Output(opened));
+    }
+
+    fn close_output(&mut self) {
+        if let Some(output) = self.output.take() {
+            output.close();
+        }
+    }
+
+    /// The chosen device is gone and the output was not told: looked for
+    /// now and then while it plays. It is left once two looks in a row do
+    /// not find it, as a headset that changes its profile is gone for a
+    /// moment: the sound server has the sound play elsewhere meanwhile, and
+    /// a desktop that pauses for a device that goes has done so by then.
+    fn device_left(&mut self) -> bool {
+        let Some(output) = &self.output else {
+            return false;
+        };
+        let due = self
+            .looked_at
+            .is_none_or(|at| at.elapsed() >= LOOK_INTERVAL);
+        if !self.playing || !due {
+            return false;
+        }
+        self.looked_at = Some(Instant::now());
+        match output.look() {
+            Look::There => {
+                self.missed = false;
+                false
+            }
+            Look::Back => true,
+            Look::Gone => std::mem::replace(&mut self.missed, true),
+        }
+    }
+
+    /// Goes to another output when the chosen device is not found, at one
+    /// look: nothing sounds meanwhile, and what plays next is to be heard.
+    /// True when it did.
+    fn leave_lost_device(&mut self) -> bool {
+        let lost = self
+            .output
+            .as_ref()
+            .is_some_and(|output| output.look() != Look::There);
+        if lost {
+            self.reopen_output();
+        }
+        lost
+    }
+
+    /// Has the output, once there is one, on the device it is to be on, and
+    /// what is loaded go on there. A chosen device that is not there leaves
+    /// the system's default playing.
+    fn settle_output(&mut self) {
+        let Some(output) = &self.output else {
+            return;
+        };
+        if output.failed() {
+            self.reopen_output();
+            return;
+        }
+        if output.opened().chosen == self.device {
+            return;
+        }
+        // Opened before the one there is goes, which plays on when it fails.
+        let settled = match (self.open_output)(self.device.as_deref()) {
+            // On a device that was chosen before this one.
+            Err(_) if self.device.is_some() && output.opened().chosen.is_some() => {
+                (self.open_output)(None)
+            }
+            settled => settled,
+        };
+        match settled {
+            Ok(output) => {
+                let position = self.position();
+                self.adopt(output);
+                self.go_on(Ok(()), position);
+            }
+            Err(error) => {
+                note(format_args!("the output stays where it is: {error}"));
+                let opened = output.opened().clone();
+                self.emit(Event::Output(opened));
+            }
+        }
+    }
+
+    /// Where in the loaded file the output is.
+    fn position(&self) -> Duration {
+        self.session
+            .as_ref()
+            .zip(self.output.as_ref())
+            .map(|(session, output)| session.position(output.format()))
+            .unwrap_or_default()
     }
 
     /// Opens the output again after it broke, and has the loaded file go
@@ -944,42 +1176,61 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
         let unstable = self
             .opened_at
             .is_some_and(|at| at.elapsed() < REOPEN_INTERVAL);
+        let was_chosen = self
+            .output
+            .as_ref()
+            .is_some_and(|output| output.opened().chosen.is_some());
+        let position = self.position();
+        // First: some systems let one output at a time have a device.
+        self.close_output();
+        if self.session.is_none() && self.stream.is_none() {
+            return;
+        }
+        let reopened = if !unstable {
+            self.open_somewhere()
+        } else if was_chosen {
+            // The chosen device is going, or does not work: not again now.
+            (self.open_output)(None)
+        } else {
+            Err("audio output keeps failing".to_owned())
+        };
+        let reopened = reopened.map(|output| {
+            let fell_back = was_chosen && output.opened().chosen.is_none();
+            self.adopt(output);
+            if fell_back {
+                // It was the device that broke, not this output: one that
+                // breaks as the system still settles is opened again.
+                self.opened_at = None;
+            }
+        });
+        self.go_on(reopened, position);
+    }
+
+    /// Has what is loaded go on, the file from `position`, on the output
+    /// that was just `opened`; or gives it up when none was.
+    fn go_on(&mut self, opened: Result<(), String>, position: Duration) {
         // A room's track is opened again where the room is by then.
         if let Some(stream) = &mut self.stream {
-            note(format_args!("the output failed under a room's track"));
-            self.output = None;
+            note(format_args!("the output changed under a room's track"));
             self.session = None;
-            if unstable {
-                let ticket = stream.ticket;
-                self.stream = None;
-                self.set_playing(false);
-                let error = "audio output keeps failing".to_owned();
-                self.emit(Event::Failed { ticket, error });
-            } else {
-                stream.seek();
+            match opened {
+                Ok(()) => stream.seek(),
+                Err(error) => {
+                    let ticket = stream.ticket;
+                    self.stream = None;
+                    self.set_playing(false);
+                    self.emit(Event::Failed { ticket, error });
+                }
             }
             return;
         }
-        let position = self
-            .session
-            .as_ref()
-            .zip(self.output.as_ref())
-            .map(|(session, output)| session.position(output.format()));
-        self.output = None;
         let Some(session) = &mut self.session else {
             return;
         };
         // The new output may differ in rate and channels.
         session.converter = None;
         let ticket = session.ticket;
-
-        let reopened = if unstable {
-            Err("audio output keeps failing".to_owned())
-        } else {
-            self.ensure_output().map(|_| ())
-        };
-        let resumed = reopened.and_then(|()| {
-            let position = position.unwrap_or_default();
+        let resumed = opened.and_then(|()| {
             if self.seek(ticket, position) {
                 Ok(())
             } else {
@@ -1044,6 +1295,8 @@ impl Session {
             ticket,
             path: decoder.path().map(Arc::from),
             decoder,
+            level: 0,
+            stale: false,
             decoded: false,
             base: Duration::ZERO,
             origin: 0,
@@ -1070,6 +1323,63 @@ impl Session {
     /// The feed's frame the queued file starts at, once it is in the feed.
     fn next_start(&self) -> Option<u64> {
         self.next.as_ref().and_then(|next| next.start)
+    }
+
+    /// Has the room's track `next` play on when the loaded one ends, once
+    /// enough of it has arrived: tried whenever more of it has. Why it
+    /// cannot be played, when it cannot.
+    fn queue_arriving(&mut self, next: &mut Option<Queued>) -> Option<String> {
+        let next = next.as_mut().filter(|_| self.next.is_none() && !self.finished)?;
+        let version = next.source.version();
+        if next.tried.replace(version) == Some(version) {
+            return None;
+        }
+        match Decoder::open_arriving(&next.source) {
+            Ok(decoder) => {
+                self.next = Some(Next {
+                    ticket: next.ticket,
+                    decoder,
+                    level: next.level,
+                    start: None,
+                    decoded: false,
+                    broke: None,
+                });
+                None
+            }
+            Err(Lack::NotYet) => None,
+            Err(Lack::Failed(error)) => {
+                eprintln!("Queued track failed to open: {error}");
+                Some(error)
+            }
+        }
+    }
+
+    /// Has the file loaded or queued with `ticket` play at `level` from
+    /// here on; frames of it that are in the feed already are to be made
+    /// again.
+    fn set_level(&mut self, ticket: u64, level: i32) {
+        if self.ticket == ticket && self.level != level {
+            self.level = level;
+            // Silence is all a held feed holds; one that was played to its
+            // end is not heard again.
+            self.stale |= self.fed > 0 && !self.holding && !self.finished;
+        }
+        if let Some(next) = &mut self.next
+            && next.ticket == ticket
+            && next.level != level
+        {
+            next.level = level;
+            self.stale |= next.start.is_some();
+        }
+    }
+
+    /// Starts the feed again from what is heard (`begin` makes one), at the
+    /// levels the files play at now. A file that cannot be sought in plays
+    /// on, and is heard at its own once the feed is past what it holds.
+    fn make_again(&mut self, format: Format, begin: impl FnOnce() -> Feed) {
+        self.stale = false;
+        let (heard, position) = (self.ticket, self.position(format));
+        self.seek(heard, position, begin);
     }
 
     /// Where in the file the output is; `format` is the output's.
@@ -1218,6 +1528,7 @@ impl Session {
         self.origin = 0;
         self.paces.clear();
         self.finished = false;
+        self.stale = false;
         self.reported = None;
 
         // What the queued file had in the old feed went with it.
@@ -1288,6 +1599,7 @@ impl Session {
         self.ticket = next.ticket;
         self.path = next.decoder.path().map(Arc::from).filter(|_| !self.trimmed);
         self.decoder = next.decoder;
+        self.level = next.level;
         self.decoded = next.decoded;
         self.broke = next.broke;
         self.base = Duration::ZERO;
@@ -1328,8 +1640,8 @@ impl Session {
                 return;
             }
 
-            let (decoder, queued) = if !self.decoded {
-                (&mut self.decoder, false)
+            let (decoder, level, queued) = if !self.decoded {
+                (&mut self.decoder, self.level, false)
             } else {
                 match &mut self.next {
                     Some(next) if !next.decoded => {
@@ -1339,7 +1651,7 @@ impl Session {
                             let pending = self.converter.as_ref().map_or(0, Converter::pending);
                             next.start = Some(self.fed + pending);
                         }
-                        (&mut next.decoder, true)
+                        (&mut next.decoder, next.level, true)
                     }
                     _ => {
                         // Nothing is left to decode. What the converter
@@ -1387,6 +1699,13 @@ impl Session {
                             })
                             .ok();
                         converted = self.converter.is_some();
+                    }
+                    // Before the converter, which holds the end of one file
+                    // while the next one starts: behind it, a gain would be
+                    // the wrong file's there.
+                    if level != 0 {
+                        let factor = super::factor(level);
+                        samples.iter_mut().for_each(|sample| *sample *= factor);
                     }
                     if let Some(converter) = &mut self.converter {
                         let before = self.queued.len();
@@ -1447,9 +1766,10 @@ fn frames_of(time: Duration, format: Format) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::path::{Path, PathBuf};
 
+    use super::super::Opened;
     use super::super::output::Source;
     use super::*;
 
@@ -1468,6 +1788,365 @@ mod tests {
         engine.advance();
 
         assert_eq!(engine.wait(), None);
+    }
+
+    thread_local! {
+        /// The output devices a test has: the system's default is one of
+        /// them, as [`DEFAULT`].
+        static CONNECTED: std::cell::RefCell<Vec<&'static str>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        /// Those that were opened.
+        static OPENED: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    const DEFAULT: &str = "default";
+    const HEADPHONES: &str = "headphones";
+
+    fn connect(devices: &[&'static str]) {
+        CONNECTED.set(devices.to_vec());
+    }
+
+    /// Opens one of the test's devices; the chosen ones have a rate of
+    /// their own.
+    fn open_connected(chosen: Option<&str>) -> Result<Output, String> {
+        let device = chosen.unwrap_or(DEFAULT);
+        if !CONNECTED.with_borrow(|connected| connected.contains(&device)) {
+            return Err(format!("no {device}"));
+        }
+        OPENED.with_borrow_mut(|opened| opened.push(device.to_owned()));
+        Ok(Output::unheard(Opened {
+            device: chosen.map(str::to_owned),
+            chosen: chosen.map(str::to_owned),
+            rate: if chosen.is_some() { 48_000 } else { RATE },
+            sample: cpal::SampleFormat::F32,
+        }))
+    }
+
+    /// An engine on the test's devices, and what it reports.
+    fn engine_on_devices() -> (Engine<impl FnMut(Event) -> bool>, Receiver<Event>) {
+        let (sender, events) = std::sync::mpsc::channel();
+        let mut engine = Engine::new(move |event| sender.send(event).is_ok(), Clock::default());
+        engine.open_output = open_connected;
+        (engine, events)
+    }
+
+    /// The engine playing five seconds of tone.
+    fn load_tone<E: FnMut(Event) -> bool>(engine: &mut Engine<E>, folder: &Path, ticket: u64) {
+        let path = folder.join("tone.wav");
+        wav(&path, RATE, &tone(RATE as usize * 5, RATE));
+        engine.handle(Command::Load { ticket, path, level: 0 });
+    }
+
+    /// The device takes `seconds` of sound, a tenth at a time, and the
+    /// engine keeps up: the loudest sample of it.
+    fn hear<E: FnMut(Event) -> bool>(engine: &mut Engine<E>, seconds: f64) -> f32 {
+        let output = engine.output.as_ref().expect("an output is open");
+        let tenth = output.format().rate as usize / 10;
+        let mut loudest = 0.0_f32;
+        for _ in 0..(seconds * 10.0).round() as usize {
+            engine.advance();
+            let output = engine.output.as_ref().expect("an output is open");
+            let mut taken = vec![0.0; tenth];
+            output.take(&mut taken);
+            loudest = taken.iter().fold(loudest, |most, sample| most.max(sample.abs()));
+        }
+        loudest
+    }
+
+    fn playing_on<E>(engine: &Engine<E>) -> &str {
+        let opened = engine.output.as_ref().expect("an output is open").opened();
+        opened.chosen.as_deref().unwrap_or(DEFAULT)
+    }
+
+    fn output_breaks<E: FnMut(Event) -> bool>(engine: &mut Engine<E>) {
+        engine.output.as_ref().expect("an output is open").break_off();
+        engine.advance();
+    }
+
+    /// The devices the engine told of, and that no file failed.
+    fn devices_told(events: &Receiver<Event>) -> Vec<String> {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Output(opened) => Some(opened.chosen.unwrap_or(DEFAULT.to_owned())),
+                Event::Failed { error, .. } => panic!("a file failed: {error}"),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn assert_at<E: FnMut(Event) -> bool>(engine: &Engine<E>, seconds: f64) {
+        let at = engine.position().as_secs_f64();
+        assert!((at - seconds).abs() < 0.03, "at {at}, not {seconds}");
+    }
+
+    #[test]
+    fn a_device_chosen_as_a_file_plays_takes_it_over_where_it_is() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT, HEADPHONES]);
+        let (mut engine, events) = engine_on_devices();
+        load_tone(&mut engine, folder.path(), 1);
+        assert!(hear(&mut engine, 1.0) > 0.4);
+
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        assert_eq!(playing_on(&engine), HEADPHONES);
+        assert_at(&engine, 1.0);
+        assert!(hear(&mut engine, 1.0) > 0.4);
+        assert_at(&engine, 2.0);
+
+        engine.handle(Command::Output(None));
+        assert_eq!(playing_on(&engine), DEFAULT);
+        assert!(hear(&mut engine, 1.0) > 0.4);
+        assert_at(&engine, 3.0);
+        assert_eq!(devices_told(&events), [DEFAULT, HEADPHONES, DEFAULT]);
+    }
+
+    #[test]
+    fn a_device_chosen_in_a_pause_leaves_the_file_paused_where_it_is() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT, HEADPHONES]);
+        let (mut engine, _events) = engine_on_devices();
+        load_tone(&mut engine, folder.path(), 1);
+        hear(&mut engine, 1.0);
+        engine.handle(Command::Pause);
+        hear(&mut engine, 0.1);
+        let paused = engine.position();
+
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        assert_eq!(playing_on(&engine), HEADPHONES);
+        assert_eq!(hear(&mut engine, 0.5), 0.0);
+        assert_at(&engine, paused.as_secs_f64());
+
+        engine.handle(Command::Play);
+        assert!(hear(&mut engine, 0.5) > 0.4);
+    }
+
+    #[test]
+    fn a_chosen_device_that_goes_leaves_the_file_playing_on_the_systems_default() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT, HEADPHONES]);
+        let (mut engine, events) = engine_on_devices();
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        load_tone(&mut engine, folder.path(), 1);
+        hear(&mut engine, 1.0);
+
+        // Broken a moment after it was opened, which gives a default up.
+        connect(&[DEFAULT]);
+        output_breaks(&mut engine);
+        assert_eq!(playing_on(&engine), DEFAULT);
+        assert_at(&engine, 1.0);
+        assert!(hear(&mut engine, 1.0) > 0.4);
+        assert_at(&engine, 2.0);
+
+        // The system is still settling: the default breaks as well, once.
+        output_breaks(&mut engine);
+        assert_eq!(playing_on(&engine), DEFAULT);
+        assert!(hear(&mut engine, 1.0) > 0.4);
+        assert_at(&engine, 3.0);
+        assert_eq!(devices_told(&events), [HEADPHONES, DEFAULT, DEFAULT]);
+    }
+
+    #[test]
+    fn a_chosen_device_that_breaks_at_once_each_time_is_not_opened_again_and_again() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT, HEADPHONES]);
+        let (mut engine, events) = engine_on_devices();
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        load_tone(&mut engine, folder.path(), 1);
+        output_breaks(&mut engine);
+        assert!(hear(&mut engine, 0.5) > 0.4);
+        assert_eq!(devices_told(&events), [HEADPHONES, DEFAULT]);
+    }
+
+    #[test]
+    fn a_default_output_that_keeps_breaking_is_given_up() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT]);
+        let (mut engine, events) = engine_on_devices();
+        load_tone(&mut engine, folder.path(), 1);
+        output_breaks(&mut engine);
+        let failed = |event: Event| matches!(event, Event::Failed { ticket: 1, .. });
+        assert!(events.try_iter().any(failed));
+        // The next file has another try.
+        load_tone(&mut engine, folder.path(), 2);
+        assert!(hear(&mut engine, 0.5) > 0.4);
+        assert_eq!(devices_told(&events), [DEFAULT]);
+    }
+
+    #[test]
+    fn a_chosen_device_that_is_back_plays_from_the_next_play_or_track_and_not_before() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT]);
+        let (mut engine, events) = engine_on_devices();
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        load_tone(&mut engine, folder.path(), 1);
+        hear(&mut engine, 1.0);
+        assert_eq!(playing_on(&engine), DEFAULT);
+
+        // In the middle of a file nothing is tried.
+        connect(&[DEFAULT, HEADPHONES]);
+        hear(&mut engine, 1.0);
+        assert_eq!(playing_on(&engine), DEFAULT);
+        engine.handle(Command::Pause);
+        engine.handle(Command::Play);
+        assert_eq!(playing_on(&engine), HEADPHONES);
+        assert_at(&engine, 2.0);
+
+        // Gone and back again, a file that is loaded is on it,
+        connect(&[DEFAULT]);
+        output_breaks(&mut engine);
+        assert_eq!(playing_on(&engine), DEFAULT);
+        connect(&[DEFAULT, HEADPHONES]);
+        load_tone(&mut engine, folder.path(), 2);
+        assert_eq!(playing_on(&engine), HEADPHONES);
+
+        // and so is the one that was queued, from its start.
+        connect(&[DEFAULT]);
+        output_breaks(&mut engine);
+        let path = folder.path().join("tone.wav");
+        engine.handle(Command::Queue { ticket: 3, path, level: 0 });
+        connect(&[DEFAULT, HEADPHONES]);
+        hear(&mut engine, 4.9);
+        assert_eq!(playing_on(&engine), DEFAULT);
+        hear(&mut engine, 0.2);
+        engine.advance();
+        assert_eq!(playing_on(&engine), HEADPHONES);
+        assert_eq!(engine.session.as_ref().unwrap().ticket, 3);
+        assert!(engine.position() < Duration::from_millis(200));
+        assert!(hear(&mut engine, 0.5) > 0.4);
+        let _ = devices_told(&events);
+    }
+
+    #[test]
+    fn a_desktop_that_pauses_as_the_chosen_device_goes_is_obeyed_and_play_goes_on() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT, HEADPHONES]);
+        let (mut engine, events) = engine_on_devices();
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        load_tone(&mut engine, folder.path(), 1);
+        hear(&mut engine, 1.0);
+
+        // The sound server moved the stream, then the desktop paused.
+        connect(&[DEFAULT]);
+        engine.output.as_ref().unwrap().have_found(Look::Gone);
+        engine.handle(Command::Pause);
+        assert_eq!(playing_on(&engine), DEFAULT);
+        assert_eq!(hear(&mut engine, 0.5), 0.0);
+        assert_at(&engine, 1.0);
+        // Still missing, the default plays from where it was,
+        engine.handle(Command::Play);
+        assert_eq!(playing_on(&engine), DEFAULT);
+        assert!(hear(&mut engine, 0.5) > 0.4);
+        assert_at(&engine, 1.5);
+        // and back, the chosen one does.
+        connect(&[DEFAULT, HEADPHONES]);
+        engine.handle(Command::Pause);
+        engine.handle(Command::Play);
+        assert_eq!(playing_on(&engine), HEADPHONES);
+        assert!(hear(&mut engine, 0.5) > 0.4);
+        assert_at(&engine, 2.0);
+        let told = devices_told(&events);
+        assert_eq!(told.first().map(String::as_str), Some(HEADPHONES));
+        assert_eq!(told.last().map(String::as_str), Some(HEADPHONES));
+    }
+
+    /// Has the engine look for the chosen device now, and find this.
+    fn look<E: FnMut(Event) -> bool>(engine: &mut Engine<E>, finds: Look) {
+        engine.output.as_ref().unwrap().have_found(finds);
+        engine.looked_at = None;
+        engine.advance();
+    }
+
+    #[test]
+    fn a_device_that_one_look_does_not_find_is_kept_and_left_after_two_in_a_row() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT, HEADPHONES]);
+        let (mut engine, events) = engine_on_devices();
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        load_tone(&mut engine, folder.path(), 1);
+        hear(&mut engine, 0.5);
+        connect(&[DEFAULT]);
+
+        // Missed, found, missed: never two in a row.
+        for finds in [Look::Gone, Look::There, Look::Gone] {
+            look(&mut engine, finds);
+            assert_eq!(playing_on(&engine), HEADPHONES);
+        }
+        assert_eq!(devices_told(&events), [HEADPHONES]);
+
+        look(&mut engine, Look::Gone);
+        assert_eq!(playing_on(&engine), DEFAULT);
+        assert_at(&engine, 0.5);
+        assert!(hear(&mut engine, 0.5) > 0.4);
+        assert_eq!(devices_told(&events), [DEFAULT]);
+    }
+
+    #[test]
+    fn a_device_that_is_back_as_another_one_is_opened_again_at_the_first_look() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT, HEADPHONES]);
+        let (mut engine, events) = engine_on_devices();
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        load_tone(&mut engine, folder.path(), 1);
+        hear(&mut engine, 0.5);
+        // Opened a while ago, as a device that changes its profile was.
+        engine.opened_at = Instant::now().checked_sub(REOPEN_INTERVAL);
+
+        look(&mut engine, Look::Gone);
+        look(&mut engine, Look::Back);
+        assert_eq!(playing_on(&engine), HEADPHONES);
+        assert_at(&engine, 0.5);
+        assert!(hear(&mut engine, 0.5) > 0.4);
+        assert_eq!(devices_told(&events), [HEADPHONES, HEADPHONES]);
+    }
+
+    #[test]
+    fn of_the_outputs_chosen_in_a_row_only_the_last_is_opened() {
+        const SPEAKERS: &str = "speakers";
+        connect(&[DEFAULT, HEADPHONES, SPEAKERS]);
+        let folder = tempfile::tempdir().unwrap();
+        let (mut engine, _events) = engine_on_devices();
+        load_tone(&mut engine, folder.path(), 1);
+        OPENED.set(Vec::new());
+
+        let chosen = |device: &str| Command::Output(Some(device.to_owned()));
+        engine.handle_all(vec![
+            chosen(HEADPHONES),
+            Command::Volume(50),
+            Command::Output(None),
+            chosen(SPEAKERS),
+        ]);
+        assert_eq!(playing_on(&engine), SPEAKERS);
+        assert_eq!(OPENED.take(), [SPEAKERS]);
+        assert!((engine.gain - crate::audio::gain(50)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_rooms_track_goes_on_when_the_chosen_device_goes() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("tone.wav");
+        wav(&path, RATE, &tone(RATE as usize * 30, RATE));
+        connect(&[DEFAULT, HEADPHONES]);
+        let (mut engine, events) = engine_on_devices();
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        engine.handle(Command::Stream {
+            ticket: 1,
+            source: Arriving::whole(path).unwrap(),
+            timeline: Timeline {
+                position: Duration::from_secs(5),
+                at: Instant::now(),
+                playing: true,
+            },
+        });
+        engine.advance();
+        assert_eq!(playing_on(&engine), HEADPHONES);
+
+        connect(&[DEFAULT]);
+        output_breaks(&mut engine);
+        assert_eq!(playing_on(&engine), DEFAULT);
+        engine.advance();
+        assert!(engine.stream.is_some() && engine.session.is_some());
+        assert_eq!(devices_told(&events), [HEADPHONES, DEFAULT]);
     }
 
     #[test]
@@ -1522,6 +2201,7 @@ mod tests {
         session.next = Some(Next {
             ticket: 2,
             decoder: Decoder::open(second).unwrap(),
+            level: 0,
             start: None,
             decoded: false,
             broke: None,
@@ -1704,6 +2384,7 @@ mod tests {
         session.next = Some(Next {
             ticket: 2,
             decoder: Decoder::open(&second).unwrap(),
+            level: 0,
             start: None,
             decoded: false,
             broke: None,
@@ -1760,6 +2441,7 @@ mod tests {
         session.next = Some(Next {
             ticket: 5,
             decoder: Decoder::open(&second).unwrap(),
+            level: 0,
             start: None,
             decoded: false,
             broke: None,
@@ -2019,6 +2701,7 @@ mod tests {
         session.next = Some(Next {
             ticket: 2,
             decoder: Decoder::open(&second).unwrap(),
+            level: 0,
             start: None,
             decoded: false,
             broke: None,
@@ -2067,5 +2750,213 @@ mod tests {
         // And the frame a quarter of a second in is from a little further.
         let at = session.seconds_at((silence + RATE as usize / 4) as f64, format);
         assert!((at - 0.25 * 1.003).abs() < 1e-6, "{at}");
+    }
+
+    /// What the output is given of the file at `path`, played whole at
+    /// `level` in an output of this layout.
+    pub(crate) fn played(path: &Path, level: i32, rate: u32, channels: usize) -> Vec<f32> {
+        let format = Format { rate, channels };
+        let (feed, mut source) = Feed::new(format);
+        let mut session = Session::new(1, Decoder::open(path).unwrap(), feed);
+        session.level = level;
+        play_out(&mut session, &mut source, format).0
+    }
+
+    /// `samples` as they are heard at `level`.
+    fn leveled(samples: &[i16], level: i32) -> Vec<f32> {
+        let factor = 10.0_f32.powf(level as f32 / 2_000.0);
+        samples.iter().map(|&sample| f32::from(sample) / 32_768.0 * factor).collect()
+    }
+
+    fn assert_equal(heard: &[f32], expected: &[f32]) {
+        assert_eq!(heard.len(), expected.len());
+        let differs = heard.iter().zip(expected).position(|(heard, expected)| heard != expected);
+        assert_eq!(differs, None, "the first sample that differs");
+    }
+
+    #[test]
+    fn a_file_at_no_level_is_heard_to_the_bit_as_its_decoder_and_the_converter_give_it() {
+        let (_folder, first, _, whole) = two_halves();
+        // Nothing touches it where nothing is to be converted.
+        assert_equal(&played(&first, 0, RATE, 1), &leveled(&whole[..HALF], 0));
+        // Else the converter alone does.
+        let to = Format { rate: 48_000, channels: 2 };
+        let mut converter = Converter::new(Format { rate: RATE, channels: 1 }, to).unwrap();
+        let mut expected = Vec::new();
+        converter.push(&leveled(&whole[..HALF], 0), &mut expected);
+        converter.finish(&mut expected);
+        assert_equal(&played(&first, 0, 48_000, 2), &expected);
+    }
+
+    #[test]
+    fn the_level_changes_at_the_very_frame_the_queued_file_starts_at() {
+        let (_folder, first, second, whole) = two_halves();
+        let format = Format { rate: RATE, channels: 1 };
+        let (quieter, louder) = (-620, 450);
+        for (one, two) in [(quieter, louder), (0, quieter), (louder, 0)] {
+            let (mut session, mut source) = session(&first, &second, format);
+            session.level = one;
+            session.next.as_mut().unwrap().level = two;
+
+            let (heard, _) = play_out(&mut session, &mut source, format);
+
+            // Not a frame sooner or later, and with none between them.
+            let expected = [leveled(&whole[..HALF], one), leveled(&whole[HALF..], two)].concat();
+            assert_equal(&heard, &expected);
+            assert_eq!((session.origin, session.level), (HALF as u64, two));
+        }
+    }
+
+    #[test]
+    fn a_resampler_that_holds_the_end_of_one_file_as_the_next_starts_mixes_no_levels() {
+        let (_folder, first, second, whole) = two_halves();
+        let format = Format { rate: 48_000, channels: 1 };
+        let (mut session, mut source) = session(&first, &second, format);
+        session.level = -900;
+        session.next.as_mut().unwrap().level = 300;
+
+        let (heard, _) = play_out(&mut session, &mut source, format);
+
+        // As if one file held the two as loud as they are to be.
+        let mut converter = Converter::new(Format { rate: RATE, channels: 1 }, format).unwrap();
+        let mut expected = Vec::new();
+        converter.push(&leveled(&whole[..HALF], -900), &mut expected);
+        converter.push(&leveled(&whole[HALF..], 300), &mut expected);
+        converter.finish(&mut expected);
+        assert_equal(&heard, &expected);
+    }
+
+    #[test]
+    fn another_level_is_heard_from_where_the_file_is_and_not_after_what_was_ready() {
+        let (_folder, first, second, whole) = two_halves();
+        let format = Format { rate: RATE, channels: 1 };
+        let (mut session, mut source) = session(&first, &second, format);
+        let _ = session.advance(format);
+        let mut heard = Vec::new();
+        source.take_frames(&mut heard, format.channels, 10_000);
+        assert_equal(&heard, &leveled(&whole[..10_000], 0));
+        // Both files are ready to be played as they were.
+        assert_eq!(session.next_start(), Some(HALF as u64));
+
+        session.set_level(1, -600);
+        session.set_level(2, 250);
+        assert!(session.stale);
+        let (feed, mut source) = Feed::new(format);
+        session.make_again(format, || feed);
+        assert!(!session.stale);
+        let (heard, events) = play_out(&mut session, &mut source, format);
+
+        // Each on from there at its own, to its end.
+        let rest = [leveled(&whole[10_000..HALF], -600), leveled(&whole[HALF..], 250)].concat();
+        assert_equal(&heard, &rest);
+        assert!(events.contains(&Event::Finished { ticket: 2 }));
+    }
+
+    #[test]
+    fn a_level_makes_nothing_again_that_it_does_not_change() {
+        let (_folder, first, second, _) = two_halves();
+        let format = Format { rate: RATE, channels: 1 };
+        // Before anything is ready, it is what the file starts at.
+        let (mut session, _source) = session(&first, &second, format);
+        session.set_level(1, -600);
+        session.set_level(2, -600);
+        assert!(!session.stale);
+        // The level a file has, and another file's.
+        let _ = session.advance(format);
+        session.set_level(1, -600);
+        session.set_level(2, -600);
+        session.set_level(9, 300);
+        assert!(!session.stale);
+        // The queued file is ready behind the one that is heard.
+        session.set_level(2, 100);
+        assert!(session.stale);
+        assert_eq!(session.level, -600);
+
+        // A held file has nothing but silence ready.
+        let (feed, _source) = Feed::new(format);
+        let mut held = Session::new(1, Decoder::open(&first).unwrap(), feed);
+        held.hold(Duration::ZERO, format);
+        held.set_level(1, -600);
+        assert!(!held.stale);
+        assert_eq!(held.level, -600);
+    }
+
+    #[test]
+    fn a_rooms_tracks_keep_the_levels_they_were_given_until_they_are_opened() {
+        let (_folder, first, second, _) = two_halves();
+        let source = |path: &Path| Arriving::whole(path.to_path_buf()).unwrap();
+        let timeline = Timeline {
+            position: Duration::ZERO,
+            at: Instant::now(),
+            playing: true,
+        };
+        let mut engine = Engine::new(|_| true, Clock::default());
+        engine.handle(Command::Stream { ticket: 1, source: source(&first), timeline });
+        engine.handle(Command::Level { ticket: 1, level: -300 });
+        engine.handle(Command::QueueStream { ticket: 2, source: source(&second) });
+        engine.handle(Command::Level { ticket: 2, level: 450 });
+        // One that is gone by now changes neither.
+        engine.handle(Command::Level { ticket: 9, level: 700 });
+        let stream = engine.stream.as_ref().unwrap();
+        assert_eq!((stream.level, stream.next.as_ref().unwrap().level), (-300, 450));
+
+        // The room goes on to the queued one before this player does.
+        engine.handle(Command::Follow { ticket: 2, timeline });
+        let stream = engine.stream.as_ref().unwrap();
+        assert_eq!((stream.ticket, stream.level), (2, 450));
+    }
+
+    #[test]
+    fn another_level_for_a_rooms_track_leaves_the_queued_one_to_follow_without_a_gap() {
+        let (_folder, first, second, whole) = two_halves();
+        let format = Format { rate: RATE, channels: 1 };
+        let source = |path: &Path| Arriving::whole(path.to_path_buf()).unwrap();
+        let timeline = Timeline {
+            position: Duration::ZERO,
+            at: Instant::now(),
+            playing: true,
+        };
+        let mut engine = Engine::new(|_| true, Clock::default());
+        engine.handle(Command::Stream { ticket: 1, source: source(&first), timeline });
+        engine.handle(Command::QueueStream { ticket: 2, source: source(&second) });
+        // The track plays, with the queued one behind it, both here whole.
+        let opened = |engine: &mut Engine<_>| {
+            let stream = engine.stream.as_mut().unwrap();
+            let (feed, output) = Feed::new(format);
+            let decoder = Decoder::open_arriving(&stream.source).unwrap();
+            let mut session = Session::new(stream.ticket, decoder, feed);
+            session.level = stream.level;
+            assert_eq!(session.queue_arriving(&mut stream.next), None);
+            assert!(session.next.is_some());
+            (session, output)
+        };
+        let (mut session, _output) = opened(&mut engine);
+        let _ = session.advance(format);
+        engine.session = Some(session);
+
+        engine.handle(Command::Level { ticket: 1, level: -600 });
+        engine.make_again();
+
+        // The track is looked for again where the room is, and the queued
+        // one is opened behind it though nothing more of it arrives.
+        assert!(engine.session.is_none());
+        assert_eq!(engine.stream.as_ref().unwrap().phase, Phase::Seeking { tried: None });
+        let (mut session, mut output) = opened(&mut engine);
+        let (heard, _) = play_out(&mut session, &mut output, format);
+        assert_equal(&heard, &[leveled(&whole[..HALF], -600), leveled(&whole[HALF..], 0)].concat());
+    }
+
+    #[test]
+    fn a_level_reaches_a_file_by_the_ticket_of_a_seek_that_was_passed_over() {
+        let (_folder, first, _, _) = two_halves();
+        let format = Format { rate: RATE, channels: 1 };
+        let mut engine = Engine::new(|_| true, Clock::default());
+        let (feed, _source) = Feed::new(format);
+        engine.session = Some(Session::new(1, Decoder::open(&first).unwrap(), feed));
+        // A seek with another right behind it is not made, and the level
+        // sent between the two names the file by it.
+        engine.rename(2);
+        engine.handle(Command::Level { ticket: 2, level: -300 });
+        assert_eq!(engine.session.as_ref().unwrap().level, -300);
     }
 }

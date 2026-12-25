@@ -6,10 +6,12 @@ mod dates;
 mod deletion;
 mod duplicates;
 mod equalizer;
+mod genres;
 mod input;
 mod interruption;
 mod keybinds;
 mod layout;
+mod leveling;
 mod listening;
 mod listing;
 mod lists;
@@ -19,6 +21,11 @@ mod media_session;
 mod mixes_tab;
 mod mobile;
 mod mornye;
+#[cfg_attr(
+    target_os = "android",
+    allow(dead_code, reason = "a phone's system switches its outputs")
+)]
+mod output_device;
 mod playback;
 mod playlists;
 mod queue;
@@ -125,6 +132,8 @@ pub(crate) struct Model {
     deletion: deletion::Mode,
     /// How the playback bar shows the volume (the Settings tab).
     volume_style: volume_style::Style,
+    /// The output device what plays is heard on (the Settings tab).
+    output_device: output_device::State,
     /// Whether the seek bar is drawn as the shape of the track's sound
     /// (the Settings tab).
     waveform: bool,
@@ -168,6 +177,8 @@ pub(crate) struct Model {
     albums: albums::State,
     /// What the Artists tab shows, and the artist open over the window.
     artists: artists::State,
+    /// What the Genres tab shows, and the genre open over the window.
+    genres: genres::State,
     /// The current track's lyrics, which the Now Playing tab shows.
     lyrics: lyrics::State,
     /// Looking them up online for a track that has none (the Settings
@@ -226,6 +237,7 @@ impl Default for Model {
             dates: dates::Format::default(),
             deletion: deletion::Mode::default(),
             volume_style: volume_style::Style::default(),
+            output_device: output_device::State::default(),
             waveform: false,
             keybinds: keybinds::Keybinds::default(),
             rebinding: None,
@@ -243,6 +255,7 @@ impl Default for Model {
             tag_editor: tag_editor::State::default(),
             albums: albums::State::default(),
             artists: artists::State::default(),
+            genres: genres::State::default(),
             lyrics: lyrics::State::default(),
             lyrics_lookup: lyrics_lookup::State::default(),
             stats: stats_tab::State::default(),
@@ -441,6 +454,13 @@ enum Message {
         allow(dead_code, reason = "a phone's bar has no volume")
     )]
     VolumeStyleChosen(volume_style::Style),
+    /// The output devices are looked at, or one is chosen (the Settings
+    /// tab).
+    #[cfg_attr(
+        target_os = "android",
+        allow(dead_code, reason = "a phone's system switches its outputs")
+    )]
+    OutputDevice(output_device::Message),
     /// Whether the seek bar is to be drawn as a waveform (the Settings tab).
     WaveformChosen(bool),
     /// The keys are to change (the Settings tab).
@@ -460,6 +480,8 @@ enum Message {
     ViewPickClosed,
     /// The user asked for a newer version of the app (the Settings tab).
     CheckForUpdatesPressed,
+    /// A playlist file was asked for, or what was asked of one came back.
+    Playlists(playlists::Message),
     /// The Playlists tab is to show the playlist of this id.
     PlaylistChosen(i64),
     /// The naming prompt is to ask for a new playlist's name; the
@@ -508,6 +530,8 @@ enum Message {
     ArtistClosed,
     /// The Mixes tab was used, or the mix open over the window.
     Mixes(mixes_tab::Message),
+    /// The Genres tab was used, or the genre open over the window.
+    Genres(genres::Message),
     /// The artist's songs are to play from the first, as the queue.
     ArtistPlayPressed(SharedString),
     /// The artist's songs are to play right after the current one
@@ -577,6 +601,8 @@ enum Message {
     },
     /// The sleep timer was set or called off, or is to look at the clock.
     SleepTimer(sleep_timer::Message),
+    /// Songs are to play as loud as each other (the Settings tab).
+    Leveling(leveling::Message),
     /// The sound was taken from outside the app, or is its own again.
     Interruption(interruption::Message),
     /// The tag editor was asked for or used, or what it asked for came
@@ -592,6 +618,9 @@ enum Effect {
     LoadArtwork(playback::ArtworkRequest),
     /// Reads the artwork the Playlists tab shows.
     LoadPlaylistArtwork(playlists::ArtworkRequest),
+    /// Reads or writes a playlist file; what came of it comes back as a
+    /// [`playlists::Message`].
+    PlaylistFile(playlists::FileRequest),
     /// Reads the current track's lyrics.
     LoadLyrics(lyrics::Request),
     /// What looking up lyrics asks for.
@@ -744,6 +773,13 @@ enum Effect {
     SaveDeletion(deletion::Mode),
     /// Keeps how the volume is shown for the next launch.
     SaveVolumeStyle(volume_style::Style),
+    /// Looks for the output devices there are; they come back as
+    /// [`output_device::Message::Listed`].
+    ListOutputDevices,
+    /// Keeps the chosen output device for the next launch.
+    SaveOutputDevice(Option<audio::Device>),
+    /// Keeps how songs are evened out for the next launch.
+    SaveLeveling(crate::library::Leveling),
     /// Keeps whether the seek bar is a waveform for the next launch.
     SaveWaveform(bool),
     /// Keeps the user's keys for the next launch.
@@ -765,6 +801,8 @@ enum Effect {
     SaveArtistPreferences(artists::Preferences),
     /// Scrolls the Artists tab's grid to its top.
     ScrollArtistsToTop,
+    /// Scrolls the Genres tab's grid to its top.
+    ScrollGenresToTop,
     /// Shows the file or folder at the path selected in the system's file
     /// manager.
     ShowInFolder(PathBuf),
@@ -851,11 +889,13 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     model.sync_catalog();
     model.sync_albums();
     model.sync_artists();
+    genres::sync(model);
     model.sync_listings();
     effects.extend(model.sync_stats());
     effects.extend(model.sync_duplicates());
     effects.extend(mixes_tab::sync(model));
     effects.extend(model.sync_queued());
+    effects.extend(leveling::sync(model));
     effects.extend(model.sync_playlist_artwork());
     effects.extend(model.sync_lyrics());
     effects.extend(lyrics_lookup::sync(model));
@@ -920,6 +960,10 @@ impl Model {
                     // The open mix may be another than it was, or gone.
                     self.mark_stale(Listing::Mix);
                 }
+                LibraryEvent::Loudness { whole, gains } => {
+                    self.playback.leveling.take(whole, gains);
+                }
+                LibraryEvent::Scan(scan) => self.playback.leveling.scanned(scan),
                 LibraryEvent::Exported(done) => {
                     if let Err(error) = &done {
                         eprintln!("Listening history export failed: {error}");
@@ -933,6 +977,9 @@ impl Model {
                     if self.playlists.chosen().map(|playlist| playlist.id) != shown {
                         return vec![Effect::ScrollToTop(Listing::Playlist)];
                     }
+                }
+                LibraryEvent::PlaylistImported { ticket, made } => {
+                    self.playlists.imported(ticket, made);
                 }
                 LibraryEvent::Duplicates(found) => duplicates::found(self, found),
                 LibraryEvent::DuplicatesMerged(merged) => {
@@ -970,10 +1017,15 @@ impl Model {
                 self.mark_all_stale();
                 self.albums.mark_stale();
                 self.artists.mark_stale();
+                self.genres.mark_stale();
                 return Listing::ALL
                     .map(Effect::ScrollToTop)
                     .into_iter()
-                    .chain([Effect::ScrollAlbumsToTop, Effect::ScrollArtistsToTop])
+                    .chain([
+                        Effect::ScrollAlbumsToTop,
+                        Effect::ScrollArtistsToTop,
+                        Effect::ScrollGenresToTop,
+                    ])
                     .collect();
             }
             Message::SortChanged(column) => {
@@ -1119,6 +1171,9 @@ impl Model {
                 | audio::Event::Failed { ticket, .. }
                 | audio::Event::Waiting { ticket, .. }),
             ) if room::State::owns(ticket) => return self.room.report(event),
+            Message::Player(audio::Event::Output(opened)) => {
+                return output_device::opened(self, opened);
+            }
             Message::Player(event) => match self.playback.report(event) {
                 playback::Report::Handled => {}
                 playback::Report::Advanced(key) => {
@@ -1364,6 +1419,7 @@ impl Model {
                     return vec![Effect::SaveVolumeStyle(style)];
                 }
             }
+            Message::OutputDevice(message) => return output_device::update(self, message),
             Message::WaveformChosen(shown) => {
                 if self.waveform != shown {
                     self.waveform = shown;
@@ -1405,6 +1461,7 @@ impl Model {
                 Err(why) => self.backup.said = Some(backup::Said::Failed(kind, why)),
             },
             Message::CheckForUpdatesPressed => return vec![Effect::CheckForUpdates],
+            Message::Playlists(message) => return playlists::update(self, message),
             Message::PlaylistChosen(id) => {
                 if self.playlists.choose(id) {
                     self.mark_stale(Listing::Playlist);
@@ -1506,6 +1563,7 @@ impl Model {
                 }
             }
             Message::Mixes(message) => return mixes_tab::update(self, message),
+            Message::Genres(message) => return genres::update(self, message),
             Message::ArtistPlayPressed(artist) => {
                 let listed = self.artist_tracks(&artist);
                 if let Some(&first) = listed.first() {
@@ -1526,8 +1584,10 @@ impl Model {
                 if self.artists.preferences.order != order {
                     self.artists.preferences.order = order;
                     self.artists.mark_stale();
+                    self.genres.mark_stale();
                     let mut effects = self.save_artist_preferences();
                     effects.push(Effect::ScrollArtistsToTop);
+                    effects.push(Effect::ScrollGenresToTop);
                     return effects;
                 }
             }
@@ -1547,8 +1607,10 @@ impl Model {
                 if self.artists.preferences.songs != order {
                     self.artists.preferences.songs = order;
                     self.mark_stale(Listing::Artist);
+                    self.mark_stale(Listing::Genre);
                     let mut effects = self.save_artist_preferences();
                     effects.push(Effect::ScrollToTop(Listing::Artist));
+                    effects.push(Effect::ScrollToTop(Listing::Genre));
                     return effects;
                 }
             }
@@ -1610,6 +1672,7 @@ impl Model {
             // the room to be left.
             Message::Closing => return self.room.close(),
             Message::SleepTimer(message) => return sleep_timer::update(self, message),
+            Message::Leveling(message) => return leveling::update(self, message),
             Message::Interruption(message) => return interruption::update(self, message),
         }
 
@@ -1709,6 +1772,7 @@ impl Model {
             volume_style,
             waveform,
             equalizer,
+            leveling,
             listen_percent,
             albums,
             artists,
@@ -1731,10 +1795,12 @@ impl Model {
         self.waveform = waveform;
         self.keybinds = keybinds;
         self.playback.set_listen_percent(listen_percent);
+        effects.extend(leveling::choose(self, leveling));
         self.albums.preferences = albums;
         self.albums.mark_stale();
         self.artists.preferences = artists;
         self.artists.tracks_changed();
+        self.genres.mark_stale();
         if let Some(tabs) = tabs {
             self.tabs = match Layout::current() {
                 Layout::Mobile => tabs.stacked(),
@@ -1790,6 +1856,7 @@ impl Model {
             dates: dates::saved(),
             deletion: deletion::saved(),
             volume_style: volume_style::saved(),
+            output_device: output_device::State::restored(),
             waveform: waveform::saved(),
             keybinds: keybinds::saved(),
             backup: backup::Status {
@@ -1800,6 +1867,7 @@ impl Model {
             ..Self::default()
         };
         model.playback.set_listen_percent(listening::saved());
+        model.playback.leveling.restore(leveling::saved());
         model.albums.preferences = albums::saved();
         model.artists.preferences = artists::saved();
         match tab_store::load() {
@@ -2315,7 +2383,11 @@ impl Model {
             Listing::Library | Listing::Request => Some((self.sort_column, self.sort_direction)),
             Listing::RecentlyAdded => Some((SortColumn::Added, SortDirection::Descending)),
             Listing::MostPlayed => Some((SortColumn::Plays, SortDirection::Descending)),
-            Listing::Playlist | Listing::Album | Listing::Artist | Listing::Mix => None,
+            Listing::Playlist
+            | Listing::Album
+            | Listing::Artist
+            | Listing::Mix
+            | Listing::Genre => None,
         }
     }
 
@@ -2338,6 +2410,7 @@ impl Model {
         self.stale_catalog = true;
         self.albums.tracks_changed();
         self.artists.tracks_changed();
+        self.genres.tracks_changed();
         self.retagged = false;
     }
 
@@ -2366,6 +2439,7 @@ impl Model {
             Listing::Album => self.albums.opened().is_some(),
             Listing::Artist => self.artists.opened().is_some(),
             Listing::Mix => self.mixes.opened().is_some(),
+            Listing::Genre => self.genres.opened().is_some(),
             Listing::Request => self.room.picking() == Some(room::Picking::Song),
         }
     }
@@ -2485,6 +2559,9 @@ impl Model {
         if listing == Listing::Mix {
             return mixes_tab::rows(self);
         }
+        if listing == Listing::Genre {
+            return genres::rows(self);
+        }
         if listing == Listing::Request {
             // The library as it is sorted, searched for what the guest
             // typed over it, not for what the lists behind it are.
@@ -2570,7 +2647,7 @@ mod tests {
         effects
             .iter()
             .find_map(|effect| match effect {
-                Effect::Player(audio::Command::Load { ticket, path }) => {
+                Effect::Player(audio::Command::Load { ticket, path, .. }) => {
                     Some((*ticket, path.clone()))
                 }
                 _ => None,
@@ -3145,7 +3222,7 @@ mod tests {
     /// The ticket and the path of the file queued among `effects`.
     fn queued(effects: &[Effect]) -> Option<(u64, PathBuf)> {
         effects.iter().find_map(|effect| match effect {
-            Effect::Player(audio::Command::Queue { ticket, path }) => Some((*ticket, path.clone())),
+            Effect::Player(audio::Command::Queue { ticket, path, .. }) => Some((*ticket, path.clone())),
             _ => None,
         })
     }
@@ -5244,7 +5321,7 @@ mod tests {
                     continue;
                 };
                 match command {
-                    audio::Command::Load { ticket, path }
+                    audio::Command::Load { ticket, path, .. }
                     | audio::Command::Cue { ticket, path, .. } => {
                         self.queued = None;
                         if self.broken.contains(path) {
@@ -5257,7 +5334,7 @@ mod tests {
                             self.loaded = Some((*ticket, path.clone()));
                         }
                     }
-                    audio::Command::Queue { ticket, path } => {
+                    audio::Command::Queue { ticket, path, .. } => {
                         self.go_on_if_racing();
                         if self.loaded.is_some() {
                             self.queued = Some((*ticket, path.clone()));
@@ -5281,9 +5358,11 @@ mod tests {
                     | audio::Command::Stream { .. }
                     | audio::Command::QueueStream { .. }
                     | audio::Command::Follow { .. }
+                    | audio::Command::Level { .. }
                     | audio::Command::Volume(_)
                     | audio::Command::Hush(_)
-                    | audio::Command::Equalizer(_) => {}
+                    | audio::Command::Equalizer(_)
+                    | audio::Command::Output(_) => {}
                 }
             }
         }
@@ -5521,6 +5600,7 @@ mod tests {
             volume_style: volume_style::Style::default(),
             waveform: true,
             equalizer: equalizer::State::default(),
+            leveling: crate::library::Leveling::Album,
             listen_percent: app.playback.listen_percent(),
             albums: albums::Preferences::default(),
             artists: artists::Preferences::default(),
@@ -5544,6 +5624,8 @@ mod tests {
             })
             .collect();
         assert_eq!(added, [PathBuf::from("/more music")]);
+        assert_eq!(app.playback.leveling.chosen(), crate::library::Leveling::Album);
+        assert!(effects.contains(&Effect::Library(LibraryCommand::ScanLoudness(true))));
         assert_eq!(
             app.backup.said,
             Some(backup::Said::Imported(backup::Kind::Share))

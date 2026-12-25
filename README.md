@@ -123,7 +123,9 @@ are kept.
 
 There are also a **`.deb`** for Debian and Ubuntu 24.04+, an **`.rpm`** for
 Fedora and openSUSE, and `packaging/aur/PKGBUILD` for `makepkg -si`. Sound
-goes through ALSA, which PipeWire and PulseAudio both serve.
+goes through ALSA, which PipeWire and PulseAudio both serve; a device you
+choose in Settings > Playback is played on through either of them directly
+(on PipeWire, with `pipewire-pulse`).
 
 ### Android (8.0+, 64-bit)
 

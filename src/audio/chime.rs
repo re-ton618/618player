@@ -6,10 +6,10 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 
-use super::Format;
+use super::{Format, device};
 use super::convert::Converter;
 use super::decoder::Decoder;
 
@@ -60,15 +60,19 @@ fn audible(volume: u8) -> Option<f32> {
 }
 
 /// Plays `chime` once, off the calling thread, at the player's volume (in
-/// percent): as loud as the music it is heard over.
-pub(crate) fn play(chime: Chime, volume: u8) {
+/// percent) and on the output device chosen for it: as loud as the music it
+/// is heard over, and where that is heard.
+pub(crate) fn play(chime: Chime, volume: u8, output: Option<String>) {
     let Some(gain) = audible(volume) else {
         return;
     };
     let spawned = std::thread::Builder::new()
         .name("chime".to_owned())
         .spawn(move || {
-            if let Err(error) = play_now(chime, gain) {
+            let played = device::or_default(output.as_deref(), |output| {
+                play_now(chime, gain, output)
+            });
+            if let Err(error) = played {
                 crate::platform::report_error(&format!("A sound failed to play: {error}"));
             }
         });
@@ -77,17 +81,17 @@ pub(crate) fn play(chime: Chime, volume: u8) {
     }
 }
 
-/// Plays `chime` on the default output, its samples scaled by `gain`, and
-/// returns once it was heard.
-fn play_now(chime: Chime, gain: f32) -> Result<(), String> {
-    let device = cpal::default_host()
-        .default_output_device()
-        .ok_or_else(|| "no audio output device".to_owned())?;
-    let supported = device
-        .default_output_config()
-        .map_err(|error| format!("audio output: {error}"))?;
-    let sample_format = supported.sample_format();
-    let config: cpal::StreamConfig = supported.into();
+/// Plays `chime` on the chosen output device or, with none chosen, on the
+/// system's default, its samples scaled by `gain`, and returns once it was
+/// heard.
+fn play_now(chime: Chime, gain: f32, output: Option<&str>) -> Result<(), String> {
+    let device::Found {
+        device,
+        config,
+        sample_format,
+        patience,
+        ..
+    } = device::find(output)?;
     let format = Format {
         rate: config.sample_rate,
         channels: usize::from(config.channels),
@@ -100,17 +104,17 @@ fn play_now(chime: Chime, gain: f32) -> Result<(), String> {
     let length =
         Duration::from_secs_f64((samples.len() / format.channels) as f64 / f64::from(format.rate));
     let stream = match sample_format {
-        SampleFormat::F32 => build::<f32>(&device, config, samples, gain),
-        SampleFormat::F64 => build::<f64>(&device, config, samples, gain),
-        SampleFormat::I8 => build::<i8>(&device, config, samples, gain),
-        SampleFormat::I16 => build::<i16>(&device, config, samples, gain),
-        SampleFormat::I24 => build::<cpal::I24>(&device, config, samples, gain),
-        SampleFormat::I32 => build::<i32>(&device, config, samples, gain),
-        SampleFormat::I64 => build::<i64>(&device, config, samples, gain),
-        SampleFormat::U8 => build::<u8>(&device, config, samples, gain),
-        SampleFormat::U16 => build::<u16>(&device, config, samples, gain),
-        SampleFormat::U32 => build::<u32>(&device, config, samples, gain),
-        SampleFormat::U64 => build::<u64>(&device, config, samples, gain),
+        SampleFormat::F32 => build::<f32>(&device, config, samples, gain, patience),
+        SampleFormat::F64 => build::<f64>(&device, config, samples, gain, patience),
+        SampleFormat::I8 => build::<i8>(&device, config, samples, gain, patience),
+        SampleFormat::I16 => build::<i16>(&device, config, samples, gain, patience),
+        SampleFormat::I24 => build::<cpal::I24>(&device, config, samples, gain, patience),
+        SampleFormat::I32 => build::<i32>(&device, config, samples, gain, patience),
+        SampleFormat::I64 => build::<i64>(&device, config, samples, gain, patience),
+        SampleFormat::U8 => build::<u8>(&device, config, samples, gain, patience),
+        SampleFormat::U16 => build::<u16>(&device, config, samples, gain, patience),
+        SampleFormat::U32 => build::<u32>(&device, config, samples, gain, patience),
+        SampleFormat::U64 => build::<u64>(&device, config, samples, gain, patience),
         other => return Err(format!("unsupported sample format {other}")),
     }
     .map_err(|error| format!("audio output: {error}"))?;
@@ -166,6 +170,7 @@ fn build<T>(
     config: cpal::StreamConfig,
     samples: Arc<[f32]>,
     gain: f32,
+    patience: Option<Duration>,
 ) -> Result<cpal::Stream, cpal::Error>
 where
     T: SizedSample + FromSample<f32>,
@@ -182,7 +187,7 @@ where
         |error: cpal::Error| {
             crate::platform::report_error(&format!("A sound's output failed: {error}"));
         },
-        None,
+        patience,
     )
 }
 

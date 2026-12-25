@@ -21,7 +21,7 @@ use super::{
 };
 use crate::audio;
 use crate::audio::waveform::Shape;
-use crate::library::{self, Library, tag_writer};
+use crate::library::{self, Library, m3u, tag_writer};
 use crate::platform::mornye;
 use crate::platform::room::Link;
 
@@ -43,6 +43,8 @@ pub(crate) struct Store {
     album_grid: ElementRef,
     /// The Artists tab's grid, which an update may scroll.
     artist_grid: ElementRef,
+    /// The Genres tab's grid, which an update may scroll.
+    genre_grid: ElementRef,
     /// The workspace's dock area, each tab's body in it and how large it is
     /// laid out: what a key acts on.
     dock: ComponentRef<DockArea>,
@@ -91,16 +93,19 @@ impl Store {
         let player = audio::Player::spawn(move |event| events.send(event).is_ok());
         // A room this player hosts tells its guests where what is heard is.
         let heard = player.clock();
-        // The volume and the equalizer of the last run, before anything
-        // sounds.
+        // The output device, the volume and the equalizer of the last run,
+        // before anything sounds.
+        player.send(audio::Command::Output(model.output_device.chosen_id()));
         player.send(audio::Command::Volume(model.playback.volume()));
         player.send(audio::Command::Equalizer(model.equalizer.curve()));
         let player_for_media = player.sender();
+        let scans = model.playback.leveling.chosen() != library::Leveling::Off;
         let store = Self {
             model: signal_with(model, SignalEquals::Never),
             lists: Listing::ALL.map(|_| element_ref()),
             album_grid: element_ref(),
             artist_grid: element_ref(),
+            genre_grid: element_ref(),
             dock: component_ref(),
             panes: stored(Kind::ALL.map(|_| element_ref())),
             area: stored(Size::default()),
@@ -109,7 +114,7 @@ impl Store {
             keyed: stored(None),
             search: element_ref(),
             player: stored(player),
-            library: stored(Library::spawn(move |event| {
+            library: stored(Library::spawn(scans, move |event| {
                 library_events.send(event).is_ok()
             })),
             session: stored(session::Writer::spawn()),
@@ -277,6 +282,11 @@ impl Store {
     /// The handle of the Artists tab's grid, which an update may scroll.
     pub(super) fn artist_grid(&self) -> ElementRef {
         self.artist_grid
+    }
+
+    /// The handle of the Genres tab's grid, which an update may scroll.
+    pub(super) fn genre_grid(&self) -> ElementRef {
+        self.genre_grid
     }
 
     /// The handle of the workspace's dock area.
@@ -481,8 +491,14 @@ impl Store {
                 }
                 Effect::Player(command) => self.player.with(|player| player.send(command)),
                 Effect::Chime(chime) => {
-                    let volume = self.model.with_untracked(|model| model.playback.volume());
-                    audio::play_chime(chime, volume);
+                    let (volume, output) = self.model.with_untracked(|model| {
+                        (model.playback.volume(), model.output_device.chosen_id())
+                    });
+                    audio::play_chime(chime, volume, output);
+                }
+                Effect::PlaylistFile(playlists::FileRequest::Import) => self.import_playlist(),
+                Effect::PlaylistFile(playlists::FileRequest::Export(playlist)) => {
+                    self.export_playlist(playlist);
                 }
                 Effect::PickFolder => self.pick_folder(),
                 Effect::Library(command) => self.library.with(|library| library.send(command)),
@@ -655,6 +671,9 @@ impl Store {
                 Effect::SaveDates(format) => super::dates::save(format),
                 Effect::SaveDeletion(mode) => super::deletion::save(mode),
                 Effect::SaveVolumeStyle(style) => super::volume_style::save(style),
+                Effect::ListOutputDevices => self.list_output_devices(),
+                Effect::SaveOutputDevice(device) => super::output_device::save(device.as_ref()),
+                Effect::SaveLeveling(leveling) => super::leveling::save(leveling),
                 Effect::SaveWaveform(shown) => super::waveform::save(shown),
                 Effect::SaveKeybinds(keybinds) => super::keybinds::save(&keybinds),
                 Effect::FocusPane(kind) => self.focus_pane(kind),
@@ -672,6 +691,9 @@ impl Store {
                 Effect::SaveArtistPreferences(preferences) => artists::save(preferences),
                 Effect::ScrollArtistsToTop => {
                     self.artist_grid.scroll_to_offset(px(0.0), false);
+                }
+                Effect::ScrollGenresToTop => {
+                    self.genre_grid.scroll_to_offset(px(0.0), false);
                 }
                 Effect::ShowInFolder(path) => {
                     let shown = reveal_path(path);
@@ -965,6 +987,83 @@ impl Store {
         });
     }
 
+    /// Asks the user for a playlist file, in the system's dialog, and finds
+    /// its songs in the library off the UI thread. Nothing when the user
+    /// chose none.
+    fn import_playlist(&self) {
+        let store = *self;
+        let dialog = file_dialog()
+            .filter(FileFilter::new("Playlist", m3u::EXTENSIONS))
+            .title("Import playlist file")
+            .button_label("Import");
+        spawn(async move {
+            let Some(path) = pick(dialog, "Playlist file").await else {
+                return;
+            };
+            let file = super::view::file_name(&path);
+            // The tracks as they are now: a scan may have gone on while the
+            // dialog was open.
+            let tracks = store.model.with_untracked(|model| model.tracks.clone());
+            let result = blocking(move || m3u::import(&path, &m3u::Origin::of(&path), &tracks))
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+            store.dispatch(Message::Playlists(playlists::Message::Imported {
+                file,
+                result,
+            }));
+        });
+    }
+
+    /// Writes the playlist of `id` to a file off the UI thread: where the
+    /// user says, in the system's dialog, or on a phone, which has none,
+    /// in the shared Download folder.
+    fn export_playlist(&self, id: i64) {
+        let store = *self;
+        let playlist = self
+            .model
+            .with_untracked(|model| playlists::exported(model, id));
+        let Some((name, tracks)) = playlist else {
+            return;
+        };
+        let file = format!(
+            "{}.{}",
+            super::room::kept::file_name("", &name),
+            m3u::EXTENSIONS[0]
+        );
+        let told = |result| Message::Playlists(playlists::Message::Exported(result));
+        spawn(async move {
+            let phone = cfg!(target_os = "android");
+            let picked = if phone {
+                crate::platform::export_dir()
+                    .map(|folder| Some(folder.join(file)))
+                    .ok_or_else(|| "there is no folder to export to".to_owned())
+            } else {
+                file_dialog()
+                    .file_name(file)
+                    .filter(FileFilter::new("Playlist", m3u::EXTENSIONS))
+                    .title("Export playlist")
+                    .button_label("Export")
+                    .save_file()
+                    .await
+            };
+            let path = match picked {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(error) => {
+                    store.dispatch(told(Err(error)));
+                    return;
+                }
+            };
+            let chosen = (!phone).then(|| path.clone());
+            let done = blocking(move || m3u::export(&name, &tracks, path, phone))
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+            store.dispatch(told(
+                done.map(|path| Some(path).filter(|path| chosen.as_ref() != Some(path))),
+            ));
+        });
+    }
+
     /// Asks the user for folders to add to the library, in the system's
     /// dialog.
     fn pick_folder(&self) {
@@ -1008,6 +1107,17 @@ impl Store {
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()));
             store.dispatch(Message::BackedUp(done.map(|()| at)));
+        });
+    }
+
+    /// Asks the system for its output devices, off the UI thread.
+    fn list_output_devices(&self) {
+        let store = *self;
+        spawn(async move {
+            let devices = blocking(audio::output_devices).await.unwrap_or_default();
+            store.dispatch(Message::OutputDevice(
+                super::output_device::Message::Listed(devices),
+            ));
         });
     }
 
@@ -1133,22 +1243,26 @@ impl Store {
     }
 }
 
-/// Asks the user for one file, in the system's `dialog`, and reads it off
-/// the UI thread: the name it is shown by, and what `read` made of it.
-/// None when the user chose none, or the dialog failed (`what` names it
-/// then).
-async fn pick_and_read<T: Send + 'static>(
-    dialog: FileDialog,
-    what: &'static str,
-    read: impl FnOnce(&std::path::Path) -> Result<T, String> + Send + 'static,
-) -> Option<(String, Result<T, String>)> {
-    let path = match dialog.open_file().await {
+/// Asks the user for one file, in the system's `dialog`. None when the
+/// user chose none, or the dialog failed (`what` names it then).
+async fn pick(dialog: FileDialog, what: &'static str) -> Option<std::path::PathBuf> {
+    match dialog.open_file().await {
         Ok(picked) => picked,
         Err(error) => {
             crate::platform::report_error(&format!("{what} dialog failed: {error}"));
             None
         }
-    }?;
+    }
+}
+
+/// Asks the user for one file ([`pick`]) and reads it off the UI thread:
+/// the name it is shown by, and what `read` made of it.
+async fn pick_and_read<T: Send + 'static>(
+    dialog: FileDialog,
+    what: &'static str,
+    read: impl FnOnce(&std::path::Path) -> Result<T, String> + Send + 'static,
+) -> Option<(String, Result<T, String>)> {
+    let path = pick(dialog, what).await?;
     let name = super::view::file_name(&path);
     let read = blocking(move || read(&path))
         .await

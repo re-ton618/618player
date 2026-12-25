@@ -1,5 +1,5 @@
 //! Playback: decodes one file at a time and plays it on the system's
-//! default output. UI-free; the app drives it with [`Command`]s and learns
+//! default output, or on the device the user chose. UI-free; the app drives it with [`Command`]s and learns
 //! what happened from [`Event`]s. The file is one of the user's own or,
 //! for a guest of a room, one its host sends, played as it arrives
 //! ([`Arriving`]) and kept where the host is in it ([`Timeline`]).
@@ -17,8 +17,11 @@ pub(crate) mod arriving;
 mod chime;
 mod convert;
 mod decoder;
+mod device;
 mod engine;
 pub(crate) mod equalizer;
+/// How loud a whole file is, for playing songs as loud as each other.
+pub(crate) mod loudness;
 mod output;
 pub(crate) mod tap;
 pub(crate) mod waveform;
@@ -29,16 +32,24 @@ use std::time::{Duration, Instant};
 
 pub(crate) use arriving::Arriving;
 pub(crate) use chime::{Chime, play as play_chime};
+#[cfg_attr(
+    target_os = "android",
+    allow(unused_imports, reason = "a phone's system switches its outputs")
+)]
+pub(crate) use device::{Device, list as output_devices};
 
 /// What the app asks of the engine. A `ticket` names the load, the queued
 /// file or the seek it comes with; every [`Event`] carries the latest one
-/// of the file that is heard.
+/// of the file that is heard. A `level` is how much louder a file plays
+/// than it is (or, less than none, how much quieter), in hundredths of a
+/// dB; at none its samples are left as they are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
     /// Replaces what plays with the file at `path`, from its start.
     Load {
         ticket: u64,
         path: PathBuf,
+        level: i32,
     },
     /// Replaces what plays with the file at `path`, paused at `position`:
     /// where the last run left off. [`Command::Play`] starts it there.
@@ -46,6 +57,7 @@ pub(crate) enum Command {
         ticket: u64,
         path: PathBuf,
         position: Duration,
+        level: i32,
     },
     /// Has the file at `path` play on when the loaded one ends, with no
     /// gap between them. It replaces the file queued before, and goes
@@ -53,6 +65,7 @@ pub(crate) enum Command {
     Queue {
         ticket: u64,
         path: PathBuf,
+        level: i32,
     },
     /// Takes the queued file back: the loaded one ends with nothing
     /// behind it.
@@ -84,6 +97,15 @@ pub(crate) enum Command {
         ticket: u64,
         timeline: Timeline,
     },
+    /// Has the file loaded or queued with `ticket` play at another level,
+    /// heard at once: what is ready to be played of it at the one before
+    /// is made again. It is also how a room's track is given its level:
+    /// sent right behind [`Command::Stream`] or [`Command::QueueStream`],
+    /// before any of the track is ready.
+    Level {
+        ticket: u64,
+        level: i32,
+    },
     /// The volume, in percent.
     Volume(u8),
     /// How far the sound is held down from outside the app, whatever the
@@ -91,6 +113,11 @@ pub(crate) enum Command {
     Hush(Hush),
     /// What the equalizer plays from now on.
     Equalizer(equalizer::Curve),
+    /// The output device to play on ([`Device::id`]), or the system's
+    /// default. What plays goes on there from where it is. While a chosen
+    /// device is not there the system's default plays, and the device is
+    /// tried again at the next track and at [`Command::Play`].
+    Output(Option<String>),
     /// Drops the loaded file.
     Stop,
 }
@@ -117,8 +144,8 @@ impl Hush {
     }
 }
 
-/// What the engine reports of the file that is heard: the one loaded or
-/// queued with `ticket`, or sought in with it.
+/// What the engine reports of the file that is heard, the one loaded or
+/// queued with `ticket` or sought in with it, and of the output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Event {
     /// The file opened or, queued, began to be heard as the one before it
@@ -136,6 +163,27 @@ pub(crate) enum Event {
     /// A room's track is not heard for now, as what it takes has not
     /// arrived; or is heard again.
     Waiting { ticket: u64, waiting: bool },
+    /// This output plays from now on; or still does, as the chosen device
+    /// is not there.
+    Output(Opened),
+}
+
+/// An output as it was really opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Opened {
+    /// What the chosen device calls itself, when it could be asked: none for
+    /// the system's default, which goes wherever the system has it go.
+    #[allow(dead_code, reason = "told for what shows the output's format")]
+    pub(crate) device: Option<String>,
+    /// The chosen device this is ([`Device::id`]): none for the system's
+    /// default, which also plays while the chosen one is not there.
+    pub(crate) chosen: Option<String>,
+    /// The frames a second it is given.
+    #[allow(dead_code, reason = "told for what shows the output's format")]
+    pub(crate) rate: u32,
+    /// What it is given its samples as.
+    #[allow(dead_code, reason = "told for what shows the output's format")]
+    pub(crate) sample: cpal::SampleFormat,
 }
 
 /// Where a room's track is: `position` of it is heard at `at`, and what
@@ -250,12 +298,20 @@ fn gain(percent: u8) -> f32 {
     level * level
 }
 
+/// The factor a level, in hundredths of a dB, scales the samples by.
+fn factor(level: i32) -> f32 {
+    10.0_f32.powf(level as f32 / 2_000.0)
+}
+
 /// The layout of interleaved frames: how many a second, of how many samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Format {
     rate: u32,
     channels: usize,
 }
+
+#[cfg(test)]
+pub(crate) use engine::tests::played as test_played;
 
 /// A sample of a test's WAV file: a 16-bit integer or a 32-bit float.
 #[cfg(test)]
@@ -346,6 +402,7 @@ mod tests {
             player.send(Command::Load {
                 ticket: 1,
                 path: PathBuf::from(path),
+                level: 0,
             });
 
             let duration = expect(&events, "start", |event| match event {
@@ -429,10 +486,12 @@ mod tests {
         player.send(Command::Load {
             ticket: 1,
             path: PathBuf::from(first),
+            level: 0,
         });
         player.send(Command::Queue {
             ticket: 2,
             path: PathBuf::from(second),
+            level: 0,
         });
         let duration = expect(&events, "start", |event| match event {
             Event::Started {
@@ -486,6 +545,7 @@ mod tests {
             ticket: 1,
             path: PathBuf::from(path),
             position: target,
+            level: 0,
         });
         expect(&events, "start", |event| {
             matches!(event, Event::Started { ticket: 1, .. }).then_some(())
@@ -602,6 +662,7 @@ mod tests {
             player.send(Command::Load {
                 ticket,
                 path: PathBuf::from("/no/such/file.flac"),
+                level: 0,
             });
             let failed = events.recv_timeout(PATIENCE).expect("the load is answered");
             assert!(matches!(failed, Event::Failed { ticket: failed, .. } if failed == ticket));
@@ -612,6 +673,7 @@ mod tests {
             ticket: 3,
             path: PathBuf::from("/no/such/file.flac"),
             position: Duration::from_secs(1),
+            level: 0,
         });
         let failed = events.recv_timeout(PATIENCE).expect("the cue is answered");
         assert!(matches!(failed, Event::Failed { ticket: 3, .. }));
