@@ -70,6 +70,15 @@ pub(super) fn volume_control() -> impl IntoElement {
     })
 }
 
+/// How wide the bar's volume is in `style`.
+pub(super) const fn width(style: Style) -> f32 {
+    match style {
+        Style::Traditional => TRADITIONAL_WIDTH,
+        Style::Minimal | Style::Radial => BAR_CELL_WIDTH,
+        Style::SliderMinimal => SLIDER_MINIMAL_WIDTH,
+    }
+}
+
 /// A cell of the bar `width` wide, with its left edge.
 fn cell(width: f32) -> View {
     view()

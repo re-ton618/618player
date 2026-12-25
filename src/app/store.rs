@@ -489,6 +489,11 @@ impl Store {
                 Effect::ScrollToTop(listing) => {
                     self.list(listing).scroll_to_offset(px(0.0), false);
                 }
+                Effect::ScrollToRow(listing, row) => {
+                    let middle = percentage(0.5);
+                    self.list(listing)
+                        .scroll_to_index(row as u32, middle, px(0.0), false);
+                }
                 Effect::Player(command) => self.player.with(|player| player.send(command)),
                 Effect::Chime(chime) => {
                     let (volume, output) = self.model.with_untracked(|model| {
@@ -675,6 +680,7 @@ impl Store {
                 Effect::SaveOutputDevice(device) => super::output_device::save(device.as_ref()),
                 Effect::SaveLeveling(leveling) => super::leveling::save(leveling),
                 Effect::SaveWaveform(shown) => super::waveform::save(shown),
+                Effect::SaveQualityBox(shown) => super::quality::save(shown),
                 Effect::SaveKeybinds(keybinds) => super::keybinds::save(&keybinds),
                 Effect::FocusPane(kind) => self.focus_pane(kind),
                 Effect::LightPane(kind) => self.light_pane(kind),

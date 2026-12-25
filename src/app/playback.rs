@@ -430,6 +430,11 @@ impl State {
         commands
     }
 
+    /// What the current track plays at, in hundredths of a dB.
+    pub(super) fn level(&self) -> i32 {
+        self.level
+    }
+
     /// The tracks the player holds: the current one, and the one behind it.
     pub(super) fn held_tracks(&self) -> Vec<i64> {
         let current = self.current.as_ref().filter(|_| self.transport != Transport::Stopped);
