@@ -28,11 +28,11 @@ use nsh_core::prelude::*;
 
 use super::mornye::{action, names, row};
 use crate::app::room::{
-    Answer, Cell, Message as RoomMessage, Own, Person, Picking, Queueing, Request, Stage, Standing,
+    Answer, Cell, Message as RoomMessage, Own, Person, Picking, Played, Queueing, Request, Stage,
+    Standing,
 };
 use crate::app::store::{store, Store};
 use crate::app::Message;
-use crate::platform::room::Song;
 use crate::ui::{self, hint, Icon, Tone};
 
 /// A piece: at most this wide and, beside another, at least this wide;
@@ -722,7 +722,7 @@ fn label_cell(says: impl Into<SharedString>) -> View {
 fn guest(store: Store, joining: Signal<bool>, beside: bool) -> View {
     let people = store.select(|model| {
         let host = model.room.host().unwrap_or_default().to_owned();
-        (host, model.room.listeners().to_vec())
+        (host, model.room.listeners())
     });
     let rows = dynamic(move || {
         let (host, listeners) = people.get();
@@ -818,7 +818,8 @@ fn guest(store: Store, joining: Signal<bool>, beside: bool) -> View {
 }
 
 /// What played in the rooms this player was a guest of, the last first: a
-/// row a track, its name over its tags, the one that plays now marked.
+/// row a track, its name over its tags and the guest who asked for it, the
+/// one that plays now marked.
 /// A track of the room this player is in has, at the end of its row, the
 /// cell that keeps its file, or what became of it. Under the title, a
 /// guest its host lets has the cells that ask for a track of its own, or a
@@ -879,9 +880,9 @@ fn played(store: Store) -> View {
         let asked = own.into_iter().fold(view().w_full(), |list, own| list.child(own_row(own)));
         let cells = cells.get();
         let rows = played.into_iter().enumerate();
-        rows.fold(asked, |list, (index, song)| {
-            let now = index == 0 && playing.as_ref() == Some(&song);
-            let shown = row(SONG_HEIGHT).child(names(song.title.clone(), byline(&song)));
+        rows.fold(asked, |list, (index, played)| {
+            let now = index == 0 && playing.as_ref() == Some(&played.song);
+            let shown = row(SONG_HEIGHT).child(names(played.song.title.clone(), byline(&played)));
             let shown = if now {
                 shown.child(label_cell("Playing"))
             } else {
@@ -958,10 +959,12 @@ fn own_row(own: Own) -> View {
 }
 
 /// A track's tags under its name: who it is by, its album and its year,
-/// those it has.
-fn byline(song: &Song) -> String {
+/// those it has; and the guest who asked for it, ahead of what a narrow
+/// row leaves out first.
+fn byline(Played { song, by }: &Played) -> String {
     let year = song.year.map(|year| year.to_string());
-    let tags = [Some(&song.artist), Some(&song.album), year.as_ref()];
+    let by = by.as_ref().map(|by| format!("added by {by}"));
+    let tags = [Some(&song.artist), by.as_ref(), Some(&song.album), year.as_ref()];
     let told: Vec<&str> = tags
         .into_iter()
         .flatten()
@@ -973,8 +976,8 @@ fn byline(song: &Song) -> String {
 
 /// What played, as it is copied: a line a track, the last first, its name
 /// and then the tags it has.
-fn written(played: &[Song]) -> String {
-    let line = |song: &Song| {
+fn written(played: &[Played]) -> String {
+    let line = |Played { song, .. }: &Played| {
         let mut line = song.title.clone();
         for tag in [&song.artist, &song.album] {
             if !tag.is_empty() {
@@ -1022,14 +1025,16 @@ fn nothing(said: &'static str) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::room::Song;
 
-    fn song(title: &str, artist: &str, album: &str, year: Option<u32>) -> Song {
-        Song {
+    fn song(title: &str, artist: &str, album: &str, year: Option<u32>) -> Played {
+        let song = Song {
             title: title.to_owned(),
             artist: artist.to_owned(),
             album: album.to_owned(),
             year,
-        }
+        };
+        Played { song, by: None }
     }
 
     #[test]
@@ -1046,5 +1051,15 @@ mod tests {
             "One \u{2014} Someone \u{2014} Songs (1997)\nTwo\nThree \u{2014} Songs (2001)"
         );
         assert_eq!(written(&[]), "");
+
+        // Who asked for it is shown, and is no part of the copied list.
+        let added = |played: Played| Played {
+            by: Some("Ada".to_owned()),
+            ..played
+        };
+        let whole = added(song("One", "Someone", "Songs", Some(1997)));
+        assert_eq!(byline(&whole), "Someone \u{b7} added by Ada \u{b7} Songs \u{b7} 1997");
+        assert_eq!(byline(&added(song("Two", "", "", None))), "added by Ada");
+        assert_eq!(written(&[whole]), "One \u{2014} Someone \u{2014} Songs (1997)");
     }
 }

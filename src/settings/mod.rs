@@ -55,7 +55,10 @@ pub(crate) fn window_attributes() -> WindowAttributes {
     {
         attributes.frame = Some(WindowFrameStyle::None);
     }
-    attributes.min_size = Some(Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))));
+    // The phone's views, tried at the desk, fit a window as small as one.
+    if crate::app::Layout::current() == crate::app::Layout::Desktop {
+        attributes.min_size = Some(Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))));
+    }
     attributes
 }
 

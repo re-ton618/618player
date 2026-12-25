@@ -32,6 +32,10 @@ pub(crate) struct NowPlaying {
     /// Where it is now: the system moves on from here while it plays.
     pub(crate) position_ms: u64,
     pub(crate) playing: bool,
+    /// It is paused only until an interruption is over, which only a phone
+    /// has.
+    #[allow(dead_code, reason = "Android's service alone is kept for it")]
+    pub(crate) waiting: bool,
 }
 
 /// What the user asked of the system's controls.
@@ -54,6 +58,19 @@ pub(crate) enum Remote {
     /// app's playback goes with its window.
     #[allow(dead_code, reason = "Android's activity alone outlives its UI")]
     Stop,
+    /// The headphones went, or another app took the sound for good.
+    #[allow(dead_code, reason = "a phone's sound alone is taken")]
+    Lost,
+    /// A call or another app has the sound for a while.
+    #[allow(dead_code, reason = "a phone's sound alone is taken")]
+    Interrupted,
+    /// Something short is said over the music, a direction or a
+    /// notification.
+    #[allow(dead_code, reason = "a phone's sound alone is taken")]
+    Lowered,
+    /// The sound is the app's again, after either of the two.
+    #[allow(dead_code, reason = "a phone's sound alone is taken")]
+    Restored,
 }
 
 /// No controls to hear on this system.

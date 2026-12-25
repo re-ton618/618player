@@ -31,7 +31,7 @@ pub(super) fn playback_bar() -> impl IntoElement {
         })
         .w(px(ROW_HEIGHT + lines))
     };
-    let playing = store.select(crate::app::room::sounding);
+    let playing = store.select(crate::app::interruption::pausable);
     let shuffled = store.select(|model| model.queue.shuffled());
     let repeat = store.select(|model| model.queue.repeat());
 
