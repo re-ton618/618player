@@ -333,11 +333,7 @@ impl IdentityIndex {
     /// first, and those of one level by id. Asked with the identity of one
     /// of its own tracks, that track is among them.
     pub(crate) fn matches(&self, identity: &TrackIdentity) -> Vec<TrackMatch> {
-        self.matches_of(&identity.folded())
-    }
-
-    /// [`Self::matches`], of a song that is folded already.
-    pub(super) fn matches_of(&self, folded: &Folded) -> Vec<TrackMatch> {
+        let folded = identity.folded();
         let bucket = |map: &HashMap<String, Vec<i64>>, key: &Option<String>| {
             key.as_ref()
                 .and_then(|key| map.get(key))
@@ -460,26 +456,22 @@ impl IdentityIndex {
     }
 
     fn insert(&mut self, track: &Track) {
-        if track.present {
-            self.note(track.id, Folded::of(track));
+        if !track.present {
+            return;
         }
-    }
-
-    /// Takes a song by the number it is to be known by, which no other has.
-    /// One with nothing to match it by is left out.
-    pub(super) fn note(&mut self, id: i64, folded: Folded) {
+        let folded = Folded::of(track);
         if folded.isrc.is_none() && folded.recording_id.is_none() && folded.key.is_none() {
             return;
         }
         let note = |map: &mut HashMap<String, Vec<i64>>, key: &Option<String>| {
             if let Some(key) = key {
-                map.entry(key.clone()).or_default().push(id);
+                map.entry(key.clone()).or_default().push(track.id);
             }
         };
         note(&mut self.by_isrc, &folded.isrc);
         note(&mut self.by_recording, &folded.recording_id);
         note(&mut self.by_key, &folded.key);
-        self.tracks.insert(id, folded);
+        self.tracks.insert(track.id, folded);
     }
 }
 
@@ -604,6 +596,36 @@ impl Folded {
             album: album.and_then(album_key),
             duration_ms: known_ms(duration_ms),
         }
+    }
+
+    /// What the song is matched by, for who looks many up: its
+    /// identifiers, no two kinds of which are written alike, its key and
+    /// its length.
+    pub(super) fn identifiers(&self) -> impl Iterator<Item = &String> {
+        self.isrc.iter().chain(&self.recording_id)
+    }
+
+    pub(super) fn key(&self) -> Option<&String> {
+        self.key.as_ref()
+    }
+
+    pub(super) fn length(&self) -> Option<u64> {
+        self.duration_ms
+    }
+
+    /// Lets go of an identifier for which `is_wrong` holds.
+    pub(super) fn drop_identifiers(&mut self, is_wrong: impl Fn(&str) -> bool) {
+        self.isrc.take_if(|id| is_wrong(id));
+        self.recording_id.take_if(|id| is_wrong(id));
+    }
+
+    /// Whether anything but an identifier says that the two are one: some
+    /// albums have one ISRC on every song. Either their names do, or the two
+    /// are as long as each other.
+    pub(super) fn is_backed_by(&self, other: &Self) -> bool {
+        let apart = self.duration_ms.zip(other.duration_ms).map(|(left, right)| left.abs_diff(right));
+        self.key.is_some() && self.key == other.key
+            || apart.is_some_and(|apart| apart <= DURATION_SUPPORT_MS)
     }
 
     /// Whether the two say that they are of different albums.

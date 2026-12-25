@@ -18,6 +18,11 @@
 //! - it lacks it, but another copy of the same song goes already
 //!   ([`There::Twice`]).
 //!
+//! An identifier in a file's tags counts for less here than elsewhere, as a
+//! song that is wrongly taken for another is never offered, and its rating
+//! goes to the other: one that a library has on songs of different names is
+//! not counted at all, and any other only together with a second sign.
+//!
 //! Songs are told by their place in the list they came in, on either side:
 //! an id is another device's word, and two may be the same.
 
@@ -25,15 +30,21 @@ pub(crate) mod opinions;
 pub(crate) mod playlists;
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use super::identity::{Folded, IdentityIndex, MatchLevel, TrackIdentity};
+use super::identity::{Folded, MatchLevel, TrackIdentity, DURATION_REJECT_MS};
 use super::track::{MetadataState, Quality, Track};
 use super::Opinion;
 
 /// How much of the larger of two bitrates they may be apart to be one
 /// format: a stream of a varying rate is told by its average.
 const RATES_APART: u32 = 8;
+/// The songs of a library that are compared, at most.
+pub(crate) const MOST_SONGS: usize = 200_000;
+/// Of the songs that share an identifier or a name with one, how many are
+/// looked at, the nearest to it in length first: a library that has
+/// thousands under one is either wrong or made to keep this device busy.
+const MOST_ALIKE: usize = 64;
 
 /// What a file is encoded as, as far as it says.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -94,15 +105,20 @@ pub(crate) struct Entry {
     pub(crate) place: (Option<u32>, Option<u32>),
     /// The bytes of its file.
     pub(crate) size: u64,
+    /// Its file is there to be sent. One on a drive that is unplugged is
+    /// not, and is told of so that it is not sent here once more.
+    pub(crate) can_go: bool,
     pub(crate) opinion: Opinion,
 }
 
 impl Entry {
-    /// What there is to tell of `track`; none when it has no file to send,
-    /// or is yet to be read.
-    pub(crate) fn of(track: &Track) -> Option<Self> {
-        let is_told =
-            track.present && track.size > 0 && track.metadata_state != MetadataState::Pending;
+    /// What there is to tell of `track`; none when its file is gone or
+    /// yet to be read. `is_away` says that it is only out of reach, with the
+    /// whole folder it is in.
+    pub(crate) fn of(track: &Track, is_away: bool) -> Option<Self> {
+        let is_told = (track.present || is_away)
+            && track.size > 0
+            && track.metadata_state != MetadataState::Pending;
         is_told.then(|| Self {
             id: track.id,
             song: TrackIdentity::of(track),
@@ -110,6 +126,7 @@ impl Entry {
             album_artist: track.album_artist.clone(),
             place: (track.disc_number, track.track_number),
             size: track.size,
+            can_go: track.present,
             opinion: track.opinion,
         })
     }
@@ -196,26 +213,69 @@ pub(crate) fn songs(ours: &[Entry], theirs: &[Entry]) -> Compared {
 struct Side<'a> {
     entries: &'a [Entry],
     folded: Vec<Folded>,
-    /// The songs by their places.
-    index: IdentityIndex,
+    /// The songs by their places, under their identifiers and under their
+    /// names; those of one name the shortest first, after those that do not
+    /// say how long they are.
+    by_identifier: HashMap<String, Vec<usize>>,
+    by_key: HashMap<String, Vec<(Option<u64>, usize)>>,
     /// And by what their files are to all appearances.
     files: HashMap<(u64, &'a str), usize>,
 }
 
 impl<'a> Side<'a> {
     fn of(entries: &'a [Entry]) -> Self {
-        let folded: Vec<Folded> = entries.iter().map(|entry| entry.song.folded()).collect();
-        let mut index = IdentityIndex::default();
-        for (at, folded) in (0..).zip(&folded) {
-            index.note(at, folded.clone());
+        let mut folded: Vec<Folded> = entries.iter().map(|entry| entry.song.folded()).collect();
+        let shared = shared_identifiers(&folded);
+        if !shared.is_empty() {
+            for folded in &mut folded {
+                folded.drop_identifiers(|id| shared.contains(id));
+            }
         }
+        let mut by_identifier: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_key: HashMap<String, Vec<(Option<u64>, usize)>> = HashMap::new();
+        for (at, folded) in folded.iter().enumerate() {
+            for id in folded.identifiers() {
+                by_identifier.entry(id.clone()).or_default().push(at);
+            }
+            if let Some(key) = folded.key() {
+                by_key.entry(key.clone()).or_default().push((folded.length(), at));
+            }
+        }
+        by_key.values_mut().for_each(|songs| songs.sort_unstable());
         let files = entries.iter().enumerate().rev().map(|(at, entry)| (file(entry), at)).collect();
         Self {
             entries,
             folded,
-            index,
+            by_identifier,
+            by_key,
             files,
         }
+    }
+
+    /// The songs of this side that may be the one of `folded`, the surest
+    /// first, of a bounded number that are looked at.
+    fn matches(&self, folded: &Folded) -> Vec<(MatchLevel, usize)> {
+        let mut places: Vec<usize> = Vec::new();
+        for id in folded.identifiers() {
+            places.extend(self.by_identifier.get(id).into_iter().flatten().take(MOST_ALIKE));
+        }
+        if let Some(songs) = folded.key().and_then(|key| self.by_key.get(key)) {
+            let (untimed, timed) = songs.split_at(songs.partition_point(|(length, _)| length.is_none()));
+            places.extend(untimed.iter().take(MOST_ALIKE).map(|(_, at)| at));
+            places.extend(nearest(timed, folded.length()).map(|(_, at)| at));
+        }
+        places.sort_unstable();
+        places.dedup();
+        let mut matches: Vec<(MatchLevel, usize)> = places
+            .into_iter()
+            .filter_map(|at| {
+                let other = &self.folded[at];
+                let level = folded.compare(other)?;
+                (level < MatchLevel::Exact || folded.is_backed_by(other)).then_some((level, at))
+            })
+            .collect();
+        matches.sort_unstable_by_key(|&(level, at)| (Reverse(level), at));
+        matches
     }
 
     /// What `other` has of this side's songs.
@@ -234,12 +294,9 @@ impl<'a> Side<'a> {
             return There::Has(same);
         }
         let mut apart: Option<(usize, bool)> = None;
-        for found in other.index.matches_of(folded) {
-            let Ok(place) = usize::try_from(found.track_id) else {
-                continue;
-            };
+        for (level, place) in other.matches(folded) {
             let theirs = &other.folded[place];
-            let is_strong = found.level >= MatchLevel::Strong;
+            let is_strong = level >= MatchLevel::Strong;
             if is_strong
                 && !folded.is_of_another_album(theirs)
                 && entry.format.is_like(&other.entries[place].format)
@@ -261,19 +318,19 @@ impl<'a> Side<'a> {
     /// whole there.
     fn mark_twice(&self, there: &mut [There]) {
         let mut lacking: Vec<usize> =
-            (0..there.len()).filter(|&at| there[at] == There::Lacks).collect();
+            (0..there.len()).filter(|&at| self.goes(at, there)).collect();
         lacking.sort_by_key(|&at| Reverse(self.entries[at].format.fineness()));
         for at in lacking {
             let folded = &self.folded[at];
             let is_copy = |place: usize| {
                 place != at
-                    && there[place] == There::Lacks
+                    && self.goes(place, there)
                     && !folded.is_of_another_album(&self.folded[place])
             };
-            let copies = self.index.matches_of(folded).into_iter();
+            let copies = self.matches(folded).into_iter();
             let better = copies
-                .take_while(|found| found.level >= MatchLevel::Strong)
-                .filter_map(|found| usize::try_from(found.track_id).ok())
+                .take_while(|(level, _)| *level >= MatchLevel::Strong)
+                .map(|(_, place)| place)
                 .filter(|&place| is_copy(place))
                 .find(|&place| self.is_better(place, at));
             if let Some(better) = better {
@@ -282,12 +339,59 @@ impl<'a> Side<'a> {
         }
     }
 
+    /// Whether the song at `at` is one to be sent, before the user has a say.
+    fn goes(&self, at: usize, there: &[There]) -> bool {
+        there[at].is_wanted() && self.entries[at].can_go
+    }
+
     /// Whether the copy at `one` goes rather than the one at `other`: the
     /// finer, and of two alike the first.
     fn is_better(&self, one: usize, other: usize) -> bool {
         let rank = |at: usize| (self.entries[at].format.fineness(), Reverse(at));
         rank(one) > rank(other)
     }
+}
+
+/// The identifiers that songs of different names have in common, which say
+/// nothing of any of them.
+fn shared_identifiers(folded: &[Folded]) -> HashSet<String> {
+    let mut names: HashMap<&String, &String> = HashMap::new();
+    let mut shared = HashSet::new();
+    for folded in folded {
+        let Some(key) = folded.key() else {
+            continue;
+        };
+        for id in folded.identifiers() {
+            if *names.entry(id).or_insert(key) != key {
+                shared.insert(id.clone());
+            }
+        }
+    }
+    shared
+}
+
+/// Of `songs`, the shortest first, those nearest to `length` and not too far
+/// from it to be the same; where it is not known, the first.
+fn nearest(songs: &[(Option<u64>, usize)], length: Option<u64>) -> impl Iterator<Item = &(Option<u64>, usize)> {
+    let start = length.map_or(0, |length| songs.partition_point(|(own, _)| *own < Some(length)));
+    let far = move |song: Option<&(Option<u64>, usize)>| match (song?.0, length) {
+        (Some(own), Some(length)) => Some(own.abs_diff(length)).filter(|far| *far <= DURATION_REJECT_MS),
+        _ => Some(0),
+    };
+    let (mut before, mut after) = (start, start);
+    std::iter::from_fn(move || {
+        let down = far(before.checked_sub(1).and_then(|at| songs.get(at)));
+        let up = far(songs.get(after));
+        if up.is_some_and(|up| down.is_none_or(|down| up <= down)) {
+            after += 1;
+            Some(&songs[after - 1])
+        } else {
+            down?;
+            before -= 1;
+            Some(&songs[before])
+        }
+    })
+    .take(MOST_ALIKE)
 }
 
 /// What a file is looked up by when its looks are to tell it: two as long
@@ -312,7 +416,10 @@ mod tests {
                 ..TrackIdentity::default()
             },
             format,
+            album_artist: None,
+            place: (None, None),
             size: 1_000 + id.unsigned_abs(),
+            can_go: true,
             opinion: Opinion::default(),
         }
     }
@@ -454,7 +561,7 @@ mod tests {
 
     #[test]
     fn after_a_sync_nothing_is_wanted_any_more() {
-        let theirs: Vec<Entry> = crate::library::test_library(400).iter().filter_map(Entry::of).collect();
+        let theirs: Vec<Entry> = crate::library::test_library(400).iter().filter_map(|track| Entry::of(track, false)).collect();
         let ours = &theirs[..150];
         let compared = songs(ours, &theirs);
         assert_eq!(compared.ours.iter().filter(|there| there.is_wanted()).count(), 0);
@@ -468,23 +575,80 @@ mod tests {
     }
 
     #[test]
-    fn a_track_without_a_file_or_yet_to_be_read_is_not_told() {
+    fn a_song_out_of_reach_is_told_of_and_never_sent() {
         let mut track = crate::library::test_track(5, "/music/One.flac".into(), Some("Songs"));
-        let told = Entry::of(&track).expect("a song");
+        let told = Entry::of(&track, false).expect("a song");
         assert_eq!((told.id, told.song.title.as_str(), told.size), (5, "Track 005", 1));
+        assert!(told.can_go);
         track.metadata_state = MetadataState::Pending;
-        assert_eq!(Entry::of(&track), None);
+        assert_eq!(Entry::of(&track, false), None);
         // One whose tags could not be read has a file all the same.
         track.metadata_state = MetadataState::Failed;
-        assert!(Entry::of(&track).is_some());
+        assert!(Entry::of(&track, false).is_some());
+        // A file that is gone is no song; one on an unplugged drive is.
         track.present = false;
-        assert_eq!(Entry::of(&track), None);
+        assert_eq!(Entry::of(&track, false), None);
+        assert!(!Entry::of(&track, true).unwrap().can_go);
+
+        // What is there under it is not asked for, nor does a copy of it
+        // that is within reach stay behind for it.
+        let away = |entry: Entry| Entry { can_go: false, ..entry };
+        let ours = [away(entry(1, "One", flac())), entry(2, "One", mp3(320))];
+        let compared = songs(&ours, &[entry(7, "One", flac())]);
+        assert_eq!(compared.theirs, [There::Has(0)]);
+        assert_eq!(songs(&ours, &[]).ours[1], There::Lacks);
+    }
+
+    #[test]
+    fn an_isrc_alone_makes_two_songs_one_only_with_a_second_sign() {
+        let isrc = |id: i64, title: &str, ms: u64| {
+            with(entry(id, title, flac()), |song| {
+                song.isrc = Some("USRC17607839".to_owned());
+                song.duration_ms = Some(ms);
+            })
+        };
+        // Written another way and as long, it is the recording it says.
+        assert_eq!(beside(&isrc(1, "One", 240_000), &isrc(2, "Eins", 241_000)), There::Has(0));
+        assert_eq!(beside(&isrc(1, "One", 240_000), &isrc(2, "Two", 247_000)), There::Lacks);
+        // An album that has it on every song says nothing by it, however
+        // long they are.
+        let titles = ["One", "Two", "Three", "Four"];
+        let album: Vec<Entry> = (1..).zip(titles).map(|(id, title)| isrc(id, title, 240_000)).collect();
+        assert_eq!(songs(&album, &[]).ours, [There::Lacks; 4]);
+        assert_eq!(songs(&album, &album[1..2]).ours, [There::Lacks, There::Has(0), There::Lacks, There::Lacks]);
+    }
+
+    #[test]
+    fn thousands_of_songs_of_one_name_keep_nobody_busy() {
+        let many = |count: i64| -> Vec<Entry> {
+            let alike = |id: i64| {
+                with(entry(id, "Untitled", flac()), |song| {
+                    song.isrc = Some("USRC17607839".to_owned());
+                    song.duration_ms = (id % 3 != 0).then_some(200_000 + id.unsigned_abs());
+                })
+            };
+            (0..count).map(alike).collect()
+        };
+        let begun = std::time::Instant::now();
+        let compared = songs(&many(20_000), &many(20_000));
+        assert_eq!(compared.ours.len(), 20_000);
+        assert!(begun.elapsed() < std::time::Duration::from_secs(20), "{:?}", begun.elapsed());
+
+        // An honest one of them is still found, by its length.
+        let named = |id: i64| {
+            with(entry(id, "Untitled", flac()), |song| song.duration_ms = Some(60_000 * id.unsigned_abs()))
+        };
+        let all: Vec<Entry> = (1..300).map(named).collect();
+        let compared = songs(&all[200..201], &all);
+        assert_eq!(compared.ours, [There::Has(200)]);
+        let near: Vec<usize> = nearest(&[(Some(1), 0), (Some(9), 1), (Some(12), 2)], Some(10)).map(|(_, at)| *at).collect();
+        assert_eq!(near, [1, 2, 0]);
     }
 
     #[test]
     #[ignore = "a measurement, not a check"]
     fn scale_of_two_libraries_of_50_000_songs() {
-        let all: Vec<Entry> = crate::library::test_library(60_000).iter().filter_map(Entry::of).collect();
+        let all: Vec<Entry> = crate::library::test_library(60_000).iter().filter_map(|track| Entry::of(track, false)).collect();
         let begun = std::time::Instant::now();
         let compared = songs(&all[..50_000], &all[10_000..]);
         println!("compared in {:?}", begun.elapsed());

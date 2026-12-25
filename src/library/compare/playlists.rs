@@ -119,6 +119,7 @@ mod tests {
         let theirs = [list("Chill", &[0]), list(" road trip", &[1, 3])];
         let added = additions(&ours, &theirs, &there, &back, NONE);
         let expected = Addition {
+            from: 0,
             name: "Road Trip".to_owned(),
             onto: Some(1),
             songs: vec![Item::There(2), Item::There(0)],
