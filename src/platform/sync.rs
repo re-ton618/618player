@@ -36,7 +36,8 @@
 //!   were told, whole or not at all. The link does not look into them, so
 //!   what comes in is to be read as what it is: another device's word.
 //!   A letter to a device that is not ready goes nowhere, and one on its
-//!   way when the line breaks is lost with it.
+//!   way when the line breaks is lost with it. Whoever read one lets go of
+//!   it ([`Letter`]): the device's next ones wait for that.
 //! - [`Command::Send`] sends it files. Each is told of as it goes
 //!   ([`Event::File`]). What is not across when the line breaks waits, and
 //!   goes on from the byte it had come to once the device is back, under
@@ -59,6 +60,7 @@ mod wire;
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -66,11 +68,16 @@ use std::time::Duration;
 
 use data_encoding::BASE32_DNSSEC;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::OwnedSemaphorePermit;
 
 /// The characters of a device's name that are shown, at most.
 const MOST_NAME: usize = 40;
 /// The bytes of a letter ([`Command::Tell`]), at most.
 pub(crate) const MOST_LETTER: usize = 16 * 1024 * 1024;
+/// The letters of one device that are held here at once, at most; and the
+/// bytes of letters that wait for one that does not take them.
+const MOST_UNREAD: usize = 2;
+const MOST_UNSENT: usize = 4 * MOST_LETTER;
 /// What a written address starts with ([`Address`]).
 const PREFIX: &str = "618sync1-";
 
@@ -272,9 +279,40 @@ pub(crate) enum Event {
     /// Every file either way was stopped, here or, `by_it`, by the device.
     Stopped { device: DeviceId, by_it: bool },
     /// A paired device told something ([`Command::Tell`]).
-    Told { from: DeviceId, letter: Vec<u8> },
+    Told { from: DeviceId, letter: Letter },
     /// Something that is wrong here and nothing else tells: a sentence.
     Trouble(String),
+}
+
+/// What a paired device told, as it arrived. No more than [`MOST_UNREAD`]
+/// of one device are held at once: the next is taken only as one of these
+/// is dropped, so whoever has read one lets go of it.
+#[derive(Clone)]
+pub(crate) struct Letter {
+    bytes: Arc<Vec<u8>>,
+    _held: Arc<OwnedSemaphorePermit>,
+}
+
+impl Deref for Letter {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl PartialEq for Letter {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for Letter {}
+
+impl fmt::Debug for Letter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Letter({} bytes)", self.bytes.len())
+    }
 }
 
 /// Why a code is over.

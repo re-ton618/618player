@@ -1212,13 +1212,71 @@ fn letters_come_whole_and_in_their_order() {
         letter: b"back".to_vec(),
     });
     let told = |event: &Event| match event {
-        Event::Told { from, letter } => Some((*from, letter.clone())),
+        Event::Told { from, letter } => Some((*from, letter.to_vec())),
         _ => None,
     };
     for letter in letters {
         assert!(b.until("a letter", told) == (a.id(), letter));
     }
     assert_eq!(a.until("a letter", told), (b.id(), b"back".to_vec()));
+}
+
+#[test]
+fn a_device_has_no_more_letters_here_than_are_read() {
+    let install = Install::new();
+    let peer = Peer::new(1);
+    install.knows(peer.id());
+    let mut side = install.opens("Computer");
+    let mut talks = peer.opens(side.at);
+    let tells = |talks: &Talks, letter: &[u8]| {
+        let mut stream = peer.wait(talks.connection.open_uni()).unwrap();
+        let length = letter.len() as u32;
+        peer.writes(&mut stream, &[&Head::Letter { length }.written()[..], letter].concat());
+        stream.finish().unwrap();
+    };
+    let told = |event: &Event| match event {
+        Event::Told { letter, .. } => Some(letter.clone()),
+        _ => None,
+    };
+    for letter in [b"1", b"2", b"3"] {
+        tells(&talks, letter);
+    }
+    let first = side.until("a letter", told);
+    let second = side.until("a letter", told);
+    assert_eq!((&first[..], &second[..]), (&b"1"[..], &b"2"[..]));
+    let none = |side: &Side| {
+        let begun = std::time::Instant::now();
+        while let Some(left) = Duration::from_millis(600).checked_sub(begun.elapsed()) {
+            if let Ok(event) = side.events.recv_timeout(left) {
+                assert!(told(&event).is_none(), "a third is held");
+            }
+        }
+    };
+    none(&side);
+    // Nor for coming back on another line.
+    talks = peer.opens(side.at);
+    tells(&talks, b"4");
+    none(&side);
+    drop(first);
+    assert_eq!(&side.until("the next", told)[..], b"4");
+    drop(second);
+}
+
+#[test]
+fn a_device_that_takes_no_letters_does_not_have_them_pile_up_here() {
+    let install = Install::new();
+    let peer = Peer::new(1);
+    install.knows(peer.id());
+    let side = install.opens("Computer");
+    let talks = peer.opens(side.at);
+    // The peer takes the streams in, and reads none of them.
+    for _ in 0..6 {
+        side.send(Command::Tell {
+            to: peer.id(),
+            letter: vec![0; MOST_LETTER],
+        });
+    }
+    assert_eq!(peer.closed(&talks.connection), u64::from(files::FLOODED));
 }
 
 #[cfg(target_os = "linux")]

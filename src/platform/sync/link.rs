@@ -47,15 +47,15 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::AbortHandle;
 use tokio::time::{interval, timeout, MissedTickBehavior};
 
-use super::files::{self, Brought, Offer, Shelf, Taken, Talk, Trouble, Word};
+use super::files::{self, Brought, Offer, Shelf, Taken, Talk, Trouble, Word, FLOODED};
 use super::find::{is_near, own_addresses, Found, Networks, Search, Seen};
 use super::pair::{self, Between, Shown};
 use super::paired::Paired;
 use super::place::Spot;
 use super::wire::{Frame, Head, HEAD, MOST_FIRST, MOST_FRAME};
 use super::{
-    note, Abilities, Address, CodeOver, Command, Device, DeviceId, Event, Failure, Outgoing,
-    Setting, Step, Unpaired, Way, MOST_LETTER, MOST_NAME,
+    note, Abilities, Address, CodeOver, Command, Device, DeviceId, Event, Failure, Letter, Outgoing,
+    Setting, Step, Unpaired, Way, MOST_LETTER, MOST_NAME, MOST_UNREAD, MOST_UNSENT,
 };
 use crate::names;
 use crate::platform::keys::{self, Purpose, Unheld};
@@ -155,7 +155,7 @@ pub(super) enum Met {
     },
     Letter {
         line: u64,
-        letter: Vec<u8>,
+        letter: Letter,
     },
     /// A line is over, and why its other end closed it when that did.
     Ended {
@@ -290,9 +290,28 @@ struct Line {
     /// The files that go each way on it, by their number on it.
     giving: HashMap<u32, Sender<Word>>,
     taking: HashMap<u32, Sender<Brought>>,
-    letters: Option<UnboundedSender<Vec<u8>>>,
+    letters: Option<Letters>,
     /// The number of the next file that is offered on it.
     next: u32,
+}
+
+/// The letters that wait to be sent on a line, and the bytes they are.
+struct Letters {
+    to: UnboundedSender<Vec<u8>>,
+    unsent: Arc<AtomicUsize>,
+}
+
+impl Letters {
+    /// Has the letter sent after those before it, unless too much waits
+    /// already.
+    fn send(&self, letter: Vec<u8>) -> bool {
+        let length = letter.len();
+        let fits = self.unsent.fetch_add(length, Ordering::Relaxed) + length <= MOST_UNSENT;
+        if fits {
+            let _ = self.to.send(letter);
+        }
+        fits
+    }
 }
 
 impl Line {
@@ -392,6 +411,9 @@ struct Syncing<'a> {
     picked: Option<Picked>,
 
     queues: HashMap<DeviceId, Queue>,
+    /// How many more letters of each device may be held here, over however
+    /// many lines.
+    unread: HashMap<DeviceId, Arc<Semaphore>>,
     /// The devices that went with a file on its way, and when.
     lost: HashMap<DeviceId, Instant>,
 }
@@ -456,6 +478,7 @@ impl<'a> Syncing<'a> {
             shown: None,
             picked: None,
             queues: HashMap::new(),
+            unread: HashMap::new(),
             lost: HashMap::new(),
         })
     }
@@ -599,9 +622,14 @@ impl<'a> Syncing<'a> {
                 self.stop(device, false);
             }
             Command::Tell { to, letter } => {
-                let letters = self.lines.get(&to).and_then(|line| line.letters.as_ref());
-                match letters {
-                    Some(letters) if letter.len() <= MOST_LETTER => drop(letters.send(letter)),
+                let line = self.lines.get(&to);
+                match line.and_then(|line| Some((line, line.letters.as_ref()?))) {
+                    Some((line, letters)) if letter.len() <= MOST_LETTER => {
+                        if !letters.send(letter) {
+                            note(format_args!("{to:?} takes none of its letters"));
+                            line.close(FLOODED);
+                        }
+                    }
                     Some(_) => note("a letter is longer than any that is taken"),
                     None => note(format_args!("{to:?} is not ready for a letter")),
                 }
@@ -1061,10 +1089,17 @@ impl<'a> Syncing<'a> {
             line.most.store(MOST_FRAME, Ordering::Relaxed);
             connection.set_receive_window(VarInt::from_u32(WINDOW));
             connection.set_max_concurrent_uni_streams(VarInt::from_u32(MOST_STREAMS));
-            let (letters, unsent) = unbounded_channel();
-            line.letters = Some(letters);
-            tokio::spawn(send_letters(connection.clone(), unsent));
-            tokio::spawn(take_streams(connection.clone(), line.number, self.met.clone()));
+            let (to, waiting) = unbounded_channel();
+            let unsent = Arc::new(AtomicUsize::new(0));
+            line.letters = Some(Letters {
+                to,
+                unsent: Arc::clone(&unsent),
+            });
+            tokio::spawn(send_letters(connection.clone(), waiting, unsent));
+            let new = || Arc::new(Semaphore::new(MOST_UNREAD));
+            let unread = Arc::clone(self.unread.entry(device).or_insert_with(new));
+            let (connection, number) = (connection.clone(), line.number);
+            tokio::spawn(take_streams(connection, number, unread, self.met.clone()));
         }
         self.dials.remove(&device);
         self.lost.remove(&device);
@@ -1568,8 +1603,13 @@ async fn read_frame(recv: &mut RecvStream, most: &AtomicUsize) -> Option<Vec<u8>
     Some(body)
 }
 
-/// Sends letters, one after another, each on a stream of its own.
-async fn send_letters(connection: Connection, mut letters: UnboundedReceiver<Vec<u8>>) {
+/// Sends letters, one after another, each on a stream of its own, and
+/// takes each off `unsent` once it is out of hand.
+async fn send_letters(
+    connection: Connection,
+    mut letters: UnboundedReceiver<Vec<u8>>,
+    unsent: Arc<AtomicUsize>,
+) {
     while let Some(letter) = letters.recv().await {
         let Ok(length) = u32::try_from(letter.len()) else {
             continue;
@@ -1582,13 +1622,20 @@ async fn send_letters(connection: Connection, mut letters: UnboundedReceiver<Vec
             return;
         }
         let _ = stream.finish();
+        unsent.fetch_sub(letter.len(), Ordering::Relaxed);
     }
 }
 
 /// Takes the streams a paired device opens, in their order: a file's is
-/// passed on as it is, a letter is read first. One that starts with neither
-/// is dropped, which has its sender stop.
-async fn take_streams(connection: Connection, line: u64, met: Sender<Met>) {
+/// passed on as it is, a letter is read first, once there is room for one
+/// (`unread`). One that starts with neither is dropped, which has its
+/// sender stop.
+async fn take_streams(
+    connection: Connection,
+    line: u64,
+    unread: Arc<Semaphore>,
+    met: Sender<Met>,
+) {
     let mut pace = Pace::new(LETTERS, Duration::from_secs(1), Instant::now());
     while let Ok(mut stream) = connection.accept_uni().await {
         let mut head = [0; HEAD];
@@ -1607,8 +1654,20 @@ async fn take_streams(connection: Connection, line: u64, met: Sender<Met>) {
                 while let Some(wait) = pace.take(Instant::now()) {
                     tokio::time::sleep(wait).await;
                 }
-                let Some(letter) = read_letter(stream, length).await else {
+                let held = tokio::select! {
+                    // Nobody waits on a line that is over.
+                    _ = connection.closed() => return,
+                    held = Arc::clone(&unread).acquire_owned() => held,
+                };
+                let Ok(held) = held else {
+                    return;
+                };
+                let Some(bytes) = read_letter(stream, length).await else {
                     continue;
+                };
+                let letter = Letter {
+                    bytes: Arc::new(bytes),
+                    _held: Arc::new(held),
                 };
                 Met::Letter { line, letter }
             }
