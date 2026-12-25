@@ -12,6 +12,8 @@ use crate::ui::{chrome_button, Icon, Tone};
 /// tall as the Now Playing bar inside its lines.
 const PROGRESS_ROW_HEIGHT: f32 = ROW_HEIGHT + 1.0;
 const CONTROLS_ROW_HEIGHT: f32 = ROW_HEIGHT;
+/// The bar's height, its lines included.
+pub(super) const HEIGHT: f32 = PROGRESS_ROW_HEIGHT + CONTROLS_ROW_HEIGHT + 2.0;
 /// The progress takes presses this far around its line: a fingertip.
 const PROGRESS_HIT_HEIGHT: f32 = 32.0;
 const TIME_TEXT_SIZE: f32 = 13.0;

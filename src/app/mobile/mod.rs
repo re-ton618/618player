@@ -69,6 +69,10 @@ const BAR_ICON_SIZE: f32 = 18.0;
 /// The screen's padding, and the room between top-level regions.
 const SCREEN_PADDING: f32 = 6.0;
 const REGION_GAP: f32 = 6.0;
+/// From the screen's bottom to what stands over the playback bar and the
+/// Now Playing bar on it, and the room between each.
+pub(super) const OVER_PLAYBACK: f32 =
+    SCREEN_PADDING + playback::HEIGHT + REGION_GAP + now_playing::BAR_HEIGHT + REGION_GAP;
 
 /// Leaves the app for what was on the screen before it. In a computer's
 /// window, laid out as a phone's, there is nothing to leave it for.
