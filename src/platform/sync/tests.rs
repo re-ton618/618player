@@ -462,10 +462,11 @@ fn an_exchange_is_good_for_one_proof_and_a_code_for_one_device() {
     let (peer, other) = (Peer::new(1), Peer::new(2));
     let mut talks = peer.greets(shows.at);
     let mut others = other.greets(shows.at);
+    let id = shows.id();
     let exchange = |peer: &Peer, talks: &mut Talks, code: &str| {
         let mut line = [0; 32];
         talks.connection.export_keying_material(&mut line, pair::LINE, b"").unwrap();
-        let between = Between::new(peer.id(), shows.at.id, &line);
+        let between = Between::new(peer.id(), id, &line);
         let (exchange, message) = between.typed(code);
         peer.says(talks, &Frame::Pair { message });
         let Some(Frame::Answer { message }) = peer.hears(talks) else {
@@ -812,6 +813,34 @@ fn songs_cross_either_way_and_leave_what_is_there() {
     assert!(!other.music().join("A/Taken (3).mp3").exists());
 }
 
+#[test]
+fn a_file_for_a_device_that_is_not_paired_is_told_to_fail_at_once() {
+    let install = Install::new();
+    let mut side = install.opens("Computer");
+    let song = install.song("One.mp3", b"one");
+    side.send(Command::Send { to: Peer::new(1).id(), files: vec![song] });
+    assert_eq!(side.until_over(Way::To), [Step::Failed(Failure::Unpaired)]);
+}
+
+/// As a file deep in its folders is told by, which may come before this
+/// device has read that the other knows it.
+#[test]
+fn a_paired_device_may_say_long_things_from_the_start() {
+    let install = Install::new();
+    let peer = Peer::new(1);
+    install.knows(peer.id());
+    let side = install.opens("Computer");
+    let mut talks = peer.greets(side.at);
+    assert!(matches!(peer.hears(&mut talks), Some(Frame::Open(_))));
+    // Of a later version, and passed over by this one.
+    let long = format!(r#"{{"is":"later","more":"{}"}}"#, "a".repeat(2 * wire::MOST_FIRST));
+    let long = [&(long.len() as u32).to_be_bytes()[..], long.as_bytes()].concat();
+    peer.writes(&mut talks.send, &long);
+    peer.says(&mut talks, &Frame::Open(Abilities { receives: true }));
+    peer.says(&mut talks, &offered(&offer(1, &["One.mp3"], 5)));
+    assert_eq!(peer.hears(&mut talks), Some(Frame::Want { file: 1, from: 0 }));
+}
+
 /// Cut off at `cut` bytes, after which the app that takes the file is
 /// started anew, elsewhere.
 #[test]
@@ -1130,7 +1159,7 @@ fn what_no_device_of_this_apps_sends_ends_the_line_or_is_passed_over() {
     let install = Install::new();
     let peer = Peer::new(1);
     install.knows(peer.id());
-    let side = install.opens("Computer");
+    let mut side = install.opens("Computer");
     let raw = |body: &[u8]| [&(body.len() as u32).to_be_bytes()[..], body].concat();
 
     // Not spoken to before it said hello, nor a frame longer than any.
@@ -1143,10 +1172,13 @@ fn what_no_device_of_this_apps_sends_ends_the_line_or_is_passed_over() {
         let _ = peer.wait(talks.send.write_all(long));
         assert_eq!(peer.closed(&talks.connection), UNFIT);
     }
-    // Before the two know each other a frame is shorter still.
-    let mut talks = peer.greets(side.at);
-    let _ = peer.wait(talks.send.write_all(&raw(&vec![b' '; wire::MOST_FIRST + 1])));
-    assert_eq!(peer.closed(&talks.connection), UNFIT);
+    // Of one that is not known a frame is shorter still.
+    side.shows();
+    let stranger = Peer::new(2);
+    let mut talks = stranger.greets(side.at);
+    let _ = stranger.wait(talks.send.write_all(&raw(&vec![b' '; wire::MOST_FIRST + 1])));
+    assert_eq!(stranger.closed(&talks.connection), UNFIT);
+    side.send(Command::HideCode);
 
     // What does not read as a frame, and what is of no file there is.
     let mut talks = peer.opens(side.at);
@@ -1273,8 +1305,9 @@ fn a_device_that_takes_no_letters_does_not_have_them_pile_up_here() {
     let install = Install::new();
     let peer = Peer::new(1);
     install.knows(peer.id());
-    let side = install.opens("Computer");
+    let mut side = install.opens("Computer");
     let talks = peer.opens(side.at);
+    side.until_ready(peer.id());
     // The peer takes the streams in, and reads none of them.
     for _ in 0..6 {
         side.send(Command::Tell {

@@ -616,6 +616,11 @@ impl<'a> Syncing<'a> {
             },
             Command::CancelPair => self.picked = None,
             Command::Forget(device) => self.forget(device, false),
+            Command::Send { to, files } if !self.paired.has(to) => {
+                for Outgoing { file, .. } in files {
+                    self.tell_file(to, Way::To, file, Step::Failed(Failure::Unpaired));
+                }
+            }
             Command::Send { to, files } => {
                 let queued = files.into_iter().map(|out| Queued { out, failed: 0 });
                 self.queues.entry(to).or_default().files.extend(queued);
@@ -958,7 +963,9 @@ impl<'a> Syncing<'a> {
         self.last_line += 1;
         let number = self.last_line;
         let (frames, unsaid) = channel(MOST_UNSAID);
-        let most = Arc::new(AtomicUsize::new(MOST_FIRST));
+        // One that is paired may offer a file before it is ready here.
+        let most = if self.paired.has(device) { MOST_FRAME } else { MOST_FIRST };
+        let most = Arc::new(AtomicUsize::new(most));
         let talk = Talk { connection, frames };
         tokio::spawn(speak(
             talk.connection.clone(),

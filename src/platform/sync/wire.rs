@@ -233,6 +233,7 @@ fn failure_code(why: Failure) -> &'static str {
         Failure::Unwritten => "unwritten",
         Failure::Garbled => "garbled",
         Failure::Stopped => "stopped",
+        Failure::Unpaired => "unpaired",
     }
 }
 
@@ -247,6 +248,7 @@ fn failure_of(code: &str) -> Failure {
         "unwritten" => Failure::Unwritten,
         "garbled" => Failure::Garbled,
         "stopped" => Failure::Stopped,
+        "unpaired" => Failure::Unpaired,
         _ => Failure::Unfit,
     }
 }
@@ -341,6 +343,7 @@ mod tests {
             Failure::Unwritten,
             Failure::Garbled,
             Failure::Stopped,
+            Failure::Unpaired,
         ] {
             for frame in [Frame::Refuse { file: 7, why }, Frame::Gone { file: 7, why }] {
                 assert_eq!(Frame::read(body(&frame.written())), Some(frame));

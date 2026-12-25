@@ -235,7 +235,9 @@ pub(crate) enum Command {
     Stop(DeviceId),
     /// Tells a device that is ready something of the app's own.
     Tell { to: DeviceId, letter: Vec<u8> },
-    /// Ends every line and stops.
+    /// Ends every line and stops. To be sent as soon as nobody looks for a
+    /// device and nothing is being synced: while it is open, this device is
+    /// awake a few times a second, and answers whoever knows it.
     Close,
 }
 
@@ -429,6 +431,8 @@ pub(crate) enum Failure {
     Garbled,
     /// It was still being offered as everything was stopped.
     Stopped,
+    /// It is for a device this one is not paired with.
+    Unpaired,
 }
 
 impl fmt::Display for Failure {
@@ -442,6 +446,7 @@ impl fmt::Display for Failure {
             Self::Unwritten => "The file could not be written.",
             Self::Garbled => "What arrived is not what was sent.",
             Self::Stopped => "The sync was stopped.",
+            Self::Unpaired => "The two devices are not paired any more.",
         })
     }
 }
