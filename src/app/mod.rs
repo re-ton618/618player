@@ -764,9 +764,14 @@ enum Effect {
     /// Shows the system's folder dialog; the choice comes back as
     /// [`Message::FolderPicked`].
     PickFolder,
-    /// Removes the copies of folders older versions made in the app's cache
-    /// but these, which are folders of the library.
-    SweepCopies { keep: Vec<PathBuf> },
+    /// Asks whether the files of a copy an older version made of a folder
+    /// are to go too, now that the library is without it; a yes comes back
+    /// as [`access::Message::CopyDeletionConfirmed`].
+    ConfirmCopyDeletion(PathBuf),
+    /// Deletes the files of such a copy.
+    DeleteCopy(PathBuf),
+    /// Says that a room was closed as nobody came ([`room_shade`]).
+    RoomClosedAlone,
     Library(LibraryCommand),
     /// Reads the tags of files as they have them, for the tag editor.
     InspectTags(tag_editor::Reading),
@@ -1119,13 +1124,6 @@ impl Model {
                     self.folders = folders;
                     self.folder_tab.library_changed();
                     self.mark_stale(Listing::Folder);
-                    // Only a phone's dialog made copies.
-                    if cfg!(target_os = "android") {
-                        let folders = std::mem::take(&mut self.folders);
-                        let effects = access::folders_told(self, &folders);
-                        self.folders = folders;
-                        return effects;
-                    }
                 }
                 LibraryEvent::MetadataBatch(tracks) => {
                     let current = self.queue.current().map(|entry| entry.track_id);
@@ -1413,7 +1411,9 @@ impl Model {
                 return vec![Effect::Library(LibraryCommand::AddFolder(path))];
             }
             Message::RemoveFolderPressed(id) => {
-                return vec![Effect::Library(LibraryCommand::RemoveFolder(id))];
+                let mut effects = vec![Effect::Library(LibraryCommand::RemoveFolder(id))];
+                effects.extend(access::folder_removed(self, id));
+                return effects;
             }
             Message::VolumeChanged(volume) => {
                 self.playback.set_volume(volume);
@@ -1567,6 +1567,10 @@ impl Model {
                     effects.push(Effect::ScrollToTop(Listing::Request));
                 }
                 effects.extend(room::take_in(self));
+                if effects.contains(&Effect::RoomTrackKept) {
+                    let home = access::home(self.folders.iter(), None);
+                    effects.extend(home.and_then(|home| access::adopt(self, &home)));
+                }
                 return effects;
             }
             Message::MornyeTrackPressed(track_id) => {

@@ -22,8 +22,8 @@ const FOLDER_TEXT_SIZE: f32 = 11.0;
 const REMOVE_ICON_SIZE: f32 = 10.0;
 /// What is to be known of a folder an older version copied into the app.
 const COPIED: &str = "An older version of 618 Player copied a folder into the app instead of reading the \
-    real one: songs added to that since are not in it. Add the real folder, then remove the copy. The \
-    playlists that have songs of the copy lose them with it.";
+    real one: songs added to that since are not in it. You can add the real folder and remove the copy. \
+    The playlists that have songs of the copy lose them then, and you are asked whether its files stay.";
 
 /// Library: the folders it is made of, each with the cell that takes it
 /// out, under the title whose cell adds one; then what it holds; then

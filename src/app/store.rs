@@ -634,9 +634,24 @@ impl Store {
                     self.export_playlist(playlist);
                 }
                 Effect::PickFolder => self.pick_folder(),
-                Effect::SweepCopies { keep } => {
-                    drop(blocking(move || access::sweep(&keep)));
+                Effect::ConfirmCopyDeletion(folder) => self.confirm_copy_deletion(folder),
+                Effect::DeleteCopy(folder) => {
+                    let store = *self;
+                    spawn(async move {
+                        let deleted = blocking(move || access::delete_copy(&folder)).await;
+                        if let Err(why) = deleted.unwrap_or_else(|error| Err(error.to_string())) {
+                            store.dispatch(Message::Access(access::Message::CopyNotDeleted(why)));
+                        }
+                    });
                 }
+                #[cfg(target_os = "android")]
+                Effect::RoomClosedAlone => {
+                    let (title, text) = super::room_shade::CLOSED;
+                    crate::platform::room_shade::over(title, text);
+                }
+                // Only a phone closes one by itself.
+                #[cfg(not(target_os = "android"))]
+                Effect::RoomClosedAlone => {}
                 Effect::Library(command) => self.library.with(|library| library.send(command)),
                 Effect::SaveWorkspace(workspace) => {
                     if let Err(error) = super::tab_store::save(&workspace) {
@@ -1144,6 +1159,38 @@ impl Store {
                 .is_ok_and(|answer| answer.action.as_deref() == Some("leave"));
             if sure {
                 store.dispatch(Message::Room(RoomMessage::LeaveConfirmed(session)));
+            }
+        });
+    }
+
+    /// Asks the user, in the system's alert, whether the files of a copied
+    /// folder the library is without now go too, and says how much space
+    /// they take. Any other answer keeps them.
+    fn confirm_copy_deletion(&self, folder: std::path::PathBuf) {
+        let store = *self;
+        spawn(async move {
+            let measured = folder.clone();
+            let Ok(Some(size)) = blocking(move || access::size_of(&measured)).await else {
+                // Android clears a cache when it runs short: nothing is left.
+                return;
+            };
+            let answer = alert_dialog()
+                .title("Delete the copy\u{2019}s files too?")
+                .description(
+                    "This folder is a copy the app made. Songs you kept from rooms or synced may be \
+                     only here.",
+                )
+                .cancel("keep", "Keep the files")
+                .destructive(
+                    "delete",
+                    format!("Delete the files ({})", super::view::file_size(size)),
+                )
+                .show();
+            let sure = answer
+                .await
+                .is_ok_and(|answer| answer.action.as_deref() == Some("delete"));
+            if sure {
+                store.dispatch(Message::Access(access::Message::CopyDeletionConfirmed(folder)));
             }
         });
     }

@@ -1,6 +1,5 @@
 package com.player618.room;
 
-import android.app.Activity;
 import android.app.Application;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -12,11 +11,12 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.graphics.drawable.Icon;
 import android.os.Build;
-import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.util.Log;
+
+import com.player618.Screen;
 
 /**
  * The system's side of a room this player hosts or is in: the foreground
@@ -39,7 +39,14 @@ public final class Room {
     static final String ACTION_LEAVE = "com.player618.room.LEAVE";
     private static final String CHANNEL = "room";
     private static final int NOTIFICATION = 622;
-    private static final String ACTIVITY = "com.longbridge.nsh.AppActivity";
+    /** That a room was closed by itself: apart, as the service takes its own away with it. */
+    private static final int OVER = 623;
+    /**
+     * How long the phone is kept awake at most without another word: ten
+     * minutes more than a host is alone in a silent room for before Rust
+     * closes it ({@code room_shade::ALONE_FOR}). Renewed while it is not.
+     */
+    private static final long AWAKE_MS = 130 * 60_000;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
@@ -58,11 +65,14 @@ public final class Room {
         final String text;
         /** What the button that leaves the room says. */
         final String leave;
+        /** Somebody else is there, or something plays. */
+        final boolean busy;
 
-        State(String title, String text, String leave) {
+        State(String title, String text, String leave, boolean busy) {
             this.title = title;
             this.text = text;
             this.leave = leave;
+            this.busy = busy;
         }
     }
 
@@ -80,15 +90,34 @@ public final class Room {
     }
 
     /** Rust's: this player opens, hosts, asks to be let into or is in a room. Any thread. */
-    public static void update(Context context, String title, String text, String leave) {
+    public static void update(Context context, String title, String text, String leave, boolean busy) {
         Application application = (Application) context.getApplicationContext();
         MAIN.post(() -> {
             if (closed) return;
             init(application);
-            boolean begins = state == null;
-            state = new State(title, text, leave);
-            if (begins) begin();
-            else manager().notify(NOTIFICATION, notification());
+            State before = state;
+            state = new State(title, text, leave, busy);
+            if (before == null) {
+                begin();
+                return;
+            }
+            manager().notify(NOTIFICATION, notification());
+            if (before.busy != busy && service != null) keepAwake();
+        });
+    }
+
+    /** Rust's: a room was closed by itself, for a user who is not looking at the app. Any thread. */
+    public static void over(Context context, String title, String text) {
+        Application application = (Application) context.getApplicationContext();
+        MAIN.post(() -> {
+            if (closed || Screen.inFront()) return;
+            init(application);
+            manager().notify(OVER, builder()
+                    .setContentTitle(title)
+                    .setContentText(text)
+                    .setStyle(new Notification.BigTextStyle().bigText(text))
+                    .setAutoCancel(true)
+                    .build());
         });
     }
 
@@ -106,21 +135,18 @@ public final class Room {
         channel.setShowBadge(false);
         manager().createNotificationChannel(channel);
 
-        app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
-            @Override public void onActivityCreated(Activity a, Bundle state) {
-                if (ACTIVITY.equals(a.getClass().getName())) closed = false;
+        Screen.follow(app, new Screen.Follower() {
+            @Override public void opened() {
+                closed = false;
             }
-            @Override public void onActivityDestroyed(Activity a) {
-                if (ACTIVITY.equals(a.getClass().getName()) && !a.isChangingConfigurations()) close();
+            @Override public void closed() {
+                close();
             }
-            @Override public void onActivityStarted(Activity a) {}
-            @Override public void onActivityResumed(Activity a) {
+            @Override public void resumed() {
+                manager().cancel(OVER);
                 // Refused while the app was in the background, the service may start now.
-                if (Room.state != null && service == null) begin();
+                if (state != null && service == null) begin();
             }
-            @Override public void onActivityPaused(Activity a) {}
-            @Override public void onActivityStopped(Activity a) {}
-            @Override public void onActivitySaveInstanceState(Activity a, Bundle state) {}
         });
     }
 
@@ -129,6 +155,7 @@ public final class Room {
      * one: the app is in front then, and Android 12+ starts none later.
      */
     private static void begin() {
+        manager().cancel(OVER);
         try {
             // The service shows the notification as it starts ({@link #attach}).
             app.startForegroundService(new Intent(app, RoomService.class));
@@ -160,15 +187,23 @@ public final class Room {
         else keepAwake();
     }
 
+    /** The service is gone, by itself too: the phone is not kept awake without its notification. */
     static void detach(Service s) {
-        if (service == s) service = null;
+        if (service != s) return;
+        service = null;
+        letSleep();
     }
 
-    /** The notification's button, which is of the room or left by a process that is gone. */
+    /**
+     * The notification's button, which is of the room or left by a process
+     * that is gone. It starts {@code s} when it does not run, but not in the
+     * foreground: with a room, that is still to be tried ({@link #begin}).
+     */
     static void leavePressed(Service s) {
         if (app == null) init(s.getApplication());
+        if (state != null && send(LEAVE)) return;
         service = s;
-        if (state == null || !send(LEAVE)) end();
+        end();
     }
 
     /** The app was swiped away from the recent apps. */
@@ -186,7 +221,7 @@ public final class Room {
 
     private static void end() {
         state = null;
-        if (awake != null && awake.isHeld()) awake.release();
+        letSleep();
         if (service != null) {
             service.stopForeground(Service.STOP_FOREGROUND_REMOVE);
             service.stopSelf();
@@ -198,7 +233,8 @@ public final class Room {
     /**
      * With the screen off the processor sleeps, and with it the word this
      * player owes the others every few seconds: they would take it for gone.
-     * Held for as long as the room is there, and the service with it.
+     * Held for as long as the room is there, the service with it, and
+     * somebody else or something that plays: a host alone gets it once.
      */
     private static void keepAwake() {
         if (awake == null) {
@@ -206,7 +242,18 @@ public final class Room {
             awake = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "618player:room");
             awake.setReferenceCounted(false);
         }
-        if (!awake.isHeld()) awake.acquire();
+        awake.acquire(AWAKE_MS);
+        MAIN.removeCallbacks(RENEW);
+        if (state.busy) MAIN.postDelayed(RENEW, AWAKE_MS / 2);
+    }
+
+    private static final Runnable RENEW = () -> {
+        if (state != null && service != null) keepAwake();
+    };
+
+    private static void letSleep() {
+        MAIN.removeCallbacks(RENEW);
+        if (awake != null && awake.isHeld()) awake.release();
     }
 
     private static Notification notification() {
@@ -214,6 +261,7 @@ public final class Room {
                 new Intent(app, RoomService.class).setAction(ACTION_LEAVE),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         return builder()
+                .setOngoing(true)
                 .setContentTitle(state.title)
                 .setContentText(state.text)
                 .setStyle(new Notification.BigTextStyle().bigText(state.text))
@@ -228,8 +276,7 @@ public final class Room {
                 .setSmallIcon(android.R.drawable.ic_menu_share)
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setShowWhen(false)
-                .setOnlyAlertOnce(true)
-                .setOngoing(true);
+                .setOnlyAlertOnce(true);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         }

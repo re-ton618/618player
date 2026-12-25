@@ -35,8 +35,9 @@ pub(crate) fn listen(listener: impl Fn(Said) + Send + Sync + 'static) {
 }
 
 /// Shows that this player is in a room and keeps it there; `leave` is what
-/// the button that leaves it says.
-pub(crate) fn show(title: &str, text: &str, leave: &str) {
+/// the button that leaves it says. The phone stays awake for one that is
+/// `busy`: somebody else is in it, or something plays.
+pub(crate) fn show(title: &str, text: &str, leave: &str, busy: bool) {
     call(|env, class, context| {
         let title = JObject::from(env.new_string(title)?);
         let text = JObject::from(env.new_string(text)?);
@@ -44,13 +45,30 @@ pub(crate) fn show(title: &str, text: &str, leave: &str) {
         env.call_static_method(
             class,
             "update",
-            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V",
             &[
                 JValue::Object(&context),
                 JValue::Object(&title),
                 JValue::Object(&text),
                 JValue::Object(&leave),
+                JValue::Bool(busy.into()),
             ],
+        )
+        .map(drop)
+    });
+}
+
+/// Says that the room was closed by itself, to a user who does not look at
+/// the app.
+pub(crate) fn over(title: &str, text: &str) {
+    call(|env, class, context| {
+        let title = JObject::from(env.new_string(title)?);
+        let text = JObject::from(env.new_string(text)?);
+        env.call_static_method(
+            class,
+            "over",
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V",
+            &[JValue::Object(&context), JValue::Object(&title), JValue::Object(&text)],
         )
         .map(drop)
     });

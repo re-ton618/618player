@@ -3,8 +3,17 @@
 //! that keeps the room going ([`crate::platform::room_shade`]). A computer
 //! has no use for it.
 
+use super::playback::Transport;
 use super::room::{self, Stage};
 use super::{Effect, Model};
+
+/// How long a host may be alone in a room where nothing plays, on a phone:
+/// it is kept awake for the room (`Room.java`, a little longer than this).
+#[cfg(target_os = "android")]
+const ALONE_FOR: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
+/// What the notification says of a room that was closed for that.
+pub(super) const CLOSED: (&str, &str) =
+    ("Room closed", "Nobody was in it and nothing played for two hours.");
 
 /// Before a guest's tracks that are not kept go with the room, the
 /// notification asks: the app's own question would show to nobody.
@@ -20,6 +29,9 @@ pub(super) enum Message {
     LeavePressed,
     /// The user looks at the app: what the notification asked is forgotten.
     Looked,
+    /// The host was [`alone`] in this room for as long as it may be.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    AloneLong(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +40,8 @@ struct Shade {
     text: String,
     /// What the button that leaves the room says.
     leave: &'static str,
+    /// Somebody else is there or asked for, or something plays.
+    busy: bool,
 }
 
 pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
@@ -45,13 +59,33 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
             model.room_shade.asks = None;
             model.handle(super::Message::Room(room::Message::LeaveConfirmed(session)))
         }
+        // Somebody came, or it is another room, since.
+        Message::AloneLong(session) if alone(model) != Some(session) => Vec::new(),
+        Message::AloneLong(session) => {
+            let mut effects = model.handle(super::Message::Room(room::Message::LeaveConfirmed(session)));
+            model.room.say(&format!("{}. {}", CLOSED.0, CLOSED.1));
+            effects.push(Effect::RoomClosedAlone);
+            effects
+        }
     }
+}
+
+/// The room this player hosts, while nobody is in it or waits to be, and
+/// nothing plays.
+fn alone(model: &Model) -> Option<u64> {
+    let room = &model.room;
+    let is_alone = room.stage() == Stage::Hosting
+        && room.guests().is_empty()
+        && room.asking().is_empty()
+        && model.playback.transport() != Transport::Playing;
+    is_alone.then(|| room.session())
 }
 
 /// What there is to show: nothing outside any room.
 fn shade(model: &Model) -> Option<Shade> {
     let room = &model.room;
-    let shade = |title: String, text: String, leave| Some(Shade { title, text, leave });
+    let busy = alone(model).is_none();
+    let shade = |title: String, text: String, leave| Some(Shade { title, text, leave, busy });
     match room.stage() {
         Stage::Outside => None,
         Stage::Opening => shade("Opening a room".to_owned(), String::new(), "Cancel"),
@@ -142,12 +176,22 @@ pub(super) fn bind(store: super::Store) {
     effect(move || {
         shown.with(|shade| match shade {
             Some(shade) => {
-                room_shade::show(&shade.title, &shade.text, shade.leave);
+                room_shade::show(&shade.title, &shade.text, shade.leave, shade.busy);
                 shows.set(true);
             }
             None if shows.replace(false) => room_shade::clear(),
             None => {}
         });
+    });
+
+    // Begun anew with each time the host is alone.
+    let alone = store.select(alone);
+    effect(move || {
+        if let Some(session) = alone.get() {
+            set_timeout(ALONE_FOR, move || {
+                store.dispatch(super::Message::RoomShade(Message::AloneLong(session)));
+            });
+        }
     });
 }
 
@@ -205,6 +249,50 @@ mod tests {
         assert_eq!(shade(&app), None);
         // Pressed once more on a notification that is on its way out.
         assert!(!press(&mut app).contains(&Effect::Room(Command::Leave)));
+    }
+
+    #[test]
+    fn a_host_left_alone_in_a_silent_room_has_it_closed_and_is_told_so() {
+        let mut app = Model::default();
+        let opened = |app: &mut Model| {
+            let _ = update_app(app, App::Room(room::Message::CreatePressed));
+            assert!(shade(app).unwrap().busy);
+            let session = app.room.session();
+            let heard = Heard::Opened(Ok(test_invite()));
+            let _ = update_app(app, App::Room(room::Message::Linked(Event { session, heard })));
+            assert_eq!(alone(app), Some(session));
+            assert!(!shade(app).unwrap().busy);
+            session
+        };
+        let long = |app: &mut Model, session| update_app(app, App::RoomShade(Message::AloneLong(session)));
+
+        let session = opened(&mut app);
+        let asked = Heard::Asked {
+            peer: 1,
+            name: "Ada".to_owned(),
+            sound: true,
+            votes: true,
+            standing: crate::platform::room::friends::Standing::default(),
+        };
+        let _ = update_app(&mut app, linked(asked));
+        // She waits to be let in: nobody is alone, whenever the word came.
+        assert!(shade(&app).unwrap().busy);
+        assert!(long(&mut app, session).is_empty());
+        let _ = update_app(&mut app, App::Room(room::Message::AcceptPressed(1)));
+        assert_eq!(alone(&app), None);
+        let _ = update_app(&mut app, linked(Heard::Left(1)));
+        assert_eq!(alone(&app), Some(session));
+
+        let effects = long(&mut app, session);
+        assert!(effects.contains(&Effect::Room(Command::Leave)), "{effects:?}");
+        assert!(effects.contains(&Effect::RoomClosedAlone), "{effects:?}");
+        assert_eq!(shade(&app), None);
+        assert!(app.room.said().unwrap().starts_with("Room closed"));
+
+        // The word of the last room does nothing to the next.
+        let next = opened(&mut app);
+        assert!(next != session && long(&mut app, session).is_empty());
+        assert_eq!(alone(&app), Some(next));
     }
 
     #[test]

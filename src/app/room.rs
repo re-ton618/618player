@@ -1174,6 +1174,11 @@ impl State {
         self.said.as_deref()
     }
 
+    /// Says to the user, who is in no room, what became of the last.
+    pub(super) fn say(&mut self, said: &str) {
+        self.said = Some(said.to_owned());
+    }
+
     pub(super) fn name(&self) -> &str {
         &self.name
     }
@@ -3696,10 +3701,8 @@ fn millis(time: std::time::Duration) -> u64 {
 /// send them.
 pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
     // Kept tracks go in the first folder the library was made of.
-    model.room.keep_in = model
-        .folders
-        .first()
-        .map(|folder| folder.path.join(kept::FOLDER));
+    model.room.keep_in = super::access::home(model.folders.iter(), None)
+        .map(|folder| folder.join(kept::FOLDER));
     if model.room.stage() == Stage::Guest {
         let mut effects = answer(model);
         effects.extend(level(model));

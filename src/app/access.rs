@@ -4,14 +4,15 @@
 //!
 //! Before the app asked only which folder was picked
 //! ([`crate::platform::picked_folder`]), adding one copied it whole into the
-//! app's cache. A copy that is a folder of the library stays for as long as
-//! it is one, as its songs are what playlists and plays are of; any other is
-//! of no use to anybody, and goes.
+//! app's cache. Songs kept from rooms and synced ones may have gone into
+//! such a copy since, and the folder it was made of may be gone: its files
+//! are the user's, and go only when they say so. No new song is put in one.
 
-use std::path::{Path, PathBuf};
+use std::borrow::Cow;
+use std::path::{Component, Path, PathBuf};
 
 use super::{Effect, Model};
-use crate::library::Folder;
+use crate::library::{Folder, LibraryCommand};
 
 /// What the engine calls the folders of the cache it copies what is picked
 /// into.
@@ -33,16 +34,19 @@ pub(crate) enum Message {
     Music(Music),
     /// The folder that was picked cannot be added, and why.
     FolderUnread(String),
+    /// The user was asked, and wants the files of this copy gone, which they
+    /// took out of the library.
+    CopyDeletionConfirmed(PathBuf),
+    /// Files of it are still there, and why.
+    CopyNotDeleted(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct State {
     music: Music,
-    /// Why the folder picked last was not added.
+    /// Why the folder that was picked last was not added, or the files of a
+    /// copy not deleted.
     unread: Option<String>,
-    /// The library's folders that are copies; none known before it told its
-    /// folders.
-    copies: Option<Vec<PathBuf>>,
 }
 
 impl State {
@@ -64,116 +68,215 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     match message {
         Message::Music(music) => model.access.music = music,
         Message::FolderUnread(why) => model.access.unread = Some(why),
+        Message::CopyNotDeleted(why) => {
+            model.access.unread = Some(format!("Not all files of the copy were deleted: {why}"));
+        }
+        Message::CopyDeletionConfirmed(copy) => {
+            let is_used = |folder: &Folder| folder.path.starts_with(&copy) || copy.starts_with(&folder.path);
+            if !is_copy(&copy) || model.folders.iter().any(is_used) {
+                model.access.unread =
+                    Some("The copy is still in the library, so its files were kept.".to_owned());
+                return Vec::new();
+            }
+            return vec![Effect::DeleteCopy(copy)];
+        }
     }
     Vec::new()
 }
 
 /// Whether the folder is a copy of one, in the app's cache.
 pub(super) fn is_copy(folder: &Path) -> bool {
-    crate::platform::cache_dir().is_some_and(|cache| copy_under(&cache, folder).is_some())
+    // Nearly every folder is told by its name alone.
+    let is_named = |part: Component<'_>| part.as_os_str().to_str().is_some_and(|name| name.starts_with(COPIES));
+    folder.components().any(is_named)
+        && crate::platform::cache_dir().is_some_and(|cache| copy_under(&cache, folder).is_some())
 }
 
-/// The library told its folders: the copies that are none of them go, at
-/// first those of runs before and then one the user takes out. Not at any
-/// other time, when one may just be made: of a cover the user picks, say.
-pub(super) fn folders_told(model: &mut Model, folders: &[Folder]) -> Vec<Effect> {
-    let copies: Vec<PathBuf> =
-        folders.iter().map(|folder| &folder.path).filter(|path| is_copy(path)).cloned().collect();
-    let before = model.access.copies.replace(copies.clone());
-    let taken_out = |before: Vec<PathBuf>| before.iter().any(|copy| !copies.contains(copy));
-    if before.is_none_or(taken_out) {
-        vec![Effect::SweepCopies { keep: copies }]
-    } else {
-        Vec::new()
+/// The library is to be without this folder of it: of a copy, the user is
+/// asked what is to become of the files.
+pub(super) fn folder_removed(model: &Model, id: i64) -> Option<Effect> {
+    let folder = model.folders.iter().find(|folder| folder.id == id)?;
+    is_copy(&folder.path).then(|| Effect::ConfirmCopyDeletion(folder.path.clone()))
+}
+
+/// Those of `folders` new songs may be put in: any but copies. Where only
+/// copies are left, the device's Music folder, as on the first start.
+pub(super) fn homes<'a>(folders: impl Iterator<Item = &'a Folder>) -> Vec<PathBuf> {
+    let (copies, own): (Vec<_>, Vec<_>) = folders.partition(|folder| is_copy(&folder.path));
+    if own.is_empty() && !copies.is_empty() {
+        return crate::platform::audio_dir().into_iter().collect();
     }
+    own.into_iter().map(|folder| folder.path.clone()).collect()
 }
 
-/// Removes the copies in the app's cache but those in or around `keep`.
-pub(super) fn sweep(keep: &[PathBuf]) {
-    if let Some(cache) = crate::platform::cache_dir() {
-        sweep_under(&cache, keep);
-    }
-}
-
-fn sweep_under(cache: &Path, keep: &[PathBuf]) {
-    let kept: Vec<PathBuf> = keep.iter().filter_map(|folder| copy_under(cache, folder)).collect();
-    let Ok(entries) = std::fs::read_dir(cache) else {
-        return;
-    };
-    for copy in entries.flatten().map(|entry| entry.path()) {
-        if copy_under(cache, &copy).is_some()
-            && !kept.contains(&copy)
-            && let Err(error) = std::fs::remove_dir_all(&copy)
-        {
-            crate::platform::report_error(&format!("A copy of a folder is still there: {error}"));
+/// The one of the [`homes`] new songs are put in: the `chosen` one, else the
+/// first.
+pub(super) fn home<'a>(
+    folders: impl Iterator<Item = &'a Folder>,
+    chosen: Option<&Path>,
+) -> Option<Cow<'a, Path>> {
+    let (mut first, mut has_copy) = (None, false);
+    for folder in folders {
+        if is_copy(&folder.path) {
+            has_copy = true;
+        } else if Some(folder.path.as_path()) == chosen {
+            return Some(Cow::Borrowed(&folder.path));
+        } else if first.is_none() {
+            first = Some(Cow::Borrowed(folder.path.as_path()));
         }
     }
+    first.or_else(|| crate::platform::audio_dir().filter(|_| has_copy).map(Cow::Owned))
+}
+
+/// Has the library take in `home`, which songs are put in, unless it is or
+/// is in a folder of it.
+pub(super) fn adopt(model: &Model, home: &Path) -> Option<Effect> {
+    let has = model.folders.iter().any(|folder| home.starts_with(&folder.path));
+    (!has).then(|| Effect::Library(LibraryCommand::AddFolder(home.to_owned())))
+}
+
+/// How much space the files in `folder` take; none when it is not there.
+pub(super) fn size_of(folder: &Path) -> Option<u64> {
+    let entries = std::fs::read_dir(folder).ok()?;
+    let sizes = entries.flatten().map(|entry| match entry.metadata() {
+        Ok(metadata) if metadata.is_dir() => size_of(&entry.path()).unwrap_or_default(),
+        Ok(metadata) => metadata.len(),
+        Err(_) => 0,
+    });
+    Some(sizes.sum())
+}
+
+/// Deletes a copy, which the user wants gone.
+pub(super) fn delete_copy(copy: &Path) -> Result<(), String> {
+    let cache = crate::platform::cache_dir().ok_or("the app's cache is not known")?;
+    delete_under(&cache, copy)
+}
+
+fn delete_under(cache: &Path, copy: &Path) -> Result<(), String> {
+    let made = copy_under(cache, copy).ok_or("it is no copy the app made")?;
+    std::fs::remove_dir_all(copy).map_err(|error| error.to_string())?;
+    // What held only it: a folder that still has something in it stays.
+    for folder in copy.ancestors().skip(1).take_while(|folder| folder.starts_with(&made)) {
+        if std::fs::remove_dir(folder).is_err() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// The folder of the cache that holds the copy `folder` is of or in.
 fn copy_under(cache: &Path, folder: &Path) -> Option<PathBuf> {
-    let name = folder.strip_prefix(cache).ok()?.components().next()?;
-    let name = name.as_os_str().to_str()?;
-    name.starts_with(COPIES).then(|| cache.join(name))
+    let mut parts = folder.strip_prefix(cache).ok()?.components();
+    let name = parts.next()?.as_os_str().to_str()?;
+    let is_plain = parts.all(|part| matches!(part, Component::Normal(_)));
+    (is_plain && name.starts_with(COPIES)).then(|| cache.join(name))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{update as update_app, Message as App};
     use super::*;
+    use crate::library::LibraryEvent;
 
-    #[test]
-    fn copies_go_but_those_the_library_has_and_nothing_else_does() {
-        let cache = tempfile::tempdir().unwrap();
-        let made = |path: &str| {
-            let folder = cache.path().join(path);
-            std::fs::create_dir_all(&folder).unwrap();
-            std::fs::write(folder.join("song.flac"), "song").unwrap();
-            folder
-        };
-        let (used, left) = (made("nsh-picked-1/0/Music"), made("nsh-picked-2/0/Music"));
-        let other = made("618player/room/1");
-        let elsewhere = PathBuf::from("/storage/emulated/0/nsh-picked-2");
+    fn folder(id: i64, path: impl Into<PathBuf>) -> Folder {
+        Folder { id, path: path.into(), available: true }
+    }
 
-        sweep_under(cache.path(), &[used.clone(), elsewhere]);
-
-        assert!(used.join("song.flac").exists());
-        assert!(!cache.path().join("nsh-picked-2").exists() && !left.exists());
-        assert!(other.join("song.flac").exists());
+    /// A copy as an older version made one; nothing of it is on the disk.
+    fn copy(id: i64) -> Folder {
+        let cache = crate::platform::cache_dir().unwrap_or_else(|| "/no-cache".into());
+        folder(id, cache.join(format!("nsh-picked-{id}/0/Tapes")))
     }
 
     #[test]
-    fn copies_are_looked_for_as_the_library_first_tells_its_folders_and_as_one_is_taken_out() {
-        let Some(cache) = crate::platform::cache_dir() else {
-            return;
+    fn a_copy_that_is_taken_out_keeps_the_song_kept_in_it_until_the_user_wants_its_files_gone() {
+        let cache = tempfile::tempdir().unwrap();
+        let made = |path: &str| {
+            let song = cache.path().join(path);
+            std::fs::create_dir_all(song.parent().unwrap()).unwrap();
+            std::fs::write(&song, "song").unwrap();
+            song
         };
-        let folder = |id, path: PathBuf| Folder { id, path, available: true };
-        let copy = folder(2, cache.join("nsh-picked-7/0/Music"));
-        assert!(is_copy(&copy.path));
-        assert!(!is_copy(Path::new("/music/nsh-picked-7")));
-        let own = folder(1, PathBuf::from("/music"));
+        let kept = made("nsh-picked-1/0/Tapes/Listen Together/Someone - One.flac");
+        let beside = made("nsh-picked-1/1/Other/Two.flac");
+        let other = made("nsh-picked-2/0/Tapes/Three.flac");
+        let copy = cache.path().join("nsh-picked-1/0/Tapes");
+        assert_eq!(size_of(&copy), Some(4));
 
+        delete_under(cache.path(), &copy).unwrap();
+        assert!(!kept.exists() && !cache.path().join("nsh-picked-1/0").exists());
+        // Nothing but what was asked about.
+        assert!(beside.exists() && other.exists());
+        assert_eq!(size_of(&copy), None);
+
+        // Nor is anything else the app deletes so.
+        let room = made("618player/room/1/4");
+        for no_copy in ["618player/room/1", "nsh-picked-2/../618player", ""] {
+            assert!(delete_under(cache.path(), &cache.path().join(no_copy)).is_err(), "{no_copy}");
+        }
+        assert!(delete_under(cache.path(), Path::new("/music/nsh-picked-2")).is_err());
+        assert!(room.exists() && other.exists());
+    }
+
+    #[test]
+    fn the_files_of_a_copy_go_only_by_the_answer_to_the_one_question() {
+        let deletes = |effects: &[Effect]| effects.iter().any(|effect| matches!(effect, Effect::DeleteCopy(_)));
+        let (own, copy) = (folder(1, "/music"), copy(2));
         let mut app = Model::default();
-        let both = [own.clone(), copy.clone()];
-        let sweeps = |keep: &[&Folder]| {
-            let keep = keep.iter().map(|folder| folder.path.clone()).collect();
-            vec![Effect::SweepCopies { keep }]
+        // As the app starts, with a copy that is a folder of the library, or
+        // with none: what is in the cache stays as it is.
+        for folders in [vec![own.clone(), copy.clone()], vec![own.clone()], vec![own.clone(), copy.clone()]] {
+            assert!(!deletes(&update_app(&mut app, App::LibraryEvent(LibraryEvent::Folders(folders)))));
+        }
+
+        let removes = |id| Effect::Library(LibraryCommand::RemoveFolder(id));
+        assert_eq!(update_app(&mut app, App::RemoveFolderPressed(1)), [removes(1)]);
+        let asked = [removes(2), Effect::ConfirmCopyDeletion(copy.path.clone())];
+        assert_eq!(update_app(&mut app, App::RemoveFolderPressed(2)), asked);
+
+        // The library has it yet: a yes takes nothing from under it.
+        let yes = || App::Access(Message::CopyDeletionConfirmed(copy.path.clone()));
+        assert!(!deletes(&update_app(&mut app, yes())));
+        assert!(app.access.unread().is_some());
+        let _ = update_app(&mut app, App::LibraryEvent(LibraryEvent::Folders(vec![own])));
+        assert_eq!(update_app(&mut app, yes()), [Effect::DeleteCopy(copy.path.clone())]);
+    }
+
+    #[test]
+    fn new_songs_go_in_no_copy_and_in_the_music_folder_where_there_is_nothing_else() {
+        let (copy, own, more) = (copy(1), folder(2, "/music"), folder(3, "/more"));
+        assert!(is_copy(&copy.path) && !is_copy(Path::new("/music/nsh-picked-1")));
+        let found = |folders: &[&Folder], chosen: Option<&Folder>| {
+            let folders = || folders.iter().copied();
+            let home = home(folders(), chosen.map(|folder| folder.path.as_path())).map(Cow::into_owned);
+            assert_eq!(home.is_some(), !homes(folders()).is_empty());
+            home
         };
-        assert_eq!(folders_told(&mut app, &both), sweeps(&[&copy]));
-        // Told again, and another added: nothing is looked for.
-        assert_eq!(folders_told(&mut app, &both), []);
-        let more = [own.clone(), copy.clone(), folder(3, PathBuf::from("/more"))];
-        assert_eq!(folders_told(&mut app, &more), []);
-        assert_eq!(folders_told(&mut app, std::slice::from_ref(&own)), sweeps(&[]));
-        assert_eq!(folders_told(&mut app, &[own]), []);
+        assert_eq!(found(&[&copy, &own, &more], None), Some(own.path.clone()));
+        assert_eq!(found(&[&copy, &own, &more], Some(&more)), Some(more.path.clone()));
+        assert_eq!(found(&[&copy, &own], Some(&copy)), Some(own.path.clone()));
+        assert_eq!(homes([&copy, &own, &more].into_iter()), [own.path.clone(), more.path]);
+        assert_eq!(found(&[&copy], Some(&copy)), crate::platform::audio_dir());
+        assert_eq!(found(&[], None), None);
+
+        // The library takes that folder in as something is put there.
+        let app = Model { folders: vec![copy], ..Model::default() };
+        let music = Path::new("/storage/Music");
+        assert_eq!(
+            adopt(&app, music),
+            Some(Effect::Library(LibraryCommand::AddFolder(music.to_owned())))
+        );
+        let app = Model { folders: vec![folder(1, "/storage")], ..app };
+        assert_eq!(adopt(&app, music), None);
     }
 
     #[test]
     fn why_a_folder_was_not_added_is_said_until_one_is_picked_again() {
         let mut app = Model::default();
         let why = Message::FolderUnread("Not that one.".to_owned());
-        let _ = super::super::update(&mut app, super::super::Message::Access(why));
+        let _ = update_app(&mut app, App::Access(why));
         assert_eq!(app.access.unread(), Some("Not that one."));
-        let _ = super::super::update(&mut app, super::super::Message::AddFolderPressed);
+        let _ = update_app(&mut app, App::AddFolderPressed);
         assert_eq!(app.access.unread(), None);
     }
 }
