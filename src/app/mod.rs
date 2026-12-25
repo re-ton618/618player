@@ -7,6 +7,7 @@ mod deletion;
 mod duplicates;
 mod equalizer;
 mod folders;
+mod genres;
 mod input;
 mod interruption;
 mod keybinds;
@@ -15,6 +16,7 @@ mod listening;
 mod listing;
 mod lists;
 mod lyrics;
+mod lyrics_lookup;
 mod media_session;
 mod mixes_tab;
 mod mobile;
@@ -168,8 +170,13 @@ pub(crate) struct Model {
     albums: albums::State,
     /// What the Artists tab shows, and the artist open over the window.
     artists: artists::State,
+    /// What the Genres tab shows, and the genre open over the window.
+    genres: genres::State,
     /// The current track's lyrics, which the Now Playing tab shows.
     lyrics: lyrics::State,
+    /// Looking them up online for a track that has none (the Settings
+    /// tab turns it on).
+    lyrics_lookup: lyrics_lookup::State,
     /// What the Stats tab shows.
     stats: stats_tab::State,
     /// The songs the library has more than one file of, and what is
@@ -242,7 +249,9 @@ impl Default for Model {
             tag_editor: tag_editor::State::default(),
             albums: albums::State::default(),
             artists: artists::State::default(),
+            genres: genres::State::default(),
             lyrics: lyrics::State::default(),
+            lyrics_lookup: lyrics_lookup::State::default(),
             stats: stats_tab::State::default(),
             duplicates: duplicates::State::default(),
             sleep_timer: sleep_timer::State::default(),
@@ -509,6 +518,8 @@ enum Message {
     Mixes(mixes_tab::Message),
     /// The Folders tab was used.
     Folders(folders::Message),
+    /// The Genres tab was used, or the genre open over the window.
+    Genres(genres::Message),
     /// The artist's songs are to play from the first, as the queue.
     ArtistPlayPressed(SharedString),
     /// The artist's songs are to play right after the current one
@@ -555,6 +566,9 @@ enum Message {
     FileDeleted(i64),
     /// The Duplicates tab was used, or what it asked for came back.
     Duplicates(duplicates::Message),
+    /// Looking up lyrics was turned on or off (the Settings tab), or what
+    /// it asked for came back.
+    LyricsLookup(lyrics_lookup::Message),
     /// Every setting is to be backed up to a file the user chooses.
     BackUpPressed,
     /// A backup the user chooses is to be taken up.
@@ -592,6 +606,8 @@ enum Effect {
     LoadPlaylistArtwork(playlists::ArtworkRequest),
     /// Reads the current track's lyrics.
     LoadLyrics(lyrics::Request),
+    /// What looking up lyrics asks for.
+    LyricsLookup(lyrics_lookup::Work),
     ScrollToTop(Listing),
     /// Scrolls the listing's list to have this row in its middle.
     ScrollToRow(Listing, usize),
@@ -646,6 +662,18 @@ enum Effect {
     /// Asks the Mornye paired with to download the found track; how many
     /// tracks it queued comes back as [`Message::MornyeQueued`].
     FetchInMornye(crate::platform::mornye::Found),
+    /// Searches the catalog for a song that played in a room; what it has
+    /// comes back as [`room::getting::Message::Searched`].
+    SearchForRoom {
+        get: u64,
+        query: String,
+    },
+    /// Asks the Mornye paired with for that song, as it was found; how many
+    /// tracks it queued comes back as [`room::getting::Message::Asked`].
+    FetchForRoom {
+        get: u64,
+        found: crate::platform::mornye::Found,
+    },
     /// Asks the Mornye paired with for its downloads after this long; they
     /// come back as [`Message::MornyeWatched`].
     WatchMornye(std::time::Duration),
@@ -751,6 +779,8 @@ enum Effect {
     SaveArtistPreferences(artists::Preferences),
     /// Scrolls the Artists tab's grid to its top.
     ScrollArtistsToTop,
+    /// Scrolls the Genres tab's grid to its top.
+    ScrollGenresToTop,
     /// Shows the file or folder at the path selected in the system's file
     /// manager.
     ShowInFolder(PathBuf),
@@ -811,6 +841,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     let closing = matches!(message, Message::Closing);
     if matches!(message, Message::LibraryEvent(_)) {
         model.mornye.library_changed();
+        model.lyrics_lookup.library_changed();
     }
     if let Message::LibraryEvent(event) = &message {
         model.duplicates.library_changed(event);
@@ -836,6 +867,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     model.sync_catalog();
     model.sync_albums();
     model.sync_artists();
+    genres::sync(model);
     model.sync_listings();
     effects.extend(model.sync_stats());
     effects.extend(model.sync_duplicates());
@@ -843,6 +875,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     effects.extend(model.sync_queued());
     effects.extend(model.sync_playlist_artwork());
     effects.extend(model.sync_lyrics());
+    effects.extend(lyrics_lookup::sync(model));
     effects.extend(model.sync_mornye());
     effects.extend(room::sync(model));
     effects.extend(model.save_session(closing));
@@ -939,6 +972,9 @@ impl Model {
                 LibraryEvent::TagsWritten(written) => {
                     return tag_editor::written(self, written);
                 }
+                LibraryEvent::LyricsLookup { track, lookup } => {
+                    lyrics_lookup::told(self, track, lookup);
+                }
                 LibraryEvent::Failed(error) => {
                     crate::platform::report_error(&format!("Library failed: {error}"));
                     // Whatever it failed at, no tab waits for it.
@@ -955,10 +991,15 @@ impl Model {
                 self.mark_all_stale();
                 self.albums.mark_stale();
                 self.artists.mark_stale();
+                self.genres.mark_stale();
                 return Listing::ALL
                     .map(Effect::ScrollToTop)
                     .into_iter()
-                    .chain([Effect::ScrollAlbumsToTop, Effect::ScrollArtistsToTop])
+                    .chain([
+                        Effect::ScrollAlbumsToTop,
+                        Effect::ScrollArtistsToTop,
+                        Effect::ScrollGenresToTop,
+                    ])
                     .collect();
             }
             Message::SortChanged(column) => {
@@ -1289,6 +1330,7 @@ impl Model {
                     room::Message::PlaylistPicked(playlist) => {
                         room::request_playlist(self, playlist)
                     }
+                    room::Message::Get(message) => room::getting::update(self, message),
                     message => self.room.update(message),
                 };
                 // What a guest picks a track from is listed anew when it
@@ -1491,6 +1533,7 @@ impl Model {
             }
             Message::Mixes(message) => return mixes_tab::update(self, message),
             Message::Folders(message) => return folders::update(self, message),
+            Message::Genres(message) => return genres::update(self, message),
             Message::ArtistPlayPressed(artist) => {
                 let listed = self.artist_tracks(&artist);
                 if let Some(&first) = listed.first() {
@@ -1511,8 +1554,10 @@ impl Model {
                 if self.artists.preferences.order != order {
                     self.artists.preferences.order = order;
                     self.artists.mark_stale();
+                    self.genres.mark_stale();
                     let mut effects = self.save_artist_preferences();
                     effects.push(Effect::ScrollArtistsToTop);
+                    effects.push(Effect::ScrollGenresToTop);
                     return effects;
                 }
             }
@@ -1532,8 +1577,10 @@ impl Model {
                 if self.artists.preferences.songs != order {
                     self.artists.preferences.songs = order;
                     self.mark_stale(Listing::Artist);
+                    self.mark_stale(Listing::Genre);
                     let mut effects = self.save_artist_preferences();
                     effects.push(Effect::ScrollToTop(Listing::Artist));
+                    effects.push(Effect::ScrollToTop(Listing::Genre));
                     return effects;
                 }
             }
@@ -1589,6 +1636,7 @@ impl Model {
             }
             Message::FileDeleted(track_id) => return self.file_deleted(track_id),
             Message::Duplicates(message) => return duplicates::update(self, message),
+            Message::LyricsLookup(message) => return lyrics_lookup::update(self, message),
             Message::TagEditor(message) => return tag_editor::update(self, message),
             // The session is given out by `update`, which also waits for
             // the room to be left.
@@ -1720,6 +1768,7 @@ impl Model {
         self.albums.mark_stale();
         self.artists.preferences = artists;
         self.artists.tracks_changed();
+        self.genres.mark_stale();
         if let Some(tabs) = tabs {
             self.tabs = match Layout::current() {
                 Layout::Mobile => tabs.stacked(),
@@ -1769,6 +1818,7 @@ impl Model {
             adaptive_theme: theme.adaptive,
             discord_presence: crate::platform::presence::saved(),
             mornye: mornye::State::restored(),
+            lyrics_lookup: lyrics_lookup::State::restored(),
             room: room::State::restored(),
             list_preferences: lists::saved(),
             dates: dates::saved(),
@@ -1923,10 +1973,11 @@ impl Model {
 
     /// Gives Mornye's downloads that ended the library's tracks they
     /// became, and asks Mornye how far its downloads are while its tab
-    /// shows.
+    /// shows or something that played in a room is had from it.
     fn sync_mornye(&mut self) -> Option<Effect> {
         self.mornye.match_tracks(&self.tracks);
-        self.mornye.watch(self.tabs.shows(tabs::Kind::Mornye))
+        room::getting::follow(self);
+        self.mornye.watch(self.tabs.shows(tabs::Kind::Mornye) || room::getting(self))
     }
 
     /// Asks the library for the Stats tab's stats while it shows and they
@@ -2307,8 +2358,12 @@ impl Model {
             Listing::Library | Listing::Request => Some((self.sort_column, self.sort_direction)),
             Listing::RecentlyAdded => Some((SortColumn::Added, SortDirection::Descending)),
             Listing::MostPlayed => Some((SortColumn::Plays, SortDirection::Descending)),
-            Listing::Playlist | Listing::Album | Listing::Artist | Listing::Mix => None,
             Listing::Folder => None,
+            Listing::Playlist
+            | Listing::Album
+            | Listing::Artist
+            | Listing::Mix
+            | Listing::Genre => None,
         }
     }
 
@@ -2332,6 +2387,7 @@ impl Model {
         self.albums.tracks_changed();
         self.artists.tracks_changed();
         self.folder_tab.library_changed();
+        self.genres.tracks_changed();
         self.retagged = false;
     }
 
@@ -2361,6 +2417,7 @@ impl Model {
             Listing::Artist => self.artists.opened().is_some(),
             Listing::Mix => self.mixes.opened().is_some(),
             Listing::Folder => self.tabs.shows(tabs::Kind::Folders),
+            Listing::Genre => self.genres.opened().is_some(),
             Listing::Request => self.room.picking() == Some(room::Picking::Song),
         }
     }
@@ -2485,6 +2542,9 @@ impl Model {
         }
         if listing == Listing::Folder {
             return folders::rows(self);
+        }
+        if listing == Listing::Genre {
+            return genres::rows(self);
         }
         if listing == Listing::Request {
             // The library as it is sorted, searched for what the guest
@@ -4631,6 +4691,8 @@ mod tests {
             assert_eq!(room::added_by(app).as_deref(), Some(by));
             let details = view::current_details(app).unwrap();
             assert_eq!(details.added.as_deref(), Some(format!("Added by {by}").as_str()));
+            let (song, adder) = room::hosted(app).unwrap();
+            assert_eq!((song.title.as_str(), adder.as_deref()), ("Track 005", Some(by)));
             told(&effects).unwrap()
         };
         let member = |id, name: &str| Some(Member { id: Some(id), name: name.to_owned() });

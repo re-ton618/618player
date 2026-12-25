@@ -48,6 +48,7 @@
 
 mod delay;
 mod files;
+pub(super) mod getting;
 mod keeping;
 pub(super) mod kept;
 mod name;
@@ -66,7 +67,7 @@ use super::playback::Transport;
 use super::{Effect, Model};
 use crate::audio::{self, Arriving};
 use crate::library::received::{About, Received};
-use crate::library::{LibraryCommand, Lyrics, Track, TrackIdentity};
+use crate::library::{LibraryCommand, Lyrics, MOST_LINE, MOST_LINES, Track, TrackIdentity};
 use crate::platform::room::{
     Command, Entered, Event, Heard, Invite, Member, Programme, Reply, Requested, Song, Timing,
     MOST_LISTED, MOST_REQUESTS, MOST_TRACK,
@@ -81,9 +82,6 @@ const MOST_PEOPLE: usize = 16;
 const MOST_NAME: usize = 40;
 const MOST_TITLE: usize = 200;
 const MOST_SAID: usize = 200;
-/// The lines kept of a track's lyrics, and the characters of each.
-const MOST_LINES: usize = 2_000;
-const MOST_LINE: usize = 400;
 /// The tracks a guest remembers its host said are too long to be sent: the
 /// last of them.
 const MOST_REFUSED: usize = 64;
@@ -263,6 +261,8 @@ pub(super) enum Message {
         track: u32,
         read: Option<Box<Received>>,
     },
+    /// What is had from Mornye of what played ([`getting::update`]).
+    Get(getting::Message),
     /// The room's track of this number was copied into the library, or
     /// why it was not.
     TrackKept {
@@ -402,10 +402,29 @@ impl Hearing {
 /// A track that played in a room this player was a guest of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Played {
+    /// What names its row, however the rows move.
+    key: u64,
     pub(super) song: Song,
     /// What the guest is called that asked for it, while this player is in
     /// that room; none for what its host queued itself.
     pub(super) by: Option<String>,
+    /// How long it is, in milliseconds, once its file is gone that said so.
+    long: Option<u64>,
+}
+
+/// A row of what played: the track, and what can be done with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Row {
+    pub(super) key: u64,
+    pub(super) song: Song,
+    pub(super) by: Option<String>,
+    /// It plays in the room now.
+    pub(super) playing: bool,
+    pub(super) cell: Cell,
+    /// How far it is on its way from Mornye, once it was asked for.
+    pub(super) got: Option<getting::Got>,
+    /// It can be had from Mornye.
+    pub(super) gets: bool,
 }
 
 /// A room's track in the engine, under the ticket it was loaded with.
@@ -432,6 +451,8 @@ struct Copy {
     about: Option<About>,
     /// The lyrics in its tags.
     lyrics: Option<Arc<Lyrics>>,
+    /// How long it is, in milliseconds, by the host's word or the engine's.
+    long: Option<u64>,
     keep: Keep,
     whose: Whose,
 }
@@ -835,6 +856,10 @@ pub(super) struct State {
     /// What played in the rooms this player was a guest of, the last
     /// first: what its hosts told, a track once however long it played.
     played: Vec<Played>,
+    /// The key of the last row of what played.
+    last_played: u64,
+    /// Those of them that are being had from Mornye, and what came of it.
+    getting: getting::State,
     /// Whether what played changed since it was given out to be kept.
     played_changed: bool,
     /// Whether the guests of this player's rooms may keep what plays.
@@ -869,6 +894,8 @@ impl Default for State {
             name: String::new(),
             saved_name: String::new(),
             played: Vec::new(),
+            last_played: 0,
+            getting: getting::State::default(),
             played_changed: false,
             keeping: false,
             keep_in: None,
@@ -887,10 +914,19 @@ impl State {
     /// in the rooms it was in.
     pub(super) fn restored() -> Self {
         let name = name::saved();
+        let played = played::saved().into_iter().zip(1..);
+        let played = played.map(|(song, key)| Played {
+            key,
+            song,
+            by: None,
+            long: None,
+        });
+        let played: Vec<Played> = played.collect();
         Self {
+            last_played: played.len() as u64,
             saved_name: name.clone(),
             name,
-            played: played::saved().into_iter().map(|song| Played { song, by: None }).collect(),
+            played,
             keeping: keeping::saved(),
             delay_ms: delay::saved(),
             own: own::saved(),
@@ -1112,6 +1148,24 @@ impl State {
         };
         let cell = |song: &Song| cell(song).unwrap_or(Cell::None);
         self.played.iter().map(|played| cell(&played.song)).collect()
+    }
+
+    /// How long the track of the row of this key is, in milliseconds, as
+    /// far as is known: its file says, or who plays it.
+    fn length(&self, row: u64) -> Option<u64> {
+        let played = self.played.iter().find(|played| played.key == row)?;
+        played.long.or_else(|| self.hearing()?.length(&played.song))
+    }
+
+    /// Has the rows of what played remember how long their tracks are, as
+    /// files that say so are about to go.
+    fn remember_lengths(&mut self) {
+        let Place::Guest { hearing, .. } = &self.place else {
+            return;
+        };
+        for played in self.played.iter_mut().filter(|played| played.long.is_none()) {
+            played.long = hearing.length(&played.song);
+        }
     }
 
     /// Whether the host of the room this player is a guest of lets what
@@ -1443,18 +1497,8 @@ impl State {
             }
             (Message::ClearPlayedPressed, place) => {
                 // What plays now has not played out: it stays.
-                let playing = match place {
-                    Place::Guest { told, hearing, .. } => {
-                        let by = told.by.as_ref().map(|by| hearing.called(by));
-                        told.playing.clone().map(|song| (song, by))
-                    }
-                    _ => None,
-                };
-                let playing = playing.map(|(told, by)| Played {
-                    song: self.shown(&told),
-                    by,
-                });
-                let left: Vec<Played> = playing.into_iter().collect();
+                let playing = matches!(place, Place::Guest { told, .. } if told.playing.is_some());
+                let left: Vec<Played> = self.played.iter().take(usize::from(playing)).cloned().collect();
                 self.played_changed = self.played != left;
                 self.played = left;
             }
@@ -1765,7 +1809,9 @@ impl State {
                             last.by = by;
                         }
                         _ => {
-                            self.played.insert(0, Played { song, by });
+                            self.last_played += 1;
+                            let key = self.last_played;
+                            self.played.insert(0, Played { key, song, by, long: None });
                             self.played.truncate(MOST_PLAYED);
                             self.played_changed = true;
                         }
@@ -1786,6 +1832,7 @@ impl State {
                     hearing.following = Some(track);
                 }
                 if hearing.copy(track).is_none() {
+                    let named = hearing.named.iter().find(|(named, _)| *named == track);
                     hearing.copies.push(Copy {
                         track,
                         source,
@@ -1795,11 +1842,12 @@ impl State {
                         cover: None,
                         about: None,
                         lyrics: None,
+                        long: named.and_then(|(_, song)| song.duration_ms),
                         keep: Keep::No,
                         // Until the library was looked through for it.
-                        whose: match hearing.named.iter().any(|(named, _)| *named == track) {
-                            true => Whose::Asked,
-                            false => Whose::Hosts,
+                        whose: match named {
+                            Some(_) => Whose::Asked,
+                            None => Whose::Hosts,
                         },
                     });
                 }
@@ -1875,8 +1923,11 @@ impl State {
                     }];
                 }
             }
-            (Heard::Withdrawn(track), Place::Guest { hearing, .. }) => {
-                hearing.copies.retain(|copy| copy.track != track);
+            (Heard::Withdrawn(track), Place::Guest { .. }) => {
+                self.remember_lengths();
+                if let Some(hearing) = self.hearing_mut() {
+                    hearing.copies.retain(|copy| copy.track != track);
+                }
                 return self.drive();
             }
             (Heard::Timed(timing), Place::Guest { told, hearing, .. }) => {
@@ -1962,6 +2013,7 @@ impl State {
                 row.song = song.clone();
                 self.played_changed = true;
             }
+            self.getting.renamed(&told, &song);
         }
         if wanted {
             return self.keep(track);
@@ -2171,6 +2223,12 @@ impl State {
                 }
                 if loaded(hearing, ticket) {
                     hearing.duration_ms = duration.map(millis);
+                    let track = hearing.loaded.map(|loaded| loaded.track);
+                    if let Some(copy) = track.and_then(|track| hearing.copy_mut(track))
+                        && duration.is_some()
+                    {
+                        copy.long = duration.map(millis);
+                    }
                 }
             }
             audio::Event::Position { ticket, position } if loaded(hearing, ticket) => {
@@ -2227,6 +2285,7 @@ impl State {
                 row.song = told.clone();
                 self.played_changed = true;
             }
+            self.getting.renamed(&read, &told);
         }
         let mut effects = vec![Effect::Room(Command::Own { track, mine: None })];
         effects.extend(self.drive());
@@ -2653,6 +2712,7 @@ impl State {
     fn leave(&mut self, said: Option<String>) -> Vec<Effect> {
         let offered = self.hearing().is_some_and(|hearing| hearing.offered);
         let offered = offered || matches!(self.place, Place::Hosting { fetched: true, .. });
+        self.remember_lengths();
         self.place = Place::Outside;
         self.picking = None;
         self.said = said;
@@ -2790,6 +2850,13 @@ impl Hearing {
     /// The file of what plays in the room now.
     fn playing(&self) -> Option<&Copy> {
         self.copy(self.timing?.track)
+    }
+
+    /// How long the track a row shows as `song` is, in milliseconds.
+    fn length(&self, song: &Song) -> Option<u64> {
+        let copy = self.copies.iter().rev().find(|copy| copy.is(song))?;
+        let read = copy.about.as_ref().and_then(|about| about.duration_ms);
+        crate::library::known_ms(read.or(copy.long))
     }
 }
 
@@ -3105,6 +3172,45 @@ pub(super) fn showing(model: &Model) -> Option<&Song> {
         model.room.playing()
     } else {
         None
+    }
+}
+
+/// What played in the rooms this player was a guest of, the last first: a
+/// row a track, with what can be done with it.
+pub(super) fn rows(model: &Model) -> Vec<Row> {
+    let playing = model.room.playing();
+    let played = model.room.played().iter().zip(model.room.cells()).enumerate();
+    let row = |(index, (played, cell)): (usize, (&Played, Cell))| {
+        let got = model.room.getting.of(&played.song);
+        Row {
+            key: played.key,
+            song: played.song.clone(),
+            by: played.by.clone(),
+            playing: index == 0 && playing == Some(&played.song),
+            gets: getting::offered(model, &cell, got.as_ref()),
+            got,
+            cell,
+        }
+    };
+    played.map(row).collect()
+}
+
+/// Whether songs are being had from Mornye, which is then asked how far
+/// they are.
+pub(super) fn getting(model: &Model) -> bool {
+    model.room.getting.under_way()
+}
+
+/// What the guests of the room this player hosts are told plays there, with
+/// the guest who asked for it; none while nothing plays, and to a player
+/// that hosts none.
+pub(super) fn hosted(model: &Model) -> Option<(Song, Option<String>)> {
+    match &model.room.place {
+        Place::Hosting { told: Some(told), .. } => {
+            let by = told.by.as_ref().map(|by| by.name.clone());
+            told.playing.clone().map(|song| (song, by))
+        }
+        _ => None,
     }
 }
 
@@ -3601,6 +3707,28 @@ pub(super) mod tests {
         let effects = room.update(Message::ClearPlayedPressed);
         assert_eq!(kept_titles(&effects), Some(Vec::new()));
         assert!(room.played().is_empty());
+    }
+
+    #[test]
+    fn a_row_of_what_played_is_the_same_one_as_others_come_over_it() {
+        let mut model = Model {
+            room: guest(),
+            ..Model::default()
+        };
+        let shown = |model: &Model| -> Vec<(u64, String, bool)> {
+            let rows = rows(model).into_iter();
+            rows.map(|row| (row.key, row.song.title, row.playing)).collect()
+        };
+        let row = |key, title: &str, playing| (key, title.to_owned(), playing);
+        hear(&mut model.room, Heard::Told(programme("One", &[])));
+        hear(&mut model.room, Heard::Told(programme("Two", &[])));
+        hear(&mut model.room, Heard::Told(programme("One", &[])));
+        let all = [row(3, "One", true), row(2, "Two", false), row(1, "One", false)];
+        assert_eq!(shown(&model), all);
+        let _ = model.room.update(Message::ClearPlayedPressed);
+        assert_eq!(shown(&model), [row(3, "One", true)]);
+        hear(&mut model.room, Heard::Told(programme("Two", &[])));
+        assert_eq!(shown(&model), [row(4, "Two", true), row(3, "One", false)]);
     }
 
     #[test]

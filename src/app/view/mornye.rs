@@ -98,6 +98,14 @@ fn unpaired(store: Store) -> View {
 fn manager(store: Store) -> View {
     let busy = store.select(|model| model.mornye.busy());
     let typed = signal(String::new());
+    // What a song that played in a room was looked for by, for the user to
+    // pick from what was found.
+    let filled = store.select(|model| model.mornye.filled().cloned());
+    effect(move || {
+        if let Some((_, query)) = filled.get() {
+            typed.set(query);
+        }
+    });
     let unready = computed(move || busy.get() || typed.with(|typed| typed.trim().is_empty()));
     let enter = move || {
         if !unready.get_untracked() {

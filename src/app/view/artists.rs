@@ -2,7 +2,8 @@
 //! the cover of an album of theirs over their name and how much of the
 //! library they are on. A press on one opens the artist over the window,
 //! as the Albums tab opens an album: what they tell of themselves over
-//! every song they are on, listed as the library's are.
+//! every song they are on, listed as the library's are. The Genres tab is
+//! the same of the library's genres: what differs is a [`Shelf`].
 
 use nsh_base::{button, theme};
 use nsh_core::element::ImageSrc;
@@ -16,29 +17,104 @@ use super::albums::{
 use super::format::total_duration;
 use super::BAR_ICON_SIZE;
 use crate::app::artists::{Summary, Tile};
+use crate::app::genres;
 use crate::app::listing::Listing;
 use crate::app::store::{store, Store};
-use crate::app::Message;
+use crate::app::{Message, Model};
+use crate::library::Track;
 use crate::theme::CHROME_BORDER_WIDTH;
 use crate::ui::{chrome_button, menu_divider, menu_row, strip, subject_menu, Icon, Tone};
 
+/// What the tab shows tiles of, and opens over the window.
+#[derive(Clone, Copy)]
+struct Shelf {
+    tiles: fn(&Model) -> &[Tile],
+    /// Whether the track is of what the tile of this key is of.
+    is_of: fn(&Model, &Track, &str) -> bool,
+    opened: fn(&Model) -> bool,
+    summary: fn(&Model) -> Option<&Summary>,
+    grid: fn(&Store) -> ElementRef,
+    listing: Listing,
+    /// What the tab says with no tile to show: of a library that has
+    /// none, and of a search that finds none.
+    none: &'static str,
+    none_found: &'static str,
+    /// The word over the open one's name, the name of its dialog, what
+    /// closes that, and what its cover is.
+    tag: &'static str,
+    label: &'static str,
+    close_label: &'static str,
+    cover_label: &'static str,
+    /// The tile of this key was pressed, or a row of its menu was.
+    open: fn(SharedString) -> Message,
+    close: fn() -> Message,
+    play: fn(SharedString) -> Message,
+    queue: fn(SharedString, bool) -> Message,
+}
+
+const ARTISTS: Shelf = Shelf {
+    tiles: |model| model.artists.tiles(),
+    is_of: |model, track, key| model.artists.credits(track, key),
+    opened: |model| model.artists.opened().is_some(),
+    summary: |model| model.artists.summary(),
+    grid: Store::artist_grid,
+    listing: Listing::Artist,
+    none: "No artists yet. Music tagged with an artist shows here once it is in the library.",
+    none_found: "No artists match the search.",
+    tag: "ARTIST",
+    label: "Artist",
+    close_label: "Close artist",
+    cover_label: "Artist cover",
+    open: Message::ArtistPressed,
+    close: || Message::ArtistClosed,
+    play: Message::ArtistPlayPressed,
+    queue: |artist, next| Message::ArtistQueuePressed { artist, next },
+};
+
+const GENRES: Shelf = Shelf {
+    tiles: |model| model.genres.tiles(),
+    is_of: |_, track, key| genres::is_of(track, key),
+    opened: |model| model.genres.opened().is_some(),
+    summary: |model| model.genres.summary(),
+    grid: Store::genre_grid,
+    listing: Listing::Genre,
+    none: "No genres yet. Music shows here by its genre once it is in the library.",
+    none_found: "No genres match the search.",
+    tag: "GENRE",
+    label: "Genre",
+    close_label: "Close genre",
+    cover_label: "Genre cover",
+    open: |genre| Message::Genres(genres::Message::Pressed(genre)),
+    close: || Message::Genres(genres::Message::Closed),
+    play: |genre| Message::Genres(genres::Message::PlayPressed(genre)),
+    queue: |genre, next| Message::Genres(genres::Message::QueuePressed { genre, next }),
+};
+
 /// The Artists tab: the artists the search finds, in the order the user
-/// chose, as a grid that fills the tab's width with tiles of the size the
-/// user chose; a virtualized list, a row of tiles a row.
+/// chose.
 pub(super) fn artists() -> impl IntoElement {
+    grid(ARTISTS)
+}
+
+/// The Genres tab: the genres the search finds, in that order too.
+pub(super) fn genres() -> impl IntoElement {
+    grid(GENRES)
+}
+
+/// The tiles of `shelf` as a grid that fills the tab's width with tiles of
+/// the size the user chose; a virtualized list, a row of tiles a row.
+fn grid(shelf: Shelf) -> impl IntoElement {
     let store = store();
-    let count = store.select(|model| model.artists.tiles().len());
+    let count = store.select(move |model| (shelf.tiles)(model).len());
     let size = store.select(|model| model.artists.preferences.size);
     // What the tab says in place of the grid.
-    let notice = store.select(|model| {
-        if !model.artists.tiles().is_empty() {
+    let notice = store.select(move |model| {
+        if !(shelf.tiles)(model).is_empty() {
             None
         } else if model.search_query.trim().is_empty() {
-            Some(
-                "No artists yet. Music tagged with an artist shows here once it is in the library.",
-            )
+            Some(shelf.none)
         } else {
-            Some("No artists match the search.")
+            Some(shelf.none_found)
         }
     });
     let width = signal(0.0f32);
@@ -60,12 +136,12 @@ pub(super) fn artists() -> impl IntoElement {
         .child(when(measured, move || {
             list(
                 move || count.get(),
-                move |at| tile(store, at, side, columns),
+                move |at| tile(store, shelf, at, side, columns),
             )
             .columns(move || columns.get())
             .estimated_item_size(move || px(side.get() + TILE_EXTRA))
             .flex_1()
-            .element_ref(&store.artist_grid())
+            .element_ref(&(shelf.grid)(&store))
         }))
 }
 
@@ -74,34 +150,36 @@ pub(super) fn artists() -> impl IntoElement {
 /// albums they are on. The artist of the track that plays has their name
 /// in the accent. A press opens them; the secondary button opens the menu
 /// that plays or queues their songs.
-fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl IntoElement {
-    let shown = store.select(move |model| model.artists.tiles().get(at.index()).cloned());
+fn tile(
+    store: Store,
+    shelf: Shelf,
+    at: Position,
+    side: Memo<f32>,
+    columns: Memo<u32>,
+) -> impl IntoElement {
+    let shown = store.select(move |model| (shelf.tiles)(model).get(at.index()).cloned());
     let playing = store.select(move |model| {
-        let Some(artist) = model.artists.tiles().get(at.index()) else {
+        let Some(tile) = (shelf.tiles)(model).get(at.index()) else {
             return false;
         };
         model
             .current_track()
-            .is_some_and(|track| model.artists.credits(track, &artist.key))
+            .is_some_and(|track| (shelf.is_of)(model, track, &tile.key))
     });
     let cover = store.album_cover(store.select(move |model| {
-        model
-            .artists
-            .tiles()
+        (shelf.tiles)(model)
             .get(at.index())
-            .map(|artist| artist.cover.clone())
+            .map(|tile| tile.cover.clone())
     }));
     let has_cover = computed(move || cover.with(Option::is_some));
     let read = move |of: fn(&Tile) -> SharedString| {
-        move || shown.with(|artist| artist.as_ref().map(of).unwrap_or_default())
+        move || shown.with(|tile| tile.as_ref().map(of).unwrap_or_default())
     };
-    // The artist the cell shows when it is asked about, not when it was
-    // made.
+    // What the cell shows when it is asked about, not when it was made.
     let ask = move |message: &dyn Fn(SharedString) -> Message| {
-        let artist =
-            shown.with_untracked(|artist| artist.as_ref().map(|artist| artist.key.clone()));
-        if let Some(artist) = artist {
-            store.dispatch(message(artist));
+        let key = shown.with_untracked(|tile| tile.as_ref().map(|tile| tile.key.clone()));
+        if let Some(key) = key {
+            store.dispatch(message(key));
         }
     };
     let border = move || theme().border;
@@ -128,7 +206,7 @@ fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl
         .border_t_1()
         .border_color(border)
         .child(
-            text(read(|artist| artist.name.clone()))
+            text(read(|tile| tile.name.clone()))
                 .text_size(px(TITLE_TEXT_SIZE))
                 .font_weight(FontWeight::MEDIUM)
                 .number_of_lines(1)
@@ -141,7 +219,7 @@ fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl
                 }),
         )
         .child(
-            text(read(|artist| artist.detail.clone()))
+            text(read(|tile| tile.detail.clone()))
                 .text_size(px(ARTISTS_TEXT_SIZE))
                 .number_of_lines(1)
                 .text_color(move || theme().muted_foreground),
@@ -163,54 +241,56 @@ fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl
         .hover(|s| s.bg(move || theme().card))
         .active(|s| s.bg(move || theme().border))
         .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
-        .accessibility_label(read(|artist| {
-            SharedString::from(format!("{}, {}", artist.name, artist.detail))
+        .accessibility_label(read(|tile| {
+            SharedString::from(format!("{}, {}", tile.name, tile.detail))
         }))
-        .on_press(move || ask(&Message::ArtistPressed))
+        .on_press(move || ask(&shelf.open))
         .child(art)
         .child(info);
 
     subject_menu(face, move |menu| {
         menu
-            .child(menu_row("Open", move || ask(&Message::ArtistPressed)))
+            .child(menu_row("Open", move || ask(&shelf.open)))
             .child(menu_divider())
-            .child(menu_row("Play", move || ask(&Message::ArtistPlayPressed)))
-            .child(menu_row("Play Next", move || {
-                ask(&|artist| Message::ArtistQueuePressed { artist, next: true })
-            }))
-            .child(menu_row("Add to Queue", move || {
-                ask(&|artist| Message::ArtistQueuePressed {
-                    artist,
-                    next: false,
-                })
-            }))
+            .child(menu_row("Play", move || ask(&shelf.play)))
+            .child(menu_row("Play Next", move || ask(&|key| (shelf.queue)(key, true))))
+            .child(menu_row("Add to Queue", move || ask(&|key| (shelf.queue)(key, false))))
     })
 }
 
 /// The open artist, while the model has one.
 pub(in crate::app) fn artist_view() -> impl IntoElement {
+    opened(ARTISTS)
+}
+
+/// The open genre, while the model has one.
+pub(in crate::app) fn genre_view() -> impl IntoElement {
+    opened(GENRES)
+}
+
+fn opened(shelf: Shelf) -> impl IntoElement {
     let store = store();
-    let open = store.select(|model| model.artists.opened().is_some());
+    let open = store.select(move |model| (shelf.opened)(model));
     when(open, move || {
-        let close = move || store.dispatch(Message::ArtistClosed);
+        let close = move || store.dispatch((shelf.close)());
         overlay(
             store,
-            Listing::Artist,
-            ("Artist", "Close artist"),
+            shelf.listing,
+            (shelf.label, shelf.close_label),
             close,
-            header(store, close),
+            header(store, shelf, close),
         )
     })
 }
 
 /// What the open artist tells of themselves, on `card` with its bottom
 /// line: a cover of theirs, where the user has it shown; their name over
-/// what they play the most of; how many songs and albums they are on, how
-/// long those play and how often they were listened to; and at its end the
-/// cell that closes them.
-fn header(store: Store, close: impl Fn() + Copy + 'static) -> View {
+/// what they play the most of (a genre's, over who it has the most of);
+/// how many songs and albums they are on, how long those play and how
+/// often they were listened to; and at its end the cell that closes them.
+fn header(store: Store, shelf: Shelf, close: impl Fn() + Copy + 'static) -> View {
     let border = move || theme().border;
-    let summary = store.select(|model| model.artists.summary().cloned());
+    let summary = store.select(move |model| (shelf.summary)(model).cloned());
     let with_cover = store.select(|model| model.artists.preferences.cover);
     let read = move |of: fn(&Summary) -> SharedString| {
         move || summary.with(|summary| summary.as_ref().map(of).unwrap_or_default())
@@ -219,7 +299,7 @@ fn header(store: Store, close: impl Fn() + Copy + 'static) -> View {
     let identity = view()
         .w_full()
         .gap(px(4.0))
-        .child(tag("ARTIST"))
+        .child(tag(shelf.tag))
         .child(
             text(read(|summary| summary.name.clone()))
                 .text_size(px(NAME_TEXT_SIZE))
@@ -228,7 +308,7 @@ fn header(store: Store, close: impl Fn() + Copy + 'static) -> View {
                 .text_color(move || theme().foreground),
         )
         .child(
-            text(read(|summary| summary.genres.clone()))
+            text(read(|summary| summary.about.clone()))
                 .text_size(px(ARTIST_TEXT_SIZE))
                 .number_of_lines(1)
                 .text_color(move || theme().muted_foreground),
@@ -266,8 +346,10 @@ fn header(store: Store, close: impl Fn() + Copy + 'static) -> View {
         .child(when(with_cover, move || {
             cover_square(
                 store,
-                store.select(|model| model.artists.summary().map(|summary| summary.cover.clone())),
-                "Artist cover",
+                store.select(move |model| {
+                    (shelf.summary)(model).map(|summary| summary.cover.clone())
+                }),
+                shelf.cover_label,
             )
         }))
         .child(
@@ -286,7 +368,7 @@ fn header(store: Store, close: impl Fn() + Copy + 'static) -> View {
             chrome_button(
                 Icon::Close,
                 BAR_ICON_SIZE,
-                "Close artist",
+                shelf.close_label,
                 Tone::Danger,
                 close,
             )

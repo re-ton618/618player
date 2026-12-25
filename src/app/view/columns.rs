@@ -97,7 +97,7 @@ pub(super) fn cell(column: Column, track: &Track, dates: dates::Format) -> Strin
         Column::Title => track.title.clone(),
         Column::Artist => named(&track.artist),
         Column::Album => named(&track.album),
-        Column::AlbumArtist => named(&track.album_artist),
+        Column::AlbumArtist => track.shown_album_artist().unwrap_or_default().to_owned(),
         Column::Genre => named(&track.genre),
         Column::Year => counted(track.year),
         Column::Track => counted(track.track_number),
