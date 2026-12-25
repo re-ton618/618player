@@ -18,7 +18,7 @@ use crate::app::view::{
 };
 use crate::app::Message;
 use crate::theme as tokens;
-use crate::ui::{bar_menu, caption, chrome_glyph, menu_row, strip, subject_menu};
+use crate::ui::{bar_menu, caption, chrome_glyph, menu_row, scroll, strip, subject_menu};
 use crate::ui::{Icon, Tone};
 
 const KIND: Kind = Kind::Playlists;
@@ -28,7 +28,6 @@ const TAG_TEXT_SIZE: f32 = 10.0;
 const TAG_LETTER_SPACING: f32 = 0.8;
 /// Icons in the bars: the + of the index and the ⋯ of the page.
 const ICON_SIZE: f32 = 18.0;
-const MENU_ROW_HEIGHT: f32 = 44.0;
 /// The header: the artwork square, its right line outside; the block
 /// beside it inset 16 across and 14 down, the name in up to three lines.
 const ARTWORK_SIZE: f32 = 128.0;
@@ -122,7 +121,6 @@ fn index(store: Store, pages: Pages) -> View {
                     .h(px(BAR_HEIGHT))
                     .border_l_1()
                     .border_color(border),
-                MENU_ROW_HEIGHT,
             ),
         );
 
@@ -171,24 +169,21 @@ fn row(store: Store, pages: Pages, entry: Entry) -> impl IntoElement {
 
     subject_menu(open, move |menu| {
         let name = name.clone();
-        menu.child(smart_rows(store, move || Some(id), MENU_ROW_HEIGHT))
+        menu.child(smart_rows(store, move || Some(id)))
             .child(
                 menu_row("Rename\u{2026}", move || {
                     store.dispatch(Message::RenamePlaylistPressed(id));
-                })
-                .h(px(MENU_ROW_HEIGHT)),
+                }),
             )
             .child(
                 menu_row(EXPORT, move || {
                     store.dispatch(Message::Playlists(PlaylistsMessage::ExportPressed(id)));
-                })
-                .h(px(MENU_ROW_HEIGHT)),
+                }),
             )
             .child(
                 menu_row("Delete\u{2026}", move || {
                     confirm_delete(store, id, name.clone(), || ());
-                })
-                .h(px(MENU_ROW_HEIGHT)),
+                }),
             )
     })
 }
@@ -219,23 +214,20 @@ fn playlist(store: Store, pages: Pages) -> View {
     .child(smart_rows(
         store,
         move || chosen.get().map(|(id, _)| id),
-        MENU_ROW_HEIGHT,
     ))
     .child(
         menu_row("Rename\u{2026}", move || {
             if let Some((id, _)) = chosen.get_untracked() {
                 store.dispatch(Message::RenamePlaylistPressed(id));
             }
-        })
-        .h(px(MENU_ROW_HEIGHT)),
+        }),
     )
     .child(
         menu_row(EXPORT, move || {
             if let Some((id, _)) = chosen.get_untracked() {
                 store.dispatch(Message::Playlists(PlaylistsMessage::ExportPressed(id)));
             }
-        })
-        .h(px(MENU_ROW_HEIGHT)),
+        }),
     )
     .child(
         menu_row("Delete\u{2026}", move || {
@@ -244,8 +236,7 @@ fn playlist(store: Store, pages: Pages) -> View {
                     pages.back(KIND);
                 });
             }
-        })
-        .h(px(MENU_ROW_HEIGHT)),
+        }),
     );
 
     view()

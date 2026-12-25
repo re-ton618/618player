@@ -13,7 +13,7 @@ use crate::app::artists::{Credits, Order, Preferences, SongOrder};
 use crate::app::lists::List;
 use crate::app::store::Store;
 use crate::app::Message;
-use crate::ui::{self, chrome_text_button, label_column_row, section_title};
+use crate::ui::{self, chrome_text_button, choices_row, section_title};
 
 /// Artists: the grid's covers, small to large, and its order; where shared
 /// credits split and whether album artists count; then the open artist's
@@ -33,14 +33,14 @@ pub(super) fn page(store: Store) -> View {
     view()
         .w_full()
         .child(section_title("Artists and Genres grid"))
-        .child(label_column_row("Covers").children(Size::ALL.map(|size| {
+        .child(choices_row("Covers", Size::ALL.map(|size| {
             choice(store, preferences, size.label(), size, |p| p.size, Message::ArtistSizeChosen)
         })))
-        .child(label_column_row("Sort by").children(Order::ALL.map(|order| {
+        .child(choices_row("Sort by", Order::ALL.map(|order| {
             choice(store, preferences, order.label(), order, |p| p.order, Message::ArtistOrderChosen)
         })))
         .child(section_title("Credits"))
-        .child(label_column_row("Split").children(Credits::ALL.map(|credits| {
+        .child(choices_row("Split", Credits::ALL.map(|credits| {
             choice(
                 store,
                 preferences,
@@ -51,25 +51,27 @@ pub(super) fn page(store: Store) -> View {
             )
         })))
         .child(
-            label_column_row("Albums")
-                .child(pick(
+            choices_row("Albums", [
+                pick(
                     "Track artist only",
                     |p| !p.album_artists,
                     Message::ArtistAlbumArtistsChosen(false),
-                ))
-                .child(pick(
+                ),
+                pick(
                     "Album artist too",
                     |p| p.album_artists,
                     Message::ArtistAlbumArtistsChosen(true),
-                )),
+                ),
+            ]),
         )
         .child(section_title("Open artist or genre"))
         .child(
-            label_column_row("Cover")
-                .child(pick("Hidden", |p| !p.cover, Message::ArtistCoverChosen(false)))
-                .child(pick("Shown", |p| p.cover, Message::ArtistCoverChosen(true))),
+            choices_row("Cover", [
+                pick("Hidden", |p| !p.cover, Message::ArtistCoverChosen(false)),
+                pick("Shown", |p| p.cover, Message::ArtistCoverChosen(true)),
+            ]),
         )
-        .child(label_column_row("Songs by").children(SongOrder::ALL.map(|order| {
+        .child(choices_row("Songs by", SongOrder::ALL.map(|order| {
             choice(
                 store,
                 preferences,

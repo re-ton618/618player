@@ -16,7 +16,6 @@ use crate::app::Message;
 use crate::ui::{bar_menu, chrome_glyph, Icon, Tone, SHOW_IN_FOLDER};
 
 const ICON_SIZE: f32 = 18.0;
-const MENU_ROW_HEIGHT: f32 = 44.0;
 /// The header: inset 16 across and 14 down, as a playlist's is.
 const HEADER_PADDING_X: f32 = 16.0;
 const HEADER_PADDING_Y: f32 = 14.0;
@@ -74,7 +73,7 @@ fn top(store: Store, pages: Pages, mut trail: Vec<Step>) -> Option<AnyElement> {
                 .border_l_1()
                 .border_color(border),
         )
-        .children(folder_menu(store, &path, &entries, Some(MENU_ROW_HEIGHT)))
+        .children(folder_menu(store, &path, &entries))
     });
     let bar = bar(pages, Kind::Folders, above, move || {
         store.dispatch(Message::Folders(FoldersMessage::UpPressed));
@@ -137,5 +136,5 @@ fn row(store: Store, row: Row, _: Density) -> AnyElement {
         }));
     });
     let entries = folders::menu(songs, missing, SHOW_IN_FOLDER);
-    with_folder_menu(open, store, path, entries, Some(MENU_ROW_HEIGHT))
+    with_folder_menu(open, store, path, entries)
 }

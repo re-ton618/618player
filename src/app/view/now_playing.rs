@@ -10,7 +10,7 @@ use crate::app::store::{store, Store};
 use crate::app::{room, Message};
 use crate::library::Lyrics;
 use crate::theme as tokens;
-use crate::ui::{caption, strip};
+use crate::ui::{caption, list, strip};
 
 /// The title over the lyrics: 28 and its bottom line, as the library's
 /// column titles are.

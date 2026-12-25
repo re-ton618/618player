@@ -137,6 +137,28 @@ pub(crate) async fn is_replayed(link: String) -> bool {
     }
 }
 
+/// Leaves the screen to what was there before the app, as Home does: the
+/// app stays as it is, whatever started it. Android would end it instead
+/// on Back, and the music and the room with it: always before Android 12,
+/// and since then where a link opened it.
+pub(crate) fn leave_screen() {
+    let left = nsh_core::element::run_on_main_thread(|| {
+        nsh_android::with_env(|env| -> JniResult<()> {
+            if let Some(activity) = nsh_android::presenting_activity(env)? {
+                // Also when it is not the first of its task (`nonRoot`).
+                let any = [JValue::Bool(1)];
+                env.call_method(activity.as_obj(), "moveTaskToBack", "(Z)Z", &any)?;
+            }
+            Ok(())
+        })
+    });
+    nsh_core::element::spawn(async move {
+        if let Ok(Err(error)) = left.await {
+            report_error(&format!("The app stayed on the screen: {error}"));
+        }
+    });
+}
+
 /// The app's class `name` (`android/media.jar`), `natives` bound to it.
 /// Found by the application's class loader: a thread Rust started finds
 /// only the system's classes by name.

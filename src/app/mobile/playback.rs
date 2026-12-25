@@ -17,6 +17,8 @@ const PROGRESS_HIT_HEIGHT: f32 = 32.0;
 const TIME_TEXT_SIZE: f32 = 13.0;
 /// Play and pause, a size up from the other controls.
 const PLAY_ICON_SIZE: f32 = 24.0;
+/// A cell that does nothing for now.
+const UNREADY_OPACITY: f32 = 0.35;
 
 /// The bar under the workspace, two rows: the progress across the top,
 /// and under it shuffle on the left, the transport in the middle, repeat
@@ -32,6 +34,19 @@ pub(super) fn playback_bar() -> impl IntoElement {
         .w(px(ROW_HEIGHT + lines))
     };
     let playing = store.select(crate::app::interruption::pausable);
+    // What plays in a room is its host's word: a guest skips nothing.
+    let hosted = store.select(|model| model.room.tuned());
+    let skip = move |icon, label, message: Message, lines: f32| {
+        let cell = chrome_button(icon, BAR_ICON_SIZE, label, Tone::Quiet, move || {
+            store.dispatch(message.clone())
+        });
+        // Its lines are the bar's: they stay as they are.
+        view().w(px(ROW_HEIGHT + lines)).h_full().child(
+            cell.w_full()
+                .disabled(hosted)
+                .style_when(hosted, |s| s.opacity(UNREADY_OPACITY)),
+        )
+    };
     let shuffled = store.select(|model| model.queue.shuffled());
     let repeat = store.select(|model| model.queue.repeat());
 
@@ -75,14 +90,7 @@ pub(super) fn playback_bar() -> impl IntoElement {
         .flex_row()
         .justify_center()
         .child(
-            cell(
-                Icon::Previous,
-                BAR_ICON_SIZE,
-                "Previous",
-                Tone::Quiet,
-                Message::PreviousPressed,
-                2.0,
-            )
+            skip(Icon::Previous, "Previous", Message::PreviousPressed, 2.0)
             .border_l_1()
             .border_r_1()
             .border_color(border),
@@ -114,14 +122,7 @@ pub(super) fn playback_bar() -> impl IntoElement {
             }),
         )
         .child(
-            cell(
-                Icon::Next,
-                BAR_ICON_SIZE,
-                "Next",
-                Tone::Quiet,
-                Message::NextPressed,
-                1.0,
-            )
+            skip(Icon::Next, "Next", Message::NextPressed, 1.0)
             .border_r_1()
             .border_color(border),
         );

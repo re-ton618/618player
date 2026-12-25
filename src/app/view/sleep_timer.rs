@@ -15,7 +15,7 @@ use crate::app::dates::Hours;
 use crate::app::sleep_timer::{self, Action, MOST_MINUTES, Message as TimerMessage, When};
 use crate::app::store::{Store, store};
 use crate::app::tabs::{Kind, Message as TabMessage};
-use crate::ui::{self, Icon, Tone, chrome_button, hint};
+use crate::ui::{self, chrome_button, hint, scroll, Icon, Tone};
 
 /// The piece: at most this wide, with this much around it.
 const PIECE_MAX_WIDTH: f32 = 520.0;
@@ -41,18 +41,14 @@ pub(super) fn sleep_timer() -> impl IntoElement {
     let border = move || theme().border;
     let set = move |when| store.dispatch(Message::SleepTimer(TimerMessage::Set(when)));
 
-    let lengths = LENGTHS
-        .into_iter()
-        .fold(ui::label_column_row("In"), |row, (minutes, label)| {
-            row.child(
-                ui::button(label, move || set(When::In(minutes)))
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .justify_center()
-                    .border_l_1()
-                    .border_color(border),
-            )
-        });
+    let lengths = ui::choices_row("In", LENGTHS.map(|(minutes, label)| {
+        ui::button(label, move || set(When::In(minutes)))
+            .flex_1()
+            .min_w(px(0.0))
+            .justify_center()
+            .border_l_1()
+            .border_color(border)
+    }));
 
     let minutes = entry(
         "Minutes",
@@ -83,9 +79,10 @@ pub(super) fn sleep_timer() -> impl IntoElement {
     };
     // A phone's app has no window of its own to close.
     let then = (!cfg!(target_os = "android")).then(|| {
-        ui::label_column_row("Then")
-            .child(does("Pause", Action::Pause))
-            .child(does("Pause and close 618 Player", Action::Close))
+        ui::choices_row("Then", [
+            does("Pause", Action::Pause),
+            does("Pause and close 618 Player", Action::Close),
+        ])
     });
 
     let piece = view()
@@ -166,6 +163,8 @@ fn entry(
     let enter = move || {
         if let Some(when) = typed.with_untracked(|typed| read(typed)) {
             typed.set(String::new());
+            // What it set is under the rows, where the keyboard may be.
+            ui::put_keyboard_away();
             set(when);
         }
     };

@@ -14,7 +14,7 @@ use crate::app::view::room::{guests_keep, votes_to_skip, GUESTS_KEEP, VOTES_TO_S
 use crate::app::Message;
 use crate::library::Leveling;
 use crate::theme::CHROME_BORDER_WIDTH;
-use crate::ui::{self, label_column_row, progress_fill, section_title};
+use crate::ui::{self, choices_row, label_column_row, progress_fill, section_title};
 
 const VOLUME_TEXT_SIZE: f32 = 11.0;
 /// A − or + that does nothing for now.
@@ -32,20 +32,18 @@ const MAX_LISTEN_PERCENT: u8 = 100;
 /// What songs are played as loud as.
 fn replay_gain(store: Store) -> View {
     let chosen = store.select(|model| model.playback.leveling.chosen());
-    Leveling::ALL.into_iter().fold(label_column_row("ReplayGain"), |row, leveling| {
-        row.child(
-            ui::choice(
-                leveling.label(),
-                move || chosen.get() == leveling,
-                move || {
-                    let chosen = leveling::Message::Chosen(leveling);
-                    store.dispatch(Message::Leveling(chosen));
-                },
-            )
-            .border_l_1()
-            .border_color(move || theme().border),
+    choices_row("ReplayGain", Leveling::ALL.map(|leveling| {
+        ui::choice(
+            leveling.label(),
+            move || chosen.get() == leveling,
+            move || {
+                let chosen = leveling::Message::Chosen(leveling);
+                store.dispatch(Message::Leveling(chosen));
+            },
         )
-    })
+        .border_l_1()
+        .border_color(move || theme().border)
+    }))
 }
 
 /// How far the scan for the songs' loudness is, or what it waits for: a
@@ -169,22 +167,26 @@ pub(super) fn page(store: Store) -> View {
             .justify_center()
             .border_l_1()
             .border_color(border)
-            .child(text(shown).text_size(px(VOLUME_TEXT_SIZE)).tabular_nums())
+            .child(
+                text(shown)
+                    .text_size(px(VOLUME_TEXT_SIZE))
+                    .number_of_lines(1)
+                    .tabular_nums(),
+            )
     };
 
     let page = view()
         .w_full()
         .child(section_title("Queue"))
         .child(
-            label_column_row("Shuffle")
-                .child(shuffle("Off", false))
-                .child(shuffle("On", true)),
+            choices_row("Shuffle", [shuffle("Off", false), shuffle("On", true)]),
         )
         .child(
-            label_column_row("Repeat")
-                .child(mode("Off", Repeat::Off))
-                .child(mode("All", Repeat::All))
-                .child(mode("One", Repeat::One)),
+            choices_row("Repeat", [
+                mode("Off", Repeat::Off),
+                mode("All", Repeat::All),
+                mode("One", Repeat::One),
+            ]),
         )
         .child(section_title("Output"));
     #[cfg(not(target_os = "android"))]
@@ -239,24 +241,27 @@ pub(super) fn page(store: Store) -> View {
     let page = page
         .child(section_title("Listen Together"))
         .child(
-            label_column_row(GUESTS_KEEP)
-                .children(guests_keep(store).map(|cell| cell.border_l_1().border_color(border))),
+            choices_row(
+                GUESTS_KEEP,
+                guests_keep(store).map(|cell| cell.border_l_1().border_color(border)),
+            ),
         )
         .child(
-            label_column_row(VOTES_TO_SKIP)
-                .children(votes_to_skip(store).map(|cell| cell.border_l_1().border_color(border))),
+            choices_row(
+                VOTES_TO_SKIP,
+                votes_to_skip(store).map(|cell| cell.border_l_1().border_color(border)),
+            ),
         )
         .child(
-            label_column_row("Play my own copy of a room's track")
-                .child(own("Off", false))
-                .child(own("On", true)),
+            choices_row("Play my own copy of a room's track", [
+                own("Off", false),
+                own("On", true),
+            ]),
         )
         .child(super::friends::friends(store));
     #[cfg(not(target_os = "android"))]
     let page = page.child(section_title("Discord")).child(
-        label_column_row("Show what plays")
-            .child(presence("Off", false))
-            .child(presence("On", true)),
+        choices_row("Show what plays", [presence("Off", false), presence("On", true)]),
     );
     page
 }

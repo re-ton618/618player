@@ -21,6 +21,9 @@ pub(crate) use system::sync_shade;
 /// Whether a link is one the app was only reopened with.
 #[cfg(target_os = "android")]
 pub(crate) use system::is_replayed;
+/// Leaves the screen to what was there before the app, which goes on.
+#[cfg(target_os = "android")]
+pub(crate) use system::leave_screen;
 /// Discord's Rich Presence.
 #[cfg(not(target_os = "android"))]
 pub(crate) use system::presence;

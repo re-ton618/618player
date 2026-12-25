@@ -15,7 +15,7 @@ use crate::app::keybinds::{APPLE, OS};
 use crate::app::store::{store, Store};
 use crate::app::tabs::Kind;
 use crate::app::Message;
-use crate::ui::strip;
+use crate::ui::{list, strip};
 
 const PADDING: f32 = 10.0;
 const GAP: f32 = 12.0;
@@ -124,9 +124,6 @@ pub(in crate::app) fn search_offers(
                                     },
                                 )
                                 .estimated_item_size(px(look.row_height))
-                                // A tap takes an offer at once, and the
-                                // phone's keyboard stays for what is next.
-                                .keyboard_taps(KeyboardTaps::Handled)
                                 .flex_1()
                                 .element_ref(&rows),
                             )

@@ -10,17 +10,19 @@ use nsh_core::prelude::*;
 use super::columns;
 use super::selected;
 use super::track_menu::track_menu;
-use super::track_rows::{cover, cover_room, has_covers, row_height, Layout};
+use super::track_rows::{
+    cover, cover_room, has_covers, layout_of, row_height, Layout, CELL_GAP, HORIZONTAL_PADDING,
+};
 use crate::app::dates;
 use crate::app::folders;
-use crate::app::listing::Listing;
+use crate::app::listing::{notice, Listing};
 use crate::app::lists::{Column, Density, List};
 use crate::app::store::{store, Store};
 use crate::app::thumbnails::Source;
 use crate::app::selection::{Item, Message as SelectionMessage, Place, Press};
 use crate::app::Message;
 use crate::library::{Opinion, SortDirection, Track};
-use crate::ui::{caption, Icon};
+use crate::ui::{caption, list, put_keyboard_away, strip, Icon};
 
 /// The column titles: 28 and their bottom line.
 pub(super) const HEADER_HEIGHT: f32 = 29.0;
@@ -28,8 +30,6 @@ const HEADER_TEXT_SIZE: f32 = 10.0;
 const HEADER_LETTER_SPACING: f32 = 0.8;
 const SORT_ICON_SIZE: f32 = 8.0;
 const CELL_TEXT_SIZE: f32 = 12.0;
-const CELL_GAP: f32 = 12.0;
-const HORIZONTAL_PADDING: f32 = 10.0;
 /// Between a column's title and how many rows are selected.
 pub(super) const COUNT_GAP: f32 = 8.0;
 
@@ -77,7 +77,8 @@ fn rows(listing: Listing, folder: Option<FolderRow>) -> impl IntoElement {
     let count = store.select(move |model| model.rows_above(listing) + model.rows(listing).len());
     let titled =
         store.select(move |model| folder.is_none() || !model.rows(listing).is_empty());
-    let layout = store.select(move |model| Layout::of(model, List::of(listing)));
+    let layout = layout_of(store, List::of(listing));
+    let notice = store.select(move |model| notice(model, listing));
 
     view().flex_1().min_h(px(0.0)).child(dynamic(move || {
         let layout = layout.get();
@@ -111,6 +112,11 @@ fn rows(listing: Listing, folder: Option<FolderRow>) -> impl IntoElement {
                 .flex_1()
                 .min_h(px(0.0))
                 .child(header)
+                .child(dynamic(move || {
+                    let said = notice.get();
+                    said.map(|said| strip(said).border_b_1().border_color(move || theme().border))
+                        .map(IntoElement::into_element)
+                }))
                 .child(list)
                 .into_element()
         })
@@ -190,6 +196,7 @@ fn header(store: Store, listing: Listing, layout: &Layout) -> View {
                 .children(selected::count(store, place))
         });
         width.apply(view().h_full().justify_center().child(titled))
+            .min_w(px(layout.least(column)))
     };
 
     view()
@@ -222,11 +229,7 @@ fn header(store: Store, listing: Listing, layout: &Layout) -> View {
 /// button opens its menu ([`track_menu`]). What a room's guest picks a
 /// track from has no menu and no selection: a press there picks.
 fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> AnyElement {
-    let Layout {
-        density,
-        columns: shown,
-        dates,
-    } = layout;
+    let (density, shown, dates) = (layout.density, layout.columns.clone(), layout.dates);
     let row = {
         let shown = shown.clone();
         store.select(move |model| {
@@ -266,7 +269,9 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
             .text_color(color)
             .into_element()
         });
-        columns::width(column, dates).apply(view().h_full().justify_center().child(said))
+        columns::width(column, dates)
+            .apply(view().h_full().justify_center().child(said))
+            .min_w(px(layout.least(column)))
     };
 
     let item = move || id().map(|id| Item::Listed(listing, id));
@@ -274,6 +279,8 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
     // The track the cell shows when it is pressed, not when it was made.
     let pressed = move |event: &PressEvent| {
         if let Some(item) = untracked(item) {
+            // The song that was looked for is found.
+            put_keyboard_away();
             store.dispatch(match item {
                 Item::Listed(Listing::Request, track) => {
                     Message::TrackPressed(Listing::Request, track)

@@ -13,7 +13,7 @@ use crate::app::store::{store, Store};
 use crate::app::Message;
 use crate::library::{Bar, Entry, Period, Report};
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
-use crate::ui::{self, caption, hint, section_title, strip, warning_strip, ROW_HEIGHT};
+use crate::ui::{self, caption, hint, scroll, section_title, strip, warning_strip, ROW_HEIGHT};
 
 /// A figure of the summary: at least this wide, inset 12 across and 10
 /// down; its value 18pt semibold over an 11pt name and a 10pt note.
