@@ -95,16 +95,16 @@ impl State {
         }
     }
 
-    /// Whether the file was read and has none, and none were found
-    /// elsewhere. One that could not be read may have some.
+    /// Whether the file was read and has none, whether or not some were
+    /// found elsewhere. One that could not be read may have some.
     pub(super) fn lacking(&self) -> bool {
         self.lacking
     }
 
-    /// The file that has none is shown these, found elsewhere.
-    pub(super) fn take(&mut self, lyrics: Lyrics) {
-        self.lacking = false;
-        self.lyrics = Some(Arc::new(lyrics));
+    /// The file that has none is shown these, found elsewhere, or none
+    /// again.
+    pub(super) fn set_found(&mut self, lyrics: Option<Lyrics>) {
+        self.lyrics = lyrics.map(Arc::new);
     }
 
     pub(super) fn shown(&self) -> Shown {

@@ -65,7 +65,7 @@ struct File {
 /// the session (its tracks are this library's), what played in rooms, the
 /// Mornye paired with (its key), whether debug information is collected,
 /// and whether lyrics are looked up online: only its own switch says that
-/// what plays may be sent, so that nothing taken up turns it on.
+/// what plays may be sent, so that nothing taken up here turns it on.
 const FILES: [File; 19] = [
     File {
         name: "theme-v1.txt",

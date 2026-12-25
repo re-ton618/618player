@@ -9,9 +9,10 @@
 //! `.lrc` beside the song, or keeps them itself where it cannot, and
 //! remembers the songs there was nothing for.
 //!
-//! The choice is the user's of this computer: it is in no backup and no
-//! shared preferences (`super::backup`), so that nothing pasted turns it
-//! on.
+//! The choice is in none of the app's own backups and shared preferences
+//! (`super::backup`), so that nothing pasted or imported turns it on. It is
+//! kept with the other settings, which Android's own backup of the phone
+//! may carry to the user's next one.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -69,9 +70,20 @@ pub(super) enum Work {
 pub(super) struct State {
     enabled: bool,
     phase: Phase,
-    /// The last track without lyrics that was current, and what the
-    /// library has kept of looking it up.
-    known: Option<(i64, Known)>,
+    /// The last track without lyrics that was current.
+    subject: Option<Subject>,
+}
+
+/// A track whose file has no lyrics, and what is known of looking it up.
+#[derive(Debug, Clone)]
+struct Subject {
+    track: i64,
+    /// What its tags have LRCLIB be asked, made once rather than for every
+    /// update; none when it cannot be asked about.
+    question: Option<Question>,
+    /// The library changed since: its tags may have.
+    stale: bool,
+    known: Known,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -107,17 +119,37 @@ impl State {
 
     /// What is known of the lyrics of `track`, whose file has none.
     pub(super) fn shown(&self, track: i64) -> Shown {
-        match (&self.phase, &self.known) {
-            (Phase::Asking { track: asked, .. }, _) if *asked == track && self.enabled => {
-                Shown::LookingUp
-            }
-            (_, Some((of, Known::Told(Some(lookup)))))
-                if *of == track && lookup.found == Found::Instrumental =>
-            {
-                Shown::Instrumental
-            }
+        if self.enabled && matches!(self.phase, Phase::Asking { track: asked, .. } if asked == track) {
+            return Shown::LookingUp;
+        }
+        match self.subject.as_ref().filter(|subject| subject.track == track) {
+            Some(subject) if subject.found() == Some(&Found::Instrumental) => Shown::Instrumental,
             _ => Shown::Missing,
         }
+    }
+
+    /// The library told something: the tags of the current track may be
+    /// others.
+    pub(super) fn library_changed(&mut self) {
+        if let Some(subject) = &mut self.subject {
+            subject.stale = true;
+        }
+    }
+}
+
+impl Subject {
+    /// What was kept of looking the track up, while its tags are the ones
+    /// it was looked up by.
+    fn lookup(&self) -> Option<&Lookup> {
+        match &self.known {
+            Known::Told(Some(lookup)) => Some(lookup),
+            Known::Told(None) | Known::Awaited => None,
+        }
+        .filter(|lookup| lookup.is_of(self.question.as_ref()))
+    }
+
+    fn found(&self) -> Option<&Found> {
+        self.lookup().map(|lookup| &lookup.found)
     }
 }
 
@@ -135,12 +167,14 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     Vec::new()
 }
 
-/// The library told what it has kept of looking `track` up.
+/// The library told what it has kept of looking `track` up. An answer that
+/// came meanwhile is newer.
 pub(super) fn told(model: &mut Model, track: i64, lookup: Option<Lookup>) {
-    if let Some((of, known)) = &mut model.lyrics_lookup.known
-        && *of == track
+    if let Some(subject) = &mut model.lyrics_lookup.subject
+        && subject.track == track
+        && subject.known == Known::Awaited
     {
-        *known = Known::Told(lookup);
+        subject.known = Known::Told(lookup);
     }
 }
 
@@ -153,7 +187,7 @@ fn answered(model: &mut Model, answer: Answer) -> Vec<Effect> {
     let rest = |after| Effect::LyricsLookup(Work::Rest(after));
     let found = match answer {
         Answer::Found(found) => found,
-        Answer::Later(after) => return vec![rest(after.max(PAUSE))],
+        Answer::Later(after) => return vec![rest(after)],
         Answer::Failed(error) => {
             eprintln!("Lyrics lookup failed: {error}");
             return vec![rest(FAILURE_REST)];
@@ -168,7 +202,11 @@ fn answered(model: &mut Model, answer: Answer) -> Vec<Effect> {
     });
     if model.lyrics_lookup.enabled && stands {
         let lookup = Lookup::new(question, found, (model.clock)().utc_ms);
-        told(model, track, Some(lookup.clone()));
+        if let Some(subject) = &mut model.lyrics_lookup.subject
+            && subject.track == track
+        {
+            subject.known = Known::Told(Some(lookup.clone()));
+        }
         effects.push(Effect::Library(LibraryCommand::KeepLyricsLookup {
             track,
             lookup,
@@ -179,39 +217,56 @@ fn answered(model: &mut Model, answer: Answer) -> Vec<Effect> {
 
 /// Has the current track's lyrics, when its file has none, be those that
 /// were looked up: what the library kept of an earlier lookup first, then,
-/// if the user wants that and the track plays, LRCLIB's.
+/// if the user wants that and the track plays, LRCLIB's. A track whose tags
+/// were put right starts over: what was found for the old ones is another
+/// song's, unless it is in an `.lrc` beside it, as the library tells.
 pub(super) fn sync(model: &mut Model) -> Option<Effect> {
     if !model.lyrics.lacking() {
         return None;
     }
-    let track = model.current_track()?;
-    let id = track.id;
-    let state = &model.lyrics_lookup;
-    let lookup = match &state.known {
-        Some((of, Known::Told(lookup))) if *of == id => lookup.as_ref(),
-        Some((of, Known::Awaited)) if *of == id => return None,
-        _ => {
-            model.lyrics_lookup.known = Some((id, Known::Awaited));
-            return Some(Effect::Library(LibraryCommand::FindLyricsLookup(id)));
+    let id = model.current_track()?.id;
+    let subject = model.lyrics_lookup.subject.as_ref();
+    let same = subject.is_some_and(|subject| subject.track == id);
+    if !same || subject.is_some_and(|subject| subject.stale) {
+        let question = model.current_track().and_then(Question::of);
+        match &mut model.lyrics_lookup.subject {
+            Some(subject) if same && subject.question == question => subject.stale = false,
+            subject => {
+                *subject = Some(Subject {
+                    track: id,
+                    question,
+                    stale: false,
+                    known: Known::Awaited,
+                });
+                model.lyrics.set_found(None);
+                return Some(Effect::Library(LibraryCommand::FindLyricsLookup(id)));
+            }
         }
-    };
-    if let Some(Found::Words(words)) = lookup.map(|lookup| &lookup.found)
+    }
+    // Some were found, and show.
+    if model.lyrics.shown() != Shown::Missing {
+        return None;
+    }
+    let state = &model.lyrics_lookup;
+    let subject = state.subject.as_ref()?;
+    if subject.known == Known::Awaited {
+        return None;
+    }
+    if let Some(Found::Words(words)) = subject.found()
         && let Some(lyrics) = parse_lyrics(words)
     {
-        model.lyrics.take(lyrics);
+        model.lyrics.set_found(Some(lyrics));
         return None;
     }
     if !state.enabled
         || state.phase != Phase::Idle
         || model.playback.transport() != Transport::Playing
         || room::showing(model).is_some()
+        || (subject.lookup()).is_some_and(|lookup| lookup.holds((model.clock)().utc_ms))
     {
         return None;
     }
-    let question = Question::of(track)?;
-    if lookup.is_some_and(|lookup| lookup.settles(&question, (model.clock)().utc_ms)) {
-        return None;
-    }
+    let question = subject.question.clone()?;
     model.lyrics_lookup.phase = Phase::Asking {
         track: id,
         question: question.clone(),
@@ -524,20 +579,104 @@ mod tests {
 
             // Its title is put right while the question is out: the
             // answer is another song's.
-            retitle(&mut app, 1, "Right");
+            assert!(looked_for(&retitle(&mut app, 1, "Right"), 1));
             assert!(kept(&answer(&mut app, words())).is_empty());
-            assert_ne!(current_lyrics(&app), Shown::LookingUp);
-            let effects = send(&mut app, Message::Rested);
+            assert_eq!(current_lyrics(&app), Shown::Missing);
+            assert!(asked(&send(&mut app, Message::Rested)).is_empty());
+            let old = nothing_before(&app);
+            let effects = tell(&mut app, 1, Some(old));
             assert_eq!(asked(&effects), [&question(&app, 1)]);
         }
     }
 
+    /// That nothing was found for track 1 just now, under its first title.
+    fn nothing_before(app: &Model) -> Lookup {
+        let mut track = app.tracks[app.track_positions[&1]].clone();
+        track.title = "Track 001".to_owned();
+        Lookup::new(Question::of(&track).unwrap(), Found::Nothing, NOW_MS.get())
+    }
+
+    /// Whether `effects` ask the library what it kept for track `id`.
+    fn looked_for(effects: &[Effect], id: i64) -> bool {
+        effects.contains(&Effect::Library(LibraryCommand::FindLyricsLookup(id)))
+    }
+
+    #[test]
+    fn what_was_found_for_other_tags_is_not_the_songs_unless_it_is_beside_it() {
+        for found in [words(), Found::Instrumental] {
+            // Found under a wrong title in an earlier run.
+            let mut app = app(true);
+            let wrong = lookup(&app, 1, found.clone());
+            let _ = retitle(&mut app, 1, "Right");
+            let effects = play(&mut app, 1, Some(wrong));
+            assert_eq!(asked(&effects), [&question(&app, 1)]);
+            let _ = answer(&mut app, found.clone());
+            let _ = send(&mut app, Message::Rested);
+            assert_ne!(current_lyrics(&app), Shown::Missing);
+
+            // The title is put right as it plays, and the library has only
+            // what was found for the other.
+            let wrong = lookup(&app, 1, found);
+            assert!(looked_for(&retitle(&mut app, 1, "Right at last"), 1));
+            assert_eq!(current_lyrics(&app), Shown::Missing);
+            let effects = tell(&mut app, 1, Some(wrong));
+            assert_eq!(asked(&effects), [&question(&app, 1)]);
+        }
+
+        // An `.lrc` is the song's whatever its tags.
+        let mut app = app(true);
+        let beside = Lookup::beside("Its own".to_owned());
+        assert!(asked(&play(&mut app, 1, Some(beside.clone()))).is_empty());
+        assert!(matches!(current_lyrics(&app), Shown::Ready(_)));
+        let _ = retitle(&mut app, 1, "Right");
+        assert!(asked(&tell(&mut app, 1, Some(beside))).is_empty());
+        assert!(matches!(current_lyrics(&app), Shown::Ready(_)));
+    }
+
+    #[test]
+    fn the_question_is_made_anew_only_when_the_library_told_something() {
+        let mut app = app(true);
+        let nothing = lookup(&app, 1, Found::Nothing);
+        let _ = play(&mut app, 1, Some(nothing));
+        // Behind the library's back, so that only making it again shows it.
+        let position = app.track_positions[&1];
+        app.tracks[position].title = "Unseen".to_owned();
+        for _ in 0..3 {
+            let effects = app_update(&mut app, AppMessage::VolumeChanged(50));
+            assert!(!looked_for(&effects, 1) && asked(&effects).is_empty());
+        }
+        let event = AppMessage::LibraryEvent(LibraryEvent::Complete);
+        assert!(looked_for(&app_update(&mut app, event), 1));
+    }
+
+    #[test]
+    fn an_answer_is_not_undone_by_what_the_library_kept_before_it() {
+        let mut app = app(true);
+        let _ = play(&mut app, 1, None);
+        // Left and come back to: the library is asked again, and the answer
+        // is there before it tells.
+        let _ = play(&mut app, 2, None);
+        let effects = app_update(&mut app, AppMessage::TrackPressed(Listing::Library, 1));
+        let request_id = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::LoadLyrics(request) => Some(request.request_id),
+                _ => None,
+            })
+            .unwrap();
+        let result = Ok(None);
+        let _ = app_update(&mut app, AppMessage::LyricsLoaded { request_id, result });
+        let _ = answer(&mut app, Found::Nothing);
+        let _ = tell(&mut app, 1, None);
+        assert!(asked(&send(&mut app, Message::Rested)).is_empty());
+    }
+
     /// The tags of track `id` are read again, with another title.
-    fn retitle(app: &mut Model, id: i64, title: &str) {
+    fn retitle(app: &mut Model, id: i64, title: &str) -> Vec<Effect> {
         let mut track = app.tracks[app.track_positions[&id]].clone();
         track.title = title.to_owned();
         let event = LibraryEvent::MetadataBatch(vec![track]);
-        let _ = app_update(app, AppMessage::LibraryEvent(event));
+        app_update(app, AppMessage::LibraryEvent(event))
     }
 
     #[test]

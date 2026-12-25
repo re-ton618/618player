@@ -42,7 +42,7 @@ pub(crate) use artwork::{data_uri_thumbnail, load_embedded_cover, load_embedded_
 pub(crate) use artwork::load_embedded_picture;
 pub(crate) use artwork::{jpeg_data_uri, load_embedded_jpeg};
 pub(crate) use catalog::{Album, Catalog};
-pub(crate) use lyrics::{Lyrics, load as load_lyrics, parse as parse_lyrics};
+pub(crate) use lyrics::{Lyrics, MOST_LINE, MOST_LINES, load as load_lyrics, parse as parse_lyrics};
 pub(crate) use filter::{
     SortColumn, SortDirection, album_track_indices, matching_in_order, matching_track_indices,
 };

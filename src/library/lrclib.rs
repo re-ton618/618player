@@ -26,7 +26,8 @@ const MOST_ANSWER: usize = 1 << 20;
 /// How long LRCLIB is left alone when it says it is asked too much, and
 /// not for how long.
 const UNSAID_REST: Duration = Duration::from_secs(60);
-/// The longest it is left alone for, whatever it says.
+/// The shortest and the longest it is left alone for, whatever it says.
+const SHORTEST_REST: Duration = Duration::from_secs(5);
 const LONGEST_REST: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long an answer without words holds: LRCLIB is added to, and is
 /// asked again once this has passed.
@@ -90,7 +91,7 @@ impl Question {
                 retry_after
                     .and_then(|after| rest(after, now))
                     .unwrap_or(UNSAID_REST)
-                    .min(LONGEST_REST),
+                    .clamp(SHORTEST_REST, LONGEST_REST),
             ),
             status => Answer::Failed(format!("HTTP {status}")),
         }
@@ -144,7 +145,7 @@ pub(crate) struct Lookup {
     /// When it was asked for, in milliseconds since 1970.
     asked_at: i64,
     /// What was asked: a track whose tags were put right since is another
-    /// question.
+    /// question. Empty for what an `.lrc` says, which was not asked.
     query: String,
     pub(crate) found: Found,
 }
@@ -159,7 +160,7 @@ impl Lookup {
     }
 
     /// What an `.lrc` that is beside the track says.
-    pub(super) fn beside(words: String) -> Self {
+    pub(crate) fn beside(words: String) -> Self {
         Self {
             asked_at: 0,
             query: String::new(),
@@ -167,9 +168,16 @@ impl Lookup {
         }
     }
 
-    /// Whether it answers `question` still.
-    pub(crate) fn settles(&self, question: &Question, now_ms: i64) -> bool {
-        self.query == question.query && now_ms.abs_diff(self.asked_at) < HOLDS_MS
+    /// Whether what was found is of a track that `question` is about now:
+    /// found for other tags, it is another song's. What an `.lrc` beside the
+    /// track says is the track's, whatever its tags.
+    pub(crate) fn is_of(&self, question: Option<&Question>) -> bool {
+        self.query.is_empty() || question.is_some_and(|question| self.query == question.query)
+    }
+
+    /// Whether it is recent enough that the same is not asked again.
+    pub(crate) fn holds(&self, now_ms: i64) -> bool {
+        now_ms.abs_diff(self.asked_at) < HOLDS_MS
     }
 }
 
@@ -360,9 +368,10 @@ mod tests {
         let limited = |status, after| question.answer(status, after, b"<html>", NOW);
         let later = |seconds| Answer::Later(Duration::from_secs(seconds));
         assert_eq!(limited(429, Some("17")), later(17));
-        assert_eq!(limited(503, Some("1")), later(1));
+        assert_eq!(limited(503, Some("1")), later(5));
         assert_eq!(limited(429, Some("Thu, 01 Jan 1970 00:02:00 GMT")), later(120));
-        assert_eq!(limited(429, Some("Wed, 31 Dec 1969 23:00:00 GMT")), later(0));
+        assert_eq!(limited(429, Some("Wed, 31 Dec 1969 23:00:00 GMT")), later(5));
+        assert_eq!(limited(429, Some("0")), later(5));
         assert_eq!(limited(429, None), later(60));
         assert_eq!(limited(429, Some("soon")), later(60));
         assert_eq!(limited(429, Some("18446744073709551615")), later(86_400));
@@ -386,10 +395,13 @@ mod tests {
         let asked = Question::of(&track).unwrap();
         let lookup = Lookup::new(asked.clone(), Found::Nothing, 1_000);
         let week = 7 * 24 * 60 * 60 * 1_000;
-        assert!(lookup.settles(&asked, 1_000));
-        assert!(lookup.settles(&asked, week));
-        assert!(!lookup.settles(&asked, 1_000 + week));
+        assert!(lookup.holds(1_000) && lookup.holds(week));
+        assert!(!lookup.holds(1_000 + week));
+        assert!(lookup.is_of(Some(&asked)));
         track.title = "I Want to Live".to_owned();
-        assert!(!lookup.settles(&Question::of(&track).unwrap(), 1_000));
+        let other = Question::of(&track);
+        assert!(!lookup.is_of(other.as_ref()) && !lookup.is_of(None));
+        let beside = Lookup::beside("Words".to_owned());
+        assert!(beside.is_of(other.as_ref()) && beside.is_of(None));
     }
 }
