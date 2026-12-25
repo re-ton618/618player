@@ -21,6 +21,7 @@
 //! Songs are told by their place in the list they came in, on either side:
 //! an id is another device's word, and two may be the same.
 
+pub(crate) mod opinions;
 pub(crate) mod playlists;
 
 use std::cmp::Reverse;

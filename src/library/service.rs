@@ -305,6 +305,7 @@ fn only_writes(command: &LibraryCommand) -> bool {
         | LibraryCommand::RemoveFromPlaylist { .. }
         | LibraryCommand::RecordListen(_)
         | LibraryCommand::KeepOpinions(_)
+        | LibraryCommand::SettleOpinions { .. }
         | LibraryCommand::DismissDuplicates(_)
         | LibraryCommand::RestoreDismissedDuplicates
         | LibraryCommand::PauseAnalysis(_) => true,
@@ -422,6 +423,12 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<'_, E> {
                 Ok(others) => self.tell_opinions(others),
                 Err(error) => self.fail(error),
             },
+            LibraryCommand::SettleOpinions { said, now_ms } => {
+                match self.cache.settle_opinions(&said, now_ms) {
+                    Ok(others) => self.tell_opinions(others),
+                    Err(error) => self.fail(error),
+                }
+            }
             LibraryCommand::Stats(period) => match self.stats(period) {
                 Ok(report) => self.emit(LibraryEvent::Stats(Box::new(report))),
                 Err(error) => self.fail(error),

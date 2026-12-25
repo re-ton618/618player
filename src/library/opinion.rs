@@ -77,6 +77,21 @@ impl Opinion {
         }
     }
 
+    /// This, with no word of it said later than `now_ms`: what a device
+    /// whose clock is ahead says would otherwise hold until then.
+    pub(crate) fn held_to(self, now_ms: i64) -> Self {
+        fn held<T>(said: Said<T>, now_ms: i64) -> Said<T> {
+            Said {
+                changed_ms: said.changed_ms.map(|changed| changed.min(now_ms)),
+                ..said
+            }
+        }
+        Self {
+            favourite: held(self.favourite, now_ms),
+            rating: held(self.rating, now_ms),
+        }
+    }
+
     /// What is thought of a song once the copies `gone` are merged into
     /// the one of this opinion: a favourite if any copy was, and this
     /// one's rating, or without one the rating given last. What it takes
@@ -130,6 +145,13 @@ mod tests {
             },
             ..Opinion::default()
         }
+    }
+
+    #[test]
+    fn nothing_counts_as_said_later_than_now() {
+        assert_eq!(favourite(true, 9).held_to(5), favourite(true, 5));
+        assert_eq!(rated(3, 4).held_to(5), rated(3, 4));
+        assert_eq!(Opinion::default().held_to(5), Opinion::default());
     }
 
     #[test]

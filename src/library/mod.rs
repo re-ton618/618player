@@ -138,6 +138,15 @@ pub(crate) enum LibraryCommand {
     /// Keeps what the user said of these tracks, each of the two (a
     /// favourite, the rating) where it is the later word.
     KeepOpinions(Vec<(i64, Opinion)>),
+    /// Keeps what was said of these tracks on another device, as
+    /// [`Self::KeepOpinions`] does what is said here, but that nothing on
+    /// either counts as said later than now: a clock that is ahead must not
+    /// win for good.
+    #[allow(dead_code, reason = "the screens that sync are yet to come")]
+    SettleOpinions {
+        said: Vec<(i64, Opinion)>,
+        now_ms: i64,
+    },
     /// Works out the listening stats of the period, told back as
     /// [`LibraryEvent::Stats`].
     Stats(Period),
