@@ -239,8 +239,9 @@ impl Decoder {
     }
 
     /// The next frames, interleaved, or `None` at the end. A packet that
-    /// fails to decode is skipped.
-    pub(super) fn next(&mut self) -> Result<Option<(Format, &[f32])>, String> {
+    /// fails to decode is skipped. They are the caller's to change: they
+    /// are not read again here.
+    pub(super) fn next(&mut self) -> Result<Option<(Format, &mut [f32])>, String> {
         let format = if self.reading.is_some() {
             guarded(|| self.decode()).inspect_err(|_| self.ended = true)?
         } else {
@@ -252,7 +253,7 @@ impl Decoder {
                 }
             }
         };
-        Ok(format.map(|format| (format, self.samples.as_slice())))
+        Ok(format.map(|format| (format, self.samples.as_mut_slice())))
     }
 
     /// Whether an arriving file has too little ahead of where it is read
