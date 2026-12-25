@@ -147,12 +147,6 @@ impl State {
         self.action
     }
 
-    /// The volume the engine plays at, of the user's `volume`: less while
-    /// the timer fades.
-    pub(super) fn given(&self, volume: u8) -> u8 {
-        self.faded.map_or(volume, |faded| faded.given)
-    }
-
     /// The engine gets the user's volume back, if the fade took it.
     fn restore(&mut self, volume: u8) -> Option<Effect> {
         self.faded

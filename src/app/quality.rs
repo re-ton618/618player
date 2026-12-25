@@ -1,9 +1,10 @@
 //! The quality box of the playback bar (a computer's; a phone has badges
 //! of its own): how fine the file that plays is, in two short lines, and
 //! what is told of it when the box is asked: the file's own figures, what
-//! the app sends to the system, and what the app itself changes on the
-//! way. What the system does with the sound after that is not known here,
-//! and is not told. Whether the box shows is the user's choice, kept beside
+//! the app sends to the system, and what the app itself does to the sound
+//! on the way that is worth knowing: not that the volume is turned down,
+//! which is told right beside it. What the system does with the sound after
+//! that is not known here, and is not told. Whether the box shows is the user's choice, kept beside
 //! the workspace.
 //!
 //! The panel's words are made only while it is open ([`told`]): the box's
@@ -40,7 +41,7 @@ pub(super) struct Quality {
     pub(super) file: Vec<Line>,
     /// What the app sends to the system, once an output is open.
     pub(super) sent: Vec<Line>,
-    /// What the app changes of the sound before it is sent.
+    /// What the app does to the sound before it is sent.
     pub(super) changed: Vec<Line>,
 }
 
@@ -146,20 +147,12 @@ pub(super) fn lines(model: &Model) -> Option<[String; 2]> {
 
 /// What the box tells of it when it is asked.
 pub(super) fn told(model: &Model) -> Option<Quality> {
-    on_the_bar(model, |stream, plays| of(model, stream, plays))
+    on_the_bar(model, |stream, level| of(model, stream, level))
 }
 
-/// How a stream plays, beside what is the same for any.
-#[derive(Debug, Clone, Copy, Default)]
-struct Plays {
-    /// At this level, in hundredths of a dB.
-    level: i32,
-    /// At the speed that keeps it where its room is.
-    timed: bool,
-}
-
-/// What `read` makes of the stream the playback bar shows.
-fn on_the_bar<T>(model: &Model, read: impl FnOnce(&Stream<'_>, Plays) -> T) -> Option<T> {
+/// What `read` makes of the stream the playback bar shows, and of the
+/// level it plays at, in hundredths of a dB.
+fn on_the_bar<T>(model: &Model, read: impl FnOnce(&Stream<'_>, i32) -> T) -> Option<T> {
     if room::showing(model).is_some() {
         let about = model.room.about()?;
         let stream = Stream::new(
@@ -169,11 +162,7 @@ fn on_the_bar<T>(model: &Model, read: impl FnOnce(&Stream<'_>, Plays) -> T) -> O
             about.channels,
             about.bitrate_kbps,
         );
-        let plays = Plays {
-            level: model.room.level(),
-            timed: model.room.tuned(),
-        };
-        return Some(read(&stream, plays));
+        return Some(read(&stream, model.room.level()));
     }
     let track = model.current_track().filter(|_| room::shows_own(model))?;
     let format = track.format();
@@ -184,14 +173,10 @@ fn on_the_bar<T>(model: &Model, read: impl FnOnce(&Stream<'_>, Plays) -> T) -> O
         track.channels,
         track.bitrate_kbps,
     );
-    let plays = Plays {
-        level: model.playback.level(),
-        timed: false,
-    };
-    Some(read(&stream, plays))
+    Some(read(&stream, model.playback.level()))
 }
 
-fn of(model: &Model, stream: &Stream<'_>, plays: Plays) -> Quality {
+fn of(model: &Model, stream: &Stream<'_>, level: i32) -> Quality {
     let file = [
         ("Format", stream.format.map(str::to_owned)),
         ("Sample rate", stream.sample_rate.map(sample_rate)),
@@ -217,7 +202,6 @@ fn of(model: &Model, stream: &Stream<'_>, plays: Plays) -> Quality {
             ("Sample rate", sample_rate(opened.rate)),
             ("Samples", samples),
             ("Channels", channel_layout(opened.channels)),
-            ("Device", model.output_device.called().to_owned()),
         ];
 
         if let Some(rate) = stream.sample_rate.filter(|&rate| rate != opened.rate) {
@@ -231,29 +215,14 @@ fn of(model: &Model, stream: &Stream<'_>, plays: Plays) -> Quality {
                 changed.push(("Bit depth", format!("{depth}-bit to 32-bit float")));
             }
         }
-        if let Some(count) = stream.channels.filter(|&count| count != opened.channels) {
-            let says = format!(
-                "{} to {}",
-                channel_layout(count),
-                channel_layout(opened.channels).to_lowercase()
-            );
-            changed.push(("Channels", says));
-        }
     }
-    if plays.level != 0 {
-        let sign = if plays.level < 0 { '\u{2212}' } else { '+' };
-        let decibels = f64::from(plays.level.abs()) / 100.0;
+    if level != 0 {
+        let sign = if level < 0 { '\u{2212}' } else { '+' };
+        let decibels = f64::from(level.abs()) / 100.0;
         changed.push(("ReplayGain", format!("{sign}{decibels:.2} dB")));
     }
     if !model.equalizer.curve().is_at_rest() {
         changed.push(("Equalizer", "On".to_owned()));
-    }
-    let volume = model.sleep_timer.given(model.playback.volume());
-    if volume < 100 {
-        changed.push(("Volume", format!("{volume}%")));
-    }
-    if plays.timed {
-        changed.push(("Speed", "Kept in time with the room".to_owned()));
     }
     Quality {
         file,
@@ -337,12 +306,11 @@ mod tests {
     }
 
     #[test]
-    fn what_the_app_changes_of_the_sound_is_told_and_nothing_else_is() {
+    fn what_is_worth_knowing_of_what_the_app_does_to_the_sound_is_told_and_no_more() {
         use cpal::SampleFormat::{F32, I16};
         let hi_res = || stream("FLAC", 96_000, Some(24), None);
         let leveled = |app: &Model, file: Stream<'_>, level| {
-            let timed = false;
-            let told = of(app, &file, Plays { level, timed }).changed;
+            let told = of(app, &file, level).changed;
             told.into_iter()
                 .map(|(name, says)| format!("{name}: {says}"))
                 .collect::<Vec<_>>()
@@ -353,10 +321,8 @@ mod tests {
             changed(&on(48_000, I16, 2), hi_res()),
             ["Sample rate: 96 kHz to 48 kHz", "Bit depth: 24-bit to 16-bit"]
         );
-        assert_eq!(
-            changed(&on(96_000, F32, 6), hi_res()),
-            ["Channels: Stereo to 6 channels"]
-        );
+        // The channels are told of the file and of what is sent.
+        assert_eq!(changed(&on(96_000, F32, 6), hi_res()), [""; 0]);
 
         assert_eq!(leveled(&on(96_000, F32, 2), hi_res(), -650), ["ReplayGain: \u{2212}6.50 dB"]);
         assert_eq!(leveled(&on(96_000, F32, 2), hi_res(), 300), ["ReplayGain: +3.00 dB"]);
@@ -381,9 +347,10 @@ mod tests {
         let mut app = on(96_000, F32, 2);
         let _ = update(&mut app, Message::VolumeChanged(80));
         let _ = update(&mut app, Message::EqualizerChosen(true));
-        assert_eq!(changed(&app, hi_res()), ["Volume: 80%"]);
+        // Nor is the volume told: it stands beside the box.
+        assert_eq!(changed(&app, hi_res()), [""; 0]);
         let _ = update(&mut app, Message::EqualizerBandChanged(0, 30));
-        assert_eq!(changed(&app, hi_res()), ["Equalizer: On", "Volume: 80%"]);
+        assert_eq!(changed(&app, hi_res()), ["Equalizer: On"]);
     }
 
     #[test]
@@ -391,26 +358,26 @@ mod tests {
         use cpal::SampleFormat::F32;
         for header in [0, 44_100, 48_000] {
             let file = stream("Opus", header, None, Some(128));
-            let told = of(&on(48_000, F32, 2), &file, Plays::default());
+            let told = of(&on(48_000, F32, 2), &file, 0);
             assert!(told.file.contains(&("Sample rate", "48 kHz".to_owned())));
             assert_eq!(told.changed, [], "{header}");
-            let told = of(&on(44_100, F32, 2), &file, Plays::default());
+            let told = of(&on(44_100, F32, 2), &file, 0);
             assert_eq!(told.changed, [("Sample rate", "48 kHz to 44.1 kHz".to_owned())]);
         }
         // One that says nothing of its rate is not said to be at none.
-        let told = of(&on(48_000, F32, 2), &stream("MP3", 0, None, Some(128)), Plays::default());
+        let told = of(&on(48_000, F32, 2), &stream("MP3", 0, None, Some(128)), 0);
         assert!(told.changed.is_empty() && !told.file.iter().any(|(name, _)| *name == "Sample rate"));
     }
 
     #[test]
-    fn what_is_sent_is_told_once_an_output_is_open() {
+    fn what_is_sent_is_told_once_an_output_is_open_and_not_which_output_that_is() {
         let file = stream("MP3", 44_100, None, Some(320));
         let mut app = Model::default();
-        assert_eq!(of(&app, &file, Plays::default()).sent, []);
+        assert_eq!(of(&app, &file, 0).sent, []);
         let _ = update(&mut app, opened(48_000, cpal::SampleFormat::F32, 2));
-        let sent = of(&app, &file, Plays::default()).sent;
+        let sent = of(&app, &file, 0).sent;
         let says: Vec<_> = sent.iter().map(|(_, says)| says.as_str()).collect();
-        assert_eq!(says, ["48 kHz", "32-bit float", "Stereo", "System default"]);
+        assert_eq!(says, ["48 kHz", "32-bit float", "Stereo"]);
     }
 
     #[test]
