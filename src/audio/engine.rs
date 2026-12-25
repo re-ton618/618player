@@ -1168,11 +1168,12 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
         self.session.as_ref().is_some_and(Session::overlaps)
     }
 
-    /// As [`Self::settle_output`], but once no two files overlap: what goes
-    /// on on another output is the file that came in, alone. True as well
-    /// when it is yet to tell of another one then.
+    /// As [`Self::settle_output`], but while it plays once no two files
+    /// overlap: what goes on on another output is the file that came in,
+    /// alone. In a pause that is not heard, and Play is to be on the right
+    /// one. True as well when it is yet to tell of another one.
     fn settle_in_time(&mut self) -> bool {
-        self.unsettled = self.overlaps();
+        self.unsettled = self.playing && self.overlaps();
         if self.unsettled {
             let output = self.output.as_ref();
             return output.is_some_and(|output| output.opened().chosen != self.device);
@@ -1617,7 +1618,15 @@ impl Session {
     fn unqueue(&mut self, format: Format, begin: impl FnOnce() -> Feed) {
         if self.next_start().is_some() {
             let (heard, position) = (self.ticket, self.position(format));
-            self.seek(heard, position, begin);
+            // The file can not be opened any more: what there is of it is
+            // heard, the end that was mixed fading out by itself.
+            if !self.seek(heard, position, begin)
+                && let Some(mut mix) = self.mix.take()
+            {
+                let before = self.queued.len();
+                mix.finish(&mut self.queued);
+                self.fed += ((self.queued.len() - before) / format.channels) as u64;
+            }
         }
         self.next = None;
     }
@@ -1749,11 +1758,12 @@ impl Session {
         self.queued.extend(self.held.drain(..over));
     }
 
-    /// Gives what was held back out, before what was converted since.
+    /// Gives what was held back out, before what was converted since, and
+    /// its memory with it.
     fn let_go(&mut self) {
         if !self.held.is_empty() {
             self.held.extend(self.queued.drain(..));
-            self.queued.extend(self.held.drain(..));
+            self.queued = std::mem::take(&mut self.held).into();
         }
     }
 
@@ -1767,10 +1777,11 @@ impl Session {
         let alone = overlap.map_or(held, |overlap| held - overlap - block);
         self.queued.extend(self.held.drain(..alone as usize * format.channels));
         let mut start = self.fed + alone;
+        // Its memory goes with the mix, or now.
+        let ending = std::mem::take(&mut self.held);
         if overlap.is_some() {
             start += block;
-            let ending = self.held.drain(..).collect();
-            self.mix = Some(Mix::new(ending, format.channels, block as usize));
+            self.mix = Some(Mix::new(ending.into(), format.channels, block as usize));
         }
         self.overlap = start..start + overlap.unwrap_or_default();
         if let Some(next) = &mut self.next {
@@ -1807,6 +1818,11 @@ impl Session {
             // what is converted next is counted from nothing.
             self.queued.clear();
             self.queued_from = 0;
+            // Seconds that were held back went through here: their memory
+            // is not kept for the packets that follow.
+            if self.queued.capacity() > format.rate as usize * format.channels {
+                self.queued = Vec::new();
+            }
             if self.holding {
                 return;
             }
@@ -3454,6 +3470,43 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_file_that_is_gone_as_its_next_is_taken_back_still_finishes() {
+        let (first, second) = (sound(311.0, 0.4, 8.0), sound(740.0, 0.4, 8.0));
+        let (folder, mut session, mut source) = crossed(&first, &second, 3, MONO);
+        let mut heard = Vec::new();
+        while heard.len() < 9 * SECOND / 2 {
+            let _ = session.advance(MONO);
+            source.take_frames(&mut heard, 1, SECOND / 10);
+        }
+        assert!(session.mix.is_some());
+        std::fs::remove_file(folder.path().join("1.wav")).unwrap();
+        session.unqueue(MONO, || panic!("it can not be opened again"));
+        let (rest, events) = play_out(&mut session, &mut source, MONO);
+        assert_eq!(events.last(), Some(&Event::Finished { ticket: 1 }));
+        // To where it ends, but for what the converter had of the other.
+        assert_eq!(heard.len() + rest.len(), first.len());
+    }
+
+    #[test]
+    fn the_memory_of_what_was_held_back_is_given_back_with_and_without_an_overlap() {
+        let (first, second) = (sound(311.0, 0.4, 12.0), sound(740.0, 0.4, 12.0));
+        for called_off in [false, true] {
+            let (_folder, mut session, mut source) = crossed(&first, &second, 5, MONO);
+            let mut heard = Vec::new();
+            while session.held.len() < 5 * SECOND / 2 {
+                let _ = session.advance(MONO);
+                source.take_frames(&mut heard, 1, SECOND / 10);
+            }
+            if called_off {
+                session.next.as_mut().unwrap().fade = Duration::ZERO;
+            }
+            let _ = play_out(&mut session, &mut source, MONO);
+            assert_eq!(session.held.capacity(), 0, "called off: {called_off}");
+            assert!(session.queued.capacity() <= SECOND, "{}", session.queued.capacity());
+        }
+    }
+
+    #[test]
     fn the_end_of_a_file_is_not_decoded_much_faster_than_it_plays() {
         let first = sound(311.0, 0.4, 30.0);
         let (_folder, mut session, mut source) = crossed(&first, &first, 6, MONO);
@@ -3513,6 +3566,28 @@ pub(super) mod tests {
         let at = engine.position().as_secs_f64();
         assert!((3.05..3.25).contains(&at), "{at}");
         assert_eq!(devices_told(&events), [HEADPHONES]);
+    }
+
+    #[test]
+    fn an_output_chosen_in_a_pause_is_gone_to_at_once_also_while_two_files_overlap() {
+        // Chosen in the pause, or just before it.
+        for paused_first in [true, false] {
+            connect(&[DEFAULT, HEADPHONES]);
+            let folder = tempfile::tempdir().unwrap();
+            let (mut engine, events) = engine_on_devices();
+            overlapping(&mut engine, folder.path());
+            let choice = Command::Output(Some(HEADPHONES.to_owned()));
+            let both = if paused_first { [Command::Pause, choice] } else { [choice, Command::Pause] };
+            both.into_iter().for_each(|command| engine.handle(command));
+            engine.advance();
+            assert_eq!(playing_on(&engine), HEADPHONES);
+            assert_eq!(devices_told(&events), [DEFAULT, HEADPHONES]);
+
+            engine.handle(Command::Play);
+            assert!(!engine.overlaps());
+            assert_at(&engine, 1.0);
+            assert!(hear(&mut engine, 0.5) > 0.3);
+        }
     }
 
     #[test]
