@@ -12,7 +12,8 @@ use crate::app::store::Store;
 use crate::app::Message;
 use crate::theme::CHROME_BORDER_WIDTH;
 use crate::ui::{
-    self, chrome_button, chrome_text_button, label_column_row, section_title, strip, Icon, Tone,
+    self, chrome_text_button, Edge, Icon, label_column_row, section_title, sign_button, strip,
+    Tone,
 };
 
 const ROW_HEIGHT: f32 = 28.0 + CHROME_BORDER_WIDTH;
@@ -124,16 +125,14 @@ fn action_row(store: Store, action: Action) -> View {
                 .border_color(border)
         }))
         .child(when(bound, move || {
-            chrome_button(
+            sign_button(
                 Icon::Close,
                 CLEAR_ICON_SIZE,
                 "Turn off",
                 Tone::Danger,
+                Edge::Left,
                 move || send(KeyMessage::Bound(action, None)),
             )
-            .w(px(ROW_HEIGHT))
-            .border_l_1()
-            .border_color(border)
         }))
         .child(keys_cell(store, action))
 }

@@ -1,28 +1,21 @@
 //! Appearance: the theme the app is drawn in, whether it follows the
 //! album art, and how the playback bar shows the position and the volume.
 
-use nsh_base::{select, theme, SelectEntry, SelectItem};
+use nsh_base::{theme, SelectItem};
 use nsh_core::prelude::*;
 
-use super::{CELL_PADDING, CHOSEN_TINT};
 use crate::app::store::Store;
 use crate::app::Message;
-use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
-use crate::ui::{self, choices_row, label_column_row, section_title};
+use crate::theme as tokens;
+use crate::ui::{
+    self, choices_row, dropdown, Edge, Icon, label_column_row, section_title, Tone,
+};
 
-/// A ‹ or › cell: square to its row.
-const STEPPER_WIDTH: f32 = ui::ROW_HEIGHT + CHROME_BORDER_WIDTH;
+/// The sign of a cell that goes to the theme before or after.
+const SIGN_SIZE: f32 = 11.0;
 /// The list's trigger between them: fixed, wide enough for the longest
 /// name, so the steps stay put as the themes change.
 const PICKER_WIDTH: f32 = 180.0;
-const THEME_TEXT_SIZE: f32 = 11.0;
-/// The list of themes: its rows, its inset above and below them, and the
-/// most of it shown before it scrolls.
-const LIST_ROW_HEIGHT: f32 = 30.0;
-const LIST_PADDING: f32 = 4.0;
-const LIST_MAX_HEIGHT: f32 = 360.0;
-/// Clears the row's line under the trigger.
-const LIST_OFFSET: f32 = 1.0;
 
 /// Appearance: the theme, and how the playback bar shows the position
 /// and (a computer's) the volume and the quality.
@@ -83,8 +76,8 @@ fn quality_box(store: Store) -> View {
 fn theme_row(store: Store) -> View {
     let border = move || theme().border;
     let chosen = store.select(|model| model.theme);
-    let step = move |glyph: &'static str, label: &'static str, by: isize| {
-        ui::button(glyph, move || {
+    let step = move |sign, label: &'static str, by: isize| {
+        ui::sign_button(sign, SIGN_SIZE, label, Tone::Quiet, Edge::Left, move || {
             let at = tokens::Id::ALL
                 .iter()
                 .position(|id| *id == chosen.get_untracked())
@@ -92,69 +85,31 @@ fn theme_row(store: Store) -> View {
             let next = stepped(at, by, tokens::Id::ALL.len());
             store.dispatch(Message::ThemeChosen(tokens::Id::ALL[next]));
         })
-        .accessibility_label(label)
-        .w(px(STEPPER_WIDTH))
-        .justify_center()
-        .border_l_1()
-        .border_color(border)
     };
 
-    let trigger = view()
-        .size_full()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .px(px(CELL_PADDING))
-        .transition_colors()
-        .hover(|s| s.bg(move || theme().card))
-        .active(|s| s.bg(move || theme().border))
-        .child(
-            text(move || SharedString::from(chosen.get().label()))
-                .min_w(px(0.0))
-                .text_size(px(THEME_TEXT_SIZE))
-                .number_of_lines(1)
-                .text_color(move || theme().foreground),
-        );
-    let items: Vec<SelectItem> = tokens::Id::ALL
-        .into_iter()
-        .map(|id| SelectItem::new(id.slug(), id.label()))
-        .collect();
-    let list = select()
-        .items(items)
-        .value(move || SharedString::from(chosen.get().slug()))
-        .on_change(move |slug: &Option<SharedString>| {
-            if let Some(id) = slug.as_deref().and_then(tokens::Id::from_slug) {
+    let list = dropdown(
+        "Theme",
+        PICKER_WIDTH,
+        move || chosen.get().label().into(),
+        || tokens::Id::ALL.map(|id| SelectItem::new(id.slug(), id.label())).to_vec(),
+        move || chosen.get().slug().into(),
+        move |slug| {
+            if let Some(id) = tokens::Id::from_slug(slug) {
                 store.dispatch(Message::ThemeChosen(id));
             }
-        })
-        .accessibility_label("Theme")
-        .trigger(trigger)
-        .offset(px(LIST_OFFSET))
-        .popup_style(|s| {
-            s.py(px(LIST_PADDING))
-                .max_h(px(LIST_MAX_HEIGHT))
-                .bg(move || theme().popover)
-                .border_1()
-                .border_color(move || theme().border)
-        })
-        .item_style(|s| s.h(px(LIST_ROW_HEIGHT)).flex_row().items_center())
-        .item_class("focus:bg-card")
-        .render_item(move |entry: &SelectEntry| {
-            let id = tokens::Id::ALL[entry.index as usize];
-            let current = store.select(move |model| model.theme == id);
-            list_row(id, move || current.get())
-        })
-        .w(px(PICKER_WIDTH))
-        .flex_shrink_0()
-        .h_full()
-        .border_l_1()
-        .border_color(border);
+        },
+    )
+    .w(px(PICKER_WIDTH))
+    .flex_shrink_0()
+    .h_full()
+    .border_l_1()
+    .border_color(border);
 
     label_column_row("Theme")
         .child(view().flex_1().min_w(px(0.0)))
-        .child(step("\u{2039}", "Previous theme", -1))
+        .child(step(Icon::Back, "Previous theme", -1))
         .child(list)
-        .child(step("\u{203a}", "Next theme", 1))
+        .child(step(Icon::Open, "Next theme", 1))
 }
 
 /// "Match album art": Off, or On, where what plays with a cover draws the
@@ -178,31 +133,6 @@ fn adaptive_row(store: Store) -> View {
 /// `at` moved `by` along a list of `count`, going round at its ends.
 fn stepped(at: usize, by: isize, count: usize) -> usize {
     (at as isize + by).rem_euclid(count as isize) as usize
-}
-
-/// A theme in the list: its name; the `chosen` one's in the accent on a
-/// tint of it.
-fn list_row(id: tokens::Id, chosen: impl Fn() -> bool + Copy + 'static) -> View {
-    view()
-        .size_full()
-        .flex_row()
-        .items_center()
-        .px(px(CELL_PADDING))
-        .style_when(chosen, |s| {
-            s.bg(move || theme().primary.opacity(CHOSEN_TINT))
-        })
-        .child(
-            text(id.label())
-                .text_size(px(THEME_TEXT_SIZE))
-                .number_of_lines(1)
-                .text_color(move || {
-                    if chosen() {
-                        theme().primary
-                    } else {
-                        theme().popover_foreground
-                    }
-                }),
-        )
 }
 
 /// How the playback bar shows the volume: a speaker and a slider, a cell

@@ -4,6 +4,7 @@
 use nsh_base::{theme, ButtonElement, Input};
 use nsh_core::prelude::*;
 
+use super::{help_cell, Edge};
 use crate::app::Layout;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 
@@ -142,10 +143,31 @@ pub(crate) fn choices_row(
     name: &'static str,
     cells: impl IntoIterator<Item = ButtonElement>,
 ) -> View {
+    explained_row(name, None, cells)
+}
+
+/// A [`choices_row`] with a "?" between its name and its cells, for what a
+/// name does not say ([`help_cell`]). What is to be read before anything is
+/// chosen goes in a [`strip`](super::strip) under the row instead.
+pub(crate) fn asked_row(
+    name: &'static str,
+    help: &'static str,
+    cells: impl IntoIterator<Item = ButtonElement>,
+) -> View {
+    explained_row(name, Some(help), cells)
+}
+
+fn explained_row(
+    name: &'static str,
+    help: Option<&'static str>,
+    cells: impl IntoIterator<Item = ButtonElement>,
+) -> View {
     match Layout::current() {
-        Layout::Desktop => label_column_row(name).children(cells.into_iter().collect::<Vec<_>>()),
+        Layout::Desktop => label_column_row(name)
+            .children(help.map(|says| help_cell(says, Edge::Left)))
+            .children(cells.into_iter().collect::<Vec<_>>()),
         // The first line's edge is the line of what is over the row.
-        Layout::Mobile => wrap(name, cells)
+        Layout::Mobile => wrapped(name, help, cells)
             .mt(px(-CHROME_BORDER_WIDTH))
             .border_b_1()
             .border_color(move || theme().border),
@@ -158,6 +180,15 @@ pub(crate) fn choices_row(
 /// each owns the line over it. The left edge of one that starts a line is
 /// off the row's side.
 pub(crate) fn wrap(name: &'static str, cells: impl IntoIterator<Item = ButtonElement>) -> View {
+    wrapped(name, None, cells)
+}
+
+/// [`wrap`], with the "?" that says `help` right behind the name.
+fn wrapped(
+    name: &'static str,
+    help: Option<&'static str>,
+    cells: impl IntoIterator<Item = ButtonElement>,
+) -> View {
     let border = move || theme().border;
     let cells = cells.into_iter().map(|cell| {
         cell.flex_auto()
@@ -189,6 +220,15 @@ pub(crate) fn wrap(name: &'static str, cells: impl IntoIterator<Item = ButtonEle
                         .text_color(move || theme().muted_foreground),
                 ),
         )
+        .children(help.map(|says| {
+            view()
+                .min_h(px(ROW_HEIGHT + CHROME_BORDER_WIDTH))
+                .flex_shrink_0()
+                .flex_row()
+                .border_t_1()
+                .border_color(border)
+                .child(help_cell(says, Edge::Left))
+        }))
         .children(cells.collect::<Vec<_>>())
 }
 

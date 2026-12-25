@@ -5,7 +5,7 @@ use super::{BAR_ICON_SIZE, workspace::TAB_STRIP_HEIGHT};
 use crate::app::Message;
 use crate::app::store::store;
 use crate::app::tabs::{Kind, Message as TabMessage};
-use crate::ui::{Icon, Tone, chrome_glyph};
+use crate::ui::{Edge, Icon, sign_glyph, Tone};
 
 /// A menu row, and the menu's inset above and below its rows.
 const ROW_HEIGHT: f32 = 30.0;
@@ -52,11 +52,8 @@ pub(super) fn add_tab_menu(beside: Option<Kind>) -> impl IntoElement {
                 .border_color(move || theme().border)
         })
         .trigger(
-            chrome_glyph(Icon::Add, BAR_ICON_SIZE, "Open tab", Tone::Quiet)
-                .w(px(TAB_STRIP_HEIGHT + 1.0))
-                .h(px(TAB_STRIP_HEIGHT))
-                .border_r_1()
-                .border_color(move || theme().border),
+            sign_glyph(Icon::Add, BAR_ICON_SIZE, "Open tab", Tone::Quiet, Edge::Right)
+                .h(px(TAB_STRIP_HEIGHT)),
         )
         .children(
             Kind::ALL

@@ -16,7 +16,7 @@ use crate::app::thumbnails::Source;
 use crate::app::{Layout as Screen, Message};
 use crate::library::{Opinion, Track};
 use crate::theme as tokens;
-use crate::ui::{caption, chrome_button, hint, list, strip, Icon, Tone};
+use crate::ui::{caption, Edge, hint, Icon, list, sign_button, strip, Tone};
 
 /// The column titles: 28 and their bottom line, as the library's are.
 const HEADER_HEIGHT: f32 = 29.0;
@@ -183,8 +183,10 @@ fn queue(store: Store, layout: Layout) -> View {
                 .map(column)
                 .collect::<Vec<_>>(),
         );
+    // Over the rows' last cells, which are wider than the one beside it as
+    // the rows are taller.
     let order = view()
-        .w(px(row_height * 2.0))
+        .w(px(row_height * 3.0 - HEADER_HEIGHT))
         .h_full()
         .flex_shrink_0()
         .items_center()
@@ -192,16 +194,14 @@ fn queue(store: Store, layout: Layout) -> View {
         .border_l_1()
         .border_color(border)
         .child(title("ORDER"));
-    let clear = chrome_button(
+    let clear = sign_button(
         Icon::Close,
         ACTION_ICON_SIZE,
         "Clear queue",
         Tone::Danger,
+        Edge::Left,
         move || store.dispatch(Message::QueueClearPressed),
-    )
-    .w(px(row_height))
-    .border_l_1()
-    .border_color(border);
+    );
 
     let header = view()
         .h(px(HEADER_HEIGHT))
@@ -386,14 +386,18 @@ fn queue_row(
         );
 
     let action = move |icon, label, tone, message: fn(u64, usize) -> Message| {
-        chrome_button(icon, ACTION_ICON_SIZE, label, tone, move || {
-            if let Some((key, index)) = place() {
-                store.dispatch(message(key, index));
-            }
-        })
-        .w(px(row_height))
-        .border_l_1()
-        .border_color(border)
+        sign_button(
+            icon,
+            ACTION_ICON_SIZE,
+            label,
+            tone,
+            Edge::Left,
+            move || {
+                if let Some((key, index)) = place() {
+                    store.dispatch(message(key, index));
+                }
+            },
+        )
     };
 
     let line = view()

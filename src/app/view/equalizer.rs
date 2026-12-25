@@ -20,8 +20,8 @@ use crate::app::store::{store, Store};
 use crate::app::Message;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
-    self, bar_menu, caption, choices_row, chrome_button, chrome_text_button, label_column_row,
-    menu_divider, menu_row, scroll, section_title, Icon, Tone, LABEL_COLUMN_WIDTH,
+    self, bar_menu, caption, choices_row, chrome_text_button, Edge, Icon, label_column_row,
+    LABEL_COLUMN_WIDTH, menu_divider, menu_row, scroll, section_title, sign_button, Tone,
 };
 
 /// The faders' block, its bottom line included, and its inset above and
@@ -1254,16 +1254,14 @@ fn filter_row(store: Store, index: usize, open: Signal<Option<usize>>) -> View {
                         .child(switch("On", true)),
                 )
                 .child(
-                    chrome_button(
+                    sign_button(
                         Icon::Close,
                         FORGET_ICON_SIZE,
                         "Remove filter",
                         Tone::Danger,
+                        Edge::Left,
                         remove,
-                    )
-                    .w(px(FILTER_ROW_HEIGHT))
-                    .border_l_1()
-                    .border_color(border),
+                    ),
                 ),
         )
         .child(when(opened, move || filter_settings(store, index)))
@@ -1483,16 +1481,14 @@ fn kept_row(store: Store, name: SharedString) -> View {
         .border_color(border)
         .child(preset)
         .child(
-            chrome_button(
+            sign_button(
                 Icon::Close,
                 FORGET_ICON_SIZE,
                 "Delete preset",
                 Tone::Danger,
+                Edge::Left,
                 forget,
-            )
-            .w(px(KEPT_ROW_HEIGHT))
-            .border_l_1()
-            .border_color(border),
+            ),
         )
 }
 

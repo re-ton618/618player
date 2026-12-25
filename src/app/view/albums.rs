@@ -21,8 +21,8 @@ use crate::app::thumbnails::Source;
 use crate::app::{musicbrainz, tag_editor, Layout, Message};
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
-    caption, chrome_button, list, menu_divider, menu_row, strip, subject_menu, window_view, Icon,
-    PanelFit, Tone, SHOW_IN_FOLDER,
+    caption, Edge, Icon, list, menu_divider, menu_row, PanelFit, SHOW_IN_FOLDER, sign_button,
+    strip, subject_menu, Tone, window_view,
 };
 
 /// The block under a tile's cover: the album's name over who is on it,
@@ -449,20 +449,26 @@ fn header(store: Store, close: impl Fn() + Copy + 'static) -> View {
                 .child(identity)
                 .child(stats),
         )
-        .child(
-            chrome_button(
-                Icon::Close,
-                BAR_ICON_SIZE,
-                "Close album",
-                Tone::Danger,
-                close,
-            )
-            .w(px(CLOSE_CELL_SIZE))
-            .h(px(CLOSE_CELL_SIZE + CHROME_BORDER_WIDTH))
-            .border_l_1()
-            .border_b_1()
-            .border_color(border),
-        )
+        .child(corner(sign_button(
+            Icon::Close,
+            BAR_ICON_SIZE,
+            "Close album",
+            Tone::Danger,
+            Edge::Left,
+            close,
+        )))
+}
+
+/// The cell at the top end of a header that is taller than it, with its
+/// bottom line.
+pub(super) fn corner(cell: impl IntoElement) -> View {
+    view()
+        .h(px(CLOSE_CELL_SIZE + CHROME_BORDER_WIDTH))
+        .flex_shrink_0()
+        .flex_row()
+        .border_b_1()
+        .border_color(move || theme().border)
+        .child(cell)
 }
 
 /// The open album's cover, a square as tall as the header with its right

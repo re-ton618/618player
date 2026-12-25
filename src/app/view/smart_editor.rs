@@ -17,9 +17,9 @@ use crate::library::rules::Field;
 use crate::library::smart::By;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
-    bar_menu, caption, choice, chrome_accent_button, chrome_button, chrome_glyph, dropdown,
-    label_column_row, menu_row, scroll, select_once_open, selection, warning_strip, window_panel,
-    Icon, PanelFit, Tone,
+    bar_menu, caption, choice, chrome_accent_button, dropdown, Edge, Icon, label_column_row,
+    menu_row, PanelFit, scroll, select_once_open, selection, sign_button, sign_cell, sign_glyph,
+    Tone, warning_strip, window_panel,
 };
 
 const LABEL: &str = "Smart playlist";
@@ -42,8 +42,6 @@ const FIELD_WIDTH: f32 = 116.0;
 const ASK_WIDTH: f32 = 132.0;
 const NARROW_FIELD_WIDTH: f32 = 90.0;
 const NARROW_ASK_WIDTH: f32 = 126.0;
-/// The cell that offers the values there are.
-const VALUES_WIDTH: f32 = 28.0;
 const SMALL_ICON: f32 = 10.0;
 /// The lists the cells open are no narrower than what they offer is long.
 const LIST_WIDTH: f32 = 132.0;
@@ -127,12 +125,14 @@ fn editor(store: Store) -> impl IntoElement {
                             ),
                     )
                     .child(
-                        chrome_button(Icon::Close, BAR_ICON_SIZE, "Close", Tone::Danger, close)
-                            .w(px(TITLE_CELL))
-                            .h_full()
-                            .flex_shrink_0()
-                            .border_l_1()
-                            .border_color(border),
+                        sign_button(
+                            Icon::Close,
+                            BAR_ICON_SIZE,
+                            "Close",
+                            Tone::Danger,
+                            Edge::Left,
+                            close,
+                        ),
                     ),
             )
             .child(
@@ -310,9 +310,7 @@ fn rule_row(store: Store, key: u64, narrow: Memo<bool>) -> View {
     };
     let values_cell = move || {
         bar_menu(
-            chrome_glyph(Icon::SortDescending, SMALL_ICON, "Values", Tone::Quiet)
-                .w(px(VALUES_WIDTH))
-                .h_full(),
+            sign_glyph(Icon::SortDescending, SMALL_ICON, "Values", Tone::Quiet, Edge::None),
         )
         .child(dynamic(move || {
             let values = untracked(|| {
@@ -351,14 +349,16 @@ fn rule_row(store: Store, key: u64, narrow: Memo<bool>) -> View {
                 .child(when(offers, values_cell)),
         )
         .child(
-            chrome_button(Icon::Close, SMALL_ICON, "Remove rule", Tone::Danger, move || {
-                send(store, SmartMessage::RuleRemoved(key));
-            })
-            .w(px(ROW_HEIGHT))
-            .h_full()
-            .flex_shrink_0()
-            .border_l_1()
-            .border_color(border),
+            sign_button(
+                Icon::Close,
+                SMALL_ICON,
+                "Remove rule",
+                Tone::Danger,
+                Edge::Left,
+                move || {
+                    send(store, SmartMessage::RuleRemoved(key));
+                },
+            ),
         )
 }
 
@@ -372,7 +372,6 @@ fn add_rule(store: Store) -> impl IntoElement {
         .flex_row()
         .items_center()
         .gap(px(CELL_PADDING))
-        .px(px(CELL_PADDING))
         .border_b_1()
         .border_color(move || theme().border)
         .transition_colors()
@@ -381,7 +380,10 @@ fn add_rule(store: Store) -> impl IntoElement {
         .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
         .accessibility_label("Add rule")
         .on_press(move || send(store, SmartMessage::RuleAdded))
-        .child(Icon::Add.view(SMALL_ICON).text_color(move || theme().muted_foreground))
+        .child(
+            sign_cell(Edge::Right)
+                .child(Icon::Add.view(SMALL_ICON).text_color(move || theme().muted_foreground)),
+        )
         .child(
             text("Add rule")
                 .text_size(px(TEXT_SIZE))

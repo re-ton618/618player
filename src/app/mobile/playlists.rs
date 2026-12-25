@@ -18,8 +18,9 @@ use crate::app::view::{
 };
 use crate::app::Message;
 use crate::theme as tokens;
-use crate::ui::{bar_menu, caption, chrome_glyph, menu_row, scroll, strip, subject_menu};
-use crate::ui::{Icon, Tone};
+use crate::ui::{
+    bar_menu, caption, Edge, Icon, menu_row, scroll, sign_glyph, strip, subject_menu, Tone,
+};
 
 const KIND: Kind = Kind::Playlists;
 /// The index's title: inset as its rows are, and its tag.
@@ -116,11 +117,8 @@ fn index(store: Store, pages: Pages) -> View {
         .child(
             add_menu(
                 store,
-                chrome_glyph(Icon::Add, ICON_SIZE, "Add playlist", Tone::Quiet)
-                    .w(px(BAR_HEIGHT))
-                    .h(px(BAR_HEIGHT))
-                    .border_l_1()
-                    .border_color(border),
+                sign_glyph(Icon::Add, ICON_SIZE, "Add playlist", Tone::Quiet, Edge::Left)
+                    .h(px(BAR_HEIGHT)),
             ),
         );
 
@@ -191,7 +189,6 @@ fn row(store: Store, pages: Pages, entry: Entry) -> impl IntoElement {
 /// The chosen playlist's page: the bar back to the index, whose ⋯ renames,
 /// exports or deletes it, over its header and its tracks.
 fn playlist(store: Store, pages: Pages) -> View {
-    let border = move || theme().border;
     let chosen = store.select(|model| {
         model
             .playlists
@@ -205,11 +202,8 @@ fn playlist(store: Store, pages: Pages) -> View {
     });
 
     let menu = bar_menu(
-        chrome_glyph(Icon::More, ICON_SIZE, "Playlist menu", Tone::Quiet)
-            .w(px(BAR_HEIGHT))
-            .h(px(BAR_HEIGHT))
-            .border_l_1()
-            .border_color(border),
+        sign_glyph(Icon::More, ICON_SIZE, "Playlist menu", Tone::Quiet, Edge::Left)
+            .h(px(BAR_HEIGHT)),
     )
     .child(smart_rows(
         store,

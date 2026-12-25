@@ -14,13 +14,15 @@ use crate::app::view::room::{guests_keep, votes_to_skip, GUESTS_KEEP, VOTES_TO_S
 use crate::app::Message;
 use crate::library::Leveling;
 use crate::theme::CHROME_BORDER_WIDTH;
-use crate::ui::{self, choices_row, label_column_row, progress_fill, section_title};
+use crate::ui::{
+    self, choices_row, Edge, Icon, label_column_row, progress_fill, section_title, Tone,
+};
 
 const VOLUME_TEXT_SIZE: f32 = 11.0;
 /// A − or + that does nothing for now.
 const UNREADY_OPACITY: f32 = 0.35;
-/// A − or + cell of the volume: square to its row.
-const STEPPER_WIDTH: f32 = ui::ROW_HEIGHT + CHROME_BORDER_WIDTH;
+/// The sign of a cell that makes something more or less.
+const SIGN_SIZE: f32 = 11.0;
 /// How far a press of − or + moves the volume, in percent.
 const VOLUME_STEP: u8 = 5;
 const MAX_VOLUME: u8 = 100;
@@ -111,14 +113,10 @@ pub(super) fn page(store: Store) -> View {
         .border_l_1()
         .border_color(border)
     };
-    let step = move |label, change: fn(u8) -> u8| {
-        ui::button(label, move || {
+    let step = move |sign, label, change: fn(u8) -> u8| {
+        ui::sign_button(sign, SIGN_SIZE, label, Tone::Quiet, Edge::Left, move || {
             store.dispatch(Message::VolumeChanged(change(volume.get_untracked())))
         })
-        .w(px(STEPPER_WIDTH))
-        .justify_center()
-        .border_l_1()
-        .border_color(border)
     };
     #[cfg(not(target_os = "android"))]
     let discord_presence = store.select(|model| model.discord_presence);
@@ -135,28 +133,20 @@ pub(super) fn page(store: Store) -> View {
     let crossfade = store.select(|model| model.crossfade);
     let shown_crossfade = store.select(|model| SharedString::from(crossfade::said(model)));
     let in_a_room = store.select(crossfade::off_in_a_room);
-    let crossfade_step = move |label, change: fn(u8) -> u8| {
-        ui::button(label, move || {
+    let crossfade_step = move |sign, label, change: fn(u8) -> u8| {
+        ui::sign_button(sign, SIGN_SIZE, label, Tone::Quiet, Edge::Left, move || {
             let seconds = change(crossfade.get_untracked());
             store.dispatch(Message::CrossfadeChosen(seconds));
         })
         .disabled(in_a_room)
         .style_when(in_a_room, |s| s.opacity(UNREADY_OPACITY))
-        .w(px(STEPPER_WIDTH))
-        .justify_center()
-        .border_l_1()
-        .border_color(border)
     };
-    let listen_step = move |label, change: fn(u8) -> u8| {
-        ui::button(label, move || {
+    let listen_step = move |sign, label, change: fn(u8) -> u8| {
+        ui::sign_button(sign, SIGN_SIZE, label, Tone::Quiet, Edge::Left, move || {
             store.dispatch(Message::ListenPercentChosen(change(
                 listen_percent.get_untracked(),
             )))
         })
-        .w(px(STEPPER_WIDTH))
-        .justify_center()
-        .border_l_1()
-        .border_color(border)
     };
     let value = move |shown: Memo<SharedString>| {
         view()
@@ -195,10 +185,10 @@ pub(super) fn page(store: Store) -> View {
         .child(
             label_column_row("Volume")
                 .child(value(shown_volume))
-                .child(step("\u{2212}", |volume| {
+                .child(step(Icon::Less, "Quieter", |volume| {
                     volume.saturating_sub(VOLUME_STEP)
                 }))
-                .child(step("+", |volume| {
+                .child(step(Icon::Add, "Louder", |volume| {
                     volume.saturating_add(VOLUME_STEP).min(MAX_VOLUME)
                 })),
         )
@@ -207,8 +197,8 @@ pub(super) fn page(store: Store) -> View {
         .child(
             label_column_row("Crossfade")
                 .child(value(shown_crossfade))
-                .child(crossfade_step("\u{2212}", |seconds| seconds.saturating_sub(1)))
-                .child(crossfade_step("+", |seconds| {
+                .child(crossfade_step(Icon::Less, "Shorter crossfade", |seconds| seconds.saturating_sub(1)))
+                .child(crossfade_step(Icon::Add, "Longer crossfade", |seconds| {
                     seconds.saturating_add(1).min(crossfade::MAX_SECONDS)
                 })),
         )
@@ -216,10 +206,10 @@ pub(super) fn page(store: Store) -> View {
         .child(
             label_column_row("Counts as played")
                 .child(value(shown_listen_percent))
-                .child(listen_step("\u{2212}", |percent| {
+                .child(listen_step(Icon::Less, "Less of a track", |percent| {
                     percent.saturating_sub(LISTEN_STEP).max(MIN_LISTEN_PERCENT)
                 }))
-                .child(listen_step("+", |percent| {
+                .child(listen_step(Icon::Add, "More of a track", |percent| {
                     percent.saturating_add(LISTEN_STEP).min(MAX_LISTEN_PERCENT)
                 })),
         );

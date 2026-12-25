@@ -13,6 +13,8 @@ pub(crate) enum Icon {
     Maximize,
     Close,
     Add,
+    /// A minus: less of something.
+    Less,
     Previous,
     Play,
     Pause,
@@ -98,6 +100,7 @@ impl Icon {
             Self::Favourite => {
                 r#"<path fill="currentColor" d="M12 20 4 12a5 5 0 0 1 8-6 5 5 0 0 1 8 6z"/>"#
             }
+            Self::Less => r#"<path d="M5 12h14"/>"#,
             Self::Mixed => r#"<path d="M6 12h12"/>"#,
             Self::Star => {
                 r#"<path fill="currentColor" d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z"/>"#

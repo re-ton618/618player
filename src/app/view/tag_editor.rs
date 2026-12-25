@@ -17,8 +17,8 @@ use crate::app::Message;
 use super::BAR_ICON_SIZE;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
-    caption, chrome_accent_button, chrome_button, chrome_text_button, hint, scroll, selection,
-    strip, warning_strip, window_panel, Icon, PanelFit, Tone,
+    caption, chrome_accent_button, chrome_text_button, Edge, hint, Icon, PanelFit, scroll,
+    selection, sign_button, strip, Tone, warning_strip, window_panel,
 };
 
 const LABEL: &str = "Edit tags";
@@ -183,12 +183,14 @@ fn editor(store: Store) -> impl IntoElement {
                             ),
                     )
                     .child(
-                        chrome_button(Icon::Close, BAR_ICON_SIZE, "Close", Tone::Danger, close)
-                            .w(px(TITLE_CELL))
-                            .h_full()
-                            .flex_shrink_0()
-                            .border_l_1()
-                            .border_color(border),
+                        sign_button(
+                            Icon::Close,
+                            BAR_ICON_SIZE,
+                            "Close",
+                            Tone::Danger,
+                            Edge::Left,
+                            close,
+                        ),
                     ),
             )
             .child(

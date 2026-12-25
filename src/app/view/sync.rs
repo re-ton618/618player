@@ -15,7 +15,7 @@ use crate::app::sync::{
 use crate::app::{Message, Model};
 use crate::platform::sync::{Device, DeviceId, Way};
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
-use crate::ui::{self, caption, hint, section_title, Icon};
+use crate::ui::{self, caption, hint, section_title, Tick, tick_cell};
 
 /// A line of a list, and its bottom line: two lines of text, as tall as a
 /// finger needs.
@@ -26,11 +26,7 @@ const TITLE_TEXT_SIZE: f32 = 12.0;
 const TAG_TEXT_SIZE: f32 = 10.0;
 const TAG_LETTER_SPACING: f32 = 0.8;
 const NAMES_GAP: f32 = 2.0;
-/// The cell a line is ticked in, the box in it and its mark; a song is as
-/// far in as its album's cell is wide.
-const TICK_WIDTH: f32 = 40.0;
-const TICK_SIZE: f32 = 14.0;
-const TICK_MARK_SIZE: f32 = 10.0;
+/// How far in a song's name is under its album's.
 const SONG_INSET: f32 = 20.0;
 /// The fill of the chosen way: 10% of the accent.
 const CHOSEN_TINT: f32 = 0.1;
@@ -689,7 +685,7 @@ fn entry_row(store: Store, entry: Entry) -> View {
             .border_color(border)
             .bg(move || theme().card);
         return line.child(
-            ticks.child(tick(ticked)).child(
+            ticks.child(tick_cell(move || ticked.into())).child(
                 view()
                     .flex_1()
                     .min_w(px(0.0))
@@ -707,7 +703,8 @@ fn entry_row(store: Store, entry: Entry) -> View {
         );
     }
     let inset = if matches!(line, Line::Song(_)) { SONG_INSET } else { 0.0 };
-    let line_row = row().child(ticks.pl(px(inset)).child(tick(ticked)).child(two_lines(title, detail)));
+    let names = two_lines(title, detail).pl(px(CELL_PADDING + inset));
+    let line_row = row().child(ticks.child(tick_cell(move || ticked.into())).child(names));
     match (is_open, line) {
         (Some(is_open), Line::Album(album)) => {
             line_row.child(cell(if is_open { "Hide songs" } else { "Show songs" }, move || {
@@ -718,32 +715,14 @@ fn entry_row(store: Store, entry: Entry) -> View {
     }
 }
 
-/// The cell of a tick: a box, with a mark in it when what it is of goes, and
-/// a line when some of it does.
-fn tick(ticked: Ticked) -> View {
-    let is_on = ticked != Ticked::None;
-    let mark = match ticked {
-        Ticked::All => Some(Icon::Check),
-        Ticked::Some => Some(Icon::Mixed),
-        Ticked::None => None,
-    };
-    let filled = view()
-        .w(px(TICK_SIZE))
-        .h(px(TICK_SIZE))
-        .items_center()
-        .justify_center()
-        .border_1()
-        .border_color(move || if is_on { theme().primary } else { theme().muted_foreground })
-        .when_some(mark, |filled, mark| {
-            filled.child(mark.view(TICK_MARK_SIZE).text_color(move || theme().primary))
-        });
-    view()
-        .w(px(TICK_WIDTH))
-        .h(px(LINE_HEIGHT - CHROME_BORDER_WIDTH))
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .child(filled)
+impl From<Ticked> for Tick {
+    fn from(ticked: Ticked) -> Self {
+        match ticked {
+            Ticked::All => Self::On,
+            Ticked::Some => Self::Part,
+            Ticked::None => Self::Off,
+        }
+    }
 }
 
 // Under way.

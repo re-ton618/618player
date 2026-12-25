@@ -5,6 +5,25 @@
 //! the whole cell on hover (`background`) and press (`border`). Lines are
 //! the cells' own edges, drawn by whoever owns the seam.
 
+/// The bars' cell look: `background` on hover, `border` while pressed, a
+/// ring on keyboard focus. A macro, as views and components take state
+/// styles through different traits.
+macro_rules! chrome_states {
+    ($element:expr) => {{
+        $element
+            .group()
+            .h_full()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .transition_colors()
+            .hover(|s| s.bg(move || theme().background))
+            .active(|s| s.bg(move || theme().border))
+            .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
+    }};
+}
+
 mod dialogs;
 mod dropdown;
 mod icons;
@@ -14,6 +33,7 @@ mod progress;
 mod rows;
 mod scrollbar;
 mod scrolling;
+mod signs;
 
 use nsh_base::{theme, ButtonElement};
 use nsh_core::prelude::*;
@@ -28,12 +48,15 @@ pub(crate) use menus::{
 pub(crate) use panel::{window_panel, window_view, PanelFit};
 pub(crate) use progress::{progress_fill, progress_line};
 pub(crate) use rows::{
-    accent_button, button, choice, choices_row, field, label_column_row, section_title,
+    accent_button, asked_row, button, choice, choices_row, field, label_column_row, section_title,
     select_once_open, select_text, wrap, Field,
     LABEL_COLUMN_WIDTH, ROW_HEIGHT,
 };
 pub(crate) use scrollbar::use_app_scrollbars;
 pub(crate) use scrolling::{list, put_keyboard_away, scroll};
+pub(crate) use signs::{
+    help_cell, sign_button, sign_cell, sign_glyph, tick_cell, Edge, Tick,
+};
 
 use crate::theme as tokens;
 
@@ -69,25 +92,6 @@ pub(crate) enum Tone {
     /// …the success color (the maximize button; none on macOS).
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     Success,
-}
-
-/// The bars' cell look: `background` on hover, `border` while pressed, a
-/// ring on keyboard focus. A macro, as views and components take state
-/// styles through different traits.
-macro_rules! chrome_states {
-    ($element:expr) => {{
-        $element
-            .group()
-            .h_full()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .transition_colors()
-            .hover(|s| s.bg(move || theme().background))
-            .active(|s| s.bg(move || theme().border))
-            .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
-    }};
 }
 
 /// A square, borderless cell of the top and playback bars and the tab
