@@ -49,7 +49,7 @@ use nsh_core::prelude::*;
 
 use super::view::{
     album_view, artist_view, genre_view, mix_view, pick_playlist, pick_song, playlist_notice,
-    playlist_prompt, tag_editor, update_prompt,
+    playlist_prompt, tag_editor, tag_saves, update_prompt,
 };
 use pages::Pages;
 use split::Split;
@@ -87,6 +87,7 @@ pub(crate) fn root() -> impl IntoElement {
                 .gap(px(REGION_GAP))
                 .child(top_bar::top_bar(split))
                 .child(workspace::workspace(split, pages))
+                .child(tag_saves())
                 .child(playback::playback_bar()),
         )
         .child(album_view())

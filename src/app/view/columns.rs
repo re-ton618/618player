@@ -9,7 +9,9 @@ use nsh_core::prelude::*;
 use super::format::timestamp;
 use crate::app::dates;
 use crate::app::lists::Column;
-use crate::library::{SortColumn, Track};
+use crate::library::{Opinion, Rating, SortColumn, Track};
+use crate::theme as tokens;
+use crate::ui::Icon;
 
 /// A column of a few figures (a year, a length, a count), and the least a
 /// column of dates is: room for its title and the mark of its order.
@@ -20,6 +22,13 @@ const DATE_CHARACTER_WIDTH: f32 = 7.0;
 /// quality): room for "320 kbps", and for its title and the mark of its
 /// order.
 const WORD_WIDTH: f32 = 72.0;
+/// The column of the favourites' mark: room for its title and the mark of
+/// its order.
+const FAVOURITE_WIDTH: f32 = 88.0;
+const FAVOURITE_SIZE: f32 = 11.0;
+/// A rating's five stars, which fit in [`WORD_WIDTH`].
+const STAR_SIZE: f32 = 11.0;
+const STAR_GAP: f32 = 2.0;
 
 /// A column's width: a share of the free space, or fixed and right-aligned.
 #[derive(Clone, Copy)]
@@ -52,6 +61,8 @@ pub(super) const fn title(column: Column) -> &'static str {
         Column::Quality => "QUALITY",
         Column::Added => "ADDED",
         Column::Plays => "PLAYS",
+        Column::Favourite => "FAVOURITE",
+        Column::Rating => "RATING",
     }
 }
 
@@ -71,6 +82,8 @@ pub(super) const fn sort(column: Column) -> SortColumn {
         Column::Quality => SortColumn::Quality,
         Column::Added => SortColumn::Added,
         Column::Plays => SortColumn::Plays,
+        Column::Favourite => SortColumn::Favourite,
+        Column::Rating => SortColumn::Rating,
     }
 }
 
@@ -82,14 +95,16 @@ pub(super) fn width(column: Column, dates: dates::Format) -> Width {
         Column::Artist | Column::AlbumArtist => Width::Portion(3.0),
         Column::Genre => Width::Portion(2.0),
         Column::Year | Column::Track | Column::Time | Column::Plays => Width::Fixed(FIGURE_WIDTH),
-        Column::Format | Column::Quality => Width::Fixed(WORD_WIDTH),
+        Column::Format | Column::Quality | Column::Rating => Width::Fixed(WORD_WIDTH),
+        Column::Favourite => Width::Fixed(FAVOURITE_WIDTH),
         Column::Added => {
             Width::Fixed((dates.longest() as f32 * DATE_CHARACTER_WIDTH).max(FIGURE_WIDTH))
         }
     }
 }
 
-/// What the column tells of `track`: nothing of what its tags leave out.
+/// What the column tells of `track` in words: nothing of what its tags
+/// leave out, nor of what it draws ([`drawn`]).
 pub(super) fn cell(column: Column, track: &Track, dates: dates::Format) -> String {
     let named = |value: &Option<String>| value.clone().unwrap_or_default();
     let counted = |value: Option<u32>| value.map(|value| value.to_string()).unwrap_or_default();
@@ -109,7 +124,62 @@ pub(super) fn cell(column: Column, track: &Track, dates: dates::Format) -> Strin
             .unwrap_or_default(),
         Column::Added => timestamp(track.modified_ns, dates).unwrap_or_default(),
         Column::Plays => track.play_count.to_string(),
+        Column::Favourite | Column::Rating => String::new(),
     }
+}
+
+/// What the column draws of a track, in `color`, where it draws rather
+/// than writes: the mark of a favourite, or the stars of a rated track.
+/// None for a column of words ([`cell`]).
+pub(super) fn drawn(
+    column: Column,
+    opinion: impl Fn() -> Opinion + Copy + 'static,
+    color: impl Fn() -> AdaptiveColor + Copy + 'static,
+) -> Option<AnyElement> {
+    match column {
+        Column::Favourite => Some(
+            when(
+                move || opinion().favourite.value,
+                move || {
+                    view()
+                        .role(AccessibilityRole::Image)
+                        .label("Favourite")
+                        .child(Icon::Favourite.view(FAVOURITE_SIZE).text_color(color))
+                },
+            )
+            .into_element(),
+        ),
+        Column::Rating => Some(stars(move || opinion().rating.value, color).into_element()),
+        _ => None,
+    }
+}
+
+/// The five stars of a rating, those given in `color`; nothing without a
+/// rating.
+pub(super) fn stars(
+    rating: impl Fn() -> Option<Rating> + 'static,
+    color: impl Fn() -> AdaptiveColor + Copy + 'static,
+) -> impl IntoElement {
+    let rating = computed(rating);
+    dynamic(move || {
+        let given = rating.get().map_or(0, Rating::stars);
+        if given == 0 {
+            return view().into_element();
+        }
+        view()
+            .flex_row()
+            .gap(px(STAR_GAP))
+            .role(AccessibilityRole::Image)
+            .label(format!("{given} of 5 stars"))
+            .children((1..=5).map(|nth| {
+                if nth <= given {
+                    Icon::Star.view(STAR_SIZE).text_color(color)
+                } else {
+                    Icon::StarEmpty.view(STAR_SIZE).text_color(tokens::text_faint)
+                }
+            }))
+            .into_element()
+    })
 }
 
 #[cfg(test)]

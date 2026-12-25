@@ -20,6 +20,27 @@ pub(super) struct DiscoveredTrack {
     pub(super) file_identity: Option<String>,
 }
 
+/// Whoever has folders walked by [`scan`], and what the walk asks of them.
+pub(super) trait Walks {
+    /// Whether the file at this path, as large and as old as this, is one
+    /// whose identity is on record.
+    fn knows(&self, path: &Path, size: u64, modified_ns: i64) -> bool;
+
+    /// The walk is between two files. On a slow drive it goes on for
+    /// minutes: what must not wait for its end is done here.
+    fn between_files(&mut self);
+}
+
+/// A test has no more to say than which files are known.
+#[cfg(test)]
+impl<F: Fn(&Path, u64, i64) -> bool> Walks for F {
+    fn knows(&self, path: &Path, size: u64, modified_ns: i64) -> bool {
+        self(path, size, modified_ns)
+    }
+
+    fn between_files(&mut self) {}
+}
+
 /// Whether a file's identity comes with what the walk has of it anyway.
 /// Where it does not it takes an open of the file, which [`scan`] spares
 /// the files it is told are known.
@@ -34,8 +55,8 @@ const IDENTITY_COMES_WITH_THE_WALK: bool = cfg!(not(windows));
 /// still being written; the watcher has the folder scanned again once the
 /// writes go quiet.
 ///
-/// The identity does take an open there, so a file that `known` answers
-/// for, asked with its path, size and time, is left without one: whoever
+/// The identity does take an open there, so a file that `walker` says it
+/// knows ([`Walks::knows`]) is left without one: whoever
 /// knows it has its identity from an earlier scan. That gives up seeing
 /// another file put at a known path that is as large and as old to the
 /// 100 ns. It is taken for the file that was there until it changes.
@@ -45,10 +66,11 @@ const IDENTITY_COMES_WITH_THE_WALK: bool = cfg!(not(windows));
 pub(super) fn scan(
     root: &Path,
     directory: &Path,
-    known: impl Fn(&Path, u64, i64) -> bool,
+    walker: &mut impl Walks,
 ) -> Vec<DiscoveredTrack> {
     let mut tracks = Vec::new();
     for result in WalkDir::new(directory).follow_links(false).min_depth(1) {
+        walker.between_files();
         let entry = match result {
             Ok(entry) => entry,
             Err(error) => {
@@ -77,7 +99,7 @@ pub(super) fn scan(
         };
         let relative_path = relative_path.to_path_buf();
         let (size, modified_ns) = (metadata.len(), modified_ns(&metadata));
-        let file_identity = (IDENTITY_COMES_WITH_THE_WALK || !known(&path, size, modified_ns))
+        let file_identity = (IDENTITY_COMES_WITH_THE_WALK || !walker.knows(&path, size, modified_ns))
             .then(|| file_identity(&path, &metadata))
             .flatten();
 
@@ -203,7 +225,7 @@ mod tests {
 
     /// A scan for a library that knows none of the files.
     fn scan(root: &Path, directory: &Path) -> Vec<DiscoveredTrack> {
-        super::scan(root, directory, |_, _, _| false)
+        super::scan(root, directory, &mut |_: &Path, _, _| false)
     }
 
     #[test]
@@ -330,7 +352,7 @@ mod tests {
         fs::write(root.path().join("new.flac"), [1, 2, 3])?;
         let asked = std::cell::RefCell::new(Vec::new());
 
-        let tracks = super::scan(root.path(), root.path(), |path, size, modified_ns| {
+        let tracks = super::scan(root.path(), root.path(), &mut |path: &Path, size, modified_ns| {
             asked
                 .borrow_mut()
                 .push((path.to_path_buf(), size, modified_ns));

@@ -936,6 +936,29 @@ mod tests {
         assert_eq!(queued(&app), [1]);
     }
 
+    /// A menu has the song of its row from when it opens (`track_menu`):
+    /// what it asks for is that song's, though the rows moved since.
+    #[test]
+    fn a_songs_menu_deletes_the_song_it_was_opened_on_though_a_scan_moved_the_rows() {
+        let mut app = app(&["/m"], &["/m/a/1.flac", "/m/k.flac", "/m/l.flac"]);
+        go(&mut app, "/m");
+        // Under the one folder, the first song.
+        let at_row = |app: &Model, row| app.listed_track(Listing::Folder, row).cloned();
+        assert!(at_row(&app, 0).is_none(), "a folder is no song");
+        let opened_on = at_row(&app, 1).unwrap();
+        assert_eq!(opened_on.path, Path::new("/m/k.flac"));
+
+        // A scan finds a folder and a song that come before it.
+        let mut found = songs_at(&["/m/a/1.flac", "/m/k.flac", "/m/l.flac", "/m/b/2.flac", "/m/c.flac"]);
+        told(&mut app, LibraryEvent::Changed(found.split_off(3)));
+        assert_ne!(at_row(&app, 1).map(|track| track.id), Some(opened_on.id));
+
+        let deleted = app_update(&mut app, AppMessage::DeleteFilePressed(opened_on.id));
+        assert!(
+            matches!(&deleted[..], [Effect::DeleteFile { path, .. }] if *path == opened_on.path)
+        );
+    }
+
     #[test]
     fn a_double_click_opens_one_folder_and_presses_nothing_it_brings_up() {
         let mut app = app(&["/music"], &NESTED);

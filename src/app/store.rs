@@ -25,6 +25,11 @@ use crate::library::{self, Library, m3u, tag_writer};
 use crate::platform::mornye;
 use crate::platform::room::Link;
 
+/// How long closing the app waits for the library to write what the user
+/// did last, at most. It is done at once but behind a batch of tags that is
+/// being read, which a slow drive takes its time for.
+const CLOSING_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The bytes of decoded pictures kept, the ones on screen (which always
 /// are) among them; a picture costs its pixels and their copy on the GPU.
 const MOST_PICTURES: usize = 64 << 20;
@@ -148,6 +153,7 @@ impl Store {
         super::input::bind(store);
         super::media_session::bind(store, player_for_media);
         super::sleep_timer::bind(store);
+        super::tag_saves::bind(store);
         store.request_audio_access();
         store.follow_artwork(drawn_theme);
         // A newer version, at launch and then as often as the user chose;
@@ -738,7 +744,7 @@ impl Store {
                 }
                 Effect::SyncLibrary => self
                     .library
-                    .with(|library| library.sync(std::time::Duration::from_secs(1))),
+                    .with(|library| library.sync(CLOSING_PATIENCE)),
             }
         }
     }
