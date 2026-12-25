@@ -30,6 +30,9 @@ pub(crate) use system::{
 /// and hands it to the system's installer.
 pub(crate) mod updates;
 
+/// Questions to services on the web.
+pub(crate) mod web;
+
 /// Discord shows no phone's music.
 #[cfg(target_os = "android")]
 pub(crate) mod presence {

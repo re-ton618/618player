@@ -18,7 +18,7 @@ use crate::app::listing::Listing;
 use crate::app::selection::leave_or;
 use crate::app::store::{store, Store};
 use crate::app::thumbnails::Source;
-use crate::app::{tag_editor, Layout, Message};
+use crate::app::{musicbrainz, tag_editor, Layout, Message};
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
     caption, chrome_button, menu_divider, menu_row, strip, subject_menu,
@@ -252,6 +252,9 @@ fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl
             .when(tag_editor::OFFERED, |menu| {
                 menu.child(menu_row("Edit Tags\u{2026}", move || {
                     ask(&|album| Message::TagEditor(tag_editor::Message::AlbumPressed(album)))
+                }))
+                .child(menu_row("Look Up on MusicBrainz\u{2026}", move || {
+                    ask(&|album| Message::MusicBrainz(musicbrainz::Message::AlbumPressed(album)))
                 }))
             })
     })

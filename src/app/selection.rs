@@ -568,6 +568,7 @@ pub(super) fn bind(store: Store) {
 fn bound(model: &Model, updating: bool) -> (bool, bool) {
     let busy = updating
         || model.tag_editor.editor().is_some()
+        || model.musicbrainz.look().is_some()
         || model.playlists.prompt.is_some()
         || model.playlists.editor.is_some()
         || model.playlists.notice().is_some()

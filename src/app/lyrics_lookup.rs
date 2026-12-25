@@ -18,7 +18,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use nsh_core::platform::{HttpCache, HttpRequest};
 use nsh_core::prelude::*;
 
 use super::lyrics::Shown;
@@ -27,6 +26,7 @@ use super::store::Store;
 use super::{room, Effect, Message as AppMessage, Model};
 use crate::library::lrclib::{Answer, Found, Lookup, Question};
 use crate::library::{parse_lyrics, LibraryCommand};
+use crate::platform::web;
 
 const HEADER: &str = "618player-lyrics-lookup-v1";
 /// Who asks, as LRCLIB wants to be told.
@@ -35,8 +35,6 @@ const USER_AGENT: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     " (https://github.com/re-ton618/618player)"
 );
-/// How long an answer is waited for.
-const PATIENCE: Duration = Duration::from_secs(30);
 /// The least time between an answer and the next question.
 const PAUSE: Duration = Duration::from_millis(500);
 /// How long nothing is asked after there was no answer: the computer is
@@ -294,16 +292,7 @@ pub(super) fn carry_out(store: Store, work: Work) {
 /// Asks LRCLIB. It is told who asks, and no other address is followed to:
 /// the user agreed to this one.
 async fn ask(question: &Question) -> Answer {
-    let mut request = HttpRequest::get(question.url())
-        .header("User-Agent", USER_AGENT)
-        .cache(HttpCache::NoStore);
-    request.follow_redirects = false;
-    let response = tokio::select! {
-        biased;
-        response = fetch(request) => response,
-        () = timer(PATIENCE) => Err("no answer in time".to_owned()),
-    };
-    let answer = match response {
+    let answer = match web::get(question.url(), USER_AGENT, false).await {
         Ok(response) => question.answer(
             response.status(),
             response.header("Retry-After"),

@@ -91,6 +91,11 @@ impl Trust {
     /// What the user may say, the person having been let in: nothing to one
     /// whose player knows of no trust.
     pub(in crate::app) fn offers(&self) -> Vec<Offer> {
+        // A friend here already: taking back a yes to them would end it as
+        // well, and says so.
+        if let Some(friend) = self.friend() {
+            return vec![Offer::Remove(friend)];
+        }
         let word = if self.standing.wished {
             // Asked, both answers are in a row of their own.
             None
@@ -101,8 +106,7 @@ impl Trust {
         } else {
             None
         };
-        let remove = self.friend().map(Offer::Remove);
-        word.map(Offer::Say).into_iter().chain(remove).collect()
+        word.map(Offer::Say).into_iter().collect()
     }
 
     /// What the person, called `name`, asks: to be trusted. One who is a
@@ -180,6 +184,8 @@ mod tests {
         assert_eq!(friend.offers(), [Offer::Remove(ada)]);
         friend.standing.wished = true;
         assert!(friend.asks("Ada").unwrap().contains("stay on your list"));
+        (friend.standing.wished, friend.standing.waiting) = (false, true);
+        assert_eq!(friend.offers(), [Offer::Remove(ada)]);
     }
 
     #[test]

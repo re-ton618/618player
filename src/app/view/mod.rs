@@ -8,6 +8,7 @@ mod folders;
 mod format;
 mod mixes;
 mod mornye;
+mod musicbrainz;
 mod now_playing;
 mod open_view;
 mod playback;
@@ -49,6 +50,7 @@ pub(super) use format::{
     count, file_name, file_size, sample_rate, time_left, total_duration,
 };
 pub(super) use mixes::mix_view;
+pub(super) use musicbrainz::musicbrainz;
 pub(super) use playback::progress;
 pub(super) use playlist_notice::playlist_notice;
 pub(super) use playlist_prompt::playlist_prompt;
@@ -121,6 +123,7 @@ pub(crate) fn root() -> impl IntoElement {
         .child(room_pick::pick_playlist())
         .child(open_view::open_view())
         .child(tag_editor::tag_editor())
+        .child(musicbrainz::musicbrainz())
         .child(playlist_prompt::playlist_prompt())
         .child(smart_editor::smart_editor())
         .child(playlist_notice::playlist_notice())

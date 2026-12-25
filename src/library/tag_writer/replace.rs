@@ -134,6 +134,24 @@ pub(super) fn folder_unwritable(path: &Path) -> Option<String> {
     }
 }
 
+/// Whether someone has the file at `path` open, so that no other can take
+/// its place: only Windows holds a file for that.
+#[cfg(target_os = "windows")]
+pub(super) fn held(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    /// `ERROR_SHARING_VIOLATION`.
+    const SHARED: i32 = 32;
+    // Opened to be shared with nobody, it opens only when nobody has it.
+    let opened = OpenOptions::new().read(true).share_mode(0).open(path);
+    opened.is_err_and(|error| error.raw_os_error() == Some(SHARED))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn held(_: &Path) -> bool {
+    false
+}
+
 /// Why a copy was not made, when the folder it was to be in is why: what
 /// [`folder_unwritable`] says of that folder, had it been asked.
 pub(super) fn refused_by_folder(error: &io::Error) -> Option<String> {

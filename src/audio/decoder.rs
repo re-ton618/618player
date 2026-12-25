@@ -557,7 +557,7 @@ mod tests {
         path: &Path,
         edit: &crate::library::tag_writer::Edit,
     ) -> Result<crate::library::tag_writer::Outcome, crate::library::tag_writer::WriteError> {
-        crate::library::tag_writer::Undo::new(std::env::temp_dir()).write(1, path, edit)
+        crate::library::tag_writer::Undo::new(std::env::temp_dir()).write(1, path, edit, None)
     }
 
     /// What the tag editor does to a file that plays: where a file is

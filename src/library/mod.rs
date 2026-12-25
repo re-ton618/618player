@@ -24,6 +24,8 @@ mod lyrics;
 pub(crate) mod m3u;
 mod metadata;
 mod migrations;
+/// What MusicBrainz knows of songs and albums, and what it would change.
+pub(crate) mod musicbrainz;
 mod opinion;
 /// The day's mixes, made of the library, the listens and the analysis.
 pub(crate) mod mixes;
@@ -41,13 +43,13 @@ pub(crate) mod tag_writer;
 mod track;
 pub(crate) mod values;
 mod watcher;
+pub(crate) mod web;
 
 use chrono::NaiveDate;
 use std::path::PathBuf;
 
 pub(crate) use analyser::{Activity, Progress, Scan};
 pub(crate) use artwork::{data_uri_thumbnail, load_embedded_cover, load_embedded_data_uri};
-#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) use artwork::load_embedded_picture;
 pub(crate) use artwork::{jpeg_data_uri, load_embedded_jpeg};
 pub(crate) use catalog::{Album, Catalog};
@@ -221,10 +223,23 @@ pub(crate) enum LibraryCommand {
     /// written are told as changed. Their tags are read again at once.
     /// What takes them back is kept until the next of these, or until it
     /// is forgotten.
-    WriteTags { ticket: u64, edits: Vec<TagEdit> },
+    ///
+    /// `whole`: the tracks are of one album, which is to stay one. When a
+    /// file fails, those that were written are taken back, and all but it
+    /// are written once more without what the library tells albums by
+    /// ([`tag_writer::Edit::refiles`]): that goes into all of them or none.
+    WriteTags {
+        ticket: u64,
+        edits: Vec<TagEdit>,
+        whole: bool,
+    },
     /// Gives the files the write `of` wrote back the tags they had, but
     /// for those of the tracks in `leave`: a write like any other, told
-    /// back as one, under a ticket of its own.
+    /// back as one, under a ticket of its own. What the library tells albums
+    /// by goes back into all files of an album or none: one that cannot be
+    /// written now, `leave` among them, has the others stay too
+    /// ([`tag_writer::WriteError::Together`]). One that is gone does not,
+    /// and one that changed since only this time, as it never is taken back.
     UndoTags {
         ticket: u64,
         of: u64,
@@ -249,6 +264,9 @@ pub(crate) enum LibraryCommand {
 pub(crate) struct TagEdit {
     pub(crate) track: i64,
     pub(crate) edit: tag_writer::Edit,
+    /// What the file said when the edit was made: it is not written once it
+    /// says anything else. None of a file that is written whatever it says.
+    pub(crate) expected: Option<Box<tag_writer::Tags>>,
 }
 
 /// What became of one [`TagEdit`], or of taking one back.
@@ -263,6 +281,19 @@ pub(crate) struct TagsWritten {
     /// The edit named the cover: a cover that is kept of this file may be
     /// another now.
     pub(crate) cover_changed: bool,
+}
+
+/// What became of what the library tells an album by, in a write that names
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AlbumTags {
+    /// It went as the rest of the tags did.
+    AsAsked,
+    /// A file failed, and it was written into none.
+    Withheld,
+    /// Some of the files have it, or have it back, and some do not: the
+    /// others could not be written.
+    Apart,
 }
 
 #[derive(Debug, Clone)]
@@ -324,6 +355,8 @@ pub(crate) enum LibraryEvent {
         ticket: u64,
         done: usize,
         total: usize,
+        /// A file failed, and the others are written once more.
+        again: bool,
     },
     /// What became of every file of one of them, in the order they were
     /// written.
@@ -332,6 +365,7 @@ pub(crate) enum LibraryEvent {
         written: Vec<TagsWritten>,
         /// All that was written can be taken back.
         undoable: bool,
+        album: AlbumTags,
     },
     /// What was kept of looking up the lyrics of a track, or none.
     LyricsLookup {

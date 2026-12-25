@@ -27,8 +27,8 @@ pub(super) trait Walks {
     fn knows(&self, path: &Path, size: u64, modified_ns: i64) -> bool;
 
     /// The walk is between two files. On a slow drive it goes on for
-    /// minutes: what must not wait for its end is done here.
-    fn between_files(&mut self);
+    /// minutes: what must not wait for its end is done here. False ends it.
+    fn between_files(&mut self) -> bool;
 }
 
 /// A test has no more to say than which files are known.
@@ -38,7 +38,9 @@ impl<F: Fn(&Path, u64, i64) -> bool> Walks for F {
         self(path, size, modified_ns)
     }
 
-    fn between_files(&mut self) {}
+    fn between_files(&mut self) -> bool {
+        true
+    }
 }
 
 /// Whether a file's identity comes with what the walk has of it anyway.
@@ -63,14 +65,18 @@ const IDENTITY_COMES_WITH_THE_WALK: bool = cfg!(not(windows));
 ///
 /// The walk takes away what a tag writer that died left beside a file
 /// ([`tag_writer::remove_abandoned_copy`]), and nothing else.
+///
+/// None when `walker` ended it: what it found by then is not all there is.
 pub(super) fn scan(
     root: &Path,
     directory: &Path,
     walker: &mut impl Walks,
-) -> Vec<DiscoveredTrack> {
+) -> Option<Vec<DiscoveredTrack>> {
     let mut tracks = Vec::new();
     for result in WalkDir::new(directory).follow_links(false).min_depth(1) {
-        walker.between_files();
+        if !walker.between_files() {
+            return None;
+        }
         let entry = match result {
             Ok(entry) => entry,
             Err(error) => {
@@ -116,7 +122,7 @@ pub(super) fn scan(
         compare_ascii_case_insensitive(&left.relative_path, &right.relative_path)
             .then_with(|| left.relative_path.cmp(&right.relative_path))
     });
-    tracks
+    Some(tracks)
 }
 
 /// How large the file at `path` is and when it was last written, as a
@@ -225,7 +231,7 @@ mod tests {
 
     /// A scan for a library that knows none of the files.
     fn scan(root: &Path, directory: &Path) -> Vec<DiscoveredTrack> {
-        super::scan(root, directory, &mut |_: &Path, _, _| false)
+        super::scan(root, directory, &mut |_: &Path, _, _| false).unwrap()
     }
 
     #[test]
@@ -357,7 +363,8 @@ mod tests {
                 .borrow_mut()
                 .push((path.to_path_buf(), size, modified_ns));
             path.ends_with("known.flac")
-        });
+        })
+        .unwrap();
 
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[0].relative_path, PathBuf::from("known.flac"));

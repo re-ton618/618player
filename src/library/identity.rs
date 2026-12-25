@@ -724,7 +724,7 @@ fn match_key(artist: Option<&str>, title: &str) -> Option<String> {
 }
 
 /// The first artist of a credit, folded.
-fn artist_key(artist: &str) -> Option<String> {
+pub(super) fn artist_key(artist: &str) -> Option<String> {
     let text = decomposed(artist);
     let first = text
         .split([',', ';', '&', '/', '+', '\0', '×', '、'])
@@ -747,7 +747,7 @@ fn artist_key(artist: &str) -> Option<String> {
 
 /// A title folded: what it is called, and in brackets after it the words
 /// of its version, in their order as words.
-fn title_key(title: &str) -> Option<String> {
+pub(super) fn title_key(title: &str) -> Option<String> {
     let text = decomposed(title);
     let (name, version) = name_and_version(&text, false);
     if !name.is_empty() {
@@ -768,7 +768,7 @@ fn title_key(title: &str) -> Option<String> {
 }
 
 /// An album folded, its editions alike; nothing for one of no name.
-fn album_key(album: &str) -> Option<String> {
+pub(super) fn album_key(album: &str) -> Option<String> {
     let text = decomposed(album);
     let (name, version) = name_and_version(&text, true);
     match (name.is_empty(), version.is_empty()) {
@@ -783,7 +783,7 @@ fn album_key(album: &str) -> Option<String> {
 
 /// What a decomposed title or album is called, folded, and the words
 /// that tell its version, sorted and each once.
-fn name_and_version(text: &str, album: bool) -> (String, Vec<String>) {
+pub(super) fn name_and_version(text: &str, album: bool) -> (String, Vec<String>) {
     let marks = |word: &str| {
         word.starts_with("remaster")
             || MARKERS.contains(&word)
@@ -946,7 +946,7 @@ fn unfolded(text: &str) -> Option<String> {
 
 /// Decomposed text as words with one space between them: the module
 /// tells what is folded away.
-fn fold_text(text: &str) -> String {
+pub(super) fn fold_text(text: &str) -> String {
     let mut folded = String::with_capacity(text.len());
     // How many letters the word has so far, to tell an initialism's dot.
     let mut run = 0_usize;

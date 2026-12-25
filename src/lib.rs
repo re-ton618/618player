@@ -30,6 +30,7 @@ pub fn App() -> impl IntoElement {
     platform::init();
     let store = app::Store::new();
     provide_context(store);
+    store.bind_window();
     app_window()
         .id("main")
         .title(TITLE)
@@ -40,7 +41,9 @@ pub fn App() -> impl IntoElement {
         .restore_bounds(true)
         .attributes(settings::window_attributes())
         // However it is closed: where playback is goes into the session.
-        .on_close_press(move |_| store.closing())
+        .on_close_press(move |_| store.window_closing(false))
+        .open(store.window_open())
+        .on_open_change(move |change| store.window_open().set(change.open))
         .content(app::root)
 }
 
