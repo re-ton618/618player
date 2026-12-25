@@ -25,6 +25,7 @@ mod media_session;
 mod mixes_tab;
 mod mobile;
 mod mornye;
+mod leaving;
 mod musicbrainz;
 mod opinions;
 #[cfg_attr(
@@ -213,6 +214,7 @@ pub(crate) struct Model {
     /// The tag editor, while it is open.
     tag_editor: tag_editor::State,
     /// What is looked up on MusicBrainz, while that is open.
+    leaving: leaving::State,
     musicbrainz: musicbrainz::State,
     /// The last save of tags, while it can be undone.
     tag_saves: tag_saves::State,
@@ -304,6 +306,7 @@ impl Default for Model {
             saved: Saved::default(),
             playlists: playlists::State::default(),
             tag_editor: tag_editor::State::default(),
+            leaving: leaving::State::default(),
             musicbrainz: musicbrainz::State::default(),
             tag_saves: tag_saves::State::default(),
             albums: albums::State::default(),
@@ -688,6 +691,7 @@ enum Message {
     TagEditor(tag_editor::Message),
     /// A song or an album is to be looked up on MusicBrainz, or what that
     /// asked for came back.
+    Leaving(leaving::Message),
     MusicBrainz(musicbrainz::Message),
     TagSaves(tag_saves::Message),
     /// The system opened the app with a link.
@@ -948,6 +952,14 @@ enum Effect {
     /// Waits a moment for the library to write what it was sent: the app
     /// is closing.
     SyncLibrary,
+    /// The app goes on without its window for tags that are being written,
+    /// ahead of whatever else the library does, and says when it did for
+    /// long: the closing of this turn.
+    StayForTags(u64),
+    /// It has its window again, and ends with that.
+    OpenAgain,
+    /// It ends, with nothing left to wait for.
+    End,
 }
 
 /// Takes `message`, and with it keeps two promises whatever it was: the
@@ -983,7 +995,10 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     }
     effects.extend(model.record_listens());
     if closing {
-        effects.push(Effect::SyncLibrary);
+        // The window is not to wait for what the app goes on for.
+        if !model.leaving.is_away() {
+            effects.push(Effect::SyncLibrary);
+        }
         // A move of the equalizer that never ended.
         effects.extend(model.save_equalizer());
     }
@@ -1005,9 +1020,12 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     effects.extend(model.sync_mornye());
     effects.extend(room::sync(model));
     effects.extend(model.save_session(closing));
-    if leaves_room {
-        effects.push(Effect::AwaitRoomLeft);
+    match leaves_room {
+        true if model.leaving.is_away() => model.leaving.leaves_room(),
+        true => effects.push(Effect::AwaitRoomLeft),
+        false => {}
     }
+    effects.extend(leaving::settle(model));
     effects
 }
 
@@ -1795,6 +1813,7 @@ impl Model {
             Message::Opinions(message) => return opinions::update(self, message),
             Message::LyricsLookup(message) => return lyrics_lookup::update(self, message),
             Message::TagEditor(message) => return tag_editor::update(self, message),
+            Message::Leaving(message) => return leaving::update(self, message),
             Message::MusicBrainz(message) => return musicbrainz::update(self, message),
             Message::TagSaves(message) => return tag_saves::update(self, message),
             Message::Links(message) => return links::update(self, message),

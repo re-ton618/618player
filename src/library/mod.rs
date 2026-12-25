@@ -213,9 +213,11 @@ pub(crate) enum LibraryCommand {
     },
     /// Gives the files the write `of` wrote back the tags they had, but
     /// for those of the tracks in `leave`: a write like any other, told
-    /// back as one, under a ticket of its own. A write that named what the
-    /// library tells albums by is taken back whole: with a file that cannot
-    /// be now, none is, and only those that cannot are told.
+    /// back as one, under a ticket of its own. What the library tells albums
+    /// by goes back into all files of an album or none: one that cannot be
+    /// written now, `leave` among them, has the others stay too
+    /// ([`tag_writer::WriteError::Together`]). One that is gone does not,
+    /// and one that changed since only this time, as it never is taken back.
     UndoTags {
         ticket: u64,
         of: u64,

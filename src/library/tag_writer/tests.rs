@@ -1613,7 +1613,7 @@ fn a_copy_a_crash_left_is_no_track_of_the_library() {
     std::mem::forget(scratch);
     assert!(left.exists());
 
-    let found = scanner::scan(folder.path(), folder.path(), &mut |_: &Path, _, _| false);
+    let found = scanner::scan(folder.path(), folder.path(), &mut |_: &Path, _, _| false).unwrap();
 
     let found: Vec<_> = found.iter().map(|track| track.path.clone()).collect();
     assert_eq!(found, std::slice::from_ref(&path));
@@ -1792,7 +1792,7 @@ fn a_file_whose_tags_cannot_be_written_says_so() {
     // Not there.
     let gone = folder.path().join("gone.flac");
     assert!(inspect(&gone).is_err());
-    assert!(matches!(write(&gone, &whole()), Err(WriteError::Failed(_))));
+    assert!(matches!(write(&gone, &whole()), Err(WriteError::Gone)));
     // Named as what it is not: its bytes say what it is.
     let named = folder.path().join("named.mp3");
     fs::copy(fixture("tagged.flac"), &named).unwrap();
@@ -2341,4 +2341,24 @@ fn an_id_atom_in_other_letters_is_replaced_not_joined_by_a_second() {
     };
     assert_eq!((named("musicbrainz album id"), named("musicbrainz release group id")), (1, 1));
     assert_eq!(read_by_the_player(&path).release_id.as_deref(), Some(RELEASE));
+}
+
+#[test]
+fn what_is_in_the_way_of_a_file_is_waited_for_and_for_all_files_together_only_once() {
+    // A program that looks at what was just written lets go of it soon.
+    let mut asked = 0;
+    let mut patience = Patience::default();
+    assert!(!patience.lasts(|| {
+        asked += 1;
+        asked < 4
+    }));
+    assert_eq!(asked, 4);
+
+    let started = std::time::Instant::now();
+    let mut patience = Patience::default();
+    assert!(patience.lasts(|| true));
+    let once = started.elapsed();
+    assert!(once >= std::time::Duration::from_millis(900), "{once:?}");
+    assert!(patience.lasts(|| true));
+    assert!(started.elapsed() < once * 2);
 }

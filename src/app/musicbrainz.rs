@@ -294,6 +294,12 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     Vec::new()
 }
 
+/// Whether a save of it was asked for and is not done.
+pub(super) fn saves(model: &Model) -> bool {
+    let look = model.musicbrainz.look.as_ref();
+    look.is_some_and(|look| look.phase == Phase::Checking || look.writes())
+}
+
 /// Looks `tracks` up, those of them the library has files of.
 fn open(model: &mut Model, heading: String, tracks: Vec<i64>, album: bool) -> Vec<Effect> {
     if !tag_editor::OFFERED || model.musicbrainz.look.is_some() {

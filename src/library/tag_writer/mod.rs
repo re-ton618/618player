@@ -42,7 +42,7 @@ use std::fs::Metadata;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) use replace::remove_abandoned_copy;
 pub(crate) use undo::Undo;
@@ -358,12 +358,10 @@ pub(crate) enum WriteError {
     /// It was written, and taken back since: another file of its album
     /// could not be, and what the album is told by goes into all or none.
     TakenBack,
-}
-
-impl WriteError {
-    pub(crate) fn gone() -> Self {
-        Self::Failed("The library has no such file any more.".to_owned())
-    }
+    /// It is not taken back, as another file of its album cannot be.
+    Together,
+    /// There is no such file any more.
+    Gone,
 }
 
 impl fmt::Display for WriteError {
@@ -377,6 +375,8 @@ impl fmt::Display for WriteError {
             Self::TakenBack => f.write_str(
                 "It is as it was: what its album is told by goes into every song of it or none.",
             ),
+            Self::Together => f.write_str("It stays as the rest of its album does."),
+            Self::Gone => f.write_str("The library has no such file any more."),
         }
     }
 }
@@ -571,10 +571,18 @@ fn taken_back(
 }
 
 /// Why the file at `path` would not be given back the tags it had before
-/// the edit `kept` is of, as far as it tells without being tried.
-fn hindrance(path: &Path, kept: &Kept, folders: &mut Folders) -> Option<WriteError> {
+/// the edit `kept` is of, as far as it tells without being tried. A file that
+/// another program has open is asked again until `patience` ends: it may be
+/// one that looks at every file that is written.
+fn hindrance(
+    path: &Path,
+    kept: &Kept,
+    folders: &mut Folders,
+    patience: &mut Patience,
+) -> Option<WriteError> {
     let real = match std::fs::canonicalize(path) {
         Ok(real) => real,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(WriteError::Gone),
         Err(error) => return Some(failed(error)),
     };
     match std::fs::metadata(&real) {
@@ -589,7 +597,33 @@ fn hindrance(path: &Path, kept: &Kept, folders: &mut Folders) -> Option<WriteErr
             tried.or_insert_with(|| replace::folder_unwritable(&real)).clone()
         })
         .map(WriteError::Unwritable)
-        .or_else(|| replace::held(&real).then(|| WriteError::Failed(HELD.to_owned())))
+        .or_else(|| {
+            patience.lasts(|| replace::held(&real)).then(|| WriteError::Failed(HELD.to_owned()))
+        })
+}
+
+/// How long what is in the way of a batch of files is waited for: a second,
+/// for all of them, from when something first is.
+#[derive(Default)]
+struct Patience {
+    ends: Option<Instant>,
+}
+
+impl Patience {
+    /// Whether `held` still says so once this ended.
+    fn lasts(&mut self, mut held: impl FnMut() -> bool) -> bool {
+        const FOR: Duration = Duration::from_secs(1);
+        const EVERY: Duration = Duration::from_millis(50);
+
+        while held() {
+            let ends = *self.ends.get_or_insert_with(|| Instant::now() + FOR);
+            if Instant::now() >= ends {
+                return true;
+            }
+            std::thread::sleep(EVERY);
+        }
+        false
+    }
 }
 
 /// The MusicBrainz id `text` is, a UUID in small letters; none when it is
@@ -612,7 +646,10 @@ struct Opened {
 impl Opened {
     fn at(path: &Path) -> Result<Self, WriteError> {
         // A link is followed: the file it names is the one replaced.
-        let path = std::fs::canonicalize(path).map_err(failed)?;
+        let path = std::fs::canonicalize(path).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => WriteError::Gone,
+            _ => failed(error),
+        })?;
         let metadata = std::fs::metadata(&path).map_err(failed)?;
         let kind = formats::kind(&path).map_err(WriteError::Unwritable)?;
         let (loaded, lossy) = formats::load(&path, kind).map_err(WriteError::Unwritable)?;

@@ -22,7 +22,9 @@ use std::time::SystemTime;
 use sha2::{Digest, Sha256};
 
 use super::formats::{Before, Said};
-use super::{Edit, Folders, Hooks, Outcome, Tags, WriteError, hindrance, take_back, write};
+use super::{
+    Edit, Folders, Hooks, Outcome, Patience, Tags, WriteError, hindrance, take_back, write,
+};
 
 /// Everything the tags of a file say, as a number that no other tags give.
 pub(super) type Whole = [u8; 32];
@@ -92,7 +94,8 @@ pub(crate) struct Undo {
     complete: bool,
     /// The tracks whose files were written.
     written: HashSet<i64>,
-    together: bool,
+    /// The album each was of, where what albums are told by was written.
+    albums: HashMap<i64, String>,
 }
 
 impl Undo {
@@ -105,7 +108,7 @@ impl Undo {
             later: Vec::new(),
             complete: true,
             written: HashSet::new(),
-            together: false,
+            albums: HashMap::new(),
         }
     }
 
@@ -130,7 +133,6 @@ impl Undo {
         let (outcome, kept) = done?;
         if outcome == Outcome::Written {
             self.written.insert(track);
-            self.together |= edit.refiles();
         }
         match kept {
             Some(kept) => self.files.push((track, kept)),
@@ -154,13 +156,92 @@ impl Undo {
         self.complete && !self.files.is_empty()
     }
 
-    /// Leaves the files of these tracks for another time.
-    pub(crate) fn leave(&mut self, tracks: &[i64]) {
+    /// Leaves the files of these tracks for another time, and with them the
+    /// others of their albums, where what those are told by would go back
+    /// into some of their files only: also for a file that cannot be written
+    /// now, as far as it is told before any is. Gives those that were not
+    /// among `tracks`, and why. One that is gone holds back no other; one
+    /// that changed since does this once, and is not asked for again.
+    /// `path` is where the file of a track is.
+    pub(crate) fn leave(
+        &mut self,
+        tracks: &[i64],
+        path: impl Fn(i64) -> Option<PathBuf>,
+    ) -> Vec<(i64, WriteError)> {
+        let mut told = Vec::new();
+        let (mut stays, mut changed) = (HashSet::new(), HashSet::new());
+        let mut held_back = HashSet::new();
+        let of_several = self.of_several();
+        let mut asked = HashSet::new();
+        let (mut folders, mut patience) = (Folders::new(), Patience::default());
+        // One that was written twice is as the last write left it.
+        for (track, kept) in self.files.iter().rev().filter(|(track, _)| asked.insert(*track)) {
+            let left = tracks.contains(track);
+            if left {
+                stays.insert(*track);
+            }
+            let Some(album) = self.albums.get(track).filter(|album| of_several.contains(*album))
+            else {
+                continue;
+            };
+            let why = path(*track).map_or(Some(WriteError::Gone), |path| {
+                match left && path.exists() {
+                    true => Some(WriteError::Together),
+                    false => hindrance(&path, kept, &mut folders, &mut patience),
+                }
+            });
+            let Some(why) = why.filter(|why| *why != WriteError::Gone) else {
+                continue;
+            };
+            held_back.insert(album.clone());
+            if !left {
+                match why {
+                    WriteError::Changed => changed.insert(*track),
+                    _ => stays.insert(*track),
+                };
+                told.push((*track, why));
+            }
+        }
+        let known: HashSet<i64> = tracks.iter().copied().chain(told.iter().map(|(track, _)| *track)).collect();
+        for (track, _) in &self.files {
+            let held = self.albums.get(track).is_some_and(|album| held_back.contains(album));
+            if held && !known.contains(track) && stays.insert(*track) {
+                told.push((*track, WriteError::Together));
+            }
+        }
+        self.files.retain(|(track, _)| !changed.contains(track));
         let (left, files) =
-            std::mem::take(&mut self.files).into_iter().partition(|(track, _)| tracks.contains(track));
+            std::mem::take(&mut self.files).into_iter().partition(|(track, _)| stays.contains(track));
         self.files = files;
         self.later = left;
         self.later.reverse();
+        told
+    }
+
+    /// The albums that more than one of the files is of.
+    fn of_several(&self) -> HashSet<String> {
+        let mut first: HashMap<&str, i64> = HashMap::new();
+        let mut several = HashSet::new();
+        for (track, _) in &self.files {
+            if let Some(album) = self.albums.get(track)
+                && *first.entry(album).or_insert(*track) != *track
+            {
+                several.insert(album.clone());
+            }
+        }
+        several
+    }
+
+    /// `track`, into whose file something was written that albums are told
+    /// by, was of this one before.
+    pub(crate) fn note_album(&mut self, track: i64, album: &str) {
+        if !album.is_empty() && self.written.contains(&track) {
+            self.albums.entry(track).or_insert_with(|| album.to_owned());
+        }
+    }
+
+    pub(crate) fn album(&self, track: i64) -> Option<&str> {
+        self.albums.get(&track).map(String::as_str)
     }
 
     /// Leaves a file that [`Self::next`] gave for another time.
@@ -175,30 +256,18 @@ impl Undo {
         self
     }
 
-    /// The files that cannot be taken back now, and why, as far as it is
-    /// told before any of them is; `path` is where that of a track is.
-    pub(crate) fn hindered(
-        &self,
-        path: impl Fn(i64) -> Option<PathBuf>,
-    ) -> Vec<(i64, WriteError)> {
-        let mut folders = Folders::new();
+    /// Whether a file of it is there and cannot be taken back now, as far as
+    /// that is told before any is; `path` is where that of a track is.
+    pub(crate) fn is_hindered(&self, path: impl Fn(i64) -> Option<PathBuf>) -> bool {
+        let (mut folders, mut patience) = (Folders::new(), Patience::default());
         let mut asked = HashSet::new();
         // One that was written twice is as the last write left it.
-        let files = self.files.iter().rev().filter(|(track, _)| asked.insert(*track));
-        let hindered = files.filter_map(|(track, kept)| {
-            let why = match path(*track) {
-                Some(path) => hindrance(&path, kept, &mut folders)?,
-                None => WriteError::gone(),
-            };
-            Some((*track, why))
-        });
-        hindered.collect()
-    }
-
-    /// Whether the files are to be taken back all or none: what albums are
-    /// told by is among what was written.
-    pub(crate) fn together(&self) -> bool {
-        self.together
+        let mut files = self.files.iter().rev().filter(|(track, _)| asked.insert(*track));
+        files.any(|(track, kept)| {
+            let why = path(*track)
+                .and_then(|path| hindrance(&path, kept, &mut folders, &mut patience));
+            why.is_some_and(|why| why != WriteError::Gone)
+        })
     }
 
     /// How many files are left to take back.

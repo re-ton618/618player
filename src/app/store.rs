@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use nsh_base::dock::DockAreaApi;
 use nsh_base::{alert_dialog, DockArea};
+use nsh_core::desktop::QuitMode;
+use nsh_core::element::desktop;
 use nsh_core::file_dialog::{FileDialog, FileFilter};
 use nsh_core::prelude::*;
 use tokio::sync::mpsc::unbounded_channel;
@@ -16,8 +18,8 @@ use super::tabs::Kind;
 use super::thumbnails::{self, Limits, Thumbnails};
 use super::waveform::Waveforms;
 use super::{
-    Effect, Listing, Message, Model, albums, artists, backup, deletion, lyrics, playback, playlists,
-    session, tag_editor, update,
+    Effect, Listing, Message, Model, albums, artists, backup, deletion, leaving, lyrics, playback,
+    playlists, session, tag_editor, update,
 };
 use crate::audio;
 use crate::audio::waveform::Shape;
@@ -32,12 +34,6 @@ const DELETED_AT_ONCE: usize = 64;
 /// did last, at most. It is done at once but behind a batch of tags that is
 /// being read, which a slow drive takes its time for.
 const CLOSING_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// How long the app, its window gone, goes on for tags that are being
-/// written, at most: an album is half a minute on a slow drive, twice that
-/// when a file of it fails. What is not written by then is left; every file
-/// is whole at any time.
-const TAGS_PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The bytes of decoded pictures kept, the ones on screen (which always
 /// are) among them; a picture costs its pixels and their copy on the GPU.
@@ -72,6 +68,8 @@ pub(crate) struct Store {
     keyed: Stored<Option<Instant>>,
     /// The search field of the top bar.
     search: ElementRef,
+    /// The main window is open.
+    window_open: Signal<bool>,
     player: Stored<audio::Player>,
     library: Stored<Library>,
     session: Stored<session::Writer>,
@@ -127,6 +125,7 @@ impl Store {
             pane_lights: stored(0),
             keyed: stored(None),
             search: element_ref(),
+            window_open: signal(true),
             player: stored(player),
             library: stored(Library::spawn(scans, move |event| {
                 library_events.send(event).is_ok()
@@ -458,11 +457,46 @@ impl Store {
         self.dispatch(Message::Closing);
     }
 
-    /// The app ends, however it does: tags that are being written are
-    /// written first, as an album some songs of which have its new ones is
-    /// two.
-    pub(crate) fn ending(&self) {
-        self.library.with(|library| library.finish_tags(TAGS_PATIENCE));
+    /// The window closes: what closing saves is saved, and the app may go on
+    /// without it for tags that are being written ([`leaving`]).
+    pub(crate) fn window_closing(&self) {
+        self.dispatch(Message::Leaving(leaving::Message::WindowClosed));
+        self.closing();
+    }
+
+    pub(crate) fn window_open(&self) -> Signal<bool> {
+        self.window_open
+    }
+
+    /// Hears the app be launched again, be quit and end, for as long as it
+    /// runs, whether it has a window or not.
+    pub(crate) fn bind_window(&self) {
+        let store = *self;
+        // The window that is open comes to the front by itself
+        // ([`super::root`]).
+        desktop::on_reopen(move || {
+            store.dispatch(Message::Leaving(leaving::Message::Launched));
+            store.window_open.set(true);
+        });
+        // By its key or the Quit item, which end it without a word to the
+        // window.
+        desktop::on_quit_request(move || {
+            if store.peek(leaving::waits) {
+                store.quit();
+            } else {
+                desktop::quit();
+            }
+        });
+        // However else it ends, as when the user signs out: the system does
+        // not let it go on, only take its time.
+        desktop::on_app_quit(move || {
+            if store.peek(leaving::waits) {
+                store.player.with(|player| player.send(audio::Command::Pause));
+                crate::platform::media::show(None);
+                store.library.with(|library| library.finish_tags(leaving::PATIENCE));
+            }
+            std::future::ready(())
+        });
     }
 
     /// Closes the app as its window's close button does: what closing
@@ -474,8 +508,12 @@ impl Store {
         // Once the update that asked is carried out whole: what it saves is
         // then written before what closing does, which is the last word.
         spawn(async move {
-            store.closing();
-            nsh_core::element::desktop::quit();
+            store.window_closing();
+            if store.peek(|model| model.leaving.is_away()) {
+                store.window_open.set(false);
+            } else {
+                desktop::quit();
+            }
         });
     }
 
@@ -760,6 +798,22 @@ impl Store {
                 Effect::CopyPreferences(folders) => self.copy_preferences(folders),
                 Effect::PastePreferences => self.paste_preferences(),
                 Effect::Quit => self.quit(),
+                Effect::StayForTags(turn) => {
+                    // The system ends it with its last window otherwise.
+                    desktop::set_quit_mode(QuitMode::Explicit);
+                    self.library.with(|library| library.leave());
+                    let store = *self;
+                    spawn(async move {
+                        timer(leaving::PATIENCE).await;
+                        store.dispatch(Message::Leaving(leaving::Message::WaitedLong(turn)));
+                    });
+                }
+                Effect::OpenAgain => {
+                    desktop::set_quit_mode(QuitMode::Platform);
+                    self.library.with(|library| library.stay());
+                    self.window_open.set(true);
+                }
+                Effect::End => desktop::quit(),
                 Effect::CheckForUpdates => {
                     use crate::platform::updates::{Feed, Origin};
                     Feed::App.check(Origin::User)
