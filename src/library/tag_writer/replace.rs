@@ -13,7 +13,7 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use lofty::io::{Length, Truncate};
 
@@ -200,14 +200,22 @@ impl Scratch {
 
     /// Puts the copy in the place of `target`, which `was` describes: with
     /// its owner and group where they can be given, with its permissions,
-    /// and in one step (`put`, a rename).
+    /// and in one step (`put`, a rename). It was last written at
+    /// `modified`, where that is given and the system lets it.
     pub(super) fn replace(
         mut self,
         target: &Path,
         was: &Metadata,
+        modified: Option<SystemTime>,
         put: impl FnOnce(&Path, &Path) -> io::Result<()>,
     ) -> io::Result<()> {
         self.settle()?;
+        if let Some(modified) = modified {
+            let _ = OpenOptions::new()
+                .write(true)
+                .open(&self.path)
+                .and_then(|copy| copy.set_modified(modified));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::{MetadataExt as _, chown};

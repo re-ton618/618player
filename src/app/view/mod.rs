@@ -26,6 +26,7 @@ mod song_information;
 mod stats;
 mod tab_strip;
 mod tag_editor;
+mod tag_saves;
 mod top_bar;
 mod track_list;
 mod track_rows;
@@ -53,6 +54,7 @@ pub(super) use room_pick::{pick_playlist, pick_song};
 pub(super) use settings::category_page;
 pub(super) use sleep_timer::{sleep_timer_armed, sleep_timer_cell};
 pub(super) use tag_editor::tag_editor;
+pub(super) use tag_saves::tag_saves;
 pub(super) use song_information::{channel_layout, current_artwork, current_details, Details};
 pub(super) use top_bar::room_cell;
 pub(super) use track_list::{folder_list, track_list};
@@ -93,6 +95,7 @@ pub(crate) fn root() -> impl IntoElement {
                 .gap(px(REGION_GAP))
                 .child(top_bar::top_bar())
                 .child(workspace::workspace())
+                .child(tag_saves::tag_saves())
                 .child(playback::playback_bar()),
         );
     let root = root.child(workspace::outlines());

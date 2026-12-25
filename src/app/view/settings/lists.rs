@@ -8,7 +8,7 @@ use super::{CELL_PADDING, TAG_LETTER_SPACING, TAG_TEXT_SIZE};
 use crate::app::dates::{self, Hours, Style};
 use crate::app::lists::{Column, Density, List};
 use crate::app::store::Store;
-use crate::app::Message;
+use crate::app::{Layout, Message};
 use crate::theme::CHROME_BORDER_WIDTH;
 use crate::ui::{
     self, caption, chrome_button, chrome_text_button, label_column_row, section_title, Icon, Tone,
@@ -21,6 +21,7 @@ const COLUMN_TEXT_SIZE: f32 = 11.0;
 const MOVE_ICON_SIZE: f32 = 10.0;
 /// The cell that shows or hides a column: room for "HIDDEN".
 const SHOWN_CELL_WIDTH: f32 = 72.0;
+const LISTS_A_ROW_ON_A_PHONE: usize = 4;
 
 /// Lists: the rows' density; how a date is written, with the time of day
 /// or without, on which clock; then the columns of the chosen list, the
@@ -63,6 +64,11 @@ pub(super) fn page(store: Store) -> View {
         )
         .border_l_1()
         .border_color(border)
+    };
+    // Side by side, their names do not fit the width of a phone.
+    let lists_a_row = match Layout::current() {
+        Layout::Desktop => List::ALL.len(),
+        Layout::Mobile => LISTS_A_ROW_ON_A_PHONE,
     };
     let reset = chrome_text_button("Reset", move || {
         store.dispatch(Message::ListColumnsReset(list.get_untracked()))
@@ -117,7 +123,11 @@ pub(super) fn page(store: Store) -> View {
                 })),
         )
         .child(section_title("Columns").child(reset))
-        .child(label_column_row("List").children(List::ALL.map(of_list)))
+        .children(List::ALL.chunks(lists_a_row).enumerate().map(|(row, lists)| {
+            // Only the first of the rows has the label.
+            label_column_row(if row == 0 { "List" } else { "" })
+                .children(lists.iter().copied().map(of_list))
+        }))
         .child(columns(store, None))
 }
 
