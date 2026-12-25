@@ -9,6 +9,8 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 
+#[cfg(target_os = "linux")]
+use super::pulse;
 use super::{Format, device};
 use super::convert::Converter;
 use super::decoder::Decoder;
@@ -85,11 +87,22 @@ pub(crate) fn play(chime: Chime, volume: u8, output: Option<String>) {
 /// system's default, its samples scaled by `gain`, and returns once it was
 /// heard.
 fn play_now(chime: Chime, gain: f32, output: Option<&str>) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if let Some(sink) = output.and_then(pulse::sink_of) {
+        let sink = pulse::find(sink)?;
+        let format = sink.format;
+        let samples = decoded(chime, format)?;
+        let length = length(&samples, format);
+        let mut fill = filler(samples, gain);
+        let stream = pulse::Stream::open(sink, move |out, _| fill(out))?;
+        stream.play()?;
+        std::thread::sleep(length + TAIL);
+        return Ok(());
+    }
     let device::Found {
         device,
         config,
         sample_format,
-        patience,
         ..
     } = device::find(output)?;
     let format = Format {
@@ -101,20 +114,19 @@ fn play_now(chime: Chime, gain: f32, output: Option<&str>) -> Result<(), String>
     }
 
     let samples = decoded(chime, format)?;
-    let length =
-        Duration::from_secs_f64((samples.len() / format.channels) as f64 / f64::from(format.rate));
+    let length = length(&samples, format);
     let stream = match sample_format {
-        SampleFormat::F32 => build::<f32>(&device, config, samples, gain, patience),
-        SampleFormat::F64 => build::<f64>(&device, config, samples, gain, patience),
-        SampleFormat::I8 => build::<i8>(&device, config, samples, gain, patience),
-        SampleFormat::I16 => build::<i16>(&device, config, samples, gain, patience),
-        SampleFormat::I24 => build::<cpal::I24>(&device, config, samples, gain, patience),
-        SampleFormat::I32 => build::<i32>(&device, config, samples, gain, patience),
-        SampleFormat::I64 => build::<i64>(&device, config, samples, gain, patience),
-        SampleFormat::U8 => build::<u8>(&device, config, samples, gain, patience),
-        SampleFormat::U16 => build::<u16>(&device, config, samples, gain, patience),
-        SampleFormat::U32 => build::<u32>(&device, config, samples, gain, patience),
-        SampleFormat::U64 => build::<u64>(&device, config, samples, gain, patience),
+        SampleFormat::F32 => build::<f32>(&device, config, samples, gain),
+        SampleFormat::F64 => build::<f64>(&device, config, samples, gain),
+        SampleFormat::I8 => build::<i8>(&device, config, samples, gain),
+        SampleFormat::I16 => build::<i16>(&device, config, samples, gain),
+        SampleFormat::I24 => build::<cpal::I24>(&device, config, samples, gain),
+        SampleFormat::I32 => build::<i32>(&device, config, samples, gain),
+        SampleFormat::I64 => build::<i64>(&device, config, samples, gain),
+        SampleFormat::U8 => build::<u8>(&device, config, samples, gain),
+        SampleFormat::U16 => build::<u16>(&device, config, samples, gain),
+        SampleFormat::U32 => build::<u32>(&device, config, samples, gain),
+        SampleFormat::U64 => build::<u64>(&device, config, samples, gain),
         other => return Err(format!("unsupported sample format {other}")),
     }
     .map_err(|error| format!("audio output: {error}"))?;
@@ -123,6 +135,21 @@ fn play_now(chime: Chime, gain: f32, output: Option<&str>) -> Result<(), String>
         .map_err(|error| format!("audio output: {error}"))?;
     std::thread::sleep(length + TAIL);
     Ok(())
+}
+
+fn length(samples: &[f32], format: Format) -> Duration {
+    Duration::from_secs_f64((samples.len() / format.channels) as f64 / f64::from(format.rate))
+}
+
+/// Gives an output `samples`, scaled by `gain`, then silence.
+fn filler<T: FromSample<f32>>(samples: Arc<[f32]>, gain: f32) -> impl FnMut(&mut [T]) {
+    let mut at = 0;
+    move |out| {
+        for slot in out {
+            *slot = T::from_sample_(samples.get(at).copied().unwrap_or(0.0) * gain);
+            at += 1;
+        }
+    }
 }
 
 /// The chime's frames in the output's layout, decoded on the first play in
@@ -170,24 +197,18 @@ fn build<T>(
     config: cpal::StreamConfig,
     samples: Arc<[f32]>,
     gain: f32,
-    patience: Option<Duration>,
 ) -> Result<cpal::Stream, cpal::Error>
 where
-    T: SizedSample + FromSample<f32>,
+    T: SizedSample + FromSample<f32> + 'static,
 {
-    let mut at = 0;
+    let mut fill = filler(samples, gain);
     device.build_output_stream(
         config,
-        move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-            for slot in data {
-                *slot = T::from_sample(samples.get(at).copied().unwrap_or(0.0) * gain);
-                at += 1;
-            }
-        },
+        move |data: &mut [T], _: &cpal::OutputCallbackInfo| fill(data),
         |error: cpal::Error| {
             crate::platform::report_error(&format!("A sound's output failed: {error}"));
         },
-        patience,
+        None,
     )
 }
 
