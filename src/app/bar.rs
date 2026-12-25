@@ -49,9 +49,10 @@ pub(super) enum Message {
     Taken { at: usize, area: Size<Points> },
     /// The offers are to go; a command that was being typed, too.
     Dismissed,
-    /// Enter, on no offer: the offers go, and the keyboard to what was
-    /// found.
-    Left,
+    /// Enter in the field, which held this, on no offer: the offers go, and
+    /// the keyboard to what was found. That is in the tab the user is at,
+    /// or in the Library when that tab lists no songs.
+    Entered(String),
 }
 
 /// Something the search offers.
@@ -198,9 +199,17 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
             dismiss(model);
             Vec::new()
         }
-        Message::Left => {
+        // A phone's keyboard says so of an Enter that took an offer as well:
+        // the field holds something else by then.
+        Message::Entered(typed) if model.bar.commands() || typed != text(model) => Vec::new(),
+        Message::Entered(_) => {
             dismiss(model);
-            model.tabs.focus().map(Effect::FocusPane).into_iter().collect()
+            let front = model.tabs.in_front();
+            let finds = !model.search_query.trim().is_empty();
+            if finds && !front.is_some_and(Kind::lists_songs) {
+                return model.arranged_by_key(TabMessage::Open(Kind::Library));
+            }
+            front.map(Effect::FocusPane).into_iter().collect()
         }
     }
 }
@@ -678,12 +687,71 @@ mod tests {
     #[test]
     fn enter_goes_to_what_was_found_and_leaves_no_offers() {
         let mut app = app();
+        let enter = |app: &mut Model| {
+            let typed = text(app).to_owned();
+            update_app(app, AppMessage::Bar(Message::Entered(typed)))
+        };
+        let open = |app: &mut Model, kind| {
+            let _ = update_app(app, AppMessage::Tabs(TabMessage::Open(kind)));
+        };
+        // A tab with songs of its own stays.
+        for kind in [Kind::Playlists, Kind::Albums, Kind::Folders, Kind::Queue] {
+            open(&mut app, kind);
+            let _ = type_in(&mut app, "al");
+            assert!(app.bar.shows());
+            assert!(enter(&mut app).contains(&Effect::FocusPane(kind)));
+            assert!(!app.bar.shows() && text(&app) == "al");
+            assert_eq!(app.tabs.focus(), Some(kind));
+        }
+        // From any other the Library shows them, opened if it is closed.
+        let close = |app: &mut Model| {
+            let _ = update_app(app, AppMessage::Tabs(TabMessage::Close(Kind::Library)));
+        };
+        for kind in [Kind::Settings, Kind::Stats, Kind::SleepTimer] {
+            close(&mut app);
+            open(&mut app, kind);
+            assert!(enter(&mut app).contains(&Effect::FocusPane(Kind::Library)));
+            assert!(app.tabs.shows(Kind::Library));
+            assert_eq!(app.tabs.focus(), Some(Kind::Library));
+        }
+        // With nothing searched for there is nothing to go to.
+        let _ = type_in(&mut app, "");
+        open(&mut app, Kind::Settings);
+        assert!(enter(&mut app).contains(&Effect::FocusPane(Kind::Settings)));
+
+        // On a phone the tab above Now Playing counts, wherever the focus is.
         let _ = type_in(&mut app, "al");
-        assert!(app.bar.shows());
-        let effects = update_app(&mut app, AppMessage::Bar(Message::Left));
-        assert!(!app.bar.shows() && text(&app) == "al");
-        let pane = app.tabs.focus().unwrap();
-        assert!(effects.contains(&Effect::FocusPane(pane)));
+        app.tabs = std::mem::take(&mut app.tabs).stacked();
+        close(&mut app);
+        open(&mut app, Kind::Albums);
+        open(&mut app, Kind::NowPlaying);
+        assert!(enter(&mut app).contains(&Effect::FocusPane(Kind::Albums)));
+        open(&mut app, Kind::Settings);
+        open(&mut app, Kind::NowPlaying);
+        assert!(enter(&mut app).contains(&Effect::FocusPane(Kind::Library)));
+        assert!(app.tabs.shows(Kind::Library));
+    }
+
+    #[test]
+    fn an_enter_that_took_an_offer_goes_nowhere_else() {
+        let mut app = app();
+        let _ = type_in(&mut app, "sigur");
+        let _ = type_in(&mut app, ">stats");
+        let entered = |app: &mut Model, typed: &str| {
+            update_app(app, AppMessage::Bar(Message::Entered(typed.to_owned())))
+        };
+        let _ = take(&mut app, "Open Stats");
+        assert!(entered(&mut app, ">stats").is_empty());
+        assert_eq!(app.tabs.focus(), Some(Kind::Stats));
+
+        let _ = type_in(&mut app, "gen");
+        let _ = take(&mut app, "genre:");
+        assert!(entered(&mut app, "gen").is_empty());
+        assert_eq!((text(&app), app.tabs.focus()), ("genre:", Some(Kind::Stats)));
+        // Nor does a command there is none of.
+        let _ = type_in(&mut app, ">no such thing");
+        assert!(entered(&mut app, ">no such thing").is_empty());
+        assert!(app.bar.commands());
     }
 
     #[test]

@@ -69,6 +69,9 @@ pub(super) fn top_bar(split: Signal<Split>) -> impl IntoElement {
             store.dispatch(Message::SearchChanged(text.to_owned()));
             reveal(Half::Upper);
         })
+        .on_submit(move |text: &str| {
+            store.dispatch(Message::Bar(bar::Message::Entered(text.to_owned())));
+        })
         .on_focus(move |_: &()| focused.set(true))
         .on_blur(move |_: &()| focused.set(false))
         .placeholder("Search, or > for commands")

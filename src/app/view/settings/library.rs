@@ -184,11 +184,7 @@ fn folder_row(store: Store, folder: Folder) -> View {
         available,
     } = folder;
     let border = move || theme().border;
-    let mut shown = path.to_string_lossy().into_owned();
-    if access::is_copy(&path) {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        shown = format!("{name} (a copy in the app)");
-    }
+    let shown = access::copy_name(&path).unwrap_or_else(|| path.to_string_lossy().into_owned());
 
     view()
         .w_full()

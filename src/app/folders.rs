@@ -10,13 +10,13 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nsh_core::prelude::SharedString;
 
 use super::listing::Listing;
-use super::{tabs, Effect, Model};
+use super::{access, tabs, Effect, Model};
 use crate::library::{matching_in_order, Folder as LibraryFolder, Search, Track};
 
 #[derive(Debug, Clone)]
@@ -333,6 +333,7 @@ pub(super) struct Row {
     /// How many songs are in it and under it.
     pub(super) songs: usize,
     /// Where it is, for one the library is made of: two may have one name.
+    /// None for a copy in the app, whose name says that.
     pub(super) whole: Option<SharedString>,
     /// It is not there now: on a drive that is unplugged, or deleted.
     pub(super) missing: bool,
@@ -343,11 +344,13 @@ pub(super) fn row(model: &Model, row: usize) -> Option<Row> {
     let state = &model.folder_tab;
     let folder = &state.tree.as_ref()?.folders[*state.shown.get(row)?];
     let of_library = library_folder(model, &folder.path).filter(|_| folder.parent.is_none());
+    let copy = of_library.and_then(|folder| access::copy_name(&folder.path));
+    let whole = of_library.filter(|_| copy.is_none());
     Some(Row {
         path: folder.path.clone(),
-        name: name(&folder.path).into_owned().into(),
         songs: folder.held,
-        whole: of_library.map(|_| folder.path.to_string_lossy().into_owned().into()),
+        whole: whole.map(|_| folder.path.to_string_lossy().into_owned().into()),
+        name: copy.unwrap_or_else(|| name(&folder.path).into_owned()).into(),
         missing: of_library.is_some_and(|folder| !folder.available),
     })
 }
@@ -391,6 +394,8 @@ pub(super) fn songs_said(songs: usize) -> String {
 pub(super) struct Step {
     pub(super) path: Arc<Path>,
     pub(super) name: SharedString,
+    /// Where it is, of a folder in a copy from the copy on.
+    pub(super) whole: SharedString,
     pub(super) songs: usize,
     /// As a [`Row`]'s.
     pub(super) missing: bool,
@@ -410,17 +415,16 @@ pub(super) fn trail(model: &Model) -> Vec<Step> {
     }) = folder
     {
         let called = name(path);
-        let whereabouts = if parent.is_none() {
-            tree.apart(path)
-        } else {
-            None
-        };
-        let name = match whereabouts {
+        let of_library = parent.is_none();
+        let copy = if of_library { access::copy_name(path) } else { None };
+        let whereabouts = || if of_library { tree.apart(path) } else { None };
+        let name = copy.unwrap_or_else(|| match whereabouts() {
             Some(whereabouts) => format!("{called} \u{2014} {whereabouts}"),
             None => called.into_owned(),
-        };
+        });
         steps.push(Step {
             path: path.clone(),
+            whole: path.to_string_lossy().into_owned().into(),
             name: name.into(),
             songs: *held,
             missing: library_folder(model, path).is_some_and(|folder| !folder.available),
@@ -428,6 +432,17 @@ pub(super) fn trail(model: &Model) -> Vec<Step> {
         folder = parent.map(|parent| &tree.folders[parent]);
     }
     steps.reverse();
+    if let Some((copy, name)) = steps
+        .first()
+        .filter(|first| access::is_copy(&first.path))
+        .map(|first| (first.path.clone(), first.name.clone()))
+    {
+        for step in &mut steps {
+            let mut whole = PathBuf::from(name.as_ref());
+            whole.extend(step.path.strip_prefix(&copy).into_iter().flatten());
+            step.whole = whole.to_string_lossy().into_owned().into();
+        }
+    }
     steps
 }
 
@@ -779,6 +794,25 @@ mod tests {
         assert_eq!(apart(&three[..2]).as_deref(), Some("x"));
         assert_eq!(apart(&three).as_deref(), Some("/x/in/Music"));
         assert_eq!(apart(&["/Music", "/a/Music"]).as_deref(), Some("/"));
+    }
+
+    #[test]
+    fn a_folder_copied_into_the_app_is_called_that_and_not_by_the_apps_own_path() {
+        let cache = crate::platform::cache_dir().unwrap();
+        let copy = cache.join("nsh-picked-1/0/Tapes");
+        let (copy, song) = (copy.to_str().unwrap(), copy.join("Side A/x.flac"));
+        let mut app = app(&["/music/Tape", copy], &[song.to_str().unwrap()]);
+        assert_eq!(listed(&app), ["Tape/ 0", "Tapes (a copy in the app)/ 1"]);
+        let whole = |at| row(&app, at).unwrap().whole.map(|whole| whole.to_string());
+        assert_eq!((whole(0), whole(1)), (Some("/music/Tape".to_owned()), None));
+
+        let _ = go(&mut app, copy);
+        assert_eq!(at(&app), ["Tapes (a copy in the app)"]);
+        let _ = go(&mut app, song.parent().unwrap().to_str().unwrap());
+        let wholes: Vec<String> = trail(&app).iter().map(|step| step.whole.to_string()).collect();
+        let inside = Path::new("Tapes (a copy in the app)").join("Side A");
+        assert_eq!(wholes, ["Tapes (a copy in the app)", inside.to_str().unwrap()]);
+        assert_eq!(at(&app), ["Tapes (a copy in the app)", "Side A"]);
     }
 
     #[test]

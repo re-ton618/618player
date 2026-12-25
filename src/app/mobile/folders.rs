@@ -49,6 +49,7 @@ fn top(store: Store, pages: Pages, mut trail: Vec<Step>) -> Option<AnyElement> {
         name,
         songs,
         missing,
+        ..
     } = trail.pop()?;
     let above = trail
         .last()
