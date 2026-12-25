@@ -404,7 +404,7 @@ struct Search {
 
 #[derive(Debug)]
 enum State {
-    Leads(Lead),
+    Leads(Box<Lead>),
     Follows {
         /// The user was told that nothing is heard of the host.
         waiting: bool,
@@ -469,7 +469,7 @@ impl Room {
             members: vec![me],
         };
         let lead = Lead::new(true, None, now.steady);
-        Self::made(me.id, 1, roster, State::Leads(lead), now)
+        Self::made(me.id, 1, roster, State::Leads(Box::new(lead)), now)
     }
 
     /// The room a host had open when its player was cut short. It hosts once
@@ -478,7 +478,7 @@ impl Room {
         let (me, term) = (kept.roster.host, kept.roster.stamp.term);
         let mut lead = Lead::new(true, kept.before, now.steady);
         lead.paused = Some(now.steady);
-        Self::made(me, term, kept.roster, State::Leads(lead), now)
+        Self::made(me, term, kept.roster, State::Leads(Box::new(lead)), now)
     }
 
     /// The room `me` was let into, whose host told `roster`.
@@ -1362,7 +1362,7 @@ impl Room {
         self.followed = None;
         let mut lead = Lead::new(false, Some(before), self.awake());
         (lead.since, lead.from) = (self.now, Some(search));
-        self.state = State::Leads(lead);
+        self.state = State::Leads(Box::new(lead));
         self.leads(step);
     }
 

@@ -640,7 +640,10 @@ fn a_room_goes_on_when_every_third_word_is_lost() {
 
 #[test]
 fn who_followed_one_that_was_about_to_host_helps_no_other_to_before_its_promise_is_over() {
-    let mut world = World::plain(5);
+    let mut members: Vec<Member> = (0..5).map(member).collect();
+    // The one that follows is next in line itself.
+    (members[1].trusted, members[3].trusted) = (true, true);
+    let mut world = World::of(&members);
     world.cut(&[0, 4]);
     while world.hosts() != [1] {
         world.moment();
