@@ -616,6 +616,13 @@ impl State {
         }
     }
 
+    /// What plays is over by the word of the guests of a room, and not of
+    /// its host: heard no further, and not taken for a song the host does
+    /// not like.
+    pub(super) fn vote_away(&mut self) {
+        self.begin_listen(None, ListenEnd::Stopped);
+    }
+
     /// Ends the listen under way as `end` says, and starts one of
     /// `track_id`, if any: nothing is heard of it yet.
     fn begin_listen(&mut self, track_id: Option<i64>, end: ListenEnd) {
