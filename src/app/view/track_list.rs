@@ -314,6 +314,7 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
             ..AccessibilityState::default()
         })
         .active(|s| s.bg(move || theme().border))
+        .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
         .on_press(pressed)
         .when_some(cover, |line, cover| line.child(cover))
         .child(
