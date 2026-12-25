@@ -15,7 +15,7 @@ use crate::app::store::{store, Store};
 use crate::app::Message;
 use crate::library::m3u::{Told, Why};
 use crate::theme::CHROME_BORDER_WIDTH;
-use crate::ui::{chrome_button, strip, warning_strip, window_panel, Icon, PanelFit, Tone};
+use crate::ui::{chrome_button, list, strip, warning_strip, window_panel, Icon, PanelFit, Tone};
 
 const MAX_WIDTH: f32 = 520.0;
 const MAX_HEIGHT: f32 = 560.0;

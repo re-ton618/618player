@@ -7,7 +7,7 @@ use nsh_core::prelude::*;
 use crate::app::albums::{Order, Size};
 use crate::app::store::Store;
 use crate::app::Message;
-use crate::ui::{self, label_column_row, section_title};
+use crate::ui::{self, choices_row, section_title};
 
 /// Albums: the grid's covers, small to large, and its order; then the
 /// open album's cover, hidden or shown.
@@ -48,12 +48,10 @@ pub(super) fn page(store: Store) -> View {
     view()
         .w_full()
         .child(section_title("Grid"))
-        .child(label_column_row("Covers").children(Size::ALL.map(sized)))
-        .child(label_column_row("Sort by").children(Order::ALL.map(ordered)))
+        .child(choices_row("Covers", Size::ALL.map(sized)))
+        .child(choices_row("Sort by", Order::ALL.map(ordered)))
         .child(section_title("Open album"))
         .child(
-            label_column_row("Cover")
-                .child(covered("Hidden", false))
-                .child(covered("Shown", true)),
+            choices_row("Cover", [covered("Hidden", false), covered("Shown", true)]),
         )
 }

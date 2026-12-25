@@ -157,7 +157,7 @@ fn bar(store: Store) -> View {
                     .border_color(border);
                 cells.push(
                     bar_menu(menu)
-                        .children(folder_menu(store, &path, &entries, None))
+                        .children(folder_menu(store, &path, &entries))
                         .into_element(),
                 );
                 cells
@@ -183,12 +183,11 @@ fn said(name: SharedString) -> Text {
 }
 
 /// The rows of the menu of the folder at `path`, one for each of `entries`
-/// ([`folders::menu`]), each `tall` where that is not a menu's own.
+/// ([`folders::menu`]).
 pub(in crate::app) fn folder_menu(
     store: Store,
     path: &Arc<Path>,
     entries: &[Entry],
-    tall: Option<f32>,
 ) -> Vec<AnyElement> {
     let queue = |next| FoldersMessage::QueuePressed {
         folder: path.clone(),
@@ -208,10 +207,7 @@ pub(in crate::app) fn folder_menu(
         let row = menu_row(label, move || {
             store.dispatch(Message::Folders(message.clone()));
         });
-        rows.push(match tall {
-            Some(height) => row.h(px(height)).into_element(),
-            None => row.into_element(),
-        });
+        rows.push(row.into_element());
     }
     rows
 }
@@ -223,13 +219,12 @@ pub(in crate::app) fn with_folder_menu(
     store: Store,
     path: Arc<Path>,
     entries: Vec<Entry>,
-    tall: Option<f32>,
 ) -> AnyElement {
     if entries.is_empty() {
         return line.into_element();
     }
     subject_menu(line, move |menu| {
-        folder_menu(store, &path, &entries, tall)
+        folder_menu(store, &path, &entries)
             .into_iter()
             .fold(menu, |menu, row| menu.child(row))
     })
@@ -337,5 +332,5 @@ fn row(store: Store, row: Row, density: Density) -> AnyElement {
         );
 
     let entries = folders::menu(songs, missing, SHOW_IN_FOLDER);
-    with_folder_menu(line, store, path, entries, None)
+    with_folder_menu(line, store, path, entries)
 }

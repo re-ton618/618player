@@ -41,10 +41,10 @@ use crate::app::friends::Message as FriendsMessage;
 use crate::app::links::Message as LinksMessage;
 use crate::app::room::getting::{Got, Message as GetMessage};
 use crate::app::store::{store, Store};
-use crate::app::Message;
+use crate::app::{Layout, Message};
 use crate::platform::room::friends::{Friend, FriendId, Word};
 use crate::platform::room::{Member, Reaction, Song, Tally};
-use crate::ui::{self, hint, Icon, Tone};
+use crate::ui::{self, hint, scroll, Icon, Tone};
 
 /// A piece: at most this wide and, beside another, at least this wide;
 /// with this much around the pieces and between two.
@@ -324,7 +324,11 @@ fn outside(store: Store, pasted: Signal<String>, joining: Signal<bool>) -> View 
         }))
         .child(named)
         .child(when(computed(move || !joining.get()), move || {
-            let [off, on] = guests_keep(store);
+            let cells = guests_keep(store);
+            if narrow() {
+                return ui::wrap(GUESTS_KEEP, cells.map(|cell| cell.border_l_1()));
+            }
+            let [off, on] = cells;
             row(ui::ROW_HEIGHT)
                 .child(label(GUESTS_KEEP))
                 .child(off)
@@ -332,11 +336,19 @@ fn outside(store: Store, pasted: Signal<String>, joining: Signal<bool>) -> View 
         }))
         .child(when(computed(move || !joining.get()), move || {
             let votes = votes_to_skip(store).map(|cell| cell.border_l_1().border_color(border));
+            if narrow() {
+                return ui::wrap(VOTES_TO_SKIP, votes);
+            }
             row(ui::ROW_HEIGHT).child(label(VOTES_TO_SKIP)).children(votes)
         }))
         .child(when(wrong, move || {
             ui::warning_strip(why).border_t_1().border_color(border)
         }))
+}
+
+/// On a phone, whose choices take the lines they need.
+fn narrow() -> bool {
+    Layout::current() == Layout::Mobile
 }
 
 /// The cells that choose how many guests it takes to skip what plays in
@@ -1329,7 +1341,7 @@ fn song_menu(store: Store, shown: Memo<Option<Row>>) -> impl IntoElement {
     let gets = computed(move || shown.with(|row| row.as_ref().filter(|row| row.gets).map(|row| row.key)));
     let reacts = computed(move || shown.with(|row| row.as_ref()?.reacts));
     let skips = computed(move || shown.with(|row| row.as_ref()?.skips));
-    let named = crate::app::Layout::current() == crate::app::Layout::Mobile;
+    let named = narrow();
     let any = computed(move || shown.with(|row| row.as_ref().is_some_and(|row| has_menu(row, named))));
     when(any, move || {
         let trigger = button()

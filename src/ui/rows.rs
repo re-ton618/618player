@@ -4,6 +4,7 @@
 use nsh_base::{theme, ButtonElement, Input};
 use nsh_core::prelude::*;
 
+use crate::app::Layout;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 
 /// A form row, and a single-line field in one.
@@ -133,6 +134,62 @@ pub(crate) fn label_column_row(name: &'static str) -> View {
                         .text_color(move || theme().muted_foreground),
                 ),
         )
+}
+
+/// A [`label_column_row`] of cells that choose one of a few, each with its
+/// left edge. On a phone they [`wrap`].
+pub(crate) fn choices_row(
+    name: &'static str,
+    cells: impl IntoIterator<Item = ButtonElement>,
+) -> View {
+    match Layout::current() {
+        Layout::Desktop => label_column_row(name).children(cells.into_iter().collect::<Vec<_>>()),
+        // The first line's edge is the line of what is over the row.
+        Layout::Mobile => wrap(name, cells)
+            .mt(px(-CHROME_BORDER_WIDTH))
+            .border_b_1()
+            .border_color(move || theme().border),
+    }
+}
+
+/// A name and the `cells` that choose for it, on as many lines as they
+/// need: a phone is narrow, and its text as large as its user has it. Each
+/// cell is as wide as what it says, they share what a line has left, and
+/// each owns the line over it. The left edge of one that starts a line is
+/// off the row's side.
+pub(crate) fn wrap(name: &'static str, cells: impl IntoIterator<Item = ButtonElement>) -> View {
+    let border = move || theme().border;
+    let cells = cells.into_iter().map(|cell| {
+        cell.flex_auto()
+            .flex_shrink_0()
+            .max_w_full()
+            .h(Length::Auto)
+            .min_h(px(ROW_HEIGHT + CHROME_BORDER_WIDTH))
+            .border_t_1()
+            .border_color(border)
+    });
+    view()
+        .ml(px(-CHROME_BORDER_WIDTH))
+        .flex_shrink_0()
+        .flex_row()
+        .flex_wrap()
+        .child(
+            view()
+                .min_w(px(LABEL_COLUMN_WIDTH))
+                .max_w_full()
+                .min_h(px(ROW_HEIGHT + CHROME_BORDER_WIDTH))
+                .flex_shrink_0()
+                .px(px(CELL_PADDING))
+                .justify_center()
+                .border_t_1()
+                .border_color(border)
+                .child(
+                    text(name)
+                        .text_size(px(CELL_TEXT_SIZE))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .children(cells.collect::<Vec<_>>())
 }
 
 /// What tells the text field of one row from another's.

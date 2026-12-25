@@ -21,8 +21,8 @@ use crate::app::thumbnails::Source;
 use crate::app::{musicbrainz, tag_editor, Layout, Message};
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
-    caption, chrome_button, menu_divider, menu_row, strip, subject_menu,
-    window_view, Icon, PanelFit, Tone, SHOW_IN_FOLDER,
+    caption, chrome_button, list, menu_divider, menu_row, strip, subject_menu, window_view, Icon,
+    PanelFit, Tone, SHOW_IN_FOLDER,
 };
 
 /// The block under a tile's cover: the album's name over who is on it,

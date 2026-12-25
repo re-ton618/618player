@@ -6,7 +6,7 @@ use nsh_base::{button, dialog, theme};
 use nsh_core::element::Dialog;
 use nsh_core::prelude::*;
 
-use super::tracked_dialog;
+use super::{close_menu, tracked_dialog};
 
 /// How far a panel stays from the window's edges; less in a window as
 /// narrow as a phone's.
@@ -93,7 +93,14 @@ fn panel_in(
     dialog
         .animation(ModalAnimation::Fade)
         .label(label)
-        .on_cancel(leave)
+        // With a menu open in it, a phone's Back is the menu's: the panel
+        // goes when it is taken off, not by the system closing it first.
+        .close_on_escape(false)
+        .on_cancel(move || {
+            if !close_menu() {
+                leave();
+            }
+        })
         .child(
             view()
                 .flex_1()

@@ -17,8 +17,8 @@ use crate::app::Message;
 use super::BAR_ICON_SIZE;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
-    Icon, PanelFit, Tone, caption, chrome_accent_button, chrome_button, chrome_text_button, hint,
-    selection, strip, warning_strip, window_panel,
+    caption, chrome_accent_button, chrome_button, chrome_text_button, hint, scroll, selection,
+    strip, warning_strip, window_panel, Icon, PanelFit, Tone,
 };
 
 const LABEL: &str = "Edit tags";
