@@ -3,11 +3,13 @@
 //! for which value) between the playlist's name and its order and limit.
 //! Its last row says what the playlist would hold now, or what is missing,
 //! with Save at its end. Escape, a press outside it and the closing cell
-//! close it with nothing changed.
+//! close it with nothing changed, but once something else is said in it
+//! Escape asks first and a press outside does nothing.
 
 use nsh_base::{SelectItem, button, input, theme};
 use nsh_core::prelude::*;
 
+use super::edit_panel::edit_panel;
 use super::BAR_ICON_SIZE;
 use crate::app::Message;
 use crate::app::bar;
@@ -18,7 +20,7 @@ use crate::library::smart::By;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
     bar_menu, caption, choice, chrome_accent_button, chrome_button, chrome_glyph, dropdown,
-    label_column_row, menu_row, scroll, select_once_open, selection, warning_strip, window_panel,
+    label_column_row, menu_row, scroll, select_once_open, selection, warning_strip,
     Icon, PanelFit, Tone,
 };
 
@@ -145,7 +147,10 @@ fn editor(store: Store) -> impl IntoElement {
             .child(last_row(store))
     };
     let most = (PANEL_MAX_WIDTH, PANEL_MAX_HEIGHT);
-    window_panel((LABEL, "Cancel"), close, most, panel)
+    let unsaved = move || {
+        store.peek(|model| model.playlists.editor.as_ref().is_some_and(Editor::unsaved))
+    };
+    edit_panel(store, LABEL, unsaved, close, most, panel)
 }
 
 fn form(store: Store, new: bool, narrow: Memo<bool>) -> View {

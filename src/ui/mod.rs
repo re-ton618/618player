@@ -26,7 +26,7 @@ pub(crate) use menus::{
     bar_menu, close_menu, menu_choice, menu_divider, menu_line, menu_row, menu_submenu,
     menu_submenu_showing, subject_menu, MenuRows, SHOW_IN_FOLDER,
 };
-pub(crate) use panel::{window_panel, window_view, PanelFit};
+pub(crate) use panel::{kept_panel, window_panel, window_view, PanelFit};
 pub(crate) use progress::{progress_fill, progress_line};
 pub(crate) use question::{ask, asking, questions, tell, Question};
 pub(crate) use rows::{
