@@ -356,6 +356,9 @@ END"
     mobile.tell("rest");
     computer.tell("rest");
     computer.tell(&format!("take {phone}"));
+    // Another word, answered once that one is taken: no file comes before it.
+    computer.tell("show");
+    computer.until("takes", |line| (line[0] == "code").then_some(()));
     mobile.tell(&format!("send {id} One.flac"));
     if scene == "breaks" {
         let mut came = computer.moved(10_000_000);
@@ -379,8 +382,8 @@ END"
         computer = runs_computer();
         // It is not looked for by its user, but by the phone; and it is
         // opened as its user opens it.
-        computer.tell("search");
         computer.tell(&format!("take {phone}"));
+        computer.tell("search");
         came = goes_on(&mut computer, came);
         came = computer.moved(came + 10_000_000);
 
