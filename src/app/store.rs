@@ -478,6 +478,11 @@ impl Store {
                 Effect::ScrollToTop(listing) => {
                     self.list(listing).scroll_to_offset(px(0.0), false);
                 }
+                Effect::ScrollToRow(listing, row) => {
+                    let middle = percentage(0.5);
+                    self.list(listing)
+                        .scroll_to_index(row as u32, middle, px(0.0), false);
+                }
                 Effect::Player(command) => self.player.with(|player| player.send(command)),
                 Effect::Chime(chime) => {
                     let volume = self.model.with_untracked(|model| model.playback.volume());

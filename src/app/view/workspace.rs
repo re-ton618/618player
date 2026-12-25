@@ -225,6 +225,7 @@ pub(in crate::app) fn content(kind: Kind) -> AnyElement {
         Kind::Artists => artists::artists().into_element(),
         Kind::RecentlyAdded => track_list(Listing::RecentlyAdded).into_element(),
         Kind::MostPlayed => track_list(Listing::MostPlayed).into_element(),
+        Kind::Folders => super::folders::folders().into_element(),
         Kind::NowPlaying => now_playing::now_playing().into_element(),
         Kind::Queue => queue_list::queue_list().into_element(),
         Kind::SongInformation => song_information::song_information().into_element(),

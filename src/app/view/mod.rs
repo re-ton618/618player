@@ -4,6 +4,7 @@ mod artists;
 mod columns;
 mod duplicates;
 mod equalizer;
+mod folders;
 mod format;
 mod mixes;
 mod mornye;
@@ -34,6 +35,7 @@ mod workspace;
 
 pub(super) use albums::album_view;
 pub(super) use artists::artist_view;
+pub(super) use folders::{folder_menu, folder_notice};
 pub(super) use format::{file_name, file_size, time_left, total_duration};
 pub(super) use mixes::mix_view;
 pub(super) use playback::progress;
@@ -46,7 +48,7 @@ pub(super) use sleep_timer::{sleep_timer_armed, sleep_timer_cell};
 pub(super) use tag_editor::tag_editor;
 pub(super) use song_information::{current_artwork, current_details, Details};
 pub(super) use top_bar::room_cell;
-pub(super) use track_list::track_list;
+pub(super) use track_list::{folder_list, track_list};
 pub(super) use workspace::content;
 
 use nsh_base::theme;

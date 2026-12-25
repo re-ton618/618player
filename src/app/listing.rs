@@ -25,10 +25,13 @@ pub(super) enum Listing {
     Request,
     /// The mix open over the window, in the order it was made in.
     Mix,
+    /// The songs in the folder the Folders tab shows, by file name. Its
+    /// list has the folders in it over them ([`super::folders`]).
+    Folder,
 }
 
 impl Listing {
-    pub(super) const ALL: [Self; 8] = [
+    pub(super) const ALL: [Self; 9] = [
         Self::Library,
         Self::RecentlyAdded,
         Self::MostPlayed,
@@ -37,6 +40,7 @@ impl Listing {
         Self::Artist,
         Self::Request,
         Self::Mix,
+        Self::Folder,
     ];
     pub(super) const COUNT: usize = Self::ALL.len();
 

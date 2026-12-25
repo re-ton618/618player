@@ -77,11 +77,23 @@ impl Pages {
 /// page shows and the tab group has the room, the system's back button
 /// goes back too.
 pub(super) fn back_bar(pages: Pages, kind: Kind, index: &'static str) -> View {
-    on_back_press(move || pages.split.get_untracked() == Split::Upper && pages.back(kind));
+    bar(pages, index.into(), move || pages.back(kind))
+}
+
+/// The bar over a page: [`back_bar`]'s, which goes back to `index` by
+/// `on_back`; that is false when there was nowhere to go. A name too long
+/// for the bar is cut.
+pub(super) fn bar(
+    pages: Pages,
+    index: SharedString,
+    on_back: impl Fn() -> bool + Copy + 'static,
+) -> View {
+    on_back_press(move || pages.split.get_untracked() == Split::Upper && on_back());
 
     let back: ButtonElement = button()
         .h_full()
-        .flex_shrink_0()
+        .flex_shrink(1.0)
+        .min_w(px(0.0))
         .flex_row()
         .items_center()
         .gap(px(BACK_GAP))
@@ -95,7 +107,7 @@ pub(super) fn back_bar(pages: Pages, kind: Kind, index: &'static str) -> View {
         .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
         .accessibility_label(format!("Back to {index}"))
         .on_press(move || {
-            pages.back(kind);
+            on_back();
         })
         .child(
             Icon::Back
@@ -104,6 +116,8 @@ pub(super) fn back_bar(pages: Pages, kind: Kind, index: &'static str) -> View {
         )
         .child(
             text(format!("Back to {index}"))
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .text_size(px(BACK_TEXT_SIZE))
                 .number_of_lines(1)
                 .text_color(move || theme().foreground),
