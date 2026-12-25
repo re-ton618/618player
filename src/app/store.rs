@@ -1149,7 +1149,7 @@ impl Store {
     fn list_output_devices(&self) {
         let store = *self;
         spawn(async move {
-            let devices = blocking(audio::output_devices).await.unwrap_or_default();
+            let devices = blocking(audio::output_devices).await.ok().flatten();
             store.dispatch(Message::OutputDevice(
                 super::output_device::Message::Listed(devices),
             ));
