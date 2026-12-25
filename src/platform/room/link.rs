@@ -64,7 +64,7 @@ use tokio::time::{timeout, MissedTickBehavior};
 
 use super::wire::{self, Frame, Stand};
 use super::{
-    note, Carrying, Command, Entered, Event, Heard, Invite, Mine, Reactions, Reply, Requested, Timing,
+    note, Carrying, Command, Entered, Event, Heard, Invite, Mine, Programme, Reactions, Reply, Requested, Timing,
     COVER_SIDE, HASH_LENGTH, KEY_LENGTH, MOST_ARRIVED, MOST_COVER, MOST_LISTED, MOST_PLAYS,
     MOST_REQUESTS, MOST_TRACK, SECRET_LENGTH,
 };
@@ -383,6 +383,7 @@ async fn room(
         | Command::Own { .. }
         | Command::Reacted { .. }
         | Command::React { .. }
+        | Command::Vote { .. }
         | Command::Keeping(_)
         | Command::Let { .. }
         | Command::Request { .. }
@@ -418,6 +419,7 @@ async fn until_left<T>(
                     | Command::Own { .. }
                     | Command::Reacted { .. }
                     | Command::React { .. }
+                    | Command::Vote { .. }
                     | Command::Keeping(_)
                     | Command::Let { .. }
                     | Command::Request { .. }
@@ -501,6 +503,7 @@ enum Met {
         peer: u64,
         name: String,
         sound: bool,
+        votes: bool,
         connection: Connection,
         decide: oneshot::Sender<bool>,
         orders: UnboundedSender<Order>,
@@ -524,6 +527,12 @@ enum Met {
         peer: u64,
         play: u64,
         reactions: Reactions,
+    },
+    /// Whether the guest wants a play skipped.
+    Voted {
+        peer: u64,
+        play: u64,
+        skip: bool,
     },
     Gone(u64),
 }
@@ -736,6 +745,12 @@ async fn host(
     // plays: the last of it on each.
     let mut relayed: BTreeMap<u64, Arc<[u8]>> = BTreeMap::new();
     let mut relaying = Pace::new(RELAYED_AT_ONCE, RELAYED_EVERY, opened);
+    // What plays, as its player last said; and whether the votes on it are
+    // all that is news of it, which go with those.
+    let mut told = Programme::default();
+    let mut counted = false;
+    // The last that went on was the votes.
+    let mut counts = false;
     let mut looking = tokio::time::interval(STAND_TIME);
     looking.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -745,16 +760,22 @@ async fn host(
             break None;
         }
         // What waits goes on as the room looks where what plays is.
-        while !relayed.is_empty()
-            && relaying.take(Instant::now()).is_none()
-            && let Some((play, frame)) = relayed.pop_last()
-        {
-            say.send_modify(|said| {
-                said.reactions.insert(play, frame);
-                while said.reactions.len() > MOST_PLAYS {
-                    said.reactions.pop_first();
-                }
-            });
+        // The votes and the reactions take turns, so that neither holds the
+        // other back.
+        while (counted || !relayed.is_empty()) && relaying.take(Instant::now()).is_none() {
+            counts = counted && (relayed.is_empty() || !counts);
+            if counts {
+                counted = false;
+                let frame = Frame::Told(told.clone()).written().into();
+                say.send_modify(|said| said.told = Some(frame));
+            } else if let Some((play, frame)) = relayed.pop_last() {
+                say.send_modify(|said| {
+                    said.reactions.insert(play, frame);
+                    while said.reactions.len() > MOST_PLAYS {
+                        said.reactions.pop_first();
+                    }
+                });
+            }
         }
         tokio::select! {
             command = commands.recv() => match command {
@@ -776,8 +797,15 @@ async fn host(
                     }
                 }
                 Some(Command::Tell(programme)) => {
-                    let told = Frame::Told(programme).written().into();
-                    say.send_modify(|said| said.told = Some(told));
+                    let votes = std::mem::replace(&mut told.votes, programme.votes);
+                    if told == programme && votes != programme.votes {
+                        counted = true;
+                    } else {
+                        counted = false;
+                        let frame = Frame::Told(programme.clone()).written().into();
+                        told = programme;
+                        say.send_modify(|said| said.told = Some(frame));
+                    }
                 }
                 Some(Command::Show(cover)) => {
                     let cover = Frame::Cover(cover).written().into();
@@ -827,7 +855,7 @@ async fn host(
                     }
                 }
                 // A guest's to be asked.
-                Some(Command::Own { .. } | Command::React { .. }) => {}
+                Some(Command::Own { .. } | Command::React { .. } | Command::Vote { .. }) => {}
                 // Who is gone is asked nothing: the app is told it left.
                 Some(Command::Let { peer, requests }) => {
                     if let Some(peer) = peers.get(&peer) {
@@ -877,11 +905,11 @@ async fn host(
                 }
             }
             Some(met) = meets.recv() => match met {
-                Met::Asked { peer, name, sound, connection, decide, orders } => {
+                Met::Asked { peer, name, sound, votes, connection, decide, orders } => {
                     if peers.len() < MOST_PEOPLE {
                         let decide = Some(decide);
                         peers.insert(peer, Peer { connection, decide, orders });
-                        listening = emit(Heard::Asked { peer, name, sound });
+                        listening = emit(Heard::Asked { peer, name, sound, votes });
                     } else {
                         note(format_args!("connection {peer} was turned away: the room is full"));
                         connection.close(VarInt::from_u32(FULL), b"full");
@@ -901,6 +929,11 @@ async fn host(
                 Met::Reacted { peer, play, reactions } => {
                     if peers.contains_key(&peer) {
                         listening = emit(Heard::Reacted { peer, play, reactions });
+                    }
+                }
+                Met::Voted { peer, play, skip } => {
+                    if peers.contains_key(&peer) {
+                        listening = emit(Heard::Voted { peer, play, skip });
                     }
                 }
                 Met::Gone(peer) => {
@@ -999,7 +1032,7 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
             return;
         }
     };
-    let (name, sound, own, plays, reacts) = match Frame::read(&frame) {
+    let (name, sound, own, plays, reacts, votes) = match Frame::read(&frame) {
         Some(Frame::Ask {
             secret,
             name,
@@ -1007,7 +1040,8 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
             own,
             plays,
             reacts,
-        }) if same(&secret, &door.secret) => (name, sound, own, plays, reacts),
+            votes,
+        }) if same(&secret, &door.secret) => (name, sound, own, plays, reacts, votes),
         _ => {
             note(format_args!(
                 "connection {peer} was turned away: it did not show the room's invite"
@@ -1023,6 +1057,8 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
         peer,
         name,
         sound,
+        // Without sound, nothing it says is heard.
+        votes: votes && sound,
         connection: connection.clone(),
         decide,
         orders: order,
@@ -1124,6 +1160,9 @@ async fn serve(
     // last word on each, which goes on no faster than it may.
     let mut reactions: BTreeMap<u64, Reactions> = BTreeMap::new();
     let mut reacting = Pace::new(REACTS_AT_ONCE, REACTS_EVERY, Instant::now());
+    // Its last word on whether a play is to be skipped goes on with
+    // those, and before them.
+    let mut vote: Option<(u64, bool)> = None;
     let (did, mut done) = unbounded_channel();
     let taking = tokio::spawn(take_streams(connection.clone(), Arc::clone(&files), did.clone()));
     let mut watching = tokio::time::interval(FETCH_WATCH);
@@ -1141,11 +1180,12 @@ async fn serve(
         });
     };
     'served: loop {
-        while !reactions.is_empty()
-            && reacting.take(Instant::now()).is_none()
-            && let Some((play, reactions)) = reactions.pop_last()
-        {
-            let _ = met.send(Met::Reacted { peer, play, reactions });
+        while (vote.is_some() || !reactions.is_empty()) && reacting.take(Instant::now()).is_none() {
+            if let Some((play, skip)) = vote.take() {
+                let _ = met.send(Met::Voted { peer, play, skip });
+            } else if let Some((play, reactions)) = reactions.pop_last() {
+                let _ = met.send(Met::Reacted { peer, play, reactions });
+            }
         }
         let latest = said.borrow_and_update().clone();
         let mut frames: Vec<Arc<[u8]>> = Vec::new();
@@ -1266,6 +1306,10 @@ async fn serve(
                             sending.remove(&track);
                             note(format_args!("guest {peer} plays its own copy of track {track}"));
                         }
+                        None
+                    }
+                    Some(Frame::Vote { play, skip }) => {
+                        vote = Some((play, skip));
                         None
                     }
                     Some(Frame::React { play, reactions: now }) => {
@@ -1697,8 +1741,8 @@ async fn guest(
     let (heard, mut hears) = unbounded_channel();
     let (ask, asks) = unbounded_channel();
     let (own, owns) = unbounded_channel();
-    let (react, reacts) = unbounded_channel();
-    let visiting = tokio::spawn(visit(endpoint.clone(), asking, heard, (asks, owns, reacts)));
+    let (word, words) = unbounded_channel();
+    let visiting = tokio::spawn(visit(endpoint.clone(), asking, heard, (asks, owns, words)));
     let next = loop {
         tokio::select! {
             command = commands.recv() => match command {
@@ -1712,7 +1756,10 @@ async fn guest(
                     let _ = own.send((track, mine));
                 }
                 Some(Command::React { play, reactions }) => {
-                    let _ = react.send((play, reactions));
+                    let _ = word.send(Frame::React { play, reactions });
+                }
+                Some(Command::Vote { play, skip }) => {
+                    let _ = word.send(Frame::Vote { play, skip });
                 }
                 // A host's to be asked.
                 Some(
@@ -1754,19 +1801,15 @@ type Asks = (u32, Option<String>, Vec<(Requested, PathBuf)>);
 /// track, and its own file of the song when it has one.
 type Owns = (u32, Option<Mine>);
 
-/// What a guest makes of a play, all of it, as its link is given it: the
-/// play's number, and its reactions.
-type Reacts = (u64, Reactions);
-
 /// A guest's side of its connection: what came of asking, then what the
 /// host tells, then why it ended. What the guest asks its host to queue
 /// meanwhile comes in on `asks`, its word on the tracks the host names on
-/// `owns`, and what it makes of what plays on `reacts`.
+/// `owns`, and what it says of what plays on `words`.
 async fn visit(
     endpoint: Endpoint,
     mut asking: Asking,
     heard: UnboundedSender<Heard>,
-    says: (UnboundedReceiver<Asks>, UnboundedReceiver<Owns>, UnboundedReceiver<Reacts>),
+    says: (UnboundedReceiver<Asks>, UnboundedReceiver<Owns>, UnboundedReceiver<Frame>),
 ) {
     let folder = std::mem::take(&mut asking.folder);
     let (connection, send, mut recv, entered) = match enter(&endpoint, asking).await {
@@ -1949,10 +1992,10 @@ async fn listen(
     recv: RecvStream,
     folder: PathBuf,
     heard: &UnboundedSender<Heard>,
-    (mut asks, mut owns, mut reacts): (
+    (mut asks, mut owns, mut words): (
         UnboundedReceiver<Asks>,
         UnboundedReceiver<Owns>,
-        UnboundedReceiver<Reacts>,
+        UnboundedReceiver<Frame>,
     ),
 ) {
     connection.set_max_concurrent_uni_streams(VarInt::from_u32(MOST_STREAMS));
@@ -2301,8 +2344,8 @@ async fn listen(
                     }
                 }
             }
-            Some((play, reactions)) = reacts.recv() => {
-                let _ = say.try_send(Frame::React { play, reactions });
+            Some(word) = words.recv() => {
+                let _ = say.try_send(word);
             }
             Some((track, mine)) = owns.recv() => {
                 // Of a track that is not offered any more, it has none.
@@ -2569,6 +2612,7 @@ async fn enter(
         own,
         plays: true,
         reacts: true,
+        votes: true,
     }
     .written();
     send.write_all(&ask).await.map_err(|error| {
@@ -2646,7 +2690,7 @@ fn same(one: &[u8; SECRET_LENGTH], other: &[u8; SECRET_LENGTH]) -> bool {
 mod tests {
     use tokio::task::JoinHandle;
 
-    use super::super::{Member, Programme, Reacted, Reaction, Song};
+    use super::super::{Member, Reacted, Reaction, Song, Tally};
     use super::*;
 
     const SECRET: [u8; SECRET_LENGTH] = [0x5e; SECRET_LENGTH];
@@ -2788,6 +2832,7 @@ mod tests {
                 id: Some(1),
                 name: "Ada".to_owned(),
             }],
+            votes: None,
         }
     }
 
@@ -3860,6 +3905,78 @@ mod tests {
         }
         assert!(keeping);
         assert!(told <= RELAYED_AT_ONCE + 8, "{told}");
+
+        // So with the votes: every other change is told her, and of those
+        // the last.
+        let counted = |has| Programme {
+            votes: Some(Tally { has, needs: 9 }),
+            ..programme("Two")
+        };
+        for has in (0..9).cycle().take(200) {
+            host.send(Command::Tell(counted(has)));
+        }
+        let renamed = Programme {
+            people: Vec::new(),
+            ..counted(3)
+        };
+        host.send(Command::Tell(renamed.clone()));
+        let last = Programme {
+            votes: Some(Tally { has: 7, needs: 9 }),
+            ..renamed.clone()
+        };
+        host.send(Command::Tell(last.clone()));
+        let (mut told, mut others) = (0, 0);
+        loop {
+            told += 1;
+            match ada.heard().await {
+                Heard::Told(programme) if programme == last => break,
+                Heard::Told(programme) if programme == renamed => others += 1,
+                Heard::Told(programme) => assert_eq!(programme.playing, renamed.playing),
+                other => panic!("not what plays: {other:?}"),
+            }
+        }
+        assert!(others <= 1 && told <= RELAYED_AT_ONCE + 8, "{told}");
+
+        // However the votes change, a reaction is told in its turn.
+        for has in (0..9).cycle().take(200) {
+            host.send(Command::Tell(counted(has)));
+        }
+        host.send(Command::Reacted { play: 9, by: by.clone() });
+        for has in (0..9).cycle().take(150) {
+            host.send(Command::Tell(counted(has)));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        host.send(Command::Tell(last.clone()));
+        let mut reacted_first = false;
+        loop {
+            match ada.heard().await {
+                Heard::Reactions { play: 9, .. } => reacted_first = true,
+                Heard::Told(programme) if programme == last => break,
+                Heard::Told(_) => {}
+                other => panic!("not of what plays: {other:?}"),
+            }
+        }
+        assert!(reacted_first);
+
+        // So with a vote, which waits behind none of her reactions.
+        for skip in [true, false].into_iter().cycle().take(40) {
+            ada.send(Command::React { play: 7, reactions: love });
+            ada.send(Command::Vote { play: 7, skip });
+        }
+        ada.send(Command::Vote { play: 8, skip: true });
+        let mut heard = 0;
+        loop {
+            heard += 1;
+            match host.heard().await {
+                Heard::Voted { peer: 1, play: 8, skip } => {
+                    assert!(skip);
+                    break;
+                }
+                Heard::Voted { peer: 1, play: 7, .. } | Heard::Reacted { peer: 1, .. } => {}
+                other => panic!("not her word: {other:?}"),
+            }
+        }
+        assert!(heard <= REACTS_AT_ONCE + 6, "{heard}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

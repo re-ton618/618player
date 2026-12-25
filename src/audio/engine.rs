@@ -8,6 +8,8 @@
 //! here waits for the file: what has not arrived is tried again once more
 //! has.
 
+use std::collections::VecDeque;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
@@ -17,12 +19,19 @@ use super::arriving::Arriving;
 use super::convert::Converter;
 use super::decoder::{Decoder, Lack};
 use super::equalizer::Curve;
+use super::mix::{Mix, block_frames};
 use super::device::Look;
 use super::output::{Feed, Output};
 use super::{Clock, Command, Event, Format, Heard, Hush, Timeline};
 
 /// How often the ring is topped up while it drains.
 const FILL_INTERVAL: Duration = Duration::from_millis(20);
+/// The least two files overlap by, where they do: a shorter one would be
+/// heard as a slip.
+const LEAST_OVERLAP: Duration = Duration::from_secs(1);
+/// How much sooner than it has to a file's end begins to be held back, as
+/// the length its container tells may be more than it has.
+const HOLD_AHEAD: Duration = Duration::from_secs(1);
 /// The least change of position worth reporting.
 const POSITION_STEP: Duration = Duration::from_millis(200);
 /// What a silent output is given to fade out before its stream rests.
@@ -120,6 +129,9 @@ struct Engine<E> {
     looked_at: Option<Instant>,
     /// That look did not find it.
     missed: bool,
+    /// The output is to be where it should once no two files overlap: it
+    /// would drop the one that ends.
+    unsettled: bool,
     session: Option<Session>,
     /// The room's track that is followed, while one is: the session is
     /// then of it.
@@ -262,8 +274,19 @@ struct Session {
     /// Converted samples the ring had no room for, from `queued_from` on.
     queued: Vec<f32>,
     queued_from: usize,
-    /// The frames converted for this feed so far.
+    /// The frames converted for this feed so far, but for those held back.
     fed: u64,
+    /// The file's last frames, held back for the next one to come in over,
+    /// and the frame of the file they began to be at. They are held until
+    /// it was decoded to its end, wherever its container has that; the
+    /// more of them the nearer that is, so that it is never decoded much
+    /// faster than it plays.
+    held: VecDeque<f32>,
+    held_from: Option<u64>,
+    /// What mixes the file that is decoded with the end of the one before
+    /// it, and the feed's frames they overlap at.
+    mix: Option<Mix>,
+    overlap: Range<u64>,
 
     /// A room's track: its pace is trimmed, by `pace` now and by what
     /// `paces` tell before.
@@ -301,6 +324,8 @@ struct Next {
     ticket: u64,
     decoder: Decoder,
     level: i32,
+    /// How long before the end of the one that is heard it comes in.
+    fade: Duration,
     /// The feed's frame its first one is, once it has begun to be decoded.
     start: Option<u64>,
     decoded: bool,
@@ -318,6 +343,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             open_output: Output::open,
             looked_at: None,
             missed: false,
+            unsettled: false,
             session: None,
             stream: None,
             playing: false,
@@ -428,7 +454,8 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                 ticket,
                 path,
                 level,
-            } => self.queue(ticket, &path, level),
+                fade,
+            } => self.queue(ticket, &path, level, fade),
             Command::Unqueue => self.unqueue(),
             Command::Stream {
                 ticket,
@@ -471,7 +498,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             Command::Play => {
                 // The chosen device may be back, or have gone in the pause.
                 if !self.playing && !self.leave_lost_device() {
-                    self.settle_output();
+                    self.settle_in_time();
                 }
                 if let Some(stream) = &mut self.stream {
                     // Back where the room is by now, not where it was left.
@@ -521,7 +548,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                 }
                 // Always answered: by the output that is opened, or by the
                 // one there is, which is the right one already.
-                if !(changed && self.settle_output())
+                if !(changed && self.settle_in_time())
                     && let Some(output) = &self.output
                 {
                     let opened = output.opened().clone();
@@ -552,7 +579,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
 
     /// Has the file at `path` play on when the loaded one ends. One that
     /// does not open is left out: the loaded file then just ends.
-    fn queue(&mut self, ticket: u64, path: &Path, level: i32) {
+    fn queue(&mut self, ticket: u64, path: &Path, level: i32, fade: Duration) {
         if self.stream.is_some() || self.session.as_ref().is_none_or(|session| session.finished) {
             return;
         }
@@ -562,6 +589,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                 ticket,
                 decoder,
                 level,
+                fade,
                 start: None,
                 decoded: false,
                 broke: None,
@@ -726,7 +754,15 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
     /// Fills the ring, reports the position and the end, and looks after
     /// the output.
     fn advance(&mut self) {
-        if self.output.as_ref().is_some_and(Output::failed) || self.device_left() {
+        // While songs overlap as well: a server that hangs is to be noticed.
+        if self.playing
+            && let Some(output) = &self.output
+        {
+            output.tend();
+        }
+        if self.output.as_ref().is_some_and(Output::failed)
+            || (!self.overlaps() && self.device_left())
+        {
             self.reopen_output();
         }
         self.make_again();
@@ -747,8 +783,8 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
         }
         self.hand_over();
         // The next track began: the chosen device may be back.
-        if went_on {
-            self.settle_output();
+        if went_on || self.unsettled {
+            self.settle_in_time();
         }
         self.tell_clock();
         crate::diagnostics::audio_tick();
@@ -1133,6 +1169,24 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
         lost
     }
 
+    /// Whether the end of one file is heard under the start of the next.
+    fn overlaps(&self) -> bool {
+        self.session.as_ref().is_some_and(Session::overlaps)
+    }
+
+    /// As [`Self::settle_output`], but while it plays once no two files
+    /// overlap: what goes on on another output is the file that came in,
+    /// alone. In a pause that is not heard, and Play is to be on the right
+    /// one. True as well when it is yet to tell of another one.
+    fn settle_in_time(&mut self) -> bool {
+        self.unsettled = self.playing && self.overlaps();
+        if self.unsettled {
+            let output = self.output.as_ref();
+            return output.is_some_and(|output| output.opened().chosen != self.device);
+        }
+        self.settle_output()
+    }
+
     /// Has the output, once there is one, on the device it is to be on, and
     /// what is loaded go on there. A chosen device that is not there leaves
     /// the system's default playing. True when it told which output it is,
@@ -1318,6 +1372,10 @@ impl Session {
             queued: Vec::new(),
             queued_from: 0,
             fed: 0,
+            held: VecDeque::new(),
+            held_from: None,
+            mix: None,
+            overlap: 0..0,
             trimmed: false,
             pace: 1.0,
             paces: Vec::new(),
@@ -1350,6 +1408,8 @@ impl Session {
                     ticket: next.ticket,
                     decoder,
                     level: next.level,
+                    // A room's tracks follow each other as its host has it.
+                    fade: Duration::ZERO,
                     start: None,
                     decoded: false,
                     broke: None,
@@ -1533,6 +1593,10 @@ impl Session {
         self.queued.clear();
         self.queued_from = 0;
         self.fed = 0;
+        self.held.clear();
+        self.held_from = None;
+        self.mix = None;
+        self.overlap = 0..0;
         self.feed = begin();
         self.base = landed;
         self.origin = 0;
@@ -1560,7 +1624,15 @@ impl Session {
     fn unqueue(&mut self, format: Format, begin: impl FnOnce() -> Feed) {
         if self.next_start().is_some() {
             let (heard, position) = (self.ticket, self.position(format));
-            self.seek(heard, position, begin);
+            // The file can not be opened any more: what there is of it is
+            // heard, the end that was mixed fading out by itself.
+            if !self.seek(heard, position, begin)
+                && let Some(mut mix) = self.mix.take()
+            {
+                let before = self.queued.len();
+                mix.finish(&mut self.queued);
+                self.fed += ((self.queued.len() - before) / format.channels) as u64;
+            }
         }
         self.next = None;
     }
@@ -1614,6 +1686,7 @@ impl Session {
         self.broke = next.broke;
         self.base = Duration::ZERO;
         self.origin = start;
+        self.held_from = None;
         // The pace it was brought to stays as it is.
         self.paces.clear();
         if self.trimmed {
@@ -1628,7 +1701,112 @@ impl Session {
     }
 
     fn is_played_out(&self) -> bool {
-        self.queued_from >= self.queued.len() && self.feed.is_drained()
+        self.queued_from >= self.queued.len()
+            && self.held.is_empty()
+            && self.mix.is_none()
+            && self.feed.is_drained()
+    }
+
+    /// Whether the end of the file before is heard under this one.
+    fn overlaps(&self) -> bool {
+        self.overlap.contains(&self.feed.played_frames())
+    }
+
+    /// The frames the queued file is to come in before the end of this one,
+    /// as far as their containers tell: no more than half of what either
+    /// plays, so that one overlap is over before the next begins. None when
+    /// there is to be no overlap, or too short a one.
+    fn wanted_overlap(&self, format: Format) -> Option<u64> {
+        let next = self.next.as_ref()?;
+        if next.fade.is_zero() || self.trimmed {
+            return None;
+        }
+        let plays = self.decoder.duration()?.saturating_sub(self.base);
+        let most = next.fade.min(plays / 2).min(next.decoder.duration()? / 2);
+        overlap_of(frames_of(most, format), format)
+    }
+
+    /// The frames they do overlap by, this file having been decoded to its
+    /// end and its last `held` frames being there.
+    fn overlap_with(&self, held: u64, format: Format) -> Option<u64> {
+        let plays = (self.fed + held).saturating_sub(self.origin);
+        let held = held.saturating_sub(block_frames(format.rate) as u64);
+        let frames = self.wanted_overlap(format)?.min(held).min(plays / 2);
+        overlap_of(frames, format)
+    }
+
+    fn held_frames(&self, format: Format) -> u64 {
+        (self.held.len() / format.channels) as u64
+    }
+
+    /// Holds the file's last frames back from what was converted, when its
+    /// end is near and the queued file comes in over it.
+    fn hold_back(&mut self, format: Format) {
+        let Some(wanted) = self.wanted_overlap(format) else {
+            self.held_from = None;
+            self.let_go();
+            return;
+        };
+        // The mix takes a block more than they overlap by.
+        let wanted = wanted + block_frames(format.rate) as u64;
+        let more = (self.queued.len() / format.channels) as u64;
+        let before = (self.fed + self.held_frames(format)).saturating_sub(self.origin);
+        let end = self.decoder.duration().unwrap_or_default().saturating_sub(self.base);
+        let near = frames_of(end, format)
+            .saturating_sub(2 * wanted + frames_of(HOLD_AHEAD, format));
+        if self.held_from.is_none() && before + more < near {
+            return;
+        }
+        let from = *self.held_from.get_or_insert(before);
+        let target = wanted.min((before + more - from) / 2) as usize * format.channels;
+        self.held.extend(self.queued.drain(..));
+        let over = self.held.len().saturating_sub(target);
+        self.queued.extend(self.held.drain(..over));
+    }
+
+    /// Gives what was held back out, before what was converted since, and
+    /// its memory with it.
+    fn let_go(&mut self) {
+        if !self.held.is_empty() {
+            self.held.extend(self.queued.drain(..));
+            self.queued = std::mem::take(&mut self.held).into();
+        }
+    }
+
+    /// The queued file begins behind the frames held back or, when it
+    /// `sounds` and there are enough of them, over them.
+    fn come_in(&mut self, sounds: bool, format: Format) {
+        let held = self.held_frames(format);
+        let overlap = self.overlap_with(held, format).filter(|_| sounds);
+        let block = block_frames(format.rate) as u64;
+        let first = std::mem::take(&mut self.queued);
+        let alone = overlap.map_or(held, |overlap| held - overlap - block);
+        self.queued.extend(self.held.drain(..alone as usize * format.channels));
+        let mut start = self.fed + alone;
+        // Its memory goes with the mix, or now.
+        let ending = std::mem::take(&mut self.held);
+        if overlap.is_some() {
+            start += block;
+            self.mix = Some(Mix::new(ending.into(), format.channels, block as usize));
+        }
+        self.overlap = start..start + overlap.unwrap_or_default();
+        if let Some(next) = &mut self.next {
+            next.start = Some(start);
+        }
+        self.mixed(&first);
+    }
+
+    /// Appends `samples` of the file that is decoded to what goes in the
+    /// feed: through the mix, while there is one.
+    fn mixed(&mut self, samples: &[f32]) {
+        let Some(mix) = &mut self.mix else {
+            self.queued.extend_from_slice(samples);
+            return;
+        };
+        mix.push(samples, &mut self.queued);
+        if mix.is_over() {
+            self.mix = None;
+        }
     }
 
     /// Decodes into the ring until it is full: the file, then the queued
@@ -1646,6 +1824,11 @@ impl Session {
             // what is converted next is counted from nothing.
             self.queued.clear();
             self.queued_from = 0;
+            // Seconds that were held back went through here: their memory
+            // is not kept for the packets that follow.
+            if self.queued.capacity() > format.rate as usize * format.channels {
+                self.queued = Vec::new();
+            }
             if self.holding {
                 return;
             }
@@ -1655,7 +1838,9 @@ impl Session {
             } else {
                 match &mut self.next {
                     Some(next) if !next.decoded => {
-                        if next.start.is_none() {
+                        // Over the frames held back, it starts where the
+                        // first of it is mixed in.
+                        if next.start.is_none() && self.held.is_empty() {
                             // Behind what the converter still holds of
                             // the file before it.
                             let pending = self.converter.as_ref().map_or(0, Converter::pending);
@@ -1664,6 +1849,12 @@ impl Session {
                         (&mut next.decoder, next.level, true)
                     }
                     _ => {
+                        // Held back for a queued file that was taken back.
+                        if !self.held.is_empty() {
+                            self.let_go();
+                            self.fed += (self.queued.len() / format.channels) as u64;
+                            continue;
+                        }
                         // Nothing is left to decode. What the converter
                         // kept for a queued file that never came is due.
                         let converter = self.converter.as_mut();
@@ -1756,18 +1947,52 @@ impl Session {
                     Some(next) if queued => next.decoded = true,
                     _ => self.decoded = true,
                 }
-                // Nothing follows in this feed: the converter gives what
-                // it holds. Before a queued file it keeps it, so that the
-                // two run on as one.
-                if (queued || self.next.is_none())
-                    && let Some(converter) = &mut self.converter
-                {
-                    converter.finish(&mut self.queued);
+            }
+            let ends_under = ended && !queued && {
+                let pending = self.converter.as_ref().map_or(0, Converter::pending);
+                let there = self.held_frames(format)
+                    + (self.queued.len() / format.channels) as u64
+                    + pending;
+                !self.held.is_empty() && self.overlap_with(there, format).is_some()
+            };
+            // Nothing follows in this feed, or what does comes in over the
+            // end: the converter gives what it holds. Before a queued file
+            // it keeps it, so that the two run on as one.
+            if ended
+                && (queued || self.next.is_none() || ends_under)
+                && let Some(converter) = &mut self.converter
+            {
+                converter.finish(&mut self.queued);
+            }
+            if queued && !self.held.is_empty() {
+                self.come_in(!ended || !self.queued.is_empty(), format);
+            } else if self.mix.is_some() {
+                let samples = std::mem::take(&mut self.queued);
+                self.mixed(&samples);
+            }
+            if ended && let Some(mut mix) = self.mix.take() {
+                mix.finish(&mut self.queued);
+            }
+            if !queued {
+                if ends_under {
+                    self.held.extend(self.queued.drain(..));
+                } else if ended {
+                    self.let_go();
+                } else {
+                    self.hold_back(format);
                 }
             }
             self.fed += (self.queued.len() / format.channels) as u64;
         }
     }
+}
+
+/// An overlap of `frames` at the most: whole blocks of the mix, or none
+/// when that is too short a one.
+fn overlap_of(frames: u64, format: Format) -> Option<u64> {
+    let block = block_frames(format.rate) as u64;
+    let frames = frames / block * block;
+    (frames >= frames_of(LEAST_OVERLAP, format) / block * block).then_some(frames)
 }
 
 /// The frames of `time` in `format`.
@@ -2015,7 +2240,7 @@ pub(super) mod tests {
         connect(&[DEFAULT]);
         output_breaks(&mut engine);
         let path = folder.path().join("tone.wav");
-        engine.handle(Command::Queue { ticket: 3, path, level: 0 });
+        engine.handle(Command::Queue { ticket: 3, path, level: 0, fade: Duration::ZERO });
         connect(&[DEFAULT, HEADPHONES]);
         hear(&mut engine, 4.9);
         assert_eq!(playing_on(&engine), DEFAULT);
@@ -2232,6 +2457,7 @@ pub(super) mod tests {
             ticket: 2,
             decoder: Decoder::open(second).unwrap(),
             level: 0,
+            fade: Duration::ZERO,
             start: None,
             decoded: false,
             broke: None,
@@ -2415,6 +2641,7 @@ pub(super) mod tests {
             ticket: 2,
             decoder: Decoder::open(&second).unwrap(),
             level: 0,
+            fade: Duration::ZERO,
             start: None,
             decoded: false,
             broke: None,
@@ -2472,6 +2699,7 @@ pub(super) mod tests {
             ticket: 5,
             decoder: Decoder::open(&second).unwrap(),
             level: 0,
+            fade: Duration::ZERO,
             start: None,
             decoded: false,
             broke: None,
@@ -2732,6 +2960,7 @@ pub(super) mod tests {
             ticket: 2,
             decoder: Decoder::open(&second).unwrap(),
             level: 0,
+            fade: Duration::ZERO,
             start: None,
             decoded: false,
             broke: None,
@@ -2988,5 +3217,399 @@ pub(super) mod tests {
         engine.rename(2);
         engine.handle(Command::Level { ticket: 2, level: -300 });
         assert_eq!(engine.session.as_ref().unwrap().level, -300);
+    }
+
+    /// `seconds` of a tone of `pitch` at `level` of full scale: a whole
+    /// number of its waves, for whole pitches and seconds.
+    fn sound(pitch: f64, level: f64, seconds: f64) -> Vec<i16> {
+        (0..(seconds * f64::from(RATE)) as usize)
+            .map(|frame| {
+                let phase = frame as f64 * pitch * std::f64::consts::TAU / f64::from(RATE);
+                (phase.sin() * level * 32_767.0).round() as i16
+            })
+            .collect()
+    }
+
+    /// Two files of these samples, the second queued to come in `fade`
+    /// seconds before the first ends.
+    fn crossed(
+        first: &[i16],
+        second: &[i16],
+        fade: u64,
+        format: Format,
+    ) -> (tempfile::TempDir, Session, Source) {
+        let folder = tempfile::tempdir().unwrap();
+        let paths = [folder.path().join("1.wav"), folder.path().join("2.wav")];
+        wav(&paths[0], RATE, first);
+        wav(&paths[1], RATE, second);
+        let (mut session, source) = session(&paths[0], &paths[1], format);
+        session.next.as_mut().unwrap().fade = Duration::from_secs(fade);
+        (folder, session, source)
+    }
+
+    /// The file at `path` has only the first `seconds` of what its header
+    /// tells.
+    fn cut_short(path: &Path, seconds: f64) {
+        let whole = std::fs::read(path).unwrap();
+        let header = whole.len() % (RATE as usize * 2);
+        let bytes = (seconds * f64::from(RATE)) as usize * 2;
+        std::fs::write(path, &whole[..header + bytes]).unwrap();
+    }
+
+    fn largest_step(heard: &[f32]) -> f32 {
+        heard.windows(2).map(|pair| (pair[1] - pair[0]).abs()).fold(0.0, f32::max)
+    }
+
+    /// The most two tones of these pitches and levels change by from one
+    /// sample to the next.
+    fn steepest(tones: [(f64, f64); 2]) -> f32 {
+        let steps = tones.map(|(pitch, level)| {
+            pitch * level * std::f64::consts::TAU / f64::from(RATE)
+        });
+        steps[0].hypot(steps[1]) as f32 * 1.02
+    }
+
+    const SECOND: usize = RATE as usize;
+    const MONO: Format = Format { rate: RATE, channels: 1 };
+
+    #[test]
+    fn a_queued_file_comes_in_over_the_end_for_as_long_as_asked_with_no_dip_and_no_click() {
+        let (first, second) = (sound(311.0, 0.4, 8.0), sound(740.0, 0.4, 8.0));
+        let (_folder, mut session, mut source) = crossed(&first, &second, 3, MONO);
+        let (heard, events) = play_out(&mut session, &mut source, MONO);
+        assert_eq!(heard.len(), 13 * SECOND);
+        assert_eq!(session.overlap, 5 * SECOND as u64..8 * SECOND as u64);
+        assert!(events.iter().any(|event| matches!(event, Event::Started { ticket: 2, .. })));
+        // Each is alone, to the bit, but for the block the mix takes on
+        // either side, that had nothing to hold down.
+        assert_equal(&heard[..5 * SECOND], &leveled(&first[..5 * SECOND], 0));
+        assert_equal(&heard[8 * SECOND..], &leveled(&second[3 * SECOND..], 0));
+        for tenth in heard.as_chunks::<{ SECOND / 10 }>().0 {
+            let power = tenth.iter().map(|sample| sample * sample).sum::<f32>();
+            let db = 10.0 * (power / tenth.len() as f32 / 0.08).log10();
+            assert!(db.abs() < 0.5, "{db} dB");
+        }
+        let most = steepest([(311.0, 0.4), (740.0, 0.4)]);
+        assert!(largest_step(&heard) <= most, "{} of {most}", largest_step(&heard));
+    }
+
+    #[test]
+    fn two_loud_files_of_other_layouts_and_levels_overlap_within_full_scale() {
+        let format = Format { rate: 48_000, channels: 2 };
+        let folder = tempfile::tempdir().unwrap();
+        let paths = [folder.path().join("1.wav"), folder.path().join("2.wav")];
+        wav(&paths[0], RATE, &sound(200.0, 0.99, 8.0));
+        // Twice as fast, so of half the rate it is 200 Hz as well.
+        wav(&paths[1], RATE / 2, &sound(400.0, 0.7, 16.0)[..8 * SECOND / 2]);
+        let (mut session, mut source) = session(&paths[0], &paths[1], format);
+        let next = session.next.as_mut().unwrap();
+        next.fade = Duration::from_secs(2);
+        next.level = 300;
+        let (heard, _) = play_out(&mut session, &mut source, format);
+        assert_eq!(session.overlap.end - session.overlap.start, 96_000);
+        assert!((heard.len() as i64 / 2 - 14 * 48_000).abs() < 96, "{}", heard.len() / 2);
+        // What the converter itself goes over by is not the mix's.
+        let peak = |heard: &[f32]| heard.iter().fold(0.0_f32, |most, sample| most.max(sample.abs()));
+        assert!(peak(&heard) <= 1.001, "{}", peak(&heard));
+        assert!(peak(&heard[13 * 48_000..][..9_600]) > 0.9);
+        let alone = played(&paths[0], 0, 48_000, 2);
+        let start = session.overlap.start as usize * 2;
+        assert_equal(&heard[..start - 960], &alone[..start - 960]);
+        let channel: Vec<f32> = heard.iter().step_by(2).copied().collect();
+        assert!(largest_step(&channel) < 0.04, "{}", largest_step(&channel));
+    }
+
+    #[test]
+    fn a_file_that_ends_before_its_container_tells_overlaps_where_it_does_end() {
+        let (first, second) = (sound(311.0, 0.4, 10.0), sound(740.0, 0.4, 10.0));
+        for (has, least) in [(9.7, 3.0), (6.0, 1.2)] {
+            let (folder, _, _) = crossed(&first, &second, 3, MONO);
+            let paths = [folder.path().join("1.wav"), folder.path().join("2.wav")];
+            cut_short(&paths[0], has);
+            let (mut session, mut source) = session(&paths[0], &paths[1], MONO);
+            session.next.as_mut().unwrap().fade = Duration::from_secs(3);
+            assert_eq!(session.decoder.duration(), Some(Duration::from_secs(10)));
+            let (heard, _) = play_out(&mut session, &mut source, MONO);
+            let overlap = (session.overlap.end - session.overlap.start) as usize;
+            assert!(overlap >= (least * f64::from(RATE)) as usize, "{overlap}");
+            // It is whole but for the packet it was cut in.
+            assert!(session.overlap.end as usize <= (has * f64::from(RATE)) as usize);
+            assert_eq!(heard.len(), session.overlap.start as usize + second.len());
+            assert!(largest_step(&heard) <= steepest([(311.0, 0.4), (740.0, 0.4)]));
+        }
+    }
+
+    #[test]
+    fn short_files_overlap_by_no_more_than_half_of_either_and_very_short_ones_not_at_all() {
+        for (one, two, least, most) in [
+            (0.5, 5.0, 0.0, 0.0),
+            (5.0, 0.5, 0.0, 0.0),
+            (5.0, 6.0, 2.4, 2.5),
+            (20.0, 5.0, 2.5, 2.5),
+        ] {
+            let (first, second) = (sound(311.0, 0.4, one), sound(740.0, 0.4, two));
+            let (_folder, mut session, mut source) = crossed(&first, &second, 12, MONO);
+            let (heard, _) = play_out(&mut session, &mut source, MONO);
+            let overlap = (session.overlap.end - session.overlap.start) as usize;
+            let seconds = overlap as f64 / f64::from(RATE);
+            assert!((least..=most).contains(&seconds), "{one} and {two}: {seconds}");
+            assert_eq!(heard.len(), first.len() + second.len() - overlap);
+            if overlap == 0 {
+                assert_same(&heard, &[first, second].concat());
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_comes_in_over_one_that_came_in_itself() {
+        let sounds = [311.0, 740.0, 523.0].map(|pitch| sound(pitch, 0.4, 5.0));
+        let (folder, mut session, mut source) = crossed(&sounds[0], &sounds[1], 12, MONO);
+        let third = folder.path().join("3.wav");
+        wav(&third, RATE, &sounds[2]);
+        let (mut heard, mut overlaps) = (Vec::new(), Vec::new());
+        for _ in 0..1_000 {
+            let events = session.advance(MONO);
+            if events.iter().flatten().any(|event| matches!(event, Event::Started { .. })) {
+                overlaps.push(session.overlap.clone());
+                if overlaps.len() == 1 {
+                    session.next = Some(Next {
+                        ticket: 3,
+                        decoder: Decoder::open(&third).unwrap(),
+                        level: 0,
+                        fade: Duration::from_secs(12),
+                        start: None,
+                        decoded: false,
+                        broke: None,
+                    });
+                }
+            }
+            if session.finished {
+                break;
+            }
+            source.take_frames(&mut heard, 1, SECOND / 10);
+        }
+        assert!(session.finished);
+        let [one, two] = &overlaps[..] else { panic!("{overlaps:?}") };
+        // One is over before the other begins.
+        assert!(one.end <= two.start && two.start < two.end, "{overlaps:?}");
+        assert_eq!(heard.len(), two.start as usize + sounds[2].len());
+        assert!(largest_step(&heard) <= steepest([(740.0, 0.4), (523.0, 0.4)]));
+    }
+
+    #[test]
+    fn a_next_file_with_nothing_in_it_leaves_the_one_before_whole() {
+        let (first, second) = (sound(311.0, 0.4, 8.0), sound(740.0, 0.4, 8.0));
+        let (folder, _, _) = crossed(&first, &second, 3, MONO);
+        let paths = [folder.path().join("1.wav"), folder.path().join("2.wav")];
+        cut_short(&paths[1], 0.0);
+        let (mut session, mut source) = session(&paths[0], &paths[1], MONO);
+        session.next.as_mut().unwrap().fade = Duration::from_secs(3);
+        let (heard, events) = play_out(&mut session, &mut source, MONO);
+        assert_same(&heard, &first);
+        assert_eq!(events.last(), Some(&Event::Finished { ticket: 2 }));
+
+        // One that breaks off on its way in: the end fades out by itself.
+        wav(&paths[1], RATE, &second);
+        cut_short(&paths[1], 1.0);
+        let (mut session, mut source) = self::session(&paths[0], &paths[1], MONO);
+        session.next.as_mut().unwrap().fade = Duration::from_secs(3);
+        let (heard, events) = play_out(&mut session, &mut source, MONO);
+        assert_eq!(heard.len(), first.len());
+        assert!(heard[heard.len() - 100..].iter().all(|sample| sample.abs() < 0.001));
+        assert_eq!(events.last(), Some(&Event::Finished { ticket: 2 }));
+    }
+
+    #[test]
+    fn a_seek_before_in_and_after_an_overlap_is_in_the_file_that_is_heard() {
+        let (first, second) = (sound(311.0, 0.4, 8.0), sound(740.0, 0.4, 8.0));
+        // (heard before the seek, sought to in whichever is heard then)
+        for (before, to, ticket) in [(2.0, 1, 1), (4.75, 1, 1), (6.0, 2, 2), (9.0, 1, 2)] {
+            let (_folder, mut session, mut source) = crossed(&first, &second, 3, MONO);
+            let mut heard = Vec::new();
+            while (heard.len() as f64) < before * f64::from(RATE) {
+                let _ = session.advance(MONO);
+                source.take_frames(&mut heard, 1, SECOND / 10);
+            }
+            let _ = session.advance(MONO);
+            assert_eq!(session.ticket, ticket, "after {before}");
+            let mut replaced = None;
+            assert!(session.seek(ticket, Duration::from_secs(to as u64), || {
+                let (feed, source) = Feed::new(MONO);
+                replaced = Some(source);
+                feed
+            }));
+            source = replaced.unwrap();
+            assert!(!session.overlaps());
+            let (heard, _) = play_out(&mut session, &mut source, MONO);
+            if ticket == 1 {
+                // It comes in again, from its first frame.
+                assert_eq!(heard.len(), (7 + 5) * SECOND);
+                assert_equal(&heard[7 * SECOND..], &leveled(&second[3 * SECOND..], 0));
+            } else {
+                assert_same(&heard, &second[to * SECOND..]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_whose_next_is_taken_back_is_heard_to_its_end() {
+        let (first, second) = (sound(311.0, 0.4, 8.0), sound(740.0, 0.4, 8.0));
+        // While its end is held back, and once that is mixed in the ring.
+        for before in [1.0, 2.5, 4.5] {
+            let (_folder, mut session, mut source) = crossed(&first, &second, 3, MONO);
+            let mut heard = Vec::new();
+            while (heard.len() as f64) < before * f64::from(RATE) {
+                let _ = session.advance(MONO);
+                source.take_frames(&mut heard, 1, SECOND / 10);
+            }
+            assert!(!session.held.is_empty() || session.next_start().is_some());
+            let mut replaced = None;
+            session.unqueue(MONO, || {
+                let (feed, source) = Feed::new(MONO);
+                replaced = Some(source);
+                feed
+            });
+            source = replaced.unwrap_or(source);
+            heard.extend(play_out(&mut session, &mut source, MONO).0);
+            assert_same(&heard, &first);
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_gone_as_its_next_is_taken_back_still_finishes() {
+        let (first, second) = (sound(311.0, 0.4, 8.0), sound(740.0, 0.4, 8.0));
+        let (folder, mut session, mut source) = crossed(&first, &second, 3, MONO);
+        let mut heard = Vec::new();
+        while heard.len() < 9 * SECOND / 2 {
+            let _ = session.advance(MONO);
+            source.take_frames(&mut heard, 1, SECOND / 10);
+        }
+        assert!(session.mix.is_some());
+        std::fs::remove_file(folder.path().join("1.wav")).unwrap();
+        session.unqueue(MONO, || panic!("it can not be opened again"));
+        let (rest, events) = play_out(&mut session, &mut source, MONO);
+        assert_eq!(events.last(), Some(&Event::Finished { ticket: 1 }));
+        // To where it ends, but for what the converter had of the other.
+        assert_eq!(heard.len() + rest.len(), first.len());
+    }
+
+    #[test]
+    fn the_memory_of_what_was_held_back_is_given_back_with_and_without_an_overlap() {
+        let (first, second) = (sound(311.0, 0.4, 12.0), sound(740.0, 0.4, 12.0));
+        for called_off in [false, true] {
+            let (_folder, mut session, mut source) = crossed(&first, &second, 5, MONO);
+            let mut heard = Vec::new();
+            while session.held.len() < 5 * SECOND / 2 {
+                let _ = session.advance(MONO);
+                source.take_frames(&mut heard, 1, SECOND / 10);
+            }
+            if called_off {
+                session.next.as_mut().unwrap().fade = Duration::ZERO;
+            }
+            let _ = play_out(&mut session, &mut source, MONO);
+            assert_eq!(session.held.capacity(), 0, "called off: {called_off}");
+            assert!(session.queued.capacity() <= SECOND, "{}", session.queued.capacity());
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_file_is_not_decoded_much_faster_than_it_plays() {
+        let first = sound(311.0, 0.4, 30.0);
+        let (_folder, mut session, mut source) = crossed(&first, &first, 6, MONO);
+        let (mut heard, mut before) = (Vec::new(), 0);
+        loop {
+            let _ = session.advance(MONO);
+            if session.decoded {
+                break;
+            }
+            let decoded = session.fed as usize + session.held.len();
+            // The ring is filled at first.
+            assert!(before == 0 || decoded - before < SECOND / 10 * 3, "{}", decoded - before);
+            before = decoded;
+            source.take_frames(&mut heard, 1, SECOND / 10);
+        }
+        assert_eq!(session.overlap.end - session.overlap.start, 6 * SECOND as u64);
+    }
+
+    /// The engine a second into the overlap of two files of 8 and 9
+    /// seconds, that is 3 long.
+    fn overlapping<E: FnMut(Event) -> bool>(engine: &mut Engine<E>, folder: &Path) {
+        for (name, pitch, seconds) in [("1.wav", 311.0, 8.0), ("2.wav", 740.0, 9.0)] {
+            wav(&folder.join(name), RATE, &sound(pitch, 0.4, seconds));
+        }
+        engine.handle(Command::Load { ticket: 1, path: folder.join("1.wav"), level: 0 });
+        engine.handle(Command::Queue {
+            ticket: 2,
+            path: folder.join("2.wav"),
+            level: 0,
+            fade: Duration::from_secs(3),
+        });
+        hear(engine, 6.0);
+        engine.advance();
+        assert!(engine.overlaps());
+        assert_at(engine, 1.0);
+    }
+
+    #[test]
+    fn an_output_chosen_while_two_files_overlap_is_gone_to_once_they_do_not() {
+        connect(&[DEFAULT, HEADPHONES]);
+        let folder = tempfile::tempdir().unwrap();
+        let (mut engine, events) = engine_on_devices();
+        overlapping(&mut engine, folder.path());
+
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        hear(&mut engine, 1.5);
+        assert_eq!(playing_on(&engine), DEFAULT);
+        // Told of once it is gone to: until then the app knows it is due.
+        assert_eq!(devices_told(&events), [DEFAULT]);
+        // Back to the one there is, and to the other again.
+        engine.handle(Command::Output(None));
+        assert_eq!(devices_told(&events), [DEFAULT]);
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        hear(&mut engine, 0.7);
+        assert_eq!(playing_on(&engine), HEADPHONES);
+        // From where it was heard: the last tenths were of the new rate.
+        let at = engine.position().as_secs_f64();
+        assert!((3.05..3.25).contains(&at), "{at}");
+        assert_eq!(devices_told(&events), [HEADPHONES]);
+    }
+
+    #[test]
+    fn an_output_chosen_in_a_pause_is_gone_to_at_once_also_while_two_files_overlap() {
+        // Chosen in the pause, or just before it.
+        for paused_first in [true, false] {
+            connect(&[DEFAULT, HEADPHONES]);
+            let folder = tempfile::tempdir().unwrap();
+            let (mut engine, events) = engine_on_devices();
+            overlapping(&mut engine, folder.path());
+            let choice = Command::Output(Some(HEADPHONES.to_owned()));
+            let both = if paused_first { [Command::Pause, choice] } else { [choice, Command::Pause] };
+            both.into_iter().for_each(|command| engine.handle(command));
+            engine.advance();
+            assert_eq!(playing_on(&engine), HEADPHONES);
+            assert_eq!(devices_told(&events), [DEFAULT, HEADPHONES]);
+
+            engine.handle(Command::Play);
+            assert!(!engine.overlaps());
+            assert_at(&engine, 1.0);
+            assert!(hear(&mut engine, 0.5) > 0.3);
+        }
+    }
+
+    #[test]
+    fn an_output_that_breaks_while_two_files_overlap_has_the_new_one_go_on_at_once() {
+        connect(&[DEFAULT]);
+        let folder = tempfile::tempdir().unwrap();
+        let (mut engine, events) = engine_on_devices();
+        engine.opened_at = None;
+        overlapping(&mut engine, folder.path());
+        engine.opened_at = None;
+
+        output_breaks(&mut engine);
+        assert!(!engine.overlaps());
+        assert_at(&engine, 1.0);
+        assert!(hear(&mut engine, 0.5) > 0.3);
+        assert_at(&engine, 1.5);
+        assert_eq!(devices_told(&events), [DEFAULT, DEFAULT]);
     }
 }

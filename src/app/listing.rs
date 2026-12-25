@@ -1,8 +1,11 @@
 //! The lists of tracks the workspace shows. Each is the present tracks,
 //! searched, in an order of its own, and sorted only while something reads
 //! it. A new one is a variant here, its order in
-//! [`Model::sort_of`](super::Model), the tab that shows it in
-//! [`Model::lists`](super::Model), and its columns in the view.
+//! [`Model::sort_of`](super::Model), the tab that shows it here and in
+//! [`Model::lists`](super::Model), what makes it another list in
+//! [`super::selection`], and its columns in the view.
+
+use super::tabs::Kind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Listing {
@@ -51,6 +54,18 @@ impl Listing {
     /// Its place in [`Self::ALL`], and in what is kept per listing.
     pub(super) const fn index(self) -> usize {
         self as usize
+    }
+
+    /// The tab that shows it; none for one that is open over the window.
+    pub(super) const fn tab(self) -> Option<Kind> {
+        match self {
+            Self::Library => Some(Kind::Library),
+            Self::RecentlyAdded => Some(Kind::RecentlyAdded),
+            Self::MostPlayed => Some(Kind::MostPlayed),
+            Self::Playlist => Some(Kind::Playlists),
+            Self::Folder => Some(Kind::Folders),
+            Self::Album | Self::Artist | Self::Request | Self::Mix | Self::Genre => None,
+        }
     }
 
     /// Whether a press on a column title sorts it.

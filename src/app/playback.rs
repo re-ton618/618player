@@ -197,6 +197,9 @@ struct Queued {
     path: PathBuf,
     duration_ms: Option<u64>,
     level: i32,
+    /// How long before the end of the current track it comes in, at the
+    /// most.
+    fade: Duration,
 }
 
 impl Default for State {
@@ -361,9 +364,9 @@ impl State {
     }
 
     /// Has the player go on with `track`, the queue's entry `entry`, when
-    /// the loaded one ends, with no gap between them; nothing when
-    /// stopped.
-    pub(super) fn queue(&mut self, track: &Track, entry: u64) -> Option<Command> {
+    /// the loaded one ends, with no gap between them or, with a `fade`,
+    /// that long over its end; nothing when stopped.
+    pub(super) fn queue(&mut self, track: &Track, entry: u64, fade: Duration) -> Option<Command> {
         if self.transport == Transport::Stopped {
             return None;
         }
@@ -377,11 +380,13 @@ impl State {
             path: track.path.clone(),
             duration_ms: track.duration_ms,
             level,
+            fade,
         });
         Some(Command::Queue {
             ticket,
             path: track.path.clone(),
             level,
+            fade,
         })
     }
 
@@ -411,9 +416,11 @@ impl State {
                 });
             }
         }
+        // One that comes in over the end is there that much sooner.
+        let ready = READY_MS + self.queued.as_ref().map_or(0, |queued| millis(queued.fade));
         let ending = self
             .duration_ms
-            .is_some_and(|end| end.saturating_sub(self.position_ms) < READY_MS);
+            .is_some_and(|end| end.saturating_sub(self.position_ms) < ready);
         if (at_once || !ending)
             && let Some(queued) = &mut self.queued
             && let Some(following) = track(queued.track_id)
@@ -457,6 +464,17 @@ impl State {
         self.queued
             .as_ref()
             .map(|queued| (queued.entry, queued.path.as_path()))
+    }
+
+    /// How long that one comes in over the end of the loaded track.
+    pub(super) fn queued_fade(&self) -> Option<Duration> {
+        self.queued.as_ref().map(|queued| queued.fade)
+    }
+
+    /// The tickets of the loaded track and of the one behind it.
+    #[cfg(test)]
+    pub(super) fn held_tickets(&self) -> (u64, Option<u64>) {
+        (self.ticket, self.queued.as_ref().map(|queued| queued.ticket))
     }
 
     /// The player may have gone on to what was queued before it hears
@@ -516,8 +534,9 @@ impl State {
         if let Event::Started { ticket, duration } = &event
             && let Some(queued) = self.queued.take_if(|queued| queued.ticket == *ticket)
         {
-            // The track before played to its end.
-            self.hear_rest();
+            // The track before played to its end, or does under this one:
+            // what is left of it is heard all the same.
+            self.hear_rest(queued.fade);
             self.begin_listen(Some(queued.track_id), ListenEnd::Finished);
             self.ticket = queued.ticket;
             self.level = queued.level;
@@ -532,7 +551,7 @@ impl State {
         {
             // Whatever is queued now is behind the file the player went
             // on to, not behind the current track.
-            self.hear_rest();
+            self.hear_rest(Duration::ZERO);
             self.begin_listen(None, ListenEnd::Finished);
             self.replaced.clear();
             return Report::Strayed;
@@ -555,7 +574,7 @@ impl State {
                 Report::Handled
             }
             Event::Finished { ticket } if ticket == self.ticket => {
-                self.hear_rest();
+                self.hear_rest(Duration::ZERO);
                 // Heard again from a seek back, it is another listen.
                 self.begin_listen(self.listen.track_id, ListenEnd::Finished);
                 Report::Finished
@@ -595,6 +614,13 @@ impl State {
                 end: None,
             });
         }
+    }
+
+    /// What plays is over by the word of the guests of a room, and not of
+    /// its host: heard no further, and not taken for a song the host does
+    /// not like.
+    pub(super) fn vote_away(&mut self) {
+        self.begin_listen(None, ListenEnd::Stopped);
     }
 
     /// Ends the listen under way as `end` says, and starts one of
@@ -641,12 +667,13 @@ impl State {
     }
 
     /// The loaded track ended: what was left of it after the last report
-    /// of the position was heard too.
-    fn hear_rest(&mut self) {
+    /// of the position was heard too, as is what is left of it under a
+    /// track that came in over up to `fade` of it.
+    fn hear_rest(&mut self, fade: Duration) {
         let rest = self
             .duration_ms
             .map_or(0, |end| end.saturating_sub(self.position_ms));
-        if rest <= MAX_HEARD_STEP_MS {
+        if rest <= MAX_HEARD_STEP_MS + millis(fade) {
             self.hear(rest);
         }
     }
@@ -912,7 +939,7 @@ mod tests {
             album_track(2, "two", "album"),
         );
         let mut playback = State::default();
-        assert_eq!(playback.queue(&two, 9), None);
+        assert_eq!(playback.queue(&two, 9, Duration::ZERO), None);
         assert_eq!(playback.unqueue(), None);
 
         let _ = playback.select(&one);
@@ -923,7 +950,7 @@ mod tests {
             ticket: second,
             path,
             ..
-        }) = playback.queue(&two, 9)
+        }) = playback.queue(&two, 9, Duration::ZERO)
         else {
             panic!("a playing track takes one behind it");
         };
@@ -1074,7 +1101,7 @@ mod tests {
             duration: Some(Duration::from_millis(5_500)),
         };
         assert_eq!(playback.report(started), Report::Handled);
-        let Some(Command::Queue { ticket: second, .. }) = playback.queue(&two, 9) else {
+        let Some(Command::Queue { ticket: second, .. }) = playback.queue(&two, 9, Duration::ZERO) else {
             panic!("a playing track takes one behind it");
         };
         heard(&mut playback, first, 1, 5);
@@ -1214,7 +1241,7 @@ mod tests {
             let mut playback = State::default();
             let _ = playback.select(&one);
             let _ = playback.play(&one);
-            let Some(Command::Queue { ticket, .. }) = playback.queue(&two, 9) else {
+            let Some(Command::Queue { ticket, .. }) = playback.queue(&two, 9, Duration::ZERO) else {
                 panic!("a playing track takes one behind it");
             };
             let _ = if stop {
@@ -1247,10 +1274,10 @@ mod tests {
         let mut playback = State::default();
         let _ = playback.select(&one);
         let _ = playback.play(&one);
-        let Some(Command::Queue { ticket: old, .. }) = playback.queue(&two, 8) else {
+        let Some(Command::Queue { ticket: old, .. }) = playback.queue(&two, 8, Duration::ZERO) else {
             panic!("a playing track takes one behind it");
         };
-        let Some(Command::Queue { ticket: new, .. }) = playback.queue(&three, 9) else {
+        let Some(Command::Queue { ticket: new, .. }) = playback.queue(&three, 9, Duration::ZERO) else {
             panic!("a queued track is replaced");
         };
         assert_eq!(playback.report(started(old)), Report::Strayed);
@@ -1264,7 +1291,7 @@ mod tests {
         let mut playback = State::default();
         let _ = playback.select(&one);
         let _ = playback.play(&one);
-        let Some(Command::Queue { ticket: old, .. }) = playback.queue(&two, 8) else {
+        let Some(Command::Queue { ticket: old, .. }) = playback.queue(&two, 8, Duration::ZERO) else {
             panic!("a playing track takes one behind it");
         };
         assert_eq!(playback.unqueue(), Some(Command::Unqueue));
@@ -1276,8 +1303,8 @@ mod tests {
         let mut playback = State::default();
         let _ = playback.select(&one);
         let _ = playback.play(&one);
-        let _ = playback.queue(&two, 8);
-        let Some(Command::Queue { ticket: new, .. }) = playback.queue(&three, 9) else {
+        let _ = playback.queue(&two, 8, Duration::ZERO);
+        let Some(Command::Queue { ticket: new, .. }) = playback.queue(&three, 9, Duration::ZERO) else {
             panic!("a queued track is replaced");
         };
         assert_eq!(playback.report(started(new)), Report::Advanced(9));
@@ -1311,7 +1338,7 @@ mod tests {
         };
         assert_eq!(playback.report(moved), Report::Handled);
         assert_eq!(playback.position_ms(), 59_000);
-        assert!(playback.queue(&track, 2).is_some());
+        assert!(playback.queue(&track, 2, Duration::ZERO).is_some());
         assert_eq!(playback.toggle(), Some(Command::Play));
         assert_eq!(playback.transport(), Transport::Playing);
     }

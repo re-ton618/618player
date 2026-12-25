@@ -6,7 +6,8 @@
 //!
 //! The engine runs on a thread of its own: it decodes (Symphonia), converts
 //! to the output's layout and rate (Rubato) and feeds a ring that the
-//! output's callback (CPAL) drains, through the equalizer.
+//! output's callback drains, through the equalizer: CPAL's, or on Linux
+//! the sound server's when the user chose a device (`pulse`).
 //!
 //! Apart from all that, [`waveform`] reads the shape of a whole file for
 //! the seek bar, on the thread of whoever asks.
@@ -22,7 +23,10 @@ mod engine;
 pub(crate) mod equalizer;
 /// How loud a whole file is, for playing songs as loud as each other.
 pub(crate) mod loudness;
+mod mix;
 mod output;
+#[cfg(target_os = "linux")]
+mod pulse;
 pub(crate) mod tap;
 pub(crate) mod waveform;
 
@@ -60,12 +64,15 @@ pub(crate) enum Command {
         level: i32,
     },
     /// Has the file at `path` play on when the loaded one ends, with no
-    /// gap between them. It replaces the file queued before, and goes
-    /// with the next load.
+    /// gap between them; or, with a `fade`, that long before it ends, the
+    /// one going as the other comes. It is less where a file is too short
+    /// for it, and none where one does not tell its length. It replaces
+    /// the file queued before, and goes with the next load.
     Queue {
         ticket: u64,
         path: PathBuf,
         level: i32,
+        fade: Duration,
     },
     /// Takes the queued file back: the loaded one ends with nothing
     /// behind it.
@@ -490,6 +497,7 @@ mod tests {
             ticket: 2,
             path: PathBuf::from(second),
             level: 0,
+            fade: Duration::ZERO,
         });
         let duration = expect(&events, "start", |event| match event {
             Event::Started {

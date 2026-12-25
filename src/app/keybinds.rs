@@ -306,7 +306,7 @@ impl Keybinds {
 
     /// Gives `action` the keystroke, taking it from the action that has it,
     /// or turns it off.
-    fn bind(&mut self, action: Action, keystroke: Option<Keystroke>) {
+    pub(super) fn bind(&mut self, action: Action, keystroke: Option<Keystroke>) {
         self.changed
             .retain(|(of, own)| *of != action && (own.is_none() || *own != keystroke));
         if keystroke.is_none() || keystroke != self.preset_keystroke(action) {

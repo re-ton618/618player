@@ -14,13 +14,7 @@ path = "src/main.rs"
 # Local dates and the UTC offset of what was listened to
 # (`src/library/listens.rs`); nsh's own, so it adds no crate.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-# `pulseaudio` lists the outputs of a Linux desktop by the names its users
-# know, Bluetooth's among them, and plays on the one chosen
-# (`src/audio/device.rs`): ALSA, which plays on the system's default, knows
-# only cards. It speaks to PulseAudio, or PipeWire in its place, over their
-# socket and is Rust alone, so nothing more is needed to build or to start
-# the app. Two crates of its own, and only on Linux.
-cpal = { version = "0.18.2", features = ["pulseaudio"] }
+cpal = "0.18.2"
 # Base64 without padding, as the messages of a pairing are written
 # (`src/platform/pake.rs`). Already built for iroh, so it adds no crate.
 data-encoding = "2.11"
@@ -128,9 +122,14 @@ gio = "0.22"
 # Sets glibc's allocator up (`src/platform/desktop/memory.rs`).
 # Already built for nearly everything, so it adds no crate.
 libc = "0.2"
-# Lists the desktop's output devices, and tells when the one that plays went
-# away, which CPAL passes over (`src/audio/device.rs`). CPAL's own
-# (`pulseaudio`), so it adds no crate.
+# Lists a desktop's outputs by the names its users know, Bluetooth's among
+# them, and plays on the one chosen (`src/audio/pulse.rs`): ALSA, which CPAL
+# plays on the system's default through, knows only cards. It speaks to
+# PulseAudio, or PipeWire in its place, over their socket and is Rust alone,
+# so nothing more is needed to build or to start the app. Directly and not
+# as a feature of CPAL, whose stream has a name of its own in each run, which
+# mixers forget the volume of, and wakes ten times a second while it is
+# stopped. Two crates of its own.
 pulseaudio = "0.3"
 nsh-platform-linux = { version = "0.11.0", default-features = false, features = ["svg", "updater", "net", "shader", "webp"] }
 

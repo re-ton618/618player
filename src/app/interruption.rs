@@ -195,6 +195,7 @@ mod tests {
             peer: 1,
             name: "Ada".to_owned(),
             sound: true,
+            votes: true,
         };
         let _ = update_app(app, linked(asked));
         assert!(!has_guests(app));
