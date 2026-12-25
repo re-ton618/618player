@@ -222,7 +222,7 @@ fn body(store: Store, kind: Kind) -> impl IntoElement {
 /// What the tab of `kind` shows under its group's header.
 pub(in crate::app) fn content(kind: Kind) -> AnyElement {
     match kind {
-        Kind::Library => track_list(Listing::Library).into_element(),
+        Kind::Library => super::access::library().into_element(),
         Kind::Albums => albums::albums().into_element(),
         Kind::Artists => artists::artists().into_element(),
         Kind::Genres => artists::genres().into_element(),

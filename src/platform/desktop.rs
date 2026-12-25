@@ -33,6 +33,12 @@ pub(crate) fn cache_dir() -> Option<PathBuf> {
     dirs::cache_dir()
 }
 
+/// What a phone's settings call the switch that lets the app read the music:
+/// a computer has none.
+pub(crate) fn music_access_name() -> &'static str {
+    "Music and audio"
+}
+
 /// The user's Music folder, the library's first.
 pub(crate) fn audio_dir() -> Option<PathBuf> {
     dirs::audio_dir()

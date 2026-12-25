@@ -1,6 +1,5 @@
 package com.player618.media;
 
-import android.app.Activity;
 import android.app.Application;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -23,11 +22,12 @@ import android.media.MediaMetadataRetriever;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.os.Build;
-import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
+
+import com.player618.Screen;
 
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -72,7 +72,6 @@ public final class Playback {
 
     private static final String CHANNEL = "playback";
     static final int NOTIFICATION = 618;
-    private static final String ACTIVITY = "com.longbridge.nsh.AppActivity";
     private static final int ART_SIZE = 512;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -200,20 +199,14 @@ public final class Playback {
         PendingIntent open = openApp();
         if (open != null) session.setSessionActivity(open);
 
-        app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
-            @Override public void onActivityCreated(Activity a, Bundle state) {
-                if (ACTIVITY.equals(a.getClass().getName())) closed = false;
+        Screen.follow(app, new Screen.Follower() {
+            @Override public void opened() {
+                closed = false;
             }
-            @Override public void onActivityDestroyed(Activity a) {
-                // The app's activity going for good takes its engine with it:
-                // nothing would be left to answer the controls.
-                if (ACTIVITY.equals(a.getClass().getName()) && !a.isChangingConfigurations()) close();
+            @Override public void closed() {
+                // Nothing would be left to answer the controls.
+                close();
             }
-            @Override public void onActivityStarted(Activity a) {}
-            @Override public void onActivityResumed(Activity a) {}
-            @Override public void onActivityPaused(Activity a) {}
-            @Override public void onActivityStopped(Activity a) {}
-            @Override public void onActivitySaveInstanceState(Activity a, Bundle state) {}
         });
     }
 

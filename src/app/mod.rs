@@ -1,3 +1,5 @@
+#[cfg_attr(not(target_os = "android"), allow(dead_code, reason = "a computer lets the app read every folder"))]
+mod access;
 mod albums;
 mod artists;
 mod asking;
@@ -43,6 +45,8 @@ mod playlists;
 mod quality;
 mod queue;
 mod room;
+#[cfg_attr(not(target_os = "android"), allow(dead_code, reason = "a computer shows no notification"))]
+mod room_shade;
 mod selection;
 mod session;
 mod settings_tab;
@@ -203,6 +207,10 @@ pub(crate) struct Model {
     /// The room friends are let into, or the one of a friend's this player
     /// is in (the Listen Together tab).
     room: room::State,
+    /// What a phone's notification of it asks.
+    room_shade: room_shade::State,
+    /// What a phone lets the app read of the music on it.
+    access: access::State,
     /// The links the system opens the app with.
     links: links::State,
     /// The friends this player trusts, and which of them have a room open.
@@ -328,6 +336,8 @@ impl Default for Model {
             stats: stats_tab::State::default(),
             duplicates: duplicates::State::default(),
             sync: sync::State::default(),
+            room_shade: room_shade::State::default(),
+            access: access::State::default(),
             sleep_timer: sleep_timer::State::default(),
             interruption: interruption::State::default(),
             mixes: mixes_tab::State::default(),
@@ -684,7 +694,7 @@ enum Message {
     /// The preferences on the clipboard are to be taken up.
     ShareImportPressed,
     /// The settings were backed up at this moment, or why not.
-    BackedUp(Result<Moment, String>),
+    BackedUp(Result<(Moment, Option<PathBuf>), String>),
     /// The shared preferences went on the clipboard, or did not.
     PreferencesCopied(bool),
     /// A backup or shared preferences were taken up, their files written
@@ -704,6 +714,18 @@ enum Message {
     CrossfadeChosen(u8),
     /// The sound was taken from outside the app, or is its own again.
     Interruption(interruption::Message),
+    /// The notification of the room was used, or the app looked at.
+    #[cfg_attr(
+        not(target_os = "android"),
+        allow(dead_code, reason = "a computer shows no notification")
+    )]
+    RoomShade(room_shade::Message),
+    /// A phone told whether the music on it can be read, or a folder of it.
+    #[cfg_attr(
+        not(target_os = "android"),
+        allow(dead_code, reason = "a computer lets the app read every folder")
+    )]
+    Access(access::Message),
     /// The tag editor was asked for or used, or what it asked for came
     /// back.
     TagEditor(tag_editor::Message),
@@ -742,6 +764,14 @@ enum Effect {
     /// Shows the system's folder dialog; the choice comes back as
     /// [`Message::FolderPicked`].
     PickFolder,
+    /// Asks whether the files of a copy an older version made of a folder
+    /// are to go too, now that the library is without it; a yes comes back
+    /// as [`access::Message::CopyDeletionConfirmed`].
+    ConfirmCopyDeletion(PathBuf),
+    /// Deletes the files of such a copy.
+    DeleteCopy(PathBuf),
+    /// Says that a room was closed as nobody came ([`room_shade`]).
+    RoomClosedAlone,
     Library(LibraryCommand),
     /// Reads the tags of files as they have them, for the tag editor.
     InspectTags(tag_editor::Reading),
@@ -1391,12 +1421,17 @@ impl Model {
                     return self.play_following_or_stop();
                 }
             },
-            Message::AddFolderPressed => return vec![Effect::PickFolder],
+            Message::AddFolderPressed => {
+                self.access.forget_unread();
+                return vec![Effect::PickFolder];
+            }
             Message::FolderPicked(path) => {
                 return vec![Effect::Library(LibraryCommand::AddFolder(path))];
             }
             Message::RemoveFolderPressed(id) => {
-                return vec![Effect::Library(LibraryCommand::RemoveFolder(id))];
+                let mut effects = vec![Effect::Library(LibraryCommand::RemoveFolder(id))];
+                effects.extend(access::folder_removed(self, id));
+                return effects;
             }
             Message::VolumeChanged(volume) => {
                 self.playback.set_volume(volume);
@@ -1550,6 +1585,10 @@ impl Model {
                     effects.push(Effect::ScrollToTop(Listing::Request));
                 }
                 effects.extend(room::take_in(self));
+                if effects.contains(&Effect::RoomTrackKept) {
+                    let home = access::home(self.folders.iter(), None);
+                    effects.extend(home.and_then(|home| access::adopt(self, &home)));
+                }
                 return effects;
             }
             Message::MornyeTrackPressed(track_id) => {
@@ -1626,9 +1665,9 @@ impl Model {
             }
             Message::ShareImportPressed => return vec![Effect::PastePreferences],
             Message::BackedUp(done) => match done {
-                Ok(at) => {
+                Ok((at, to)) => {
                     self.backup.last = Some(at);
-                    self.backup.said = None;
+                    self.backup.said = to.map(backup::Said::Saved);
                 }
                 Err(why) => {
                     self.backup.said = Some(backup::Said::Failed(backup::Kind::Backup, why));
@@ -1894,6 +1933,8 @@ impl Model {
             Message::Leveling(message) => return leveling::update(self, message),
             Message::CrossfadeChosen(seconds) => return crossfade::choose(self, seconds),
             Message::Interruption(message) => return interruption::update(self, message),
+            Message::RoomShade(message) => return room_shade::update(self, message),
+            Message::Access(message) => return access::update(self, message),
         }
 
         Vec::new()

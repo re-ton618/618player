@@ -419,6 +419,23 @@ fn a_song_on_a_drive_that_is_unplugged_is_not_sent_here_again() {
 }
 
 #[test]
+fn songs_that_come_go_in_no_copy_of_a_folder_and_their_folder_joins_the_library() {
+    let Some((cache, music)) = crate::platform::cache_dir().zip(crate::platform::audio_dir()) else {
+        return;
+    };
+    let mut pair = Pair::new(&["One"], &["One", "Two"]);
+    let copy = Folder { id: 1, path: cache.join("nsh-picked-1/0/Tapes"), available: true };
+    pair.apps[COMPUTER].model.folders = vec![copy];
+    assert_eq!(into(&pair.apps[COMPUTER].model), Some(music.clone()));
+    let adds = |pair: &Pair| pair.apps[COMPUTER].asked.contains(&LibraryCommand::AddFolder(music.clone()));
+    pair.compare(COMPUTER);
+    // Not for a look at what there would be to sync.
+    assert!(!adds(&pair));
+    pair.press(COMPUTER, Message::StartPressed);
+    assert!(adds(&pair));
+}
+
+#[test]
 fn a_break_loses_nothing_whatever_was_on_its_way() {
     // The line breaks after this many things were done, whatever they are.
     let mut lost = 0;
