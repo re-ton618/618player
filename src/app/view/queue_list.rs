@@ -254,8 +254,8 @@ fn queue_row(
         store.select(move |model| {
             let index = at.index();
             model.queued_track(index).map(|(entry, track, current)| {
-                let adder = model.room.adder(entry.key).map(|member| member.name.as_str());
-                Row::of(index, entry, track, adder, current, &shown, dates)
+                let adder = model.room.added(entry.key);
+                Row::of(index, entry, track, adder.as_deref(), current, &shown, dates)
             })
         })
     };

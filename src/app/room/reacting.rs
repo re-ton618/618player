@@ -87,14 +87,20 @@ impl Badge {
 
 /// The badges of a play that `by` reacted to, in the reactions' order.
 /// `me` is this player's own number, and `mine` what it said last, which
-/// may not have come back from the host yet.
-pub(super) fn badges(by: &[Reacted], me: Option<u64>, mine: Option<Reactions>) -> Vec<Badge> {
+/// may not have come back from the host yet. `called` tells what anyone else
+/// is called here.
+pub(super) fn badges(
+    by: &[Reacted],
+    me: Option<u64>,
+    mine: Option<Reactions>,
+    called: impl Fn(&Member) -> String,
+) -> Vec<Badge> {
     let mine = mine.unwrap_or_else(|| of(by, me));
     let others = |reacted: &&Reacted| me.is_none() || reacted.member.id != me;
     let badge = |reaction| {
         let you = mine.has(reaction).then(|| YOU.to_owned());
         let has = by.iter().filter(others).filter(|reacted| reacted.reactions.has(reaction));
-        let who = you.into_iter().chain(has.map(|reacted| reacted.member.name.clone()));
+        let who = you.into_iter().chain(has.map(|reacted| called(&reacted.member)));
         let who: Vec<String> = who.collect();
         (!who.is_empty()).then(|| Badge {
             reaction,
@@ -105,10 +111,15 @@ pub(super) fn badges(by: &[Reacted], me: Option<u64>, mine: Option<Reactions>) -
     Reaction::ALL.into_iter().filter_map(badge).collect()
 }
 
+#[cfg(test)]
+fn itself(member: &Member) -> String {
+    member.name.clone()
+}
+
 /// One badge, of one guest.
 #[cfg(test)]
 pub(in crate::app) fn test_badges() -> Vec<Badge> {
-    badges(&[], None, Some(Reactions::default().toggled(Reaction::Fire)))
+    badges(&[], None, Some(Reactions::default().toggled(Reaction::Fire)), itself)
 }
 
 #[cfg(test)]
@@ -127,7 +138,7 @@ mod tests {
                     reactions: Reactions::default().toggled(Reaction::Wow),
                 })
                 .collect();
-            let [badge] = &badges(&by, None, None)[..] else {
+            let [badge] = &badges(&by, None, None, itself)[..] else {
                 panic!("not one badge");
             };
             assert_eq!((badge.count(), badge.mine), (people, false));
@@ -139,7 +150,7 @@ mod tests {
         assert!(says(MOST_NAMED).ends_with("P11 and P12"));
         assert!(says(MOST_NAMED + 1).ends_with("P12 and 1 other"));
         assert!(says(MOST_NAMED + 5).ends_with("P12 and 5 others"));
-        assert_eq!(badges(&[], None, None), []);
+        assert_eq!(badges(&[], None, None, itself), []);
         // Taken back before the host said so, it is there no more.
         let mine = Some(Reactions::default());
         let fire = Reactions::default().toggled(Reaction::Fire);
@@ -150,6 +161,6 @@ mod tests {
             },
             reactions: fire,
         };
-        assert_eq!(badges(&[told], Some(1), mine), []);
+        assert_eq!(badges(&[told], Some(1), mine, itself), []);
     }
 }

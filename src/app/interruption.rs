@@ -196,9 +196,11 @@ mod tests {
             name: "Ada".to_owned(),
             sound: true,
             votes: true,
+            standing: crate::platform::room::friends::Standing::default(),
         };
         let _ = update_app(app, linked(asked));
         assert!(!has_guests(app));
+        crate::app::settle_rows(app);
         let effects = update_app(app, App::Room(room::Message::AcceptPressed(1)));
         assert!(has_guests(app));
         effects
