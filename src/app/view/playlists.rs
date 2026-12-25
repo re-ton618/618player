@@ -3,18 +3,26 @@
 //! (the artwork of its first track, its name and what it holds) over its
 //! tracks, listed as the library's are.
 
-use nsh_base::{alert_dialog, button, theme, ButtonElement};
+use nsh_base::{alert_dialog, button, theme, ButtonElement, MenuElement};
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
 use super::format::total_duration;
 use super::track_list::track_list;
 use crate::app::listing::Listing;
-use crate::app::playlists::Summary;
+use crate::app::playlists::{Message as PlaylistsMessage, Summary};
 use crate::app::store::{store, Store};
 use crate::app::{tag_editor, Message};
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
-use crate::ui::{caption, chrome_button, menu_row, strip, subject_menu, Icon, Tone};
+use crate::ui::{bar_menu, caption, chrome_glyph, menu_row, strip, subject_menu, Icon, Tone};
+
+/// The row that writes a playlist to a file: where the user says, or on a
+/// phone, which has no dialog to say it in, in the shared folder.
+pub(in crate::app) const EXPORT: &str = if cfg!(target_os = "android") {
+    "Export to Downloads"
+} else {
+    "Export\u{2026}"
+};
 
 /// The playlist column, its right edge included: as wide as the Settings
 /// tab's categories.
@@ -22,6 +30,8 @@ const COLUMN_WIDTH: f32 = 160.0;
 /// The column's title, 28 and its bottom line, as section titles are.
 const TITLE_HEIGHT: f32 = 28.0 + CHROME_BORDER_WIDTH;
 const ADD_ICON_SIZE: f32 = 10.0;
+/// A row of the menu that adds one, as every menu's are.
+const MENU_ROW_HEIGHT: f32 = 30.0;
 /// A playlist of the column, 36 and its bottom line.
 const ROW_HEIGHT: f32 = 36.0 + CHROME_BORDER_WIDTH;
 const ROW_PADDING: f32 = 12.0;
@@ -69,7 +79,7 @@ pub(super) fn playlists() -> impl IntoElement {
         .child(dynamic(move || {
             if !any.get() {
                 return line(strip(
-                    "No playlists yet. Press + to make one, or right-click a track and choose Add to Playlist.",
+                    "No playlists yet. Press + to make or import one, or right-click a track and choose Add to Playlist.",
                 ))
                 .into_element();
             }
@@ -103,7 +113,22 @@ fn line(strip: View) -> View {
     strip.border_b_1().border_color(move || theme().border)
 }
 
-/// The column of playlists on `card`, under its title whose cell makes
+/// What adds a playlist, in a menu hanging from `trigger`, its rows this
+/// tall.
+pub(in crate::app) fn add_menu(store: Store, trigger: View, row_height: f32) -> MenuElement {
+    let row = move |label: &'static str, message: fn() -> Message| {
+        menu_row(label, move || store.dispatch(message())).h(px(row_height))
+    };
+    bar_menu(trigger)
+        .child(row("New Playlist\u{2026}", || {
+            Message::NewPlaylistPressed(Vec::new())
+        }))
+        .child(row("Import Playlist File\u{2026}", || {
+            Message::Playlists(PlaylistsMessage::ImportPressed)
+        }))
+}
+
+/// The column of playlists on `card`, under its title whose cell adds
 /// one, with its right edge where it meets the page; it scrolls when there
 /// are more than it can show.
 fn column(store: Store) -> View {
@@ -143,18 +168,15 @@ fn column(store: Store) -> View {
                 ),
         )
         .child(
-            chrome_button(
-                Icon::Add,
-                ADD_ICON_SIZE,
-                "New playlist",
-                Tone::Quiet,
-                move || {
-                    store.dispatch(Message::NewPlaylistPressed(Vec::new()));
-                },
-            )
-            .w(px(TITLE_HEIGHT))
-            .border_l_1()
-            .border_color(border),
+            add_menu(
+                store,
+                chrome_glyph(Icon::Add, ADD_ICON_SIZE, "Add playlist", Tone::Quiet)
+                    .w(px(TITLE_HEIGHT))
+                    .h(px(TITLE_HEIGHT - CHROME_BORDER_WIDTH))
+                    .border_l_1()
+                    .border_color(border),
+                MENU_ROW_HEIGHT,
+            ),
         );
 
     view()
@@ -181,8 +203,8 @@ fn column(store: Store) -> View {
 }
 
 /// A playlist: its name and how many tracks it holds; chosen, the accent
-/// on a tint of it. The secondary button opens the menu that renames or
-/// deletes it.
+/// on a tint of it. The secondary button opens the menu that renames,
+/// exports or deletes it.
 fn playlist_row(store: Store, entry: Entry) -> impl IntoElement {
     let Entry { id, name, count } = entry;
     let chosen =
@@ -245,6 +267,9 @@ fn playlist_row(store: Store, entry: Entry) -> impl IntoElement {
                     store.dispatch(Message::TagEditor(tag_editor::Message::PlaylistPressed(id)));
                 }))
             })
+            .child(menu_row(EXPORT, move || {
+                store.dispatch(Message::Playlists(PlaylistsMessage::ExportPressed(id)));
+            }))
             .child(menu_row("Delete\u{2026}", move || {
                 confirm_delete(store, id, name.clone(), || ());
             }))

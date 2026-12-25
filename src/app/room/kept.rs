@@ -26,7 +26,7 @@ const DEVICES: [&str; 28] = [
 
 /// What a track by `artist` called `title` is kept as, before its kind:
 /// `Artist - Title`, or the title alone when nobody is named.
-pub(super) fn file_name(artist: &str, title: &str) -> String {
+pub(in crate::app) fn file_name(artist: &str, title: &str) -> String {
     let (artist, title) = (clean(artist), clean(title));
     let name = match (artist.is_empty(), title.is_empty()) {
         (_, true) => artist,

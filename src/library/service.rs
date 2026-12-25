@@ -11,12 +11,13 @@ use std::time::{Duration, Instant};
 
 use chrono::NaiveDate;
 
-use super::analyser::{Analyser, Progress};
+use super::analyser::{Analyser, Told};
 use super::cache::{Cache, CacheResult};
 use super::duplicates::{self, Merge, Merged, Removal};
 use super::identity::{IdentityIndex, TrackIdentity};
 use super::features;
 use super::listens::{self, Moment};
+use super::loudness;
 use super::lrclib::{self, Found, Lookup};
 use super::lyrics;
 use super::metadata::{self, MetadataJob};
@@ -25,7 +26,9 @@ use super::scanner::{self, DiscoveredTrack, is_within};
 use super::stats::{self, Period, Report};
 use super::watcher::{Change, Dirty, Pending, Watcher};
 use super::tag_writer::{Outcome, Undo, WriteError};
-use super::{Folder, LibraryCommand, LibraryEvent, TagEdit, TagsWritten, Track, TrackUpdate};
+use super::{
+    Folder, LibraryCommand, LibraryEvent, ReplayGain, TagEdit, TagsWritten, Track, TrackUpdate,
+};
 use crate::audio::analysis;
 
 const METADATA_BATCH_SIZE: usize = 64;
@@ -37,8 +40,8 @@ const FOLDER_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 enum Input {
     Command(LibraryCommand),
     Disk(Change),
-    /// The analysis' thread says how far it is.
-    Analysis(Progress),
+    /// The analysis' thread says how far it is, or what it measured.
+    Analysis(Told),
     /// Answered once everything sent before it is done.
     Sync(Sender<()>),
     Stop,
@@ -53,20 +56,25 @@ pub(crate) struct Library {
 
 impl Library {
     /// Starts the user's library, which reports through `emit` until it
-    /// returns false (nobody listens any more).
-    pub(crate) fn spawn(emit: impl FnMut(LibraryEvent) -> bool + Send + 'static) -> Self {
-        Self::spawn_with(Cache::open, emit)
+    /// returns false (nobody listens any more). With `scans` it scans its
+    /// songs for their loudness ([`LibraryCommand::ScanLoudness`]).
+    pub(crate) fn spawn(
+        scans: bool,
+        emit: impl FnMut(LibraryEvent) -> bool + Send + 'static,
+    ) -> Self {
+        Self::spawn_with(Cache::open, scans, emit)
     }
 
     fn spawn_with(
         open: impl FnOnce() -> CacheResult<Cache> + Send + 'static,
+        scans: bool,
         emit: impl FnMut(LibraryEvent) -> bool + Send + 'static,
     ) -> Self {
         let (inputs, receiver) = mpsc::channel();
         let disk = inputs.clone();
         let thread = std::thread::Builder::new()
             .name("library".to_owned())
-            .spawn(move || run(open, &receiver, disk, emit))
+            .spawn(move || run(open, scans, &receiver, disk, emit))
             .inspect_err(|error| eprintln!("Library thread failed to start: {error}"))
             .ok();
         #[cfg(not(test))]
@@ -102,6 +110,7 @@ impl Drop for Library {
 
 fn run(
     open: impl FnOnce() -> CacheResult<Cache>,
+    scans: bool,
     inputs: &Receiver<Input>,
     disk: Sender<Input>,
     mut emit: impl FnMut(LibraryEvent) -> bool,
@@ -131,12 +140,16 @@ fn run(
         listening: true,
         analysis,
         analyser: None,
+        scans,
+        first: Vec::new(),
+        loudness_behind: false,
         heard: None,
     };
 
     service.emit(LibraryEvent::Loaded(service.cache.tracks()));
     service.refresh_playlists();
     service.refresh_folders();
+    service.tell_loudness();
     service.scan_everything();
     service.settle();
 
@@ -164,7 +177,11 @@ fn run(
             match taken {
                 Input::Command(command) => service.handle(command),
                 Input::Disk(change) => service.pending.note(change, Instant::now()),
-                Input::Analysis(progress) => service.emit(LibraryEvent::Analysis(progress)),
+                Input::Analysis(told) => match told {
+                    Told::Analysis(progress) => service.emit(LibraryEvent::Analysis(progress)),
+                    Told::Scan(scan) => service.emit(LibraryEvent::Scan(scan)),
+                    Told::Measured(track) => service.measured(track),
+                },
                 Input::Sync(done) => {
                     let _ = done.send(());
                 }
@@ -222,6 +239,15 @@ struct Service<E> {
     /// The analysis of the tracks, from the first time the library is
     /// complete: it starts behind the scan, not beside it.
     analyser: Option<Analyser>,
+    /// The user has songs evened out: those without loudness tags are
+    /// scanned for it.
+    scans: bool,
+    /// The tracks that are to be measured before all else, for the analysis
+    /// once it starts.
+    first: Vec<i64>,
+    /// Tracks changed since the app was told what is known of the loudness
+    /// of them all: their files, or what albums they are of.
+    loudness_behind: bool,
     /// What the listens before a day tell of each track, from when that
     /// day's mixes were last made.
     heard: Option<mixes::HeardBefore>,
@@ -287,6 +313,12 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
             LibraryCommand::CreatePlaylist { name, tracks } => {
                 let done = self.cache.create_playlist(&name, &tracks).map(drop);
                 self.playlists_changed(done);
+            }
+            LibraryCommand::ImportPlaylist { ticket, name, tracks } => {
+                let made = self.cache.create_playlist(&name, &tracks).map(drop);
+                let made = made.map_err(|error| error.to_string());
+                self.emit(LibraryEvent::PlaylistImported { ticket, made });
+                self.refresh_playlists();
             }
             LibraryCommand::RenamePlaylist { playlist, name } => {
                 let done = self.cache.rename_playlist(playlist, &name);
@@ -405,6 +437,14 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
             LibraryCommand::ForgetTagUndo(of) => {
                 self.tag_undo.take_if(|(write, _)| *write == of);
             }
+            LibraryCommand::ScanLoudness(scans) => {
+                self.scans = scans;
+                if let Some(analyser) = &self.analyser {
+                    analyser.scan(scans);
+                }
+                self.tell_loudness();
+            }
+            LibraryCommand::MeasureFirst(tracks) => self.measure_first(tracks),
             LibraryCommand::FindLyricsLookup(track) => match self.lyrics_lookup(track) {
                 Ok(lookup) => self.emit(LibraryEvent::LyricsLookup { track, lookup }),
                 Err(error) => self.fail(error),
@@ -552,9 +592,53 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
         };
         let paused = features::paused(connection).unwrap_or(false);
         let told = self.analysis.clone();
-        self.analyser = Some(Analyser::spawn(&database, paused, move |progress| {
-            let _ = told.send(Input::Analysis(progress));
-        }));
+        let analyser = Analyser::spawn(&database, paused, self.scans, move |what| {
+            let _ = told.send(Input::Analysis(what));
+        });
+        if !self.first.is_empty() {
+            analyser.measure_first(std::mem::take(&mut self.first), true);
+        }
+        self.analyser = Some(analyser);
+    }
+
+    /// Tells the app all that is known of how loud the tracks are, while
+    /// the user has songs evened out.
+    fn tell_loudness(&mut self) {
+        self.loudness_behind = false;
+        if self.scans {
+            let told = loudness::all_gains(self.cache.connection(), self.cache.by_id());
+            self.loudness(true, told);
+        }
+    }
+
+    /// The analysis measured the track `id`: what is known now of it, and
+    /// of the album it may have been the last song of.
+    fn measured(&mut self, id: i64) {
+        let told = loudness::gains(self.cache.connection(), self.cache.by_id(), id);
+        self.loudness(false, told);
+    }
+
+    /// Has `tracks` measured before all else, those that are to be, and
+    /// tells what is known of them already.
+    fn measure_first(&mut self, tracks: Vec<i64>) {
+        for &track in &tracks {
+            self.measured(track);
+        }
+        let connection = self.cache.connection();
+        match loudness::named(connection, features::now(), &tracks) {
+            Ok(due) => match &self.analyser {
+                Some(analyser) => analyser.measure_first(tracks, !due.is_empty()),
+                None => self.first = tracks,
+            },
+            Err(error) => self.fail(error),
+        }
+    }
+
+    fn loudness(&mut self, whole: bool, told: CacheResult<Vec<(i64, ReplayGain)>>) {
+        match told {
+            Ok(gains) => self.emit(LibraryEvent::Loudness { whole, gains }),
+            Err(error) => self.fail(error),
+        }
     }
 
     /// Writes the next edit that waits into its track's file, or takes the
@@ -853,6 +937,7 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
                 }
             }
             self.unsettled = true;
+            self.loudness_behind = true;
             self.emit(LibraryEvent::Changed(tracks));
         }
     }
@@ -888,6 +973,7 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
                     }
                 }
                 self.unsettled = true;
+                self.loudness_behind = true;
                 self.emit(LibraryEvent::MetadataBatch(read));
             }
             Err(error) => self.fail(error),
@@ -899,6 +985,9 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
         if self.unsettled && self.jobs.is_empty() {
             self.unsettled = false;
             self.emit(LibraryEvent::Complete);
+            if self.loudness_behind {
+                self.tell_loudness();
+            }
             self.analyse();
         }
     }
@@ -982,8 +1071,12 @@ mod tests {
         undoable: bool,
         /// How far it told the writing was: how many done, of how many.
         writing: Vec<(usize, usize)>,
+        /// What it told of how loud the tracks are.
+        gains: HashMap<i64, ReplayGain>,
         /// What it last told it kept of looking up a track's lyrics.
         lookup: Option<Option<Lookup>>,
+        /// Which playlist files it told it made playlists of, or not.
+        imported: Vec<(u64, bool)>,
     }
 
     impl Following {
@@ -1009,6 +1102,7 @@ mod tests {
                     cache.seed(Some(music))?;
                     Ok(cache)
                 },
+                false,
                 move |event| {
                     seen(&event);
                     sender.send(event).is_ok()
@@ -1028,7 +1122,9 @@ mod tests {
                 written: Vec::new(),
                 undoable: false,
                 writing: Vec::new(),
+                gains: HashMap::new(),
                 lookup: None,
+                imported: Vec::new(),
             }
         }
 
@@ -1094,11 +1190,21 @@ mod tests {
                 LibraryEvent::TagsWriting { done, total, .. } => {
                     self.writing.push((done, total));
                 }
+                LibraryEvent::Loudness { whole, gains } => {
+                    if whole {
+                        self.gains.clear();
+                    }
+                    self.gains.extend(gains);
+                }
                 LibraryEvent::LyricsLookup { lookup, .. } => self.lookup = Some(lookup),
+                LibraryEvent::PlaylistImported { ticket, made } => {
+                    self.imported.push((ticket, made.is_ok()));
+                }
                 LibraryEvent::Complete
                 | LibraryEvent::Stats(_)
                 | LibraryEvent::Exported(_)
                 | LibraryEvent::Analysis(_)
+                | LibraryEvent::Scan(_)
                 | LibraryEvent::Mixes(_) => {}
                 LibraryEvent::Failed(error) => panic!("{what}: {error}"),
             }
@@ -1230,6 +1336,86 @@ mod tests {
         }
         assert_eq!(made(&library), first);
         library.stop();
+    }
+
+    #[test]
+    fn songs_are_measured_when_they_are_evened_out_and_one_that_plays_whatever_was_chosen() {
+        /// Two seconds of a tone as loud as `level`, 1 being full scale.
+        fn tone(path: &Path, level: f64) {
+            let samples = crate::audio::loudness::tests::sine(8_000, 1, 1_000.0, level, 2.0);
+            fs::write(path, crate::audio::test_wav(8_000, &samples)).unwrap();
+        }
+        let home = tempdir().unwrap();
+        let music = home.path().join("music");
+        fs::create_dir_all(&music).unwrap();
+        for (name, level) in [("a.wav", 0.1), ("b.wav", 0.5), ("c.wav", 0.01)] {
+            tone(&music.join(name), level);
+        }
+        let before: Vec<Vec<u8>> =
+            ["a.wav", "b.wav", "c.wav"].map(|name| fs::read(music.join(name)).unwrap()).into();
+
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| all_read(library, 3));
+        let id = |library: &Following, name: &str| library.named(name).unwrap().id;
+        let (a, b) = (id(&library, "a.wav"), id(&library, "b.wav"));
+
+        // Off, and the analysis paused: the song that is asked for is
+        // measured, and no other.
+        library.send(LibraryCommand::PauseAnalysis(true));
+        library.send(LibraryCommand::MeasureFirst(vec![b, 999]));
+        library.until_told("the song that plays", |library| library.gains.contains_key(&b));
+        assert_eq!(library.gains.len(), 1);
+        assert!((library.gains[&b].track_peak.unwrap() - 0.5).abs() < 0.03);
+        // Asked again, it is told at once, from what was kept.
+        library.gains.clear();
+        library.send(LibraryCommand::MeasureFirst(vec![b]));
+        library.until_told("the song that played", |library| library.gains.contains_key(&b));
+
+        // On, they all are, and each is as much louder as it is quieter.
+        library.send(LibraryCommand::PauseAnalysis(false));
+        library.send(LibraryCommand::ScanLoudness(true));
+        library.until_told("every song", |library| library.gains.len() == 3);
+        let gain = |library: &Following, id: i64| library.gains[&id].track_gain_db.unwrap();
+        let apart = gain(&library, a) - gain(&library, b);
+        assert!((apart - 20.0 * 5.0_f64.log10()).abs() < 0.11, "{apart}");
+
+        // Written again, a song is what it is now; no other is touched.
+        let was = gain(&library, a);
+        tone(&music.join("a.wav"), 0.2);
+        library.send(LibraryCommand::Rescan);
+        library.until_told("the song that changed", |library| {
+            library.gains.get(&a).is_some_and(|gain| {
+                (gain.track_gain_db.unwrap() - (was - 20.0 * 2.0_f64.log10())).abs() < 0.11
+            })
+        });
+        library.stop();
+
+        // Started again, the playlists and the folders do not wait for it.
+        let database = home.path().join("library.sqlite3");
+        let (sender, events) = mpsc::channel();
+        let again = Library::spawn_with(
+            move || Cache::open_at(&database),
+            true,
+            move |event| sender.send(event).is_ok(),
+        );
+        let first: Vec<LibraryEvent> =
+            (0..4).map(|_| events.recv_timeout(PATIENCE).unwrap()).collect();
+        assert!(
+            matches!(
+                &first[..],
+                [
+                    LibraryEvent::Loaded(_),
+                    LibraryEvent::Playlists(_),
+                    LibraryEvent::Folders(_),
+                    LibraryEvent::Loudness { whole: true, gains },
+                ] if gains.len() == 3
+            ),
+            "{first:?}"
+        );
+        drop(again);
+        for (name, bytes) in [("b.wav", &before[1]), ("c.wav", &before[2])] {
+            assert_eq!(&fs::read(music.join(name)).unwrap(), bytes);
+        }
     }
 
     #[test]
@@ -1913,6 +2099,35 @@ mod tests {
         library.until_playlists("the next run", &[("Kept", vec![ids[0]])]);
         library.send(LibraryCommand::DeletePlaylist(id));
         library.until_playlists("deleted", &[]);
+    }
+
+    #[test]
+    fn an_imported_playlist_is_told_made_only_when_it_was() {
+        let (home, music) = music();
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| library.present().len() == 4);
+        let id = library.present()[0].id;
+        let import = |ticket| LibraryCommand::ImportPlaylist {
+            ticket,
+            name: "Mix".into(),
+            tracks: vec![id],
+        };
+        library.send(import(1));
+        library.until_told("made", |library| library.imported == [(1, true)]);
+        library.until_playlists("told", &[("Mix", vec![id])]);
+
+        // The database takes no more playlists.
+        rusqlite::Connection::open(home.path().join("library.sqlite3"))
+            .and_then(|other| {
+                other.execute_batch(
+                    "CREATE TRIGGER full BEFORE INSERT ON playlists
+                     BEGIN SELECT RAISE(ABORT, 'full'); END;",
+                )
+            })
+            .unwrap();
+        library.send(import(2));
+        library.until_told("not made", |library| library.imported.contains(&(2, false)));
+        assert_eq!(library.playlists.len(), 1);
     }
 
     #[test]

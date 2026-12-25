@@ -6,8 +6,9 @@
 //! all there is of it: the library keeps what the files said only as long
 //! ([`crate::library::tag_writer::Undo`]). The offer ends with the notice,
 //! and with the next save. The notice stays while the pointer is on it, as
-//! whoever is there is about to press it, and while the tag editor is open
-//! over it with what it could not write. One that names files that were
+//! whoever is there is about to press it, and while something is open over
+//! it: the tag editor with what it could not write, or the album the song
+//! was edited from. One that names files that were
 //! left as they are stays until it is closed.
 
 use std::time::Duration;
@@ -348,7 +349,18 @@ fn ticking(model: &Model) -> bool {
         Some(Notice::Undone { left, .. }) => left.is_empty(),
         Some(Notice::Undoing { .. }) | None => false,
     };
-    passes && !model.tag_saves.hovered && model.tag_editor.editor().is_none()
+    passes && !model.tag_saves.hovered && !covered(model)
+}
+
+/// Whether something is open over the window that the notice lies under,
+/// where it cannot be pressed: the editor, or what the edited song was
+/// opened from.
+fn covered(model: &Model) -> bool {
+    model.tag_editor.editor().is_some()
+        || model.albums.opened().is_some()
+        || model.artists.opened().is_some()
+        || model.genres.opened().is_some()
+        || model.mixes.opened().is_some()
 }
 
 /// What the notice says, while there is one.
@@ -521,6 +533,18 @@ mod tests {
         assert!(undoable(&app));
         let _ = send(&mut app, Message::Tick);
         assert!(!undoable(&app));
+    }
+
+    #[test]
+    fn the_offer_waits_under_what_is_open_over_it() {
+        let mut app = app(3);
+        let album: SharedString = app.tracks[0].album_identity().to_owned().into();
+        let _ = update_app(&mut app, AppMessage::AlbumPressed(album));
+        assert!(app.albums.opened().is_some());
+        saved(&mut app, &[1]);
+        assert!(!ticking(&app));
+        let _ = update_app(&mut app, AppMessage::AlbumClosed);
+        assert!(ticking(&app));
     }
 
     #[test]
