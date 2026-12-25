@@ -2,6 +2,7 @@ mod albums;
 mod artists;
 mod asking;
 mod backup;
+mod crossfade;
 mod dates;
 mod deletion;
 mod duplicates;
@@ -141,6 +142,9 @@ pub(crate) struct Model {
     deletion: deletion::Mode,
     /// How the playback bar shows the volume (the Settings tab).
     volume_style: volume_style::Style,
+    /// How many seconds a song comes in over the end of the one before it
+    /// (Settings > Playback); none when it is off.
+    crossfade: u8,
     /// The output device what plays is heard on (the Settings tab).
     output_device: output_device::State,
     /// Whether the seek bar is drawn as the shape of the track's sound
@@ -254,6 +258,7 @@ impl Default for Model {
             dates: dates::Format::default(),
             deletion: deletion::Mode::default(),
             volume_style: volume_style::Style::default(),
+            crossfade: 0,
             output_device: output_device::State::default(),
             waveform: false,
             quality: quality::State::default(),
@@ -638,6 +643,9 @@ enum Message {
     SleepTimer(sleep_timer::Message),
     /// Songs are to play as loud as each other (the Settings tab).
     Leveling(leveling::Message),
+    /// Songs are to come in this many seconds over the end of the one
+    /// before (the Settings tab).
+    CrossfadeChosen(u8),
     /// The sound was taken from outside the app, or is its own again.
     Interruption(interruption::Message),
     /// The tag editor was asked for or used, or what it asked for came
@@ -818,6 +826,8 @@ enum Effect {
     SaveOutputDevice(Option<audio::Device>),
     /// Keeps how songs are evened out for the next launch.
     SaveLeveling(crate::library::Leveling),
+    /// Keeps the seconds songs overlap by for the next launch.
+    SaveCrossfade(u8),
     /// Keeps whether the seek bar is a waveform for the next launch.
     SaveWaveform(bool),
     /// Keeps whether the quality box shows for the next launch.
@@ -1746,6 +1756,7 @@ impl Model {
             Message::Closing => return self.room.close(),
             Message::SleepTimer(message) => return sleep_timer::update(self, message),
             Message::Leveling(message) => return leveling::update(self, message),
+            Message::CrossfadeChosen(seconds) => return crossfade::choose(self, seconds),
             Message::Interruption(message) => return interruption::update(self, message),
         }
 
@@ -1848,6 +1859,7 @@ impl Model {
             quality_box,
             equalizer,
             leveling,
+            crossfade,
             listen_percent,
             albums,
             artists,
@@ -1867,6 +1879,7 @@ impl Model {
         self.dates = dates;
         self.deletion = deletion;
         self.volume_style = volume_style;
+        self.crossfade = crossfade;
         self.waveform = waveform;
         self.quality.shown = quality_box;
         self.keybinds = keybinds;
@@ -1932,6 +1945,7 @@ impl Model {
             dates: dates::saved(),
             deletion: deletion::saved(),
             volume_style: volume_style::saved(),
+            crossfade: crossfade::saved(),
             output_device: output_device::State::restored(),
             waveform: waveform::saved(),
             quality: quality::State::restored(quality::saved()),
@@ -2223,10 +2237,13 @@ impl Model {
         let command = match upcoming {
             Some(entry) => {
                 let track = &self.tracks[self.track_positions[&entry.track_id]];
-                if self.playback.queued() == Some((entry.key, track.path.as_path())) {
+                let fade = crossfade::over_end(self, track);
+                if self.playback.queued() == Some((entry.key, track.path.as_path()))
+                    && self.playback.queued_fade() == Some(fade)
+                {
                     return None;
                 }
-                self.playback.queue(track, entry.key)
+                self.playback.queue(track, entry.key, fade)
             }
             None => self.playback.unqueue(),
         };
@@ -5732,6 +5749,7 @@ mod tests {
             quality_box: false,
             equalizer: equalizer::State::default(),
             leveling: crate::library::Leveling::Album,
+            crossfade: 6,
             listen_percent: app.playback.listen_percent(),
             albums: albums::Preferences::default(),
             artists: artists::Preferences::default(),
@@ -5756,6 +5774,7 @@ mod tests {
             .collect();
         assert_eq!(added, [PathBuf::from("/more music")]);
         assert_eq!(app.playback.leveling.chosen(), crate::library::Leveling::Album);
+        assert_eq!(app.crossfade, 6);
         assert!(effects.contains(&Effect::Library(LibraryCommand::ScanLoudness(true))));
         assert_eq!(
             app.backup.said,
