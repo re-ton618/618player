@@ -7,12 +7,17 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.drawable.Icon;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.MediaMetadataRetriever;
 import android.media.session.MediaSession;
@@ -30,7 +35,9 @@ import java.util.concurrent.Executors;
 /**
  * The system's side of playback: the media session (lock screen, headset
  * buttons, the shade's player with its progress bar), its notification, and
- * the foreground service that keeps the process playing in the background.
+ * the foreground service that keeps the process playing in the background;
+ * and what happens to the sound from outside: the headphones that go, and
+ * the call or the other app that takes it (audio focus).
  *
  * <p>Rust tells it what plays ({@link #update}, {@link #clear}) from the
  * engine's thread; what the user asks of it goes back through
@@ -49,6 +56,14 @@ public final class Playback {
     static final int SEEK = 6;
     /** The app goes away: playback stops and the notification with it. */
     static final int STOP = 7;
+    /** The headphones went, or another app took the sound for good. */
+    static final int LOST = 8;
+    /** A call or another app takes the sound for a while: {@link #RESTORED} follows. */
+    static final int INTERRUPTED = 9;
+    /** Something short is said over the music, which is lowered until {@link #RESTORED}. */
+    static final int LOWERED = 10;
+    /** The sound is the app's again, after either. */
+    static final int RESTORED = 11;
 
     static final String ACTION_TOGGLE = "com.player618.media.TOGGLE";
     static final String ACTION_NEXT = "com.player618.media.NEXT";
@@ -80,6 +95,22 @@ public final class Playback {
     /** The app's activity went away: what its engine still says is not shown. */
     private static boolean closed;
 
+    /** Audio focus is not asked for, or was given back. */
+    private static final int NONE = 0;
+    private static final int HELD = 1;
+    /** Another app has it for a while: the system says when it is back. */
+    private static final int AWAY = 2;
+    /** Another app took it for good. Not asked for again until what plays was paused and is played. */
+    private static final int GONE = 3;
+    private static int focus = NONE;
+    private static AudioFocusRequest focusRequest;
+    /** Something began to play that has yet to ask for the focus. */
+    private static boolean focusDue;
+    /** Rust was told the sound is interrupted or lowered, and not yet that it is restored. */
+    private static boolean hushed;
+    /** Hears that the sound is about to come out of the speaker; null while nobody listens for it. */
+    private static BroadcastReceiver noisy;
+
     private Playback() {}
 
     /** What Rust last said plays. */
@@ -91,11 +122,13 @@ public final class Playback {
         final long durationMs;
         final long positionMs;
         final boolean playing;
+        /** It is paused only until an interruption is over. */
+        final boolean waiting;
         /** When {@link #positionMs} was where playback was. */
         final long at;
 
         Now(String title, String artist, String album, String path, long durationMs, long positionMs,
-                boolean playing) {
+                boolean playing, boolean waiting) {
             this.title = title;
             this.artist = artist;
             this.album = album;
@@ -103,15 +136,24 @@ public final class Playback {
             this.durationMs = durationMs;
             this.positionMs = positionMs;
             this.playing = playing;
+            this.waiting = waiting;
             this.at = SystemClock.elapsedRealtime();
+        }
+
+        /** It sounds, or will by itself: the process is kept for it. */
+        boolean kept() {
+            return playing || waiting;
         }
     }
 
-    /** Rust's: the track that is loaded, where it is and whether it sounds. Any thread. */
+    /**
+     * Rust's: the track that is loaded, where it is, whether it sounds, and
+     * whether it is paused only until an interruption is over. Any thread.
+     */
     public static void update(Context context, String title, String artist, String album, String path,
-            long durationMs, long positionMs, boolean playing) {
+            long durationMs, long positionMs, boolean playing, boolean waiting) {
         Application application = (Application) context.getApplicationContext();
-        Now next = new Now(title, artist, album, path, durationMs, positionMs, playing);
+        Now next = new Now(title, artist, album, path, durationMs, positionMs, playing, waiting);
         MAIN.post(() -> {
             if (closed) return;
             init(application);
@@ -182,25 +224,42 @@ public final class Playback {
         session.setMetadata(metadata(next));
         session.setPlaybackState(state(next));
         if (!session.isActive()) session.setActive(true);
+        listenForNoise(next.kept());
+        if (next.playing) {
+            // While the focus is away or gone, what still plays does not ask
+            // for it back: Rust may not have paused it yet, or a room plays on
+            // in silence. What the user started again since does.
+            boolean started = before == null || !before.playing;
+            if (focus == NONE || (focus == AWAY && started)) focusDue = true;
+        } else {
+            focusDue = false;
+            if (!next.waiting) dropFocus();
+        }
         present();
     }
 
-    /** The notification, and the service foreground while something sounds. */
+    /**
+     * The notification, and the service foreground while something sounds or
+     * waits for an interruption to end: Android 12+ might not let it back
+     * into the foreground then.
+     */
     private static void present() {
         if (now == null) return;
         Notification notification = notification(now);
-        if (now.playing) {
+        if (now.kept()) {
             if (service == null) {
                 try {
                     app.startForegroundService(new Intent(app, PlaybackService.class));
                 } catch (RuntimeException e) {
                     Log.w(TAG, "playback service not started", e);
                     manager().notify(NOTIFICATION, notification);
+                    takeFocus();
                 }
                 // The service shows it as it starts ({@link #attach}).
                 return;
             }
             promote(service, notification);
+            takeFocus();
         } else {
             if (service != null && foreground) {
                 // Paused: the system may stop the app, and the user may swipe the notification away.
@@ -250,7 +309,121 @@ public final class Playback {
             return;
         }
         if (forForeground) promote(s, notification(now));
-        if (!now.playing) present();
+        if (now.kept()) takeFocus();
+        else present();
+    }
+
+    /**
+     * Asks for the audio focus, if what plays has yet to: other apps' music
+     * stops for it. Android 15+ gives it only to an app in front or with a
+     * foreground service, so this comes after {@link #promote}.
+     */
+    private static void takeFocus() {
+        if (!focusDue) return;
+        focusDue = false;
+        if (focusRequest == null) {
+            focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build())
+                    // Played during a call: heard once that ends.
+                    .setAcceptsDelayedFocusGain(true)
+                    .setOnAudioFocusChangeListener(Playback::focusChanged, MAIN)
+                    .build();
+        }
+        switch (audio().requestAudioFocus(focusRequest)) {
+            case AudioManager.AUDIOFOCUS_REQUEST_GRANTED:
+                focus = HELD;
+                restored();
+                break;
+            case AudioManager.AUDIOFOCUS_REQUEST_DELAYED:
+                focus = AWAY;
+                interrupted();
+                break;
+            default:
+                // Refused though nobody else holds it for long: the user
+                // asked for the music, which plays as it did before.
+                Log.w(TAG, "audio focus refused");
+                focus = NONE;
+                restored();
+        }
+    }
+
+    /** Paused by the user, or nothing plays any more: other apps may go on. */
+    private static void dropFocus() {
+        focusDue = false;
+        if (focus == HELD || focus == AWAY) audio().abandonAudioFocusRequest(focusRequest);
+        focus = NONE;
+    }
+
+    /** The system's word on the audio focus. */
+    private static void focusChanged(int change) {
+        // One that was on its way as the focus was given back.
+        if (focus == NONE) return;
+        switch (change) {
+            case AudioManager.AUDIOFOCUS_GAIN:
+                focus = HELD;
+                restored();
+                break;
+            case AudioManager.AUDIOFOCUS_LOSS:
+                focus = GONE;
+                send(LOST, 0);
+                break;
+            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
+                // The system lowers some players itself, but not Rust's (AAudio).
+                focus = AWAY;
+                hushed = true;
+                send(LOWERED, 0);
+                break;
+            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
+                focus = AWAY;
+                interrupted();
+                break;
+            default:
+        }
+    }
+
+    private static void interrupted() {
+        hushed = true;
+        send(INTERRUPTED, 0);
+    }
+
+    private static void restored() {
+        if (!hushed) return;
+        hushed = false;
+        send(RESTORED, 0);
+    }
+
+    /**
+     * Whether to hear that the headphones were unplugged or a Bluetooth
+     * headset went: also while an interruption is waited out, after which
+     * the music would come out of the speaker.
+     */
+    private static void listenForNoise(boolean listen) {
+        if (listen == (noisy != null)) return;
+        if (!listen) {
+            app.unregisterReceiver(noisy);
+            noisy = null;
+            return;
+        }
+        noisy = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                // One already on its way as playback stopped is not for it.
+                if (noisy == this) send(LOST, 0);
+            }
+        };
+        IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            app.registerReceiver(noisy, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            app.registerReceiver(noisy, filter);
+        }
+    }
+
+    private static AudioManager audio() {
+        return (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
     }
 
     static void detach(Service s) {
@@ -287,6 +460,8 @@ public final class Playback {
         closed = true;
         send(STOP, 0);
         end();
+        // The next activity's engine was told nothing of it.
+        hushed = false;
     }
 
     /** Nothing plays: the notification and the service go, the session rests. */
@@ -294,6 +469,10 @@ public final class Playback {
         now = null;
         artPath = null;
         art = null;
+        if (app != null) {
+            listenForNoise(false);
+            dropFocus();
+        }
         if (session != null) {
             session.setPlaybackState(new PlaybackState.Builder()
                     .setState(PlaybackState.STATE_STOPPED, 0, 0f)
@@ -342,10 +521,10 @@ public final class Playback {
                 .setCategory(Notification.CATEGORY_TRANSPORT)
                 .setShowWhen(false)
                 .setOnlyAlertOnce(true)
-                .setOngoing(n.playing)
+                .setOngoing(n.kept())
                 .setDeleteIntent(serviceIntent(ACTION_DISMISS, 4))
                 .addAction(action(android.R.drawable.ic_media_previous, "Previous", ACTION_PREVIOUS, 1))
-                .addAction(n.playing
+                .addAction(n.kept()
                         ? action(android.R.drawable.ic_media_pause, "Pause", ACTION_TOGGLE, 2)
                         : action(android.R.drawable.ic_media_play, "Play", ACTION_TOGGLE, 2))
                 .addAction(action(android.R.drawable.ic_media_next, "Next", ACTION_NEXT, 3))

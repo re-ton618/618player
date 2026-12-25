@@ -30,6 +30,14 @@
 //! ([`Frame::Own`]) and plays its own copy; having it not, or no more, it
 //! wants the file's bytes as it does those of any other.
 //!
+//! Who is in the room and each time a track plays there have a number
+//! ([`Member`], [`Programme::play`]), which what is said of either is said
+//! by. Who asks and who accepts each say they speak of them (`"plays"`),
+//! which a player from before them neither says nor minds, and an accepted
+//! guest is told its own. They are told beside the names, which stay as
+//! they always were: a player from before reads those, and one with a
+//! host from before knows of no numbers.
+//!
 //! What comes in is another player's word: a frame is no longer than
 //! [`MOST_FRAME`], and one that does not read as a frame is none.
 
@@ -39,7 +47,7 @@ use image::{ImageFormat, ImageReader};
 use serde_json::{json, Value};
 
 use super::{
-    hex, unhex, unhex_all, Programme, Recording, Reply, Requested, Song, HASH_LENGTH, MOST_COVER,
+    hex, unhex, unhex_all, Member, Programme, Recording, Reply, Requested, Song, HASH_LENGTH, MOST_COVER,
     MOST_LISTED, SECRET_LENGTH,
 };
 use crate::library::TrackIdentity;
@@ -57,6 +65,8 @@ pub(super) const MOST_COVER_SIDE: u32 = 1024;
 const SOUND: u64 = 1;
 /// The version of how a guest's own copies are spoken of.
 const OWN: u64 = 1;
+/// The version of how a room's members and plays are spoken of by number.
+const PLAYS: u64 = 1;
 /// The bytes of a name a song is told by, at most: its title, its artist
 /// or its album. A song told by a longer one is not told.
 const MOST_NAMED: usize = 1024;
@@ -94,6 +104,8 @@ pub(super) enum Frame {
         /// when it has one: it is told what song a file is, and sent the
         /// file only once it wants it.
         own: bool,
+        /// The guest's player knows members and plays by their numbers.
+        plays: bool,
     },
     Accepted {
         host: String,
@@ -101,6 +113,9 @@ pub(super) enum Frame {
         sound: bool,
         /// The host lets its guests keep what plays.
         keeping: bool,
+        /// The guest's own number, by a host that tells members and plays
+        /// by theirs.
+        me: Option<u64>,
     },
     Declined,
     Told(Programme),
@@ -202,22 +217,27 @@ impl Frame {
                 name,
                 sound,
                 own,
+                plays,
             } => json!({
                 "is": "ask",
                 "secret": hex(secret),
                 "name": name,
                 "sound": sound.then_some(SOUND),
                 "own": own.then_some(OWN),
+                "plays": plays.then_some(PLAYS),
             }),
             Self::Accepted {
                 host,
                 sound,
                 keeping,
+                me,
             } => json!({
                 "is": "accepted",
                 "host": host,
                 "sound": sound.then_some(SOUND),
                 "keeping": keeping,
+                "plays": me.map(|_| PLAYS),
+                "you": me,
             }),
             Self::Offer { track, size, next } => {
                 json!({ "is": "offer", "track": track, "size": size, "next": next })
@@ -292,7 +312,13 @@ impl Frame {
             Self::Told(programme) => json!({
                 "is": "told",
                 "playing": programme.playing.as_ref().map(song),
-                "people": programme.people,
+                "play": programme.play,
+                "by": programme.by.as_ref().map(|by| json!({ "id": by.id, "name": by.name })),
+                // A player from before members had a number reads no
+                // people that are not all names: the numbers go beside
+                // them, in their order.
+                "people": programme.people.iter().map(|member| &member.name).collect::<Vec<_>>(),
+                "members": programme.people.iter().map(|member| member.id).collect::<Vec<_>>(),
             }),
             Self::Cover(cover) => json!({
                 "is": "cover",
@@ -326,11 +352,13 @@ impl Frame {
                 sound,
                 // As of sound: said this way, or not at all.
                 own: number("own") == Some(OWN),
+                plays: number("plays") == Some(PLAYS),
             }),
             "accepted" => Some(Self::Accepted {
                 host: text("host")?,
                 sound,
                 keeping: flag("keeping").unwrap_or(false),
+                me: number("you").filter(|_| number("plays") == Some(PLAYS)),
             }),
             "offer" => Some(Self::Offer {
                 track: track()?,
@@ -417,12 +445,31 @@ impl Frame {
                     playing => Some(read_song(playing)?),
                 };
                 let people = said.get("people")?.as_array()?;
+                // Numbers that are not one a name are nobody's.
+                let ids = said.get("members").and_then(Value::as_array);
+                let ids = ids.filter(|ids| ids.len() == people.len());
+                let member = |(index, name): (usize, &Value)| {
+                    Some(Member {
+                        id: ids.and_then(|ids| ids[index].as_u64()),
+                        name: name.as_str()?.to_owned(),
+                    })
+                };
+                // Who is not told by a name is not told.
+                let by = said.get("by").and_then(|by| {
+                    Some(Member {
+                        id: by.get("id").and_then(Value::as_u64),
+                        name: by.get("name")?.as_str()?.to_owned(),
+                    })
+                });
                 Some(Self::Told(Programme {
+                    by: by.filter(|_| playing.is_some()),
+                    play: number("play").filter(|_| playing.is_some()),
                     playing,
                     people: people
                         .iter()
                         .take(MOST_PEOPLE)
-                        .map(|name| name.as_str().map(str::to_owned))
+                        .enumerate()
+                        .map(member)
                         .collect::<Option<_>>()?,
                 }))
             }
@@ -689,6 +736,13 @@ mod tests {
         }
     }
 
+    fn member(id: u64, name: &str) -> Member {
+        Member {
+            id: Some(id),
+            name: name.to_owned(),
+        }
+    }
+
     /// The JSON of a written frame, its length checked.
     fn body(written: &[u8]) -> &[u8] {
         let (head, body) = written.split_at(4);
@@ -704,12 +758,14 @@ mod tests {
                 name: "Ada".to_owned(),
                 sound: true,
                 own: true,
+                plays: true,
             },
             Frame::Ask {
                 secret: [0xa5; SECRET_LENGTH],
                 name: "Ada".to_owned(),
                 sound: true,
                 own: false,
+                plays: false,
             },
             Frame::Named {
                 track: 3,
@@ -727,11 +783,13 @@ mod tests {
                 host: "Studio".to_owned(),
                 sound: true,
                 keeping: true,
+                me: Some(3),
             },
             Frame::Accepted {
                 host: "Studio".to_owned(),
                 sound: false,
                 keeping: false,
+                me: None,
             },
             Frame::Declined,
             Frame::Offer {
@@ -805,7 +863,9 @@ mod tests {
             Frame::Told(Programme::default()),
             Frame::Told(Programme {
                 playing: Some(song("Thr\u{e9}e")),
-                people: vec!["Ada".to_owned(), "B\u{f6}".to_owned()],
+                play: Some(12),
+                by: Some(member(4, "B\u{f6}")),
+                people: vec![member(1, "Ada"), member(4, "B\u{f6}")],
             }),
             Frame::Told(Programme {
                 playing: Some(Song {
@@ -813,7 +873,9 @@ mod tests {
                     year: None,
                     ..song("One")
                 }),
-                people: Vec::new(),
+                play: None,
+                by: Some(Member::unnumbered("Cy")),
+                people: vec![Member::unnumbered("Ada")],
             }),
         ];
         for frame in frames {
@@ -956,6 +1018,7 @@ mod tests {
             host: "Studio".to_owned(),
             sound: false,
             keeping: false,
+            me: None,
         };
         assert_eq!(
             Frame::read(br#"{"is":"accepted","host":"Studio"}"#),
@@ -973,6 +1036,7 @@ mod tests {
             name: "Ada".to_owned(),
             sound: true,
             own: true,
+            plays: true,
         };
         let said: Value = serde_json::from_slice(body(&ask.written())).unwrap();
         assert_eq!(said["is"], "ask");
@@ -1020,13 +1084,13 @@ mod tests {
         assert_eq!(length([0xff; 4]), None);
 
         let long = Frame::Told(Programme {
-            playing: None,
-            people: vec!["Ada".to_owned(); MOST_PEOPLE + 5],
+            people: vec![member(1, "Ada"); MOST_PEOPLE + 5],
+            ..Programme::default()
         });
         let Some(Frame::Told(read)) = Frame::read(body(&long.written())) else {
             panic!("not a programme");
         };
-        assert_eq!(read.people.len(), MOST_PEOPLE);
+        assert_eq!(read.people, vec![member(1, "Ada"); MOST_PEOPLE]);
     }
 
     /// Frames as 0.1.14 wrote them, one at least of each kind it knows,
@@ -1039,11 +1103,13 @@ mod tests {
             name: "Ada".to_owned(),
             sound,
             own: false,
+            plays: false,
         };
         let accepted = |sound| Frame::Accepted {
             host: "Studio".to_owned(),
             sound,
             keeping: sound,
+            me: None,
         };
         let reply = |reply| Frame::Reply { request: 5, reply };
         let two = Requested {
@@ -1077,7 +1143,9 @@ mod tests {
                         year: None,
                         ..song("Thr\u{e9}e")
                     }),
-                    people: vec!["Ada".to_owned(), "B\u{f6}".to_owned()],
+                    play: None,
+                    by: None,
+                    people: vec![Member::unnumbered("Ada"), Member::unnumbered("B\u{f6}")],
                 }),
             ),
             (r#"{"is":"cover","jpeg":null}"#, Frame::Cover(None)),
@@ -1213,11 +1281,14 @@ mod tests {
     fn a_player_from_before_own_copies_reads_what_this_one_writes_and_passes_over_the_rest() {
         let wrote = |wrote: &str| -> Value { serde_json::from_str(wrote).unwrap() };
         // What says nothing new is what 0.1.14 wrote, but for whether
-        // own copies are played, which is said to be not.
+        // own copies are played, which is said to be not, and for the
+        // numbers of members and plays and for who asked for what plays,
+        // of which there are none.
+        const BEYOND: [&str; 6] = ["own", "plays", "you", "play", "members", "by"];
         let released = wrote_0_1_14();
         let (mut asked, mut requested) = (None, None);
         for (released, frame) in &released {
-            assert_eq!(without(said(frame), &["own"]), wrote(released), "{released}");
+            assert_eq!(without(said(frame), &BEYOND), wrote(released), "{released}");
             match frame {
                 Frame::Ask { sound: true, .. } => asked = Some(wrote(released)),
                 Frame::Request { list: None, .. } => requested = Some((wrote(released), frame.clone())),
@@ -1232,12 +1303,30 @@ mod tests {
             name: "Ada".to_owned(),
             sound: true,
             own,
+            plays: true,
         };
         for own in [false, true] {
             let said = said(&ask(own));
             assert_eq!(said["own"] == 1, own);
-            assert_eq!(without(said, &["own"]), asked);
+            assert_eq!(without(said, &BEYOND), asked);
         }
+
+        // It is told who is in and what plays as ever, beside the numbers.
+        let told = Frame::Told(Programme {
+            playing: Some(song("One")),
+            play: Some(7),
+            by: Some(member(4, "Bo")),
+            people: vec![member(1, "Ada"), member(4, "Bo")],
+        });
+        let told = said(&told);
+        assert_eq!((&told["play"], &told["members"]), (&json!(7), &json!([1, 4])));
+        assert_eq!(told["by"], json!({"id": 4, "name": "Bo"}));
+        let names = json!({
+            "is": "told",
+            "playing": {"title": "One", "artist": song("One").artist, "album": "", "year": 1997},
+            "people": ["Ada", "Bo"],
+        });
+        assert_eq!(without(told, &BEYOND), names);
 
         // The frames that tell of own copies are of no kind it knows.
         let kinds: Vec<Value> = released.iter().map(|(released, _)| wrote(released)["is"].clone()).collect();
@@ -1272,6 +1361,57 @@ mod tests {
         told["tracks"][0] = without(track, &["isrc", "duration", "credited"]);
         assert_eq!(told, requested);
         assert_eq!(Frame::read(body(&request.written())), Some(request));
+    }
+
+    #[test]
+    fn a_number_that_is_none_costs_a_room_no_name_and_no_track() {
+        let told = |more: &str| {
+            let said = format!(
+                r#"{{"is":"told","playing":{{"title":"One"}},"people":["Ada","Bo"]{more}}}"#
+            );
+            let Some(Frame::Told(told)) = Frame::read(said.as_bytes()) else {
+                panic!("not a programme: {said}");
+            };
+            assert!(told.playing.is_some());
+            let names: Vec<&str> = told.people.iter().map(|member| member.name.as_str()).collect();
+            assert_eq!(names, ["Ada", "Bo"]);
+            let ids: Vec<Option<u64>> = told.people.iter().map(|member| member.id).collect();
+            (told.play, ids)
+        };
+        assert_eq!(told(r#","play":7,"members":[1,4]"#), (Some(7), vec![Some(1), Some(4)]));
+        assert_eq!(told(r#","play":-7,"members":[1,"4"]"#), (None, vec![Some(1), None]));
+        // One too few, and whose is which is not known.
+        assert_eq!(told(r#","play":"7","members":[1]"#), (None, vec![None, None]));
+        assert_eq!(told(r#","members":7"#), (None, vec![None, None]));
+
+        // Who asked for what plays is told by a name, or is not told.
+        let by = |playing: &str, by: &str| {
+            let said = format!(r#"{{"is":"told","playing":{playing},"people":[],"by":{by}}}"#);
+            match Frame::read(said.as_bytes()) {
+                Some(Frame::Told(told)) => told.by,
+                other => panic!("not a programme: {other:?}"),
+            }
+        };
+        let one = r#"{"title":"One"}"#;
+        assert_eq!(by(one, r#"{"id":4,"name":"Bo"}"#), Some(member(4, "Bo")));
+        assert_eq!(by(one, r#"{"id":"4","name":"Bo"}"#), Some(Member::unnumbered("Bo")));
+        for odd in ["null", "7", "\"Bo\"", r#"{"id":4}"#, r#"{"id":4,"name":7}"#] {
+            assert_eq!(by(one, odd), None, "{odd}");
+        }
+        assert_eq!(by("null", r#"{"id":4,"name":"Bo"}"#), None);
+
+        // A later way of speaking of them is not this one.
+        let accepted = |more: &str| {
+            let said = format!(r#"{{"is":"accepted","host":"Studio","sound":1{more}}}"#);
+            match Frame::read(said.as_bytes()) {
+                Some(Frame::Accepted { sound: true, me, .. }) => me,
+                other => panic!("not accepted: {other:?}"),
+            }
+        };
+        assert_eq!(accepted(r#","plays":1,"you":3"#), Some(3));
+        assert_eq!(accepted(r#","plays":2,"you":3"#), None);
+        assert_eq!(accepted(r#","you":3"#), None);
+        assert_eq!(accepted(r#","plays":1,"you":"3""#), None);
     }
 
     #[test]

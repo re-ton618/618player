@@ -1,5 +1,6 @@
 //! The lyrics the Now Playing tab shows: of the current track, read once
-//! per file off the UI thread.
+//! per file off the UI thread. For a file that has none they may be looked
+//! up ([`super::lyrics_lookup`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,6 +23,10 @@ pub(crate) enum Shown {
     Reading,
     /// The track has none, or they could not be read.
     Missing,
+    /// The track has none, and they are being looked up.
+    LookingUp,
+    /// The track has none, and was looked up: it has no words.
+    Instrumental,
     /// A room's track came with none, or its file is not here to have any.
     Unsent,
     Ready(Arc<Lyrics>),
@@ -32,7 +37,10 @@ pub(crate) enum Shown {
 pub(super) fn current_lyrics(model: &Model) -> Shown {
     match room::showing(model) {
         Some(_) => model.room.lyrics(),
-        None => model.lyrics.shown(),
+        None => match (model.lyrics.shown(), model.current_track()) {
+            (Shown::Missing, Some(track)) => model.lyrics_lookup.shown(track.id),
+            (shown, _) => shown,
+        },
     }
 }
 
@@ -49,6 +57,8 @@ pub(super) struct State {
     path: Option<PathBuf>,
     lyrics: Option<Arc<Lyrics>>,
     reading: bool,
+    /// The file was read, and has none.
+    lacking: bool,
     request: u64,
 }
 
@@ -63,6 +73,7 @@ impl State {
         self.lyrics = None;
         self.request += 1;
         self.reading = self.path.is_some();
+        self.lacking = false;
         self.path.clone().map(|path| Request {
             request_id: self.request,
             path,
@@ -76,9 +87,24 @@ impl State {
         }
         self.reading = false;
         match result {
-            Ok(lyrics) => self.lyrics = lyrics.map(Arc::new),
+            Ok(lyrics) => {
+                self.lacking = lyrics.is_none();
+                self.lyrics = lyrics.map(Arc::new);
+            }
             Err(error) => eprintln!("Lyrics failed: {error}"),
         }
+    }
+
+    /// Whether the file was read and has none, whether or not some were
+    /// found elsewhere. One that could not be read may have some.
+    pub(super) fn lacking(&self) -> bool {
+        self.lacking
+    }
+
+    /// The file that has none is shown these, found elsewhere, or none
+    /// again.
+    pub(super) fn set_found(&mut self, lyrics: Option<Lyrics>) {
+        self.lyrics = lyrics.map(Arc::new);
     }
 
     pub(super) fn shown(&self) -> Shown {

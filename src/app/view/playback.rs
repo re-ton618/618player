@@ -20,6 +20,9 @@ const TRACK_INFO_WIDTH: f32 = 3.0 * BAR_CELL_WIDTH;
 const TRACK_INFO_PADDING: f32 = 10.0;
 const TRACK_TITLE_TEXT_SIZE: f32 = 12.0;
 const TRACK_ARTIST_TEXT_SIZE: f32 = 11.0;
+/// What is over the name of the guest who asked for the track: it fits the
+/// room beside the queue's modes.
+const ADDED_BY_TEXT_SIZE: f32 = 10.0;
 /// The leading group, and the trailing group sized to match so the
 /// progress stays centered: artwork, its edge, the track's name and
 /// artist, three transport cells.
@@ -44,7 +47,8 @@ const TIME_TEXT_SIZE: f32 = 10.0;
 
 /// The bar under the workspace: artwork, the track's name and artist and
 /// the transport on the left, the
-/// progress in the middle, shuffle, repeat and the volume on the right.
+/// progress in the middle, shuffle, repeat and the volume on the right,
+/// after the guest who asked for what plays in a room.
 /// Leading cells own their right edge, trailing ones their left, and the
 /// progress, set apart from both, its two.
 pub(super) fn playback_bar() -> impl IntoElement {
@@ -112,6 +116,7 @@ pub(super) fn playback_bar() -> impl IntoElement {
         .flex_shrink_0()
         .flex_row()
         .justify_end()
+        .child(added_by())
         .child(
             when(shuffled, move || {
                 mode(
@@ -381,6 +386,44 @@ fn track_info() -> impl IntoElement {
             FontWeight::NORMAL,
             || theme().muted_foreground,
         ))
+}
+
+/// The guest of the room who asked for what the bar shows, in the room the
+/// trailing cells leave, with its left edge; nothing for any other track.
+fn added_by() -> impl IntoElement {
+    let store = store();
+    let by = store.select(room::added_by);
+    when(
+        computed(move || by.with(Option::is_some)),
+        move || {
+            let name = move || SharedString::from(by.get().unwrap_or_default());
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .overflow_hidden()
+                .px(px(TRACK_INFO_PADDING))
+                .border_l_1()
+                .border_color(move || theme().border)
+                .tooltip(hint(name))
+                .child(
+                    view().flex_1().justify_center().child(
+                        text("Added by")
+                            .text_size(px(ADDED_BY_TEXT_SIZE))
+                            .number_of_lines(1)
+                            .text_color(move || theme().muted_foreground),
+                    ),
+                )
+                .child(
+                    view().flex_1().justify_center().child(
+                        text(name)
+                            .text_size(px(TRACK_TITLE_TEXT_SIZE))
+                            .number_of_lines(1)
+                            .text_color(move || theme().foreground),
+                    ),
+                )
+        },
+    )
 }
 
 /// The current track's artwork, or an empty square, with its right edge:

@@ -153,12 +153,43 @@ pub(crate) struct Song {
     pub(crate) year: Option<u32>,
 }
 
+/// Someone in a room. A name is what its player says and may be another's
+/// too: who is who is told by the number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Member {
+    /// The room's number for them, which nobody else in it gets, not after
+    /// they left either: a guest's is the link's own for it, from 1 on, and
+    /// 0 is the host's. None by a host from before its members had one.
+    pub(crate) id: Option<u64>,
+    pub(crate) name: String,
+}
+
+#[cfg(test)]
+impl Member {
+    /// One a host from before members had a number tells of.
+    pub(crate) fn unnumbered(name: &str) -> Self {
+        Self {
+            id: None,
+            name: name.to_owned(),
+        }
+    }
+}
+
 /// What a room's host tells its guests: what plays there, and who listens.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Programme {
     pub(crate) playing: Option<Song>,
-    /// What each guest is called, the first let in first.
-    pub(crate) people: Vec<String>,
+    /// The number of this time that plays, among all the times a track
+    /// plays in the room: another each time, of the same file too, so that
+    /// what a guest says of it is never taken to be of the next. None while
+    /// nothing plays, or what does was stopped and only shows, and by a host
+    /// from before plays had one.
+    pub(crate) play: Option<u64>,
+    /// The guest that asked for what plays, as it was called then: it may
+    /// have left since. None for what the host queued itself.
+    pub(crate) by: Option<Member>,
+    /// The guests, the first let in first.
+    pub(crate) people: Vec<Member>,
 }
 
 /// A track of its own a guest asks its host to queue: what it is called,
@@ -419,17 +450,21 @@ pub(crate) struct Entered {
     pub(crate) sound: bool,
     /// The host lets what plays be kept.
     pub(crate) keeping: bool,
+    /// This player's own number in the room ([`Member::id`]). None by a
+    /// host from before its members had one.
+    pub(crate) me: Option<u64>,
 }
 
 #[cfg(test)]
 impl Entered {
-    /// Let into a room whose host is called `host`, has sound and lets
-    /// what plays be kept.
+    /// Let as its first guest into a room whose host is called `host`, has
+    /// sound and lets what plays be kept.
     pub(crate) fn test(host: &str) -> Self {
         Self {
             host: host.to_owned(),
             sound: true,
             keeping: true,
+            me: Some(1),
         }
     }
 }
@@ -621,7 +656,12 @@ mod tests {
                 album: "Songs".to_owned(),
                 year: Some(1997),
             }),
-            people: vec!["Ada".to_owned()],
+            play: Some(1),
+            by: None,
+            people: vec![Member {
+                id: Some(1),
+                name: "Ada".to_owned(),
+            }],
         };
         host.send(Command::Tell(programme.clone()));
         host.send(Command::Carry {
