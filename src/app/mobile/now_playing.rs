@@ -45,9 +45,12 @@ const BADGES_PADDING: f32 = 10.0;
 const ADD_WIDTH: f32 = ROW_HEIGHT + 1.0;
 const ADD_ICON_SIZE: f32 = 18.0;
 /// The least room the track's name, who made it, its album and its format
-/// are left under the artwork; they fill whatever the artwork leaves.
+/// are left under the artwork, however little they need of it; they fill
+/// whatever the artwork leaves.
 const IDENTITY_HEIGHT: f32 = 116.0;
 const IDENTITY_PADDING: f32 = 16.0;
+/// What is over and under them at the least.
+const IDENTITY_PADDING_Y: f32 = 8.0;
 const IDENTITY_GAP: f32 = 4.0;
 const TITLE_TEXT_SIZE: f32 = 20.0;
 const BYLINE_TEXT_SIZE: f32 = 15.0;
@@ -96,14 +99,17 @@ struct Fit {
 
 impl Fit {
     /// Over the name, the artwork is as wide as the sheet, or as tall as
-    /// the name leaves it. Where that is too small to make out, it goes
-    /// beside the name, as tall as the sheet.
-    fn of(width: f32, height: f32) -> Self {
-        let over = width.min(height - IDENTITY_HEIGHT);
-        if over >= SMALLEST_OVER {
+    /// the name and what is under it, `lines` tall, leave it: the larger
+    /// the system's text, the less. Where that is too small to make out, it
+    /// goes beside the name, as tall as the sheet; not in one that is
+    /// taller than wide, where the name would have no width.
+    fn of(width: f32, height: f32, lines: f32) -> Self {
+        let left = height - (lines + 2.0 * IDENTITY_PADDING_Y).max(IDENTITY_HEIGHT);
+        let over = width.min(left);
+        if over >= SMALLEST_OVER || (height > width && lines > 0.0) {
             return Self {
                 beside: false,
-                side: over,
+                side: over.max(0.0),
             };
         }
         Self {
@@ -334,11 +340,31 @@ pub(super) fn now_playing(drag: impl Fn(View) -> View + Copy + 'static) -> impl 
     let details = store.select(current_details);
     let artwork = store.select(current_artwork);
     let room = signal((0.0_f32, 0.0_f32));
+    // How tall the lines under the artwork are.
+    let lines = signal(0.0_f32);
     let fit = computed(move || {
         let (width, height) = room.get();
-        Fit::of(width, height)
+        Fit::of(width, height, lines.get())
     });
     let beside = computed(move || fit.get().beside);
+    let measured = move |height: f32| {
+        // Beside the artwork they are as wide as it leaves them, and so not
+        // as tall as they would be under it.
+        if !beside.get_untracked() {
+            lines.set(height);
+        }
+    };
+    // What another track's lines or text of another size need is not known
+    // while they are beside the artwork.
+    effect(move || {
+        details.with(|_| ());
+        let _ = font_scale();
+        untracked(|| {
+            if beside.get() {
+                lines.set(0.0);
+            }
+        });
+    });
     let border = move || theme().border;
 
     // A tap brings the lyrics over the artwork; a double tap on them takes
@@ -421,7 +447,7 @@ pub(super) fn now_playing(drag: impl Fn(View) -> View + Copy + 'static) -> impl 
             }
         })
         .child(dynamic(move || match details.get() {
-            Some(details) => drag(identity(&details)).into_element(),
+            Some(details) => drag(identity(&details, measured)).into_element(),
             None => drag(
                 strip("Nothing is playing.")
                     .border_b_1()
@@ -578,8 +604,9 @@ fn lines(
 
 /// The track's name, who made it, its album and year, and its format, a
 /// line each, centered in all the room the artwork leaves; the parts of a
-/// line apart by squares in the accent.
-fn identity(details: &Details) -> View {
+/// line apart by squares in the accent. A long name has two lines, and a
+/// format those it needs. `measured` is told how tall they all are.
+fn identity(details: &Details, measured: impl Fn(f32) + 'static) -> View {
     let line =
         |value: SharedString, size: f32, weight: FontWeight, color: fn() -> AdaptiveColor| {
             text(value)
@@ -606,8 +633,30 @@ fn identity(details: &Details) -> View {
             .number_of_lines(1)
             .text_color(muted)
             .into_element()
-    }));
+    }))
+    .map(View::flex_wrap);
 
+    let lines = view()
+        .w_full()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(IDENTITY_GAP))
+        .on_layout(move |frame: &Bounds<Points>| measured(frame.size.height.0))
+        .child(
+            line(
+                details.title.clone(),
+                TITLE_TEXT_SIZE,
+                FontWeight::SEMIBOLD,
+                || theme().foreground,
+            )
+            .number_of_lines(2),
+        )
+        .child(line(artist, BYLINE_TEXT_SIZE, FontWeight::NORMAL, muted))
+        .when_some(album, View::child)
+        .when_some(details.added.clone(), |lines, added| {
+            lines.child(line(added, BYLINE_TEXT_SIZE, FontWeight::NORMAL, muted))
+        })
+        .when_some(format, View::child);
     view()
         .w_full()
         .flex_1()
@@ -616,19 +665,7 @@ fn identity(details: &Details) -> View {
         .justify_center()
         .overflow_hidden()
         .px(px(IDENTITY_PADDING))
-        .gap(px(IDENTITY_GAP))
-        .child(line(
-            details.title.clone(),
-            TITLE_TEXT_SIZE,
-            FontWeight::SEMIBOLD,
-            || theme().foreground,
-        ))
-        .child(line(artist, BYLINE_TEXT_SIZE, FontWeight::NORMAL, muted))
-        .when_some(album, View::child)
-        .when_some(details.added.clone(), |lines, added| {
-            lines.child(line(added, BYLINE_TEXT_SIZE, FontWeight::NORMAL, muted))
-        })
-        .when_some(format, View::child)
+        .child(lines)
 }
 
 /// `parts` in a centered row, a square in the accent between each two;
@@ -662,27 +699,42 @@ fn divider() -> View {
 
 #[cfg(test)]
 mod tests {
-    use super::{Fit, IDENTITY_HEIGHT};
+    use super::{Fit, IDENTITY_HEIGHT, SMALLEST_OVER};
 
     #[test]
     fn the_artwork_is_as_large_as_the_room_lets_it_be() {
         // A phone held up: across the sheet, the name under it.
-        let tall = Fit::of(400.0, 560.0);
+        let tall = Fit::of(400.0, 560.0, 90.0);
         assert_eq!((tall.beside, tall.side), (false, 400.0));
         // Dragged shorter: it shrinks to what the name leaves it.
-        let shorter = Fit::of(400.0, 400.0);
+        let shorter = Fit::of(400.0, 400.0, 90.0);
         assert_eq!(
             (shorter.beside, shorter.side),
             (false, 400.0 - IDENTITY_HEIGHT)
         );
         // Too short for that: beside the name, as tall as the sheet.
-        let short = Fit::of(400.0, 150.0);
+        let short = Fit::of(400.0, 150.0, 90.0);
         assert_eq!((short.beside, short.side), (true, 150.0));
         // On its side: beside the name.
-        let wide = Fit::of(900.0, 230.0);
+        let wide = Fit::of(900.0, 230.0, 90.0);
         assert_eq!((wide.beside, wide.side), (true, 230.0));
         // Never more than its share of the width, nor less than nothing.
-        assert_eq!(Fit::of(400.0, 250.0).side, 180.0);
-        assert_eq!(Fit::of(0.0, 0.0).side, 0.0);
+        assert_eq!(Fit::of(400.0, 250.0, 90.0).side, 180.0);
+        assert_eq!(Fit::of(0.0, 0.0, 90.0).side, 0.0);
+    }
+
+    #[test]
+    fn the_artwork_gives_way_to_lines_that_large_text_makes_tall() {
+        // Two lines of name, the rest under it, at the largest text.
+        let large = Fit::of(346.0, 440.0, 230.0);
+        assert!(!large.beside);
+        assert!(large.side + 230.0 <= 440.0);
+        assert!(large.side >= SMALLEST_OVER);
+        // Taller than wide it stays over the name, however small it is.
+        let tallest = Fit::of(346.0, 440.0, 330.0);
+        assert!(!tallest.beside);
+        assert!(tallest.side > 0.0 && tallest.side + 330.0 <= 440.0);
+        // At the usual size nothing changes.
+        assert_eq!(Fit::of(396.0, 560.0, 90.0), Fit::of(396.0, 560.0, 0.0));
     }
 }
