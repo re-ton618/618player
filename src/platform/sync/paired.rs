@@ -19,8 +19,9 @@ pub(super) struct Paired {
 
 impl Paired {
     /// Those kept in `folder`. That they cannot be read is an error, as
-    /// each would otherwise be told that it is not known here; a line that
-    /// is no device is passed over.
+    /// each would otherwise be told that it is not known here; so is a file
+    /// of a later version, which is not to be written over. A line that is
+    /// no device is passed over.
     pub(super) fn load(folder: &Path) -> io::Result<Self> {
         let path = folder.join("paired-v1.txt");
         let contents = match fs::read(&path) {
@@ -31,7 +32,10 @@ impl Paired {
         let mut lines = contents.lines();
         let devices = match lines.next() {
             Some(HEADER) => lines.filter_map(parse).collect(),
-            _ => Vec::new(),
+            None => Vec::new(),
+            Some(_) => {
+                return Err(io::Error::other("they are kept as no version known here does"));
+            }
         };
         Ok(Self { path, devices })
     }
@@ -108,6 +112,18 @@ mod tests {
         assert!(!again.all()[1].1.contains('\u{202e}'));
         again.forget(device(1)).unwrap();
         assert!(!Paired::load(&home).unwrap().has(device(1)));
+    }
+
+    #[test]
+    fn those_a_later_version_keeps_are_not_written_over() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("paired-v1.txt");
+        fs::write(&path, "618player-paired-v2\n").unwrap();
+        assert!(Paired::load(folder.path()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"618player-paired-v2\n");
+        // One that was cut off before anything was in it is none.
+        fs::write(&path, "").unwrap();
+        assert!(Paired::load(folder.path()).unwrap().all().is_empty());
     }
 
     #[test]
