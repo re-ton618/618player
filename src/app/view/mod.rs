@@ -18,6 +18,7 @@ mod update_prompt;
 mod playlists;
 mod quality;
 mod queue_list;
+mod queue_stack;
 mod room;
 mod room_pick;
 mod join_prompt;
@@ -28,6 +29,7 @@ mod sleep_timer;
 mod smart_editor;
 mod song_information;
 mod stats;
+mod sync;
 mod tab_strip;
 mod tag_editor;
 mod tag_saves;
@@ -65,9 +67,12 @@ pub(super) use settings::category_page;
 pub(super) use sleep_timer::{sleep_timer_armed, sleep_timer_cell};
 pub(super) use tag_editor::tag_editor;
 pub(super) use tag_saves::tag_saves;
-pub(super) use song_information::{channel_layout, current_artwork, current_details, Details};
+pub(super) use song_information::{
+    channel_layout, current_artwork, current_details, Details, Field, Section,
+};
 pub(super) use top_bar::room_cell;
 pub(super) use track_list::{folder_list, track_list};
+pub(super) use track_rows::LARGE_TEXT;
 pub(super) use track_menu::{favourite, rating};
 pub(super) use workspace::content;
 

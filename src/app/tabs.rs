@@ -46,6 +46,8 @@ pub(super) enum Kind {
     Room,
     /// The songs the library has more than one file of.
     Duplicates,
+    /// Another device of the user's, to send songs to and get them from.
+    Sync,
     /// The timer that pauses what plays, and what it is set to.
     SleepTimer,
     Settings,
@@ -53,7 +55,7 @@ pub(super) enum Kind {
 
 impl Kind {
     /// Every tab, in the order the + menu offers them.
-    pub(super) const ALL: [Self; 20] = [
+    pub(super) const ALL: [Self; 21] = [
         Self::Library,
         Self::Albums,
         Self::Artists,
@@ -72,6 +74,7 @@ impl Kind {
         Self::Visualizer,
         Self::Equalizer,
         Self::Duplicates,
+        Self::Sync,
         Self::SleepTimer,
         Self::Settings,
     ];
@@ -96,6 +99,7 @@ impl Kind {
             Self::Mornye => "Mornye",
             Self::Room => "Listen Together",
             Self::Duplicates => "Duplicates",
+            Self::Sync => "Sync",
             Self::SleepTimer => "Sleep Timer",
             Self::Settings => "Settings",
         }
@@ -121,6 +125,7 @@ impl Kind {
             Self::Mornye => "mornye",
             Self::Room => "room",
             Self::Duplicates => "duplicates",
+            Self::Sync => "sync",
             Self::SleepTimer => "sleep-timer",
             Self::Settings => "settings",
         }
@@ -789,6 +794,7 @@ mod tests {
                 | Kind::Visualizer
                 | Kind::Equalizer
                 | Kind::Duplicates
+                | Kind::Sync
                 | Kind::SleepTimer
                 | N
                 | Q

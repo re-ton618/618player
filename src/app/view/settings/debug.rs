@@ -5,7 +5,7 @@
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
-use crate::ui::{self, label_column_row, section_title};
+use crate::ui::{self, choices_row, label_column_row, section_title};
 
 /// Debug: the choice to collect, and while it is on, the cell that puts
 /// what was collected on the clipboard.
@@ -40,9 +40,10 @@ pub(super) fn page() -> View {
         .w_full()
         .child(section_title("Debug"))
         .child(
-            label_column_row("Collect debug information")
-                .child(collect("Off", false))
-                .child(collect("On", true)),
+            choices_row("Collect debug information", [
+                collect("Off", false),
+                collect("On", true),
+            ]),
         )
         .child(dynamic(move || {
             if !collecting.get() {

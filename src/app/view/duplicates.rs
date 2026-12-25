@@ -12,7 +12,7 @@ use crate::app::store::{store, Store};
 use crate::app::{Message, Model};
 use crate::library::Track;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
-use crate::ui::{self, caption, hint};
+use crate::ui::{self, caption, hint, list};
 
 /// The bar over the list: 28 and its bottom line, as column titles are.
 const BAR_HEIGHT: f32 = 28.0 + CHROME_BORDER_WIDTH;

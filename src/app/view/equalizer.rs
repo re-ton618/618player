@@ -20,8 +20,8 @@ use crate::app::store::{store, Store};
 use crate::app::Message;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
-    self, bar_menu, caption, chrome_button, chrome_text_button, label_column_row, menu_divider,
-    menu_row, section_title, Icon, Tone, LABEL_COLUMN_WIDTH,
+    self, bar_menu, caption, choices_row, chrome_button, chrome_text_button, label_column_row,
+    menu_divider, menu_row, scroll, section_title, Icon, Tone, LABEL_COLUMN_WIDTH,
 };
 
 /// The faders' block, its bottom line included, and its inset above and
@@ -227,21 +227,17 @@ pub(super) fn equalizer() -> impl IntoElement {
     let page = view()
         .w_full()
         .child(
-            label_column_row("Equalizer")
-                .child(power("Off", false))
-                .child(power("On", true)),
+            choices_row("Equalizer", [power("Off", false), power("On", true)]),
         )
         .child(
-            label_column_row("Mode")
-                .child(mode("Graphic", false))
-                .child(mode("Parametric", true)),
+            choices_row("Mode", [mode("Graphic", false), mode("Parametric", true)]),
         )
         .child(preset_row(store))
         .child(response_curve(store))
         .child(when(graphic, move || {
             view()
                 .w_full()
-                .child(label_column_row("Bands").children(Layout::ALL.map(bands)))
+                .child(choices_row("Bands", Layout::ALL.map(bands)))
                 .child(faders(store))
         }))
         .child(when(parametric, move || filters(store)))
@@ -255,9 +251,7 @@ pub(super) fn equalizer() -> impl IntoElement {
                 .child(room("On", true)),
         )
         .child(
-            label_column_row("Limiter")
-                .child(limit("Off", false))
-                .child(limit("On", true)),
+            choices_row("Limiter", [limit("Off", false), limit("On", true)]),
         )
         .child(section_title("Your presets"))
         .child(keep_row(store))
@@ -823,9 +817,7 @@ fn compressor(store: Store) -> View {
         .w_full()
         .child(section_title("Compressor"))
         .child(
-            label_column_row("Active")
-                .child(switch("Off", false))
-                .child(switch("On", true)),
+            choices_row("Active", [switch("Off", false), switch("On", true)]),
         )
         .child(slider_row(
             store,
@@ -1323,7 +1315,7 @@ fn filter_settings(store: Store, index: usize) -> View {
 
     view()
         .w_full()
-        .child(label_column_row("Type").children(FilterKind::ALL.map(kind)))
+        .child(choices_row("Type", FilterKind::ALL.map(kind)))
         .child(typed_slider_row(
             store,
             Slide {

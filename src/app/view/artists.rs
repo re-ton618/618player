@@ -23,7 +23,7 @@ use crate::app::store::{store, Store};
 use crate::app::{Message, Model};
 use crate::library::Track;
 use crate::theme::CHROME_BORDER_WIDTH;
-use crate::ui::{chrome_button, menu_divider, menu_row, strip, subject_menu, Icon, Tone};
+use crate::ui::{chrome_button, list, menu_divider, menu_row, strip, subject_menu, Icon, Tone};
 
 /// What the tab shows tiles of, and opens over the window.
 #[derive(Clone, Copy)]

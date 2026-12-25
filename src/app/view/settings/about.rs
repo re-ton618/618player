@@ -13,7 +13,7 @@ use crate::app::view::update_prompt::{figures, fraction, share};
 use crate::app::Message;
 use crate::platform::updates::{self, Feed, Interval, State, Step, Then, INSTALLS_ON_QUIT};
 use crate::theme::CHROME_BORDER_WIDTH;
-use crate::ui::{self, hint, label_column_row, section_title};
+use crate::ui::{self, choices_row, hint, label_column_row, section_title};
 
 /// What a settings row says.
 const SAID_TEXT_SIZE: f32 = 11.0;
@@ -55,10 +55,7 @@ pub(super) fn page(store: Store) -> View {
         .border_l_1()
         .border_color(border)
     };
-    let mut schedule = label_column_row("Check automatically");
-    for every in Interval::ALL {
-        schedule = schedule.child(choice(every));
-    }
+    let schedule = choices_row("Check automatically", Interval::ALL.map(choice));
     let automatic = computed(move || Feed::App.state().with(|state| state.automatic));
     let install = move |label, on: bool| {
         ui::choice(
@@ -70,9 +67,7 @@ pub(super) fn page(store: Store) -> View {
         .border_color(border)
     };
     let installs = INSTALLS_ON_QUIT.then(|| {
-        label_column_row("Install automatically")
-            .child(install("Off", false))
-            .child(install("On", true))
+        choices_row("Install automatically", [install("Off", false), install("On", true)])
     });
 
     view()

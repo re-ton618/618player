@@ -14,7 +14,9 @@ use crate::app::room::{Message as RoomMessage, Picking};
 use crate::app::store::{store, Store};
 use crate::app::Message;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
-use crate::ui::{caption, chrome_button, selection, strip, window_panel, Icon, PanelFit, Tone};
+use crate::ui::{
+    caption, chrome_button, scroll, selection, strip, window_panel, Icon, PanelFit, Tone,
+};
 
 const SONG_TITLE: &str = "Choose a song to have the host queue";
 const PLAYLIST_TITLE: &str = "Choose a playlist to share with the host";

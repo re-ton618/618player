@@ -1,9 +1,14 @@
 //! Android: the app's own directory, which only the engine knows, the
 //! shared Music folder, the user's leave to read it, the system's media
-//! controls ([`media`]) and the app's own updates ([`updates`]).
+//! controls ([`media`]), the leave to look for other devices ([`multicast`])
+//! and the app's own updates ([`updates`]).
 
 pub(crate) mod media;
+pub(super) mod multicast;
+pub(crate) mod sync_shade;
 pub(super) mod updates;
+
+pub(crate) use sync_shade::index;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -132,6 +137,28 @@ pub(crate) async fn is_replayed(link: String) -> bool {
     }
 }
 
+/// Leaves the screen to what was there before the app, as Home does: the
+/// app stays as it is, whatever started it. Android would end it instead
+/// on Back, and the music and the room with it: always before Android 12,
+/// and since then where a link opened it.
+pub(crate) fn leave_screen() {
+    let left = nsh_core::element::run_on_main_thread(|| {
+        nsh_android::with_env(|env| -> JniResult<()> {
+            if let Some(activity) = nsh_android::presenting_activity(env)? {
+                // Also when it is not the first of its task (`nonRoot`).
+                let any = [JValue::Bool(1)];
+                env.call_method(activity.as_obj(), "moveTaskToBack", "(Z)Z", &any)?;
+            }
+            Ok(())
+        })
+    });
+    nsh_core::element::spawn(async move {
+        if let Ok(Err(error)) = left.await {
+            report_error(&format!("The app stayed on the screen: {error}"));
+        }
+    });
+}
+
 /// The app's class `name` (`android/media.jar`), `natives` bound to it.
 /// Found by the application's class loader: a thread Rust started finds
 /// only the system's classes by name.
@@ -223,6 +250,63 @@ pub(crate) fn may_analyse() -> bool {
         env.call_method(&manager, "isCharging", "()Z", &[])?.z()
     });
     charging.unwrap_or(false)
+}
+
+/// What this phone is called, as its user's other devices are told: the name
+/// they gave it, else its model.
+pub(crate) fn device_name() -> String {
+    use nsh_android::jni::objects::JString;
+
+    static NAME: OnceLock<String> = OnceLock::new();
+    let named = || {
+        nsh_android::with_env(|env| -> JniResult<Option<String>> {
+            let context = context();
+            let resolver = env
+                .call_method(&context, "getContentResolver", "()Landroid/content/ContentResolver;", &[])?
+                .l()?;
+            let key = JObject::from(env.new_string("device_name")?);
+            let given = env
+                .call_static_method(
+                    "android/provider/Settings$Global",
+                    "getString",
+                    "(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(&resolver), JValue::Object(&key)],
+                )?
+                .l()?;
+            let name = if given.is_null() {
+                env.get_static_field("android/os/Build", "MODEL", "Ljava/lang/String;")?.l()?
+            } else {
+                given
+            };
+            if name.is_null() {
+                return Ok(None);
+            }
+            let name: String = env.get_string(&JString::from(name))?.into();
+            Ok(Some(name).filter(|name| !name.trim().is_empty()))
+        })
+    };
+    let name = NAME.get_or_init(|| {
+        let name = named().unwrap_or_else(|error| {
+            log::warn!("The phone's name is not known: {error}");
+            None
+        });
+        name.unwrap_or_else(|| "Phone".to_owned())
+    });
+    name.clone()
+}
+
+/// Whether songs may be put in the shared Music folder: from Android 11 on,
+/// by their paths as anywhere else.
+pub(crate) fn takes_songs() -> bool {
+    /// `Build.VERSION_CODES.R`, Android 11.
+    const ANDROID_11: i32 = 30;
+    static TAKES: OnceLock<bool> = OnceLock::new();
+    *TAKES.get_or_init(|| {
+        let version = nsh_android::with_env(|env| {
+            env.get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?.i()
+        });
+        version.is_ok_and(|version| version >= ANDROID_11)
+    })
 }
 
 /// The shared Music folder, the library's first.

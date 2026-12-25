@@ -54,16 +54,33 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     vec![Effect::Library(LibraryCommand::KeepOpinions(said))]
 }
 
+/// Takes what was said of these tracks on another device, where it is the
+/// later word, and has the library keep it. Nothing counts as said later
+/// than now, here or there: the clock of either may be, or have been, ahead.
+pub(super) fn settle(model: &mut Model, said: Vec<(i64, Opinion)>) -> Vec<Effect> {
+    let now_ms = (model.clock)().utc_ms;
+    take_as(model, &said, |opinion| opinion.held_to(now_ms));
+    if said.is_empty() {
+        return Vec::new();
+    }
+    vec![Effect::Library(LibraryCommand::SettleOpinions { said, now_ms })]
+}
+
 /// Shows what is thought of these tracks, where it is a later word than
 /// the one shown.
 pub(super) fn take(model: &mut Model, told: &[(i64, Opinion)]) {
+    take_as(model, told, |opinion| opinion);
+}
+
+/// [`take`], of what is shown and what is told each as `held` has it.
+fn take_as(model: &mut Model, told: &[(i64, Opinion)], held: impl Fn(Opinion) -> Opinion) {
     let (mut favourites, mut ratings) = (false, false);
     for &(id, opinion) in told {
         let Some(&position) = model.track_positions.get(&id) else {
             continue;
         };
         let shown = model.tracks[position].opinion;
-        let latest = shown.latest(opinion);
+        let latest = held(shown).latest(held(opinion));
         if latest != shown {
             model.tracks[position].opinion = latest;
             favourites |= latest.favourite.value != shown.favourite.value;
@@ -139,6 +156,30 @@ mod tests {
 
     fn track(app: &Model, id: i64) -> &Track {
         app.track(id).unwrap()
+    }
+
+    #[test]
+    fn what_another_device_said_holds_when_it_is_later_and_never_from_the_future() {
+        let mut app = app();
+        let rated = |stars, at| Opinion {
+            rating: Said {
+                value: Rating::of(stars),
+                changed_ms: Some(at),
+            },
+            ..Opinion::default()
+        };
+        // This clock was ahead when the first was rated here; the other's is
+        // ahead now. Neither wins by that: both were said by now.
+        take(&mut app, &[(1, rated(2, 9_000)), (2, rated(2, 900)), (3, rated(2, 900))]);
+        let said = vec![(1, rated(5, 1_000)), (2, rated(4, 9_000)), (3, rated(4, 800))];
+        let effects = settle(&mut app, said.clone());
+        let settled = LibraryCommand::SettleOpinions { said, now_ms: 1_000 };
+        assert_eq!(effects, [Effect::Library(settled)]);
+        let shown = [1, 2, 3].map(|id| track(&app, id).opinion);
+        assert_eq!(shown, [rated(5, 1_000), rated(4, 1_000), rated(2, 900)]);
+        // What is said here next is the later word again.
+        assert_eq!(kept(rate(&mut app, vec![2], 1)), [(2, rated(1, 1_001))]);
+        assert!(settle(&mut app, Vec::new()).is_empty());
     }
 
     #[test]

@@ -11,6 +11,7 @@ use crate::app::store::{store, Store};
 use crate::app::tabs::Kind;
 use crate::app::view::category_page;
 use crate::app::Message;
+use crate::ui::scroll;
 
 const KIND: Kind = Kind::Settings;
 

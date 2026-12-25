@@ -70,7 +70,7 @@ impl Category {
     /// for one (a phone's index of the categories).
     pub(super) const fn summary(self) -> &'static str {
         match self {
-            Self::Library => "The folders your music is in, what they hold, and missing lyrics.",
+            Self::Library => "The folders your music is in, missing lyrics, and syncing with your computer.",
             Self::Playback if cfg!(target_os = "android") => {
                 "Shuffle, repeat, the volume, ReplayGain, and when a track counts as played."
             }
