@@ -2,6 +2,7 @@ use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
 use super::columns::{self, Width};
+use super::track_menu::track_menu;
 use super::track_rows::{cover, cover_room, row_height, Layout};
 use crate::app::dates;
 use crate::app::lists::{Column, List};
@@ -9,7 +10,7 @@ use crate::app::queue::Entry;
 use crate::app::store::{store, Store};
 use crate::app::thumbnails::Source;
 use crate::app::Message;
-use crate::library::Track;
+use crate::library::{Opinion, Track};
 use crate::theme as tokens;
 use crate::ui::{caption, chrome_button, strip, Icon, Tone};
 
@@ -33,6 +34,8 @@ struct Row {
     index: usize,
     number: SharedString,
     cells: Vec<SharedString>,
+    track: i64,
+    opinion: Opinion,
     /// The entry that plays, or would.
     current: bool,
     /// Its file is there: it will be played rather than stepped over.
@@ -59,6 +62,8 @@ impl Row {
             index,
             number: (index + 1).to_string().into(),
             cells: columns.iter().map(|&column| cell(column).into()).collect(),
+            track: entry.track_id,
+            opinion: track.map(|track| track.opinion).unwrap_or_default(),
             current,
             present: track.is_some_and(|track| track.present),
         }
@@ -183,7 +188,8 @@ fn queue(store: Store, layout: Layout) -> View {
 
 /// A cell of the list: it shows whichever entry it is given, a detailed
 /// one behind its track's cover. The current one is `card` with accent
-/// text; one whose file is gone is faint.
+/// text; one whose file is gone is faint. The secondary button opens the
+/// menu of its track ([`track_menu`]).
 fn queue_row(store: Store, layout: Layout, at: Position) -> impl IntoElement {
     let Layout {
         density,
@@ -207,27 +213,33 @@ fn queue_row(store: Store, layout: Layout, at: Position) -> impl IntoElement {
 
     // The cell of column `index`; of none, the entry's place. The first
     // column leads.
-    let cell = move |index: Option<usize>, width: Width| {
+    let opinion = move || row.with(|row| row.as_ref().map(|row| row.opinion).unwrap_or_default());
+    let cell = move |index: Option<usize>, column: Option<Column>, width: Width| {
         let read = move |row: &Row| match index {
             Some(index) => row.cells.get(index).cloned().unwrap_or_default(),
             None => row.number.clone(),
         };
         let leading = index == Some(0);
-        let said = text(move || row.with(|row| row.as_ref().map(read).unwrap_or_default()))
-            .text_size(px(CELL_TEXT_SIZE))
-            .number_of_lines(1)
-            .tabular_nums()
-            .text_color(move || {
-                if !present() {
-                    tokens::text_faint()
-                } else if current() {
-                    theme().primary
-                } else if leading {
-                    theme().foreground
-                } else {
-                    theme().muted_foreground
-                }
-            });
+        let color = move || {
+            if !present() {
+                tokens::text_faint()
+            } else if current() {
+                theme().primary
+            } else if leading {
+                theme().foreground
+            } else {
+                theme().muted_foreground
+            }
+        };
+        let drawn = column.and_then(|column| columns::drawn(column, opinion, color));
+        let said = drawn.unwrap_or_else(|| {
+            text(move || row.with(|row| row.as_ref().map(read).unwrap_or_default()))
+                .text_size(px(CELL_TEXT_SIZE))
+                .number_of_lines(1)
+                .tabular_nums()
+                .text_color(color)
+                .into_element()
+        });
         width.apply(view().h_full().justify_center().child(said))
     };
     let cover = cover(store, density, move |model| {
@@ -256,12 +268,14 @@ fn queue_row(store: Store, layout: Layout, at: Position) -> impl IntoElement {
                 .flex_row()
                 .gap(px(CELL_GAP))
                 .px(px(HORIZONTAL_PADDING))
-                .child(cell(None, Width::Fixed(NUMBER_WIDTH)))
+                .child(cell(None, None, Width::Fixed(NUMBER_WIDTH)))
                 .children(
                     shown
                         .iter()
                         .enumerate()
-                        .map(|(index, &column)| cell(Some(index), columns::width(column, dates)))
+                        .map(|(index, &column)| {
+                            cell(Some(index), Some(column), columns::width(column, dates))
+                        })
                         .collect::<Vec<_>>(),
                 ),
         );
@@ -277,7 +291,7 @@ fn queue_row(store: Store, layout: Layout, at: Position) -> impl IntoElement {
         .border_color(border)
     };
 
-    view()
+    let line = view()
         .h(px(row_height))
         .flex_row()
         .border_b_1()
@@ -304,5 +318,8 @@ fn queue_row(store: Store, layout: Layout, at: Position) -> impl IntoElement {
             "Remove from queue",
             Tone::Danger,
             |key, _| Message::QueueRemovePressed(key),
-        ))
+        ));
+    track_menu(line, store, false, move || {
+        row.with(|row| row.as_ref().map(|row| row.track))
+    })
 }

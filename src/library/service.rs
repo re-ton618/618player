@@ -295,6 +295,10 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
                     self.heard = None;
                 }
             }
+            LibraryCommand::KeepOpinions(said) => match self.cache.keep_opinions(&said) {
+                Ok(others) => self.tell_opinions(others),
+                Err(error) => self.fail(error),
+            },
             LibraryCommand::Stats(period) => match self.stats(period) {
                 Ok(report) => self.emit(LibraryEvent::Stats(Box::new(report))),
                 Err(error) => self.fail(error),
@@ -323,6 +327,8 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
                 let merged = self.merge_duplicates(&merges);
                 if !merged.removals.is_empty() {
                     self.refresh_playlists();
+                    let kept = merged.removals.iter().map(|removal| removal.into);
+                    self.tell_opinions(kept.collect());
                 }
                 self.emit(LibraryEvent::DuplicatesMerged(Box::new(merged)));
             }
@@ -350,6 +356,17 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
                 left: edits.into_iter(),
                 taken_up: Vec::new(),
             }),
+        }
+    }
+
+    /// Tells the app what is thought of `tracks` now.
+    fn tell_opinions(&mut self, tracks: Vec<i64>) {
+        let told: Vec<_> = tracks
+            .into_iter()
+            .filter_map(|id| Some((id, self.cache.track(id)?.opinion)))
+            .collect();
+        if !told.is_empty() {
+            self.emit(LibraryEvent::Opinions(told));
         }
     }
 
@@ -958,6 +975,11 @@ mod tests {
                         self.tracks.insert(track.id, track);
                     }
                 }
+                LibraryEvent::Opinions(told) => {
+                    for (id, opinion) in told {
+                        self.tracks.get_mut(&id).expect("a known track").opinion = opinion;
+                    }
+                }
                 LibraryEvent::Folders(folders) => self.folders = folders,
                 LibraryEvent::Playlists(playlists) => self.playlists = playlists,
                 LibraryEvent::Duplicates(found) => self.duplicates = Some(*found),
@@ -1323,6 +1345,80 @@ mod tests {
         assert_eq!(kept.album.as_deref(), Some("New Album"));
         library.until_playlists("the next run", &[("Mix", vec![id])]);
         library.stop();
+    }
+
+    #[test]
+    fn what_is_thought_of_a_track_survives_a_restart_a_rescan_a_move_and_an_edit_of_its_tags() {
+        use crate::library::tag_writer::{Change, Edit};
+        use crate::library::{Opinion, Rating};
+
+        let (home, music) = music();
+        let path = tagged(&music.join("first"), "song.flac");
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| library.present().len() == 5);
+        let track = library.named("song.flac").unwrap().clone();
+        let id = track.id;
+        assert_eq!(track.opinion, Opinion::default());
+
+        // Said apart, as the app says them.
+        let favourite = Opinion {
+            favourite: track.opinion.favourite.changed(true, 1_000).unwrap(),
+            ..Opinion::default()
+        };
+        let rated = Opinion {
+            rating: track.opinion.rating.changed(Rating::of(4), 2_000).unwrap(),
+            ..Opinion::default()
+        };
+        let both = favourite.latest(rated);
+        library.send(LibraryCommand::KeepOpinions(vec![(id, favourite), (999, favourite)]));
+        library.send(LibraryCommand::KeepOpinions(vec![(id, rated)]));
+
+        // Its tags are edited: another file is in its place.
+        let edit = Edit {
+            title: Change::Set("New Title".into()),
+            ..Edit::default()
+        };
+        library.send(LibraryCommand::WriteTags(vec![TagEdit { track: id, edit }]));
+        library.until("the tags written", |library| {
+            library.tracks[&id].title == "New Title"
+        });
+        assert_eq!(library.tracks[&id].opinion, both);
+
+        // It moves to another folder, under another name.
+        let moved = music.join("second/moved.flac");
+        fs::rename(&path, &moved).unwrap();
+        library.send(LibraryCommand::Rescan);
+        library.until("the file moved", |library| library.tracks[&id].path == moved);
+        assert_eq!(library.tracks[&id].opinion, both);
+
+        // Another run finds it so, and so does a file that changed under it.
+        library.stop();
+        written_later(&moved);
+        let mut library = Following::start(home.path(), &music);
+        library.until("the second run", |library| all_read(library, 5));
+        assert_eq!(library.tracks[&id].opinion, both);
+        assert_eq!(library.present().len(), 5);
+
+        // Taken back, it stays so, with when it was.
+        let taken_back = Opinion {
+            favourite: both.favourite.changed(false, 3_000).unwrap(),
+            rating: both.rating.changed(None, 3_000).unwrap(),
+        };
+        library.send(LibraryCommand::KeepOpinions(vec![(id, taken_back)]));
+        // An older word that comes late does not undo that.
+        library.send(LibraryCommand::KeepOpinions(vec![(id, both)]));
+        library.stop();
+        let mut library = Following::start(home.path(), &music);
+        library.until("the third run", |library| all_read(library, 5));
+        assert_eq!(library.tracks[&id].opinion, taken_back);
+        library.stop();
+    }
+
+    /// Has the file at `path` have been written to later than it was.
+    fn written_later(path: &Path) {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        let later = file.metadata().unwrap().modified().unwrap() + Duration::from_secs(60);
+        file.set_modified(later).unwrap();
     }
 
     #[test]
@@ -2302,7 +2398,7 @@ mod tests {
     #[test]
     fn a_merge_carries_playlists_and_listens_over_and_spares_files_that_changed() {
         use crate::library::listens::{Listen, ListenEnd, Moment};
-        use crate::library::{Refusal, Seen};
+        use crate::library::{Opinion, Rating, Refusal, Seen};
 
         let (home, music) = music();
         let [best, second, third] = copies(&music);
@@ -2343,6 +2439,16 @@ mod tests {
         library.send(heard(lesser.id, 3_000));
         library.send(heard(least.id, 4_000));
 
+        let liked = Opinion {
+            favourite: lesser.opinion.favourite.changed(true, 1_000).unwrap(),
+            ..Opinion::default()
+        };
+        let starred = Opinion {
+            rating: least.opinion.rating.changed(Rating::of(5), 1_000).unwrap(),
+            ..Opinion::default()
+        };
+        library.send(LibraryCommand::KeepOpinions(vec![(lesser.id, liked), (least.id, starred)]));
+
         // The least copy is written to after it was scanned and chosen:
         // it is not what the user saw, and stays. So would the others if
         // the copy to keep had changed.
@@ -2361,6 +2467,11 @@ mod tests {
         let least_refused = merged.refused.iter().find(|(id, _)| *id == least.id).unwrap().1;
         assert_eq!(least_refused, Refusal::Changed);
         assert_eq!(merged.failed, None);
+        // The copy that stays is what the other was, and the app was told;
+        // one that was refused gives nothing.
+        let opinion = library.tracks[&keep.id].opinion;
+        assert_eq!(opinion.favourite, liked.favourite);
+        assert_eq!(opinion.rating.value, None);
         // Its plays are the kept copy's.
         assert_eq!(merged.plays, [(keep.id, 3), (lesser.id, 0)]);
 

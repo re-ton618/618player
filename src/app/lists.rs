@@ -65,12 +65,16 @@ pub(super) enum Column {
     Added,
     /// How many times the track was listened to.
     Plays,
+    /// Whether the track is a favourite.
+    Favourite,
+    /// How many stars the user gave the track.
+    Rating,
 }
 
 impl Column {
     /// Every column, in the order Settings offers the ones a list does
     /// not show.
-    pub(super) const ALL: [Self; 12] = [
+    pub(super) const ALL: [Self; 14] = [
         Self::Title,
         Self::Artist,
         Self::Album,
@@ -83,6 +87,8 @@ impl Column {
         Self::Quality,
         Self::Added,
         Self::Plays,
+        Self::Favourite,
+        Self::Rating,
     ];
 
     pub(super) const fn label(self) -> &'static str {
@@ -99,6 +105,8 @@ impl Column {
             Self::Quality => "Quality",
             Self::Added => "Date added",
             Self::Plays => "Plays",
+            Self::Favourite => "Favourite",
+            Self::Rating => "Rating",
         }
     }
 
@@ -116,6 +124,8 @@ impl Column {
             Self::Quality => "quality",
             Self::Added => "added",
             Self::Plays => "plays",
+            Self::Favourite => "favourite",
+            Self::Rating => "rating",
         }
     }
 
@@ -438,6 +448,18 @@ mod tests {
         for column in Column::ALL {
             assert_eq!(Column::from_slug(column.slug()), Some(column));
         }
+    }
+
+    #[test]
+    fn favourites_and_ratings_are_in_no_list_until_they_are_chosen() {
+        let mut preferences = Preferences::default();
+        for list in List::ALL {
+            for column in [Column::Favourite, Column::Rating] {
+                assert!(!list.defaults().contains(&column));
+                assert!(preferences.toggle(list, column));
+            }
+        }
+        assert_eq!(parse(&format(&preferences)).unwrap(), preferences);
     }
 
     #[test]

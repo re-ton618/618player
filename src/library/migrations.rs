@@ -18,6 +18,7 @@ const MIGRATIONS: &[Migration] = &[
     track_identifiers,
     dismissed_duplicates,
     track_features,
+    opinions,
 ];
 
 /// Brings `connection`'s schema up to this build's. A database a newer
@@ -225,6 +226,19 @@ fn track_features(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
+/// Step 8: what the user thinks of each track (`super::opinion`): whether
+/// it is a favourite, and its stars, 1 to 5, NULL without any. Beside each
+/// is when it last changed, taking it back included, in milliseconds since
+/// 1970; NULL while it never did.
+fn opinions(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "ALTER TABLE tracks ADD COLUMN favourite INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE tracks ADD COLUMN favourite_changed_ms INTEGER;
+         ALTER TABLE tracks ADD COLUMN rating INTEGER;
+         ALTER TABLE tracks ADD COLUMN rating_changed_ms INTEGER;",
+    )
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use rusqlite::Connection;
@@ -274,9 +288,14 @@ pub(super) mod tests {
     /// Brings a new database to the schema of the last build before the
     /// identifiers: every step before theirs, whichever those are.
     pub(in crate::library) fn before_identifiers(connection: &mut Connection) {
+        before(connection, track_identifiers);
+    }
+
+    /// Runs on a new database every step before `step`.
+    fn before(connection: &mut Connection, step: Migration) {
         let step = MIGRATIONS
             .iter()
-            .position(|step| std::ptr::fn_addr_eq(*step, track_identifiers as Migration))
+            .position(|other| std::ptr::fn_addr_eq(*other, step))
             .unwrap();
         for migration in &MIGRATIONS[..step] {
             let transaction = connection.transaction().unwrap();
@@ -562,8 +581,11 @@ pub(super) mod tests {
             .unwrap();
         let tracks_before = columns(&connection, "tracks");
 
-        migrate(&mut connection).unwrap();
-        assert_eq!(version(&connection), MIGRATIONS.len());
+        // That step alone: a later one may add to the tracks.
+        let transaction = connection.transaction().unwrap();
+        MIGRATIONS[6](&transaction).unwrap();
+        transaction.pragma_update(None, "user_version", 7).unwrap();
+        transaction.commit().unwrap();
         // The step adds its table and changes no other.
         assert_eq!(columns(&connection, "tracks"), tracks_before);
         assert_eq!(
@@ -609,8 +631,45 @@ pub(super) mod tests {
         connection.execute("DELETE FROM tracks WHERE id = 7", []).unwrap();
         assert_eq!(rows(&connection), 0);
 
-        // Run again on what is up to date: nothing happens.
+        // The steps after it run, and then nothing is left to.
+        migrate(&mut connection).unwrap();
         migrate(&mut connection).unwrap();
         assert_eq!(version(&connection), MIGRATIONS.len());
+    }
+
+    #[test]
+    fn the_tracks_of_a_build_before_opinions_have_none_and_are_not_read_again() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        before(&mut connection, opinions);
+        connection
+            .execute_batch(
+                "INSERT INTO tracks (id, path, relative_path, size, modified_ns, title,
+                                     metadata_state, play_count)
+                 VALUES (7, '/music/a.flac', 'a.flac', 10, 20, 'A', 1, 3);",
+            )
+            .unwrap();
+
+        migrate(&mut connection).unwrap();
+
+        type Row = (i64, u32, bool, Option<i64>, Option<i64>, Option<i64>);
+        let track: Row = connection
+            .query_row(
+                "SELECT metadata_state, play_count, favourite, favourite_changed_ms, rating,
+                        rating_changed_ms
+                 FROM tracks WHERE id = 7",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(track, (1, 3, false, None, None, None));
     }
 }

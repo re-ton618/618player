@@ -17,7 +17,8 @@ use nsh_core::prelude::*;
 
 pub(crate) use icons::Icon;
 pub(crate) use menus::{
-    bar_menu, menu_divider, menu_line, menu_row, menu_submenu, subject_menu, SHOW_IN_FOLDER,
+    bar_menu, menu_choice, menu_divider, menu_line, menu_row, menu_submenu, menu_submenu_showing,
+    subject_menu, MenuRows, SHOW_IN_FOLDER,
 };
 pub(crate) use panel::{window_panel, PanelFit};
 pub(crate) use progress::{progress_fill, progress_line};

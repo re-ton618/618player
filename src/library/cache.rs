@@ -14,6 +14,7 @@ use super::duplicates::{Dismissed, merged_playlist};
 use super::listens::{Listen, ListenEnd, Moment};
 use super::metadata::MetadataJob;
 use super::migrations;
+use super::opinion::{Opinion, Rating, Said};
 use super::scanner::{DiscoveredTrack, is_within, path_key, supports_embedded_metadata};
 use super::Playlist;
 use super::track::{FileRecord, Metadata, MetadataState, ReplayGain, Track, TrackUpdate};
@@ -385,6 +386,48 @@ impl Cache {
         Ok(())
     }
 
+    /// Keeps what was said of these tracks where it is the later word. What
+    /// is said of a copy that was merged in this run is said of the copy
+    /// that has its listens too; the tracks that changed though nobody
+    /// named them are given back.
+    pub(super) fn keep_opinions(&mut self, said: &[(i64, Opinion)]) -> CacheResult<Vec<i64>> {
+        let mut changed: HashMap<i64, Opinion> = HashMap::new();
+        let mut unnamed = Vec::new();
+        for &(id, opinion) in said {
+            let into = self.merged(id);
+            for of in [Some(id), (into != id).then_some(into)].into_iter().flatten() {
+                let Some(track) = self.tracks.get(&of) else {
+                    continue;
+                };
+                let known = changed.get(&of).copied().unwrap_or(track.opinion);
+                let latest = known.latest(opinion);
+                if latest != known {
+                    changed.insert(of, latest);
+                    if of != id && !unnamed.contains(&of) {
+                        unnamed.push(of);
+                    }
+                }
+            }
+        }
+        if changed.is_empty() {
+            return Ok(unnamed);
+        }
+        let transaction = self.connection.transaction()?;
+        write_opinions(&transaction, &changed)?;
+        transaction.commit()?;
+        self.take_opinions(&changed);
+        Ok(unnamed)
+    }
+
+    /// Has the picture hold the opinions that were written.
+    fn take_opinions(&mut self, written: &HashMap<i64, Opinion>) {
+        for (id, &opinion) in written {
+            if let Some(track) = self.tracks.get_mut(id) {
+                track.opinion = opinion;
+            }
+        }
+    }
+
     /// The listens that started at or after `from_utc_ms`, oldest first.
     pub(super) fn listens_since(&self, from_utc_ms: i64) -> CacheResult<Vec<Listen>> {
         let mut statement = self.connection.prepare(
@@ -462,7 +505,9 @@ impl Cache {
     /// - its listens become the other's, and its plays are added to the
     ///   other's. Listens are kept by track and moment, so one that the
     ///   copy that stays has at the same moment cannot be moved: it stays
-    ///   where it is, with its play.
+    ///   where it is, with its play;
+    /// - the copy that stays is a favourite if any copy was, and has a
+    ///   rating if any copy had one ([`Opinion::merged`]).
     ///
     /// The tracks keep their rows. Of each whose plays changed, how many
     /// it has now.
@@ -478,6 +523,18 @@ impl Cache {
             })
             .collect();
         let into: HashMap<i64, i64> = pairs.iter().copied().collect();
+        let mut gone: HashMap<i64, Vec<Opinion>> = HashMap::new();
+        for (from, into) in &pairs {
+            gone.entry(*into).or_default().push(self.tracks[from].opinion);
+        }
+        let opinions: HashMap<i64, Opinion> = gone
+            .into_iter()
+            .filter_map(|(into, gone)| {
+                let kept = self.tracks[&into].opinion;
+                let merged = kept.merged(&gone);
+                (merged != kept).then_some((into, merged))
+            })
+            .collect();
         let playlists = self.playlists()?;
         let mut plays: HashMap<i64, u32> = HashMap::new();
         let transaction = self.connection.transaction()?;
@@ -509,7 +566,9 @@ impl Cache {
                 set_plays.execute(params![id, count])?;
             }
         }
+        write_opinions(&transaction, &opinions)?;
         transaction.commit()?;
+        self.take_opinions(&opinions);
         let mut changed = Vec::new();
         for (id, count) in plays {
             if let Some(track) = self.tracks.get_mut(&id)
@@ -952,7 +1011,8 @@ impl Cache {
                     duration_ms, track_number, track_total, disc_number, disc_total,
                     compilation, release_id, sample_rate, bit_depth, channels, codec,
                     bitrate_kbps, track_gain_db, track_peak, album_gain_db, album_peak,
-                    metadata_state, metadata_error, play_count, isrc, recording_id
+                    metadata_state, metadata_error, play_count, isrc, recording_id,
+                    favourite, favourite_changed_ms, rating, rating_changed_ms
              FROM tracks",
         )?;
         let rows = statement.query_map([], |row| {
@@ -1000,6 +1060,16 @@ impl Cache {
                 row.get(32)?,
             );
             track.play_count = row.get(33)?;
+            track.opinion = Opinion {
+                favourite: Said {
+                    value: row.get(36)?,
+                    changed_ms: row.get(37)?,
+                },
+                rating: Said {
+                    value: row.get::<_, Option<i64>>(38)?.and_then(Rating::of),
+                    changed_ms: row.get(39)?,
+                },
+            };
             Ok(track)
         })?;
 
@@ -1087,6 +1157,28 @@ fn write_records(
         }
     }
     transaction.commit()
+}
+
+/// Writes what is thought of each of these tracks.
+fn write_opinions(
+    transaction: &Transaction<'_>,
+    opinions: &HashMap<i64, Opinion>,
+) -> rusqlite::Result<()> {
+    let mut update = transaction.prepare(
+        "UPDATE tracks SET
+            favourite = ?2, favourite_changed_ms = ?3, rating = ?4, rating_changed_ms = ?5
+         WHERE id = ?1",
+    )?;
+    for (id, Opinion { favourite, rating }) in opinions {
+        update.execute(params![
+            id,
+            favourite.value,
+            favourite.changed_ms,
+            rating.value.map(Rating::stars),
+            rating.changed_ms,
+        ])?;
+    }
+    Ok(())
 }
 
 /// Makes `tracks` the whole of the playlist of `id`, in their order; a
@@ -2177,6 +2269,68 @@ mod tests {
         assert_eq!(cache.track(keep).unwrap().play_count, 5);
         assert_eq!(cache.playlist_tracks(both)?, [other, keep]);
         assert!(cache.track(copy).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_merged_copy_gives_its_heart_and_stars_and_what_is_said_of_it_late(
+    ) -> CacheResult<()> {
+        let (directory, mut cache, folder) = library()?;
+        let root = directory.path();
+        let files = ["keep.flac", "copy.mp3", "other.mp3"];
+        let scanned = scan(
+            &mut cache,
+            folder,
+            root,
+            (0u64..).zip(files).map(|(at, name)| file(root, name, 10 + at, None)).collect(),
+        );
+        let id = |name: &str| {
+            scanned.changed.iter().find(|track| track.path.ends_with(name)).unwrap().id
+        };
+        let (keep, copy, other) = (id(files[0]), id(files[1]), id(files[2]));
+        let favourite = |value, at| Opinion {
+            favourite: Said {
+                value,
+                changed_ms: Some(at),
+            },
+            ..Opinion::default()
+        };
+        let rated = |stars, at| Opinion {
+            rating: Said {
+                value: Rating::of(stars),
+                changed_ms: Some(at),
+            },
+            ..Opinion::default()
+        };
+        // Nobody but the named changed.
+        assert!(cache
+            .keep_opinions(&[(copy, favourite(true, 100)), (copy, rated(2, 100)), (keep, rated(4, 50))])?
+            .is_empty());
+        cache.merge_duplicates(&[(copy, keep)])?;
+        let merged = favourite(true, 100).latest(rated(4, 50));
+        assert_eq!(cache.track(keep).unwrap().opinion, merged);
+        // The copy keeps its own, should its file be left after all.
+        let of_copy = favourite(true, 100).latest(rated(2, 100));
+        assert_eq!(cache.track(copy).unwrap().opinion, of_copy);
+
+        // Said of the copy before the app knew: the song is told of too,
+        // and nothing that was not said comes along.
+        assert_eq!(cache.keep_opinions(&[(copy, favourite(false, 200))])?, [keep]);
+        let taken_back = favourite(false, 200).latest(rated(4, 50));
+        assert_eq!(cache.track(keep).unwrap().opinion, taken_back);
+        assert_eq!(cache.track(other).unwrap().opinion, Opinion::default());
+
+        cache.duplicates_left(&[copy]);
+        assert!(cache.keep_opinions(&[(copy, rated(1, 300))])?.is_empty());
+        assert_eq!(cache.track(keep).unwrap().opinion, taken_back);
+
+        drop(cache);
+        let cache = Cache::open_at(&root.join("library.sqlite3"))?;
+        assert_eq!(cache.track(keep).unwrap().opinion, taken_back);
+        assert_eq!(
+            cache.track(copy).unwrap().opinion,
+            favourite(false, 200).latest(rated(1, 300))
+        );
         Ok(())
     }
 

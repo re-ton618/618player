@@ -17,6 +17,7 @@ mod media_session;
 mod mixes_tab;
 mod mobile;
 mod mornye;
+mod opinions;
 mod playback;
 mod playlists;
 mod queue;
@@ -545,6 +546,8 @@ enum Message {
     FileDeleted(i64),
     /// The Duplicates tab was used, or what it asked for came back.
     Duplicates(duplicates::Message),
+    /// What the user thinks of tracks was said: a favourite, or stars.
+    Opinions(opinions::Message),
     /// Every setting is to be backed up to a file the user chooses.
     BackUpPressed,
     /// A backup the user chooses is to be taken up.
@@ -852,6 +855,7 @@ impl Model {
                     effects.extend(room::take_in(self));
                     return effects;
                 }
+                LibraryEvent::Opinions(told) => opinions::take(self, &told),
                 LibraryEvent::Folders(folders) => self.folders = folders,
                 LibraryEvent::MetadataBatch(tracks) => {
                     let current = self.queue.current().map(|entry| entry.track_id);
@@ -1565,6 +1569,7 @@ impl Model {
             }
             Message::FileDeleted(track_id) => return self.file_deleted(track_id),
             Message::Duplicates(message) => return duplicates::update(self, message),
+            Message::Opinions(message) => return opinions::update(self, message),
             Message::TagEditor(message) => return tag_editor::update(self, message),
             // The session is given out by `update`, which also waits for
             // the room to be left.
@@ -2101,7 +2106,19 @@ impl Model {
         if counted > track.play_count {
             track.play_count = counted;
         }
+        // Nor does it take back what was said of the track since.
+        let latest = track.opinion.latest(self.tracks[position].opinion);
+        if latest != track.opinion {
+            track.opinion = latest;
+        }
         self.tracks[position] = track;
+    }
+
+    /// The track of this id, whether its file is there or not.
+    fn track(&self, track_id: i64) -> Option<&Track> {
+        self.track_positions
+            .get(&track_id)
+            .map(|&position| &self.tracks[position])
     }
 
     /// Where the track of this id is in `tracks`, when its file is there.

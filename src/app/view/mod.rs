@@ -24,6 +24,7 @@ mod tab_strip;
 mod tag_editor;
 mod top_bar;
 mod track_list;
+mod track_menu;
 mod track_rows;
 mod visualizer;
 mod volume_control;

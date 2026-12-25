@@ -8,17 +8,16 @@ use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
 use super::columns;
+use super::track_menu::track_menu;
 use super::track_rows::{cover, cover_room, has_covers, row_height, Layout};
 use crate::app::dates;
 use crate::app::listing::Listing;
 use crate::app::lists::{Column, List};
 use crate::app::store::{store, Store};
 use crate::app::thumbnails::Source;
-use crate::app::{tag_editor, Message};
-use crate::library::{SortDirection, Track};
-use crate::ui::{
-    caption, menu_divider, menu_row, menu_submenu, subject_menu, Icon, SHOW_IN_FOLDER,
-};
+use crate::app::Message;
+use crate::library::{Opinion, SortDirection, Track};
+use crate::ui::{caption, Icon};
 
 /// The column titles: 28 and their bottom line.
 pub(super) const HEADER_HEIGHT: f32 = 29.0;
@@ -34,6 +33,7 @@ const HORIZONTAL_PADDING: f32 = 10.0;
 struct Row {
     id: i64,
     cells: Vec<SharedString>,
+    opinion: Opinion,
 }
 
 impl Row {
@@ -44,6 +44,7 @@ impl Row {
                 .iter()
                 .map(|&column| columns::cell(column, track, dates).into())
                 .collect(),
+            opinion: track.opinion,
         }
     }
 }
@@ -163,9 +164,8 @@ fn header(store: Store, listing: Listing, layout: &Layout) -> View {
 /// A cell of the list: it shows whichever row it is given. A line with
 /// its bottom edge, a detailed one behind its track's cover; the current
 /// track is `card` with accent text. A press plays it; the secondary
-/// button opens the menu that queues it, puts it in a playlist, takes it
-/// out of the one listed, or shows its file in its folder. What a room's
-/// guest picks a track from has no menu: a press there picks.
+/// button opens its menu ([`track_menu`]). What a room's guest picks a
+/// track from has no menu: a press there picks.
 fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> AnyElement {
     let Layout {
         density,
@@ -181,40 +181,43 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
         })
     };
     let current_id = store.select(|model| model.current_track().map(|track| track.id));
-    let current = move || {
-        let id = row.with(|row| row.as_ref().map(|row| row.id));
-        id.is_some() && id == current_id.get()
+    let id = move || row.with(|row| row.as_ref().map(|row| row.id));
+    let current = move || id().is_some_and(|id| current_id.get() == Some(id));
+    let opinion = move || {
+        row.with(|row| row.as_ref().map(|row| row.opinion))
+            .unwrap_or_default()
     };
-    let cell = move |index: usize, width: columns::Width| {
-        width.apply(
-            view().h_full().justify_center().child(
-                text(move || {
-                    row.with(|row| {
-                        row.as_ref()
-                            .and_then(|row| row.cells.get(index).cloned())
-                            .unwrap_or_default()
-                    })
+    let cell = move |index: usize, column: Column| {
+        let color = move || {
+            if current() {
+                theme().primary
+            } else if index == 0 {
+                theme().foreground
+            } else {
+                theme().muted_foreground
+            }
+        };
+        let said = columns::drawn(column, opinion, color).unwrap_or_else(|| {
+            text(move || {
+                row.with(|row| {
+                    row.as_ref()
+                        .and_then(|row| row.cells.get(index).cloned())
+                        .unwrap_or_default()
                 })
-                .text_size(px(CELL_TEXT_SIZE))
-                .number_of_lines(1)
-                .tabular_nums()
-                .text_color(move || {
-                    if current() {
-                        theme().primary
-                    } else if index == 0 {
-                        theme().foreground
-                    } else {
-                        theme().muted_foreground
-                    }
-                }),
-            ),
-        )
+            })
+            .text_size(px(CELL_TEXT_SIZE))
+            .number_of_lines(1)
+            .tabular_nums()
+            .text_color(color)
+            .into_element()
+        });
+        columns::width(column, dates).apply(view().h_full().justify_center().child(said))
     };
 
     // The track the cell shows when it is asked about, not when it was made.
-    let ask = move |message: &dyn Fn(i64) -> Message| {
+    let pressed = move || {
         if let Some(id) = row.with_untracked(|row| row.as_ref().map(|row| row.id)) {
-            store.dispatch(message(id));
+            store.dispatch(Message::TrackPressed(listing, id));
         }
     };
 
@@ -230,7 +233,7 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
         .style_when(current, |s| s.bg(move || theme().card))
         .hover(|s| s.bg(move || theme().card))
         .active(|s| s.bg(move || theme().border))
-        .on_press(move || ask(&|id| Message::TrackPressed(listing, id)))
+        .on_press(pressed)
         .when_some(cover, |line, cover| line.child(cover))
         .child(
             view()
@@ -244,7 +247,7 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
                     shown
                         .iter()
                         .enumerate()
-                        .map(|(index, &column)| cell(index, columns::width(column, dates)))
+                        .map(|(index, &column)| cell(index, column))
                         .collect::<Vec<_>>(),
                 ),
         );
@@ -253,80 +256,6 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
         return line.into_element();
     }
 
-    subject_menu(line, move |menu| {
-        let playlists = store.select(|model| {
-            model
-                .playlists
-                .list()
-                .iter()
-                .map(|playlist| (playlist.id, SharedString::from(playlist.name.clone())))
-                .collect::<Vec<_>>()
-        });
-        let add_to_playlist = menu_submenu("Add to Playlist")
-            .child(menu_row("New Playlist\u{2026}", move || {
-                ask(&|id| Message::NewPlaylistPressed(vec![id]))
-            }))
-            .child(when(
-                move || playlists.with(|list| !list.is_empty()),
-                menu_divider,
-            ))
-            .child(each(
-                playlists,
-                |entry: &(i64, SharedString)| entry.clone(),
-                move |entry, _| {
-                    let (playlist, name) = entry.get_untracked();
-                    menu_row(name, move || {
-                        ask(&|track| Message::AddToPlaylistPressed { playlist, track })
-                    })
-                },
-            ));
-
-        let menu = menu
-            .child(menu_row("Play Next", move || {
-                ask(&Message::PlayNextPressed)
-            }))
-            .child(menu_row("Add to Queue", move || {
-                ask(&Message::AddToQueuePressed)
-            }))
-            .child(menu_divider())
-            .child(add_to_playlist)
-            .when(listing == Listing::Playlist, |menu| {
-                menu.child(menu_row("Remove from Playlist", move || {
-                    ask(&Message::RemoveFromPlaylistPressed)
-                }))
-            })
-            .when_some(SHOW_IN_FOLDER, |menu, label| {
-                menu.child(menu_divider()).child(menu_row(label, move || {
-                    ask(&Message::ShowTrackInFolderPressed)
-                }))
-            });
-        // Not for a file that is gone or one a room put here, and not on a
-        // phone, whose music this player cannot write.
-        let menu = menu.when(tag_editor::OFFERED, |menu| {
-            let editable = store.select(move |model| {
-                model
-                    .listed_track(listing, at.index())
-                    .is_some_and(tag_editor::offered)
-            });
-            menu.child(when(editable, move || {
-                menu_row("Edit Tags\u{2026}", move || {
-                    ask(&|id| Message::TagEditor(tag_editor::Message::TrackPressed(id)))
-                })
-            }))
-        });
-        // Last, as it is the one that cannot be taken back; a phone deletes
-        // no files. Its label follows the choice in Settings.
-        #[cfg(not(target_os = "android"))]
-        let menu = {
-            let deletion = store.select(|model| model.deletion);
-            menu.child(dynamic(move || {
-                menu_row(deletion.get().action(), move || {
-                    ask(&Message::DeleteFilePressed)
-                })
-                .into_element()
-            }))
-        };
-        menu
-    })
-    .into_element()
+    let in_playlist = listing == Listing::Playlist;
+    track_menu(line, store, in_playlist, id).into_element()
 }
