@@ -632,6 +632,18 @@ enum Effect {
     /// Asks the Mornye paired with to download the found track; how many
     /// tracks it queued comes back as [`Message::MornyeQueued`].
     FetchInMornye(crate::platform::mornye::Found),
+    /// Searches the catalog for a song that played in a room; what it has
+    /// comes back as [`room::getting::Message::Searched`].
+    SearchForRoom {
+        get: u64,
+        query: String,
+    },
+    /// Asks the Mornye paired with for that song, as it was found; how many
+    /// tracks it queued comes back as [`room::getting::Message::Asked`].
+    FetchForRoom {
+        get: u64,
+        found: crate::platform::mornye::Found,
+    },
     /// Asks the Mornye paired with for its downloads after this long; they
     /// come back as [`Message::MornyeWatched`].
     WatchMornye(std::time::Duration),
@@ -1266,6 +1278,7 @@ impl Model {
                     room::Message::PlaylistPicked(playlist) => {
                         room::request_playlist(self, playlist)
                     }
+                    room::Message::Get(message) => room::getting::update(self, message),
                     message => self.room.update(message),
                 };
                 // What a guest picks a track from is listed anew when it
@@ -1897,10 +1910,11 @@ impl Model {
 
     /// Gives Mornye's downloads that ended the library's tracks they
     /// became, and asks Mornye how far its downloads are while its tab
-    /// shows.
+    /// shows or something that played in a room is had from it.
     fn sync_mornye(&mut self) -> Option<Effect> {
         self.mornye.match_tracks(&self.tracks);
-        self.mornye.watch(self.tabs.shows(tabs::Kind::Mornye))
+        room::getting::follow(self);
+        self.mornye.watch(self.tabs.shows(tabs::Kind::Mornye) || room::getting(self))
     }
 
     /// Asks the library for the Stats tab's stats while it shows and they
@@ -4587,6 +4601,8 @@ mod tests {
             assert_eq!(room::added_by(app).as_deref(), Some(by));
             let details = view::current_details(app).unwrap();
             assert_eq!(details.added.as_deref(), Some(format!("Added by {by}").as_str()));
+            let (song, adder) = room::hosted(app).unwrap();
+            assert_eq!((song.title.as_str(), adder.as_deref()), ("Track 005", Some(by)));
             told(&effects).unwrap()
         };
         let member = |id, name: &str| Some(Member { id: Some(id), name: name.to_owned() });

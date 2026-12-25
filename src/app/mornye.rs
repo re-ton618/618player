@@ -61,6 +61,8 @@ pub(super) struct State {
     found: Vec<Found>,
     /// Mornye's downloads since the tab first looked, the newest first.
     downloads: Vec<Shown>,
+    /// Mornye's queue as it was last told, the newest last.
+    told: Vec<Download>,
     /// The downloads that had ended before the tab first looked, which it
     /// does not show; none until it has looked.
     before: Option<HashSet<String>>,
@@ -70,6 +72,13 @@ pub(super) struct State {
     /// Something was just queued: Mornye is asked for its downloads at
     /// once, not when the asking under way has waited its time.
     nudged: bool,
+    /// How many times Mornye was asked for its downloads and answered, or
+    /// did not.
+    looks: u64,
+    /// What the tab's field is to say, asked for elsewhere, and which such
+    /// asking it is.
+    filled: Option<(u64, String)>,
+    fills: u64,
     /// Why Mornye did not tell its downloads when last asked.
     silent: Option<String>,
     /// A download that ended has no track yet, and the library or the
@@ -191,9 +200,44 @@ impl State {
     /// Another Mornye's downloads are not this one's.
     fn forget_downloads(&mut self) {
         self.downloads.clear();
+        self.told.clear();
         self.before = None;
         self.silent = None;
         self.unmatched = false;
+    }
+
+    /// What the tab's field is to say, until something is entered in it.
+    pub(super) fn filled(&self) -> Option<&(u64, String)> {
+        self.filled.as_ref()
+    }
+
+    /// The tab is to have `query` in its field, over what a search for that
+    /// `found`: unless it waits for an answer of its own, which then shows.
+    pub(super) fn look_for(&mut self, query: String, found: Vec<Found>) {
+        self.fills += 1;
+        self.filled = Some((self.fills, query.clone()));
+        if self.waiting.is_none() {
+            self.searched(query, Ok(found));
+        }
+    }
+
+    /// Every download Mornye is known to have or have had, the newest
+    /// first: those that had ended before the tab first looked too, which
+    /// it does not show.
+    pub(super) fn known(&self) -> impl Iterator<Item = &Download> {
+        let shown = self.downloads.iter().map(|shown| &shown.download);
+        let gone = |download: &&Download| self.told.iter().all(|told| told.id != download.id);
+        self.told.iter().rev().chain(shown.filter(gone))
+    }
+
+    /// How many times Mornye was asked for its downloads until now.
+    pub(super) fn looks(&self) -> u64 {
+        self.looks
+    }
+
+    /// Mornye took something: it is asked for its downloads at once.
+    pub(super) fn nudge(&mut self) {
+        self.nudged = true;
     }
 
     /// The user entered `typed` in the Mornye tab: a link is Mornye's to
@@ -203,6 +247,7 @@ impl State {
         if self.paired.is_none() || typed.is_empty() {
             return None;
         }
+        self.filled = None;
         if is_link(typed) {
             self.ask(Waiting::Queuing, Effect::QueueInMornye(typed.to_owned()))
         } else {
@@ -257,7 +302,8 @@ impl State {
         self.answered(result.err().map(Said::Failed));
     }
 
-    /// Asks Mornye for its downloads while the tab shows and one is paired
+    /// Asks Mornye for its downloads while they are looked at (`shown`: the
+    /// tab shows, or a room's row says how far one is) and one is paired
     /// with: at once the first time and when something was just queued,
     /// then sooner while something is under way than while nothing is.
     /// One asking waits at a time, beside the one a queuing brings.
@@ -298,6 +344,7 @@ impl State {
     /// download keeps the track it was matched to.
     pub(super) fn watched(&mut self, result: Result<Vec<Download>, String>) {
         self.watching = self.watching.saturating_sub(1);
+        self.looks += 1;
         let told = match result {
             Ok(told) => told,
             Err(why) => {
@@ -348,6 +395,7 @@ impl State {
             }
         }
         shown.truncate(MOST_SHOWN);
+        self.told = told;
         if shown != self.downloads {
             self.downloads = shown;
             self.library_changed();
