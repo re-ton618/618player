@@ -56,7 +56,7 @@ pub(crate) use duplicates::{
 pub(crate) use identity::{Folded, MatchLevel, TrackIdentity, known_ms, stands_in};
 pub(crate) use leveling::{Gains, Leveling};
 pub(crate) use listens::{Listen, ListenEnd, Moment};
-pub(crate) use scanner::modified_ns;
+pub(crate) use scanner::{is_supported_audio, modified_ns};
 pub(crate) use mixes::{Awaited, Mix, Mixes, Rule};
 pub(crate) use search::Search;
 pub(crate) use service::Library;

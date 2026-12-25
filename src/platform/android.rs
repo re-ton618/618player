@@ -1,8 +1,10 @@
 //! Android: the app's own directory, which only the engine knows, the
 //! shared Music folder, the user's leave to read it, the system's media
-//! controls ([`media`]) and the app's own updates ([`updates`]).
+//! controls ([`media`]), the leave to look for other devices ([`multicast`])
+//! and the app's own updates ([`updates`]).
 
 pub(crate) mod media;
+pub(super) mod multicast;
 pub(super) mod updates;
 
 use std::path::PathBuf;

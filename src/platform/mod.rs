@@ -51,6 +51,10 @@ pub(crate) mod pake;
 /// The room friends are let into, and the invite to it.
 pub(crate) mod room;
 
+/// Another device of the user's own, on the same network, that songs go to
+/// and come from.
+pub(crate) mod sync;
+
 /// What came of asking for the device's music.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(

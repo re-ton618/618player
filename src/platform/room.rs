@@ -39,6 +39,8 @@
 mod link;
 mod wire;
 
+pub(super) use link::Pace;
+
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
