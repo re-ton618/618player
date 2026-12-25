@@ -137,5 +137,7 @@ pub(crate) fn root() -> impl IntoElement {
         .child(host_prompt())
         .child(join_prompt())
         .child(update_prompt())
+        // Over all else: any of those may ask.
+        .child(crate::ui::questions())
         .child(tag_saves())
 }

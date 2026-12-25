@@ -3,7 +3,7 @@
 //! (the artwork of its first track, its name and what it holds) over its
 //! tracks, listed as the library's are.
 
-use nsh_base::{alert_dialog, button, theme, ButtonElement, MenuElement};
+use nsh_base::{button, theme, ButtonElement, MenuElement};
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
@@ -17,7 +17,7 @@ use crate::library::smart::By;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
     bar_menu, caption, chrome_glyph, menu_row, scroll, strip, subject_menu, warning_strip, Icon,
-    Tone,
+    Question, Tone,
 };
 
 /// The row that writes a playlist to a file: where the user says, or on a
@@ -342,7 +342,7 @@ fn playlist_row(store: Store, entry: Entry) -> impl IntoElement {
     })
 }
 
-/// Asks, in the system's alert, whether to delete the playlist; `deleted`
+/// Asks whether to delete the playlist; `deleted`
 /// runs once it is sure.
 pub(in crate::app) fn confirm_delete(
     store: Store,
@@ -350,20 +350,15 @@ pub(in crate::app) fn confirm_delete(
     name: SharedString,
     deleted: impl FnOnce() + 'static,
 ) {
-    let answer = alert_dialog()
-        .title(format!("Delete \u{201c}{name}\u{201d}?"))
-        .description("The playlist goes; its tracks stay in the library.")
-        .cancel("cancel", "Cancel")
-        .destructive("delete", "Delete")
-        .show();
-    spawn(async move {
-        let sure = answer
-            .await
-            .is_ok_and(|answer| answer.action.as_deref() == Some("delete"));
-        if sure {
-            store.dispatch(Message::DeletePlaylistConfirmed(id));
-            deleted();
-        }
+    let question = Question {
+        title: format!("Delete \u{201c}{name}\u{201d}?"),
+        says: "The playlist goes; its tracks stay in the library.".to_owned(),
+        no: "Cancel".into(),
+        yes: Some("Delete".into()),
+    };
+    store.once_sure(question, move || {
+        store.dispatch(Message::DeletePlaylistConfirmed(id));
+        deleted();
     });
 }
 
