@@ -4,6 +4,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::opinion::Opinion;
 use super::{search, values};
 
 /// What an album without an album artist of its own is filed under, once
@@ -193,6 +194,9 @@ pub(crate) struct Fields {
     /// How many times the track was listened to: played for at least the
     /// share of it the user set.
     pub(crate) play_count: u32,
+    /// What the user thinks of the track: no tag, and nothing a reading of
+    /// its tags changes.
+    pub(crate) opinion: Opinion,
     /// The title, the artist, the album and the rest that is searched, in
     /// lower case, a line each; and where the first four end, the fourth
     /// being the artists where the second does not list them.
@@ -259,6 +263,7 @@ impl Track {
             metadata_state,
             metadata_error,
             play_count: 0,
+            opinion: Opinion::default(),
             search_key: Box::default(),
             title_end: 0,
             artist_end: 0,
