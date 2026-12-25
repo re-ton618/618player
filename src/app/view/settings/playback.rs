@@ -167,7 +167,12 @@ pub(super) fn page(store: Store) -> View {
             .justify_center()
             .border_l_1()
             .border_color(border)
-            .child(text(shown).text_size(px(VOLUME_TEXT_SIZE)).tabular_nums())
+            .child(
+                text(shown)
+                    .text_size(px(VOLUME_TEXT_SIZE))
+                    .number_of_lines(1)
+                    .tabular_nums(),
+            )
     };
 
     let page = view()
