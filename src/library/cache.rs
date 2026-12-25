@@ -329,8 +329,9 @@ impl Cache {
     /// Puts after `order` the tracks of `tracks` the library knows and
     /// `order` does not hold yet.
     fn append_known(&self, order: &mut Vec<i64>, tracks: &[i64]) {
+        let mut held: HashSet<i64> = order.iter().copied().collect();
         for &track in tracks {
-            if self.tracks.contains_key(&track) && !order.contains(&track) {
+            if self.tracks.contains_key(&track) && held.insert(track) {
                 order.push(track);
             }
         }

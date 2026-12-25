@@ -451,6 +451,8 @@ enum Message {
     ViewPickClosed,
     /// The user asked for a newer version of the app (the Settings tab).
     CheckForUpdatesPressed,
+    /// A playlist file was asked for, or what was asked of one came back.
+    Playlists(playlists::Message),
     /// The Playlists tab is to show the playlist of this id.
     PlaylistChosen(i64),
     /// The naming prompt is to ask for a new playlist's name; the
@@ -578,6 +580,9 @@ enum Effect {
     LoadArtwork(playback::ArtworkRequest),
     /// Reads the artwork the Playlists tab shows.
     LoadPlaylistArtwork(playlists::ArtworkRequest),
+    /// Reads or writes a playlist file; what came of it comes back as a
+    /// [`playlists::Message`].
+    PlaylistFile(playlists::FileRequest),
     /// Reads the current track's lyrics.
     LoadLyrics(lyrics::Request),
     ScrollToTop(Listing),
@@ -1366,6 +1371,7 @@ impl Model {
                 Err(why) => self.backup.said = Some(backup::Said::Failed(kind, why)),
             },
             Message::CheckForUpdatesPressed => return vec![Effect::CheckForUpdates],
+            Message::Playlists(message) => return playlists::update(self, message),
             Message::PlaylistChosen(id) => {
                 if self.playlists.choose(id) {
                     self.mark_stale(Listing::Playlist);

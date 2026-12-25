@@ -16,6 +16,7 @@ mod filter;
 mod identity;
 mod listens;
 mod lyrics;
+pub(crate) mod m3u;
 mod metadata;
 mod migrations;
 /// The day's mixes, made of the library, the listens and the analysis.
