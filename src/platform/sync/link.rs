@@ -7,9 +7,13 @@
 //! Once two are connected, iroh looks for further ways between them by
 //! itself, and has no switch for it: each end tells the other every address
 //! it has, those of a VPN or of a computer's own inner networks among them,
-//! and tries the ones it is told. A line that found a way off this device's
-//! networks is closed ([`strays`]), so nothing is sent there for longer than
-//! a moment. What remains is that the other device learns those addresses,
+//! and tries the ones it is told. Of the ways there are, one on this device's
+//! own networks is always the one that is used ([`Nearest`]). Where there is
+//! none any more, two that are paired go on over any private address, as over
+//! a VPN both are on: each proved its key, and nobody else reads any of it. A
+//! line that is left with a public one, or with one off this device's
+//! networks before the two are paired, is closed ([`strays`]), so nothing is
+//! sent there for longer than a moment. What remains is that the other device learns those addresses,
 //! and that a few empty packets go to whatever address it names: this holds
 //! for a device that is paired, and for one that is let in while a code is
 //! shown.
@@ -37,6 +41,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use iroh::endpoint::transports::{FourTuple, PathSelection, PathSelectionContext, PathSelector};
 use iroh::endpoint::{
     presets, ApplicationClose, Connection, ConnectionError, Incoming, IncomingAddr,
     NetReportConfig, PortmapperConfig, QuicTransportConfig, RecvStream, VarInt,
@@ -48,7 +53,7 @@ use tokio::task::AbortHandle;
 use tokio::time::{interval, timeout, MissedTickBehavior};
 
 use super::files::{self, Brought, Offer, Shelf, Taken, Talk, Trouble, Word, FLOODED};
-use super::find::{is_near, own_addresses, Found, Networks, Search, Seen};
+use super::find::{is_near, own_addresses, Found, Networks, Reach, Search, Seen};
 use super::pair::{self, Between, Moment, Shown};
 use super::paired::Paired;
 use super::place::Spot;
@@ -65,7 +70,8 @@ use crate::platform::room::Pace;
 /// What the two ends of a line agree to speak.
 pub(super) const ALPN: &[u8] = b"618player/sync/1";
 
-/// Why a line was closed, as its other end reads it. That the device is not
+/// Why a line was closed, as its other end reads it: [`CLOSED`] says that the
+/// whole link was, with its app or its tab. That the device is not
 /// paired with the one that closes is what makes the other forget it too.
 const CLOSED: u32 = 1;
 const STRANGER: u32 = 2;
@@ -74,6 +80,8 @@ const DOUBLE: u32 = 3;
 /// What came in is nothing a device of this app's sends.
 const UNFIT: u32 = 4;
 const FULL: u32 = 5;
+/// The line had only a way left that nothing goes ([`strays`]).
+const ASTRAY: u32 = 6;
 
 /// The bytes that are taken of a device and not read yet, on all its
 /// streams: before it is known to be paired, and after. And on one stream.
@@ -212,6 +220,10 @@ fn transport() -> QuicTransportConfig {
         .build()
 }
 
+/// The app's link is open: [`super::leave`] waits for it to be closed.
+#[cfg(target_os = "android")]
+pub(super) static RUNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The link's thread: waits to be opened, carries the sync until it is
 /// closed, and waits again.
 pub(super) fn run(
@@ -229,6 +241,8 @@ pub(super) fn run(
             .thread_name("sync-link")
             .enable_all()
             .build();
+        #[cfg(target_os = "android")]
+        RUNS.store(true, Ordering::Release);
         let why = match runtime {
             Ok(runtime) => {
                 let why = runtime.block_on(async {
@@ -242,6 +256,8 @@ pub(super) fn run(
                         Err(why) => Some(why),
                     }
                 });
+                #[cfg(target_os = "android")]
+                RUNS.store(false, Ordering::Release);
                 runtime.shutdown_timeout(CLOSE_TIME);
                 why
             }
@@ -265,9 +281,47 @@ pub(super) fn replaces(me: DeviceId, other: DeviceId, there: bool, dialed: bool)
     there == dialed || dialed == (me < other)
 }
 
-/// Whether what is said over `connection` goes to an address that is on
-/// none of `networks`.
-fn strays(connection: &Connection, networks: &Networks) -> bool {
+/// How much sooner another way as near answers before it is changed to.
+const SOONER: Duration = Duration::from_millis(5);
+
+/// Has iroh use the nearest way there is to a device, whatever else it
+/// found: by itself it takes the quickest, and a VPN between two that lie
+/// side by side may be that for a moment.
+#[derive(Debug)]
+struct Nearest;
+
+impl PathSelector for Nearest {
+    fn select(&self, there: &PathSelectionContext<'_>) -> PathSelection {
+        let networks = Networks::now();
+        let reach = |way: &FourTuple| match (way, &networks) {
+            (FourTuple::Ip { remote, .. }, Some(networks)) => Reach::of(remote.ip(), networks),
+            // Where the system does not tell its networks, all are alike.
+            (FourTuple::Ip { .. }, None) => Reach::Near,
+            _ => Reach::Public,
+        };
+        let ways = there.paths().filter_map(|way| {
+            let key = (reach(way.network_path()), way.stats()?.rtt);
+            Some((way, key))
+        });
+        let ways: Vec<_> = ways.collect();
+        let mut chosen = PathSelection::none();
+        let Some((best, (nearest, quickest))) = ways.iter().min_by_key(|(_, key)| *key) else {
+            return chosen;
+        };
+        let used = ways.iter().filter(|(way, _)| Some(way.network_path()) == there.current());
+        let stays = used.map(|(_, key)| key).min().is_some_and(|(reach, takes)| {
+            reach == nearest && *takes <= *quickest + SOONER
+        });
+        if !stays {
+            chosen.set(best);
+        }
+        chosen
+    }
+}
+
+/// Whether what is said over `connection` goes where nothing of a line to a
+/// device that `is_paired`, or is not, may go.
+fn strays(connection: &Connection, networks: &Networks, is_paired: bool) -> bool {
     let paths = connection.paths();
     let ways = paths.iter().map(|path| {
         let at = match path.remote_addr() {
@@ -276,14 +330,16 @@ fn strays(connection: &Connection, networks: &Networks) -> bool {
         };
         (path.is_selected(), at)
     });
-    goes_astray(ways, networks)
+    goes_astray(ways, networks, is_paired)
 }
 
 /// Whether the way that is used of all there are goes anywhere but to one
-/// of `networks`. The others are looked into for a moment, as over a VPN
-/// both devices are on, and carry nothing.
-fn goes_astray(ways: impl Iterator<Item = (bool, Option<IpAddr>)>, networks: &Networks) -> bool {
-    ways.filter(|(is_used, _)| *is_used).any(|(_, at)| at.is_none_or(|at| !networks.have(at)))
+/// of `networks` or, between two that are paired, to a private address. The
+/// others are kept in case, and carry nothing.
+fn goes_astray(ways: impl Iterator<Item = (bool, Option<IpAddr>)>, networks: &Networks, is_paired: bool) -> bool {
+    let farthest = if is_paired { Reach::Private } else { Reach::Near };
+    ways.filter(|(is_used, _)| *is_used)
+        .any(|(_, at)| at.is_none_or(|at| Reach::of(at, networks) > farthest))
 }
 
 /// A line to a device.
@@ -461,6 +517,7 @@ impl<'a> Syncing<'a> {
             .secret_key(held.key().clone())
             .alpns(vec![ALPN.to_vec()])
             .transport_config(transport())
+            .path_selector(Arc::new(Nearest))
             .clear_ip_transports()
             .bind_addr(SocketAddr::from((ip, 0)))
             .map_err(|error| unopened(&error))?
@@ -707,12 +764,15 @@ impl<'a> Syncing<'a> {
         if !self.lines.is_empty()
             && let Some(networks) = Networks::now()
         {
-            let astray = self.lines.iter().filter(|(_, line)| strays(&line.talk.connection, &networks));
+            let astray = self.lines.iter().filter(|(device, line)| {
+                strays(&line.talk.connection, &networks, self.paired.has(**device))
+            });
             let astray: Vec<DeviceId> = astray.map(|(device, _)| *device).collect();
             for device in astray {
                 note(format_args!("the line to {device:?} left the network"));
-                self.lines[&device].close(CLOSED);
+                self.lines[&device].close(ASTRAY);
                 self.end_line(device);
+                self.tell(Event::Strayed(device));
             }
         }
         self.lost.retain(|_, since| now.saturating_duration_since(*since) < LOOKS_FOR);
@@ -868,8 +928,11 @@ impl<'a> Syncing<'a> {
                     return;
                 };
                 self.end_line(device);
-                if why == Some(STRANGER) && self.paired.has(device) {
-                    self.forget(device, true);
+                match why {
+                    Some(STRANGER) if self.paired.has(device) => self.forget(device, true),
+                    Some(CLOSED) => self.tell(Event::Left(device)),
+                    Some(ASTRAY) => self.tell(Event::Strayed(device)),
+                    _ => {}
                 }
             }
             Met::Moved {
@@ -1776,11 +1839,18 @@ mod tests {
         let networks = Networks::of(&[("192.168.1.7", "255.255.255.0")]);
         let ip = |ip: &str| Some(ip.parse().unwrap());
         let (near, vpn) = (ip("192.168.1.20"), ip("100.64.0.9"));
-        let astray = |ways: &[(bool, Option<IpAddr>)]| goes_astray(ways.iter().copied(), &networks);
-        assert!(!astray(&[(true, near), (false, vpn)]));
-        assert!(astray(&[(false, near), (true, vpn)]));
-        assert!(astray(&[(true, None)]));
-        assert!(!astray(&[]));
+        let public = ip("8.8.8.8");
+        let astray = |ways: &[(bool, Option<IpAddr>)], is_paired| {
+            goes_astray(ways.iter().copied(), &networks, is_paired)
+        };
+        for is_paired in [true, false] {
+            assert!(!astray(&[(true, near), (false, vpn), (false, public)], is_paired));
+            // A VPN will do for two that proved who they are, and no others.
+            assert_eq!(astray(&[(false, near), (true, vpn)], is_paired), !is_paired);
+            assert!(astray(&[(false, near), (true, public)], is_paired));
+            assert!(astray(&[(true, None)], is_paired));
+            assert!(!astray(&[], is_paired));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -101,18 +101,20 @@ pub(crate) fn index(files: &[PathBuf]) {
     });
 }
 
-/// Calls into `Sync`, its `stop` bound to [`stop`] the first time.
+/// Calls into `Sync`, its `stop` and `leave` bound to [`stop`] and [`leave`]
+/// the first time.
 fn call(with: impl FnOnce(&mut JNIEnv<'_>, &GlobalRef, JObject<'_>) -> Result<()>) {
     static SYNC: OnceLock<GlobalRef> = OnceLock::new();
     let called = nsh_android::with_env(|env| {
         let class = match SYNC.get() {
             Some(class) => class,
             None => {
-                let natives = [NativeMethod {
-                    name: "stop".into(),
+                let native = |name: &str, called: *mut c_void| NativeMethod {
+                    name: name.into(),
                     sig: "()V".into(),
-                    fn_ptr: stop as *mut c_void,
-                }];
+                    fn_ptr: called,
+                };
+                let natives = [native("stop", stop as *mut c_void), native("leave", leave as *mut c_void)];
                 let class = super::app_class(env, CLASS, &natives)?;
                 SYNC.get_or_init(|| class)
             }
@@ -122,6 +124,12 @@ fn call(with: impl FnOnce(&mut JNIEnv<'_>, &GlobalRef, JObject<'_>) -> Result<()
     if let Err(error) = called {
         super::report_error(&format!("Sync in the background: {error}"));
     }
+}
+
+/// `Sync.leave`: the app was closed in the middle of a sync, and its process
+/// goes right after. On the main thread.
+extern "system" fn leave(_: JNIEnv<'_>, _: JClass<'_>) {
+    crate::platform::sync::leave();
 }
 
 /// `Sync.stop`: the notification's Stop, on the main thread.

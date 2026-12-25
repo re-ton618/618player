@@ -195,6 +195,40 @@ impl Networks {
     }
 }
 
+/// How far off an address is, the nearest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Reach {
+    /// On a network this device is on ([`Networks::have`]).
+    Near,
+    /// On another that is nobody's but its owner's, as a VPN is.
+    Private,
+    Public,
+}
+
+impl Reach {
+    pub(super) fn of(ip: IpAddr, networks: &Networks) -> Self {
+        if networks.have(ip) {
+            Self::Near
+        } else if is_private(ip) {
+            Self::Private
+        } else {
+            Self::Public
+        }
+    }
+}
+
+/// Whether nothing on the internet has the address `ip`.
+fn is_private(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            // What carriers, and VPNs such as Tailscale, give out (RFC 6598).
+            let is_shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
+            ip.is_private() || ip.is_link_local() || is_shared
+        }
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+    }
+}
+
 /// Whether `ip` is an address of a network this device is on now
 /// ([`Networks::have`]).
 pub(super) fn is_near(ip: IpAddr) -> bool {
@@ -236,6 +270,25 @@ mod tests {
         assert!(is_near("::ffff:127.0.0.1".parse().unwrap()));
         assert!(!is_near([1, 1, 1, 1].into()));
         assert!(!is_near("2001:db8::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn an_address_is_near_or_private_or_anywhere() {
+        let networks = Networks::of(&[("192.168.1.7", "255.255.255.0"), ("8.8.4.4", "255.255.255.0")]);
+        let reach = |ip: &str| Reach::of(ip.parse().unwrap(), &networks);
+        for ip in ["192.168.1.20", "::ffff:192.168.1.20", "8.8.4.9"] {
+            assert_eq!(reach(ip), Reach::Near, "{ip}");
+        }
+        for ip in [
+            "10.1.2.3", "172.16.0.1", "172.31.255.1", "192.168.2.1", "169.254.3.4", "100.64.0.9",
+            "100.127.255.1", "::ffff:100.64.0.9", "fd7a:115c:a1e0::1", "fe80::1",
+        ] {
+            assert_eq!(reach(ip), Reach::Private, "{ip}");
+        }
+        for ip in ["8.8.8.8", "172.32.0.1", "100.63.0.1", "100.128.0.1", "2001:db8::1", "::ffff:8.8.8.8"] {
+            assert_eq!(reach(ip), Reach::Public, "{ip}");
+        }
+        assert!(Reach::Near < Reach::Private && Reach::Private < Reach::Public);
     }
 
     #[test]

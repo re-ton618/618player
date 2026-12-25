@@ -35,8 +35,16 @@ fn a_file_outlives_another_address_a_killed_app_and_a_pulled_cable() {
     run("breaks", "a_file_outlives_another_address_a_killed_app_and_a_pulled_cable");
 }
 
-/// The phone is where the computer has a way to but no network of its own,
-/// as over a VPN: a line that goes there does not last.
+/// The two have a VPN between them that is quicker than the network they are
+/// both on. The network is used all the same, and nothing is cut; and once it
+/// is gone the file goes on over the VPN.
+#[test]
+fn a_vpn_beside_the_network_cuts_nothing_and_does_once_the_network_is_gone() {
+    run("vpn", "a_vpn_beside_the_network_cuts_nothing_and_does_once_the_network_is_gone");
+}
+
+/// The phone is where the computer has a way to over the internet alone: a
+/// line that goes there does not last.
 #[test]
 fn a_line_that_goes_off_the_network_is_closed() {
     run("strays", "a_line_that_goes_off_the_network_is_closed");
@@ -99,6 +107,8 @@ fn app() {
                 Step::Waits => println!("\n@waits"),
                 Step::Failed(why) => println!("\n@failed {why:?}"),
             },
+            Event::Strayed(_) => println!("\n@strayed"),
+            Event::Left(_) => println!("\n@left"),
             other => println!("\n@other {other:?}"),
         }
         true
@@ -293,9 +303,28 @@ END"
         fs::create_dir_all(at(name).join("Music")).unwrap();
     }
     if scene == "strays" {
-        // The computer is on the phone's network, which is the wider one.
-        on_phone("ip addr del 10.61.8.2/24 dev sync618b; ip addr add 10.99.0.2/8 dev sync618b");
-        sh("ip route add 10.99.0.0/24 dev sync618a");
+        // The computer is on a network of the phone's, and not the phone on
+        // one of the computer's: that has a public address.
+        on_phone("ip addr del 10.61.8.2/24 dev sync618b; ip addr add 203.0.113.2/24 dev sync618b
+                  ip link add sync618d type dummy; ip addr add 10.61.9.1/16 dev sync618d noprefixroute
+                  ip link set sync618d up; ip route add 10.61.8.1/32 dev sync618b");
+        sh("ip route add 203.0.113.0/24 dev sync618a");
+    }
+    if scene == "vpn" {
+        // A way of its own, as a tunnel is: an address each, and no network.
+        sh(&format!(
+            "ip link add sync618v type veth peer name sync618w netns {phone}
+             ip addr add 100.64.0.1/32 dev sync618v; ip link set sync618v up
+             ip route add 100.64.0.2/32 dev sync618v
+             nft insert rule inet wall in iif sync618v accept
+             nft insert rule inet wall out oif sync618v accept"
+        ));
+        on_phone("ip addr add 100.64.0.2/32 dev sync618w; ip link set sync618w up
+                  ip route add 100.64.0.1/32 dev sync618w
+                  tc qdisc add dev sync618w root tbf rate 200mbit burst 256k latency 50ms
+                  tc qdisc replace dev sync618b root netem rate 100mbit delay 30ms");
+    }
+    if scene == "strays" {
         let id = |name: &str| -> DeviceId {
             let keys = crate::platform::keys::hold(&at(name).join("keys"), crate::platform::keys::Purpose::Sync);
             keys.unwrap().key().public().into()
@@ -318,9 +347,7 @@ END"
         computer.tell(&format!("dial {phone_at}"));
         computer.ready();
         let begun = Instant::now();
-        computer.until("the line is closed", |line| {
-            matches!(line, ["device", .., "false"]).then_some(())
-        });
+        computer.until("the line is closed", |line| (line == ["strayed"]).then_some(()));
         // Not for its silence, which takes longer to tell.
         assert!(begun.elapsed() < Duration::from_secs(3));
         computer.killed();
@@ -348,7 +375,7 @@ END"
     computer.until("paired", |line| (line[0] == "paired").then_some(()));
     mobile.ready();
 
-    let megabytes = if scene == "breaks" { 100 } else { 4 };
+    let megabytes = if scene == "finds" { 4 } else { 100 };
     let song = bytes(megabytes * 1024 * 1024);
     fs::write(at("Phone").join("Music/One.flac"), &song).unwrap();
     // Neither user looks for the other any more: what follows it finds out
@@ -391,6 +418,32 @@ END"
         std::thread::sleep(Duration::from_secs(15));
         sh("ip link set sync618a up; ip route replace default via 10.61.8.254");
         goes_on(&mut computer, came);
+    }
+    if scene == "vpn" {
+        // Until well after iroh found the other way.
+        let carried = |name: &str| -> u64 {
+            let told = sh(&format!("ip -s link show dev {name} | awk '/RX:/ {{ getline; print $1 }}'"));
+            told.trim().parse().unwrap()
+        };
+        let begun = Instant::now();
+        computer.until("most of it is there, in one go", |line| match line {
+            ["moved", now] => now.parse().ok().filter(|now: &u64| *now > 60_000_000).map(|_| ()),
+            ["strayed" | "waits" | "left"] | ["device", .., "false"] => panic!("cut: {line:?}"),
+            _ => None,
+        });
+        assert!(begun.elapsed() > Duration::from_secs(3), "too soon to tell");
+        let over_vpn = carried("sync618v");
+        assert!(over_vpn < 1_000_000, "{over_vpn} bytes went over the VPN");
+        sh("ip link set sync618a down");
+        computer.until("it goes on over the VPN", |line| (line == ["done", "false"]).then_some(()));
+        assert!(carried("sync618v") > 10_000_000);
+        mobile.until("the song is there", |line| (line[0] == "done").then_some(()));
+        assert!(fs::read(at("Computer").join("Music/From the phone/One.flac")).unwrap() == song);
+        // An app that is closed says so at once.
+        mobile.ends();
+        computer.until("the phone left", |line| (line == ["left"]).then_some(()));
+        computer.ends();
+        return;
     }
     let done = |line: &[&str]| (line == ["done", "false"]).then_some(());
     mobile.until("the song is there", done);

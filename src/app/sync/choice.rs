@@ -599,7 +599,7 @@ pub(super) fn tally_said(tally: Tally) -> String {
 /// The songs that may go, by their albums: who they are by, then what they
 /// are called, each with its songs in their order.
 fn albums(songs: &[Entry], there: &[There]) -> Vec<Album> {
-    let mut places: HashMap<(String, String), usize> = HashMap::new();
+    let mut places: HashMap<(Option<u32>, String, String), usize> = HashMap::new();
     let mut albums: Vec<Album> = Vec::new();
     for (at, (song, has)) in songs.iter().zip(there).enumerate() {
         if !song.can_go || !has.may_go() {
@@ -607,7 +607,11 @@ fn albums(songs: &[Entry], there: &[There]) -> Vec<Album> {
         }
         let title = song.song.album.as_deref().unwrap_or("No album");
         let artist = song.album_artist.as_deref().or(song.song.artist.as_deref()).unwrap_or("Unknown artist");
-        let key = (artist.to_lowercase(), title.to_lowercase());
+        // By its number alone where its side gave it one.
+        let key = match song.album {
+            Some(album) => (Some(album), String::new(), String::new()),
+            None => (None, artist.to_lowercase(), title.to_lowercase()),
+        };
         let place = *places.entry(key).or_insert_with(|| {
             albums.push(Album {
                 title: title.to_owned(),
@@ -649,6 +653,7 @@ pub(super) mod tests {
                 bit_depth: Some(16),
                 ..Format::default()
             },
+            album: None,
             album_artist: None,
             place: (None, None),
             size: 1_000 + title.len() as u64,
