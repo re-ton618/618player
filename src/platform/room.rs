@@ -544,7 +544,7 @@ pub(crate) fn test_invite() -> Invite {
 }
 
 /// The `N` bytes `digits` write, two digits a byte; none for anything else.
-fn unhex<const N: usize>(digits: &str) -> Option<[u8; N]> {
+pub(super) fn unhex<const N: usize>(digits: &str) -> Option<[u8; N]> {
     unhex_all(digits)?.try_into().ok()
 }
 
