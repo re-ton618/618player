@@ -672,7 +672,13 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
                     .ok_or_else(gone)
                     .and_then(|known| undo.take_back(track, &known.path, &kept))
                     .map(|()| Outcome::Written);
-                (track, known, result, kept.changes_cover())
+                let cover_changed = kept.changes_cover();
+                // Whatever kept it from being written may pass: a disk that
+                // is full, a folder that is read-only, a drive not there.
+                if result.as_ref().is_err_and(|error| *error != WriteError::Changed) {
+                    undo.put_off(track, kept);
+                }
+                (track, known, result, cover_changed)
             }),
         };
         if let Some((track, known, result, cover_changed)) = done {
@@ -699,8 +705,9 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
             self.take_up(writing.taken_up);
             let undo = match writing.work {
                 // One write is taken back at a time, the last.
-                Work::Edits(_, undo) if self.writes.is_empty() => Some(undo),
-                Work::Edits(..) | Work::Undo(_) => None,
+                _ if !self.writes.is_empty() => None,
+                Work::Edits(_, undo) => Some(undo),
+                Work::Undo(undo) => Some(undo.again()),
             };
             self.tag_undo = undo
                 .filter(Undo::is_offered)
@@ -1818,7 +1825,14 @@ mod tests {
         library.written.clear();
         library.writing.clear();
 
-        // One is to be left, and one changed since.
+        // One is to be left, and one changed since. One cannot be written
+        // now.
+        let read_only = |path: &Path, read_only: bool| {
+            let mut permissions = fs::metadata(path).unwrap().permissions();
+            permissions.set_readonly(read_only);
+            fs::set_permissions(path, permissions).unwrap();
+        };
+        read_only(&paths[3], true);
         let mut other = fs::read(&paths[1]).unwrap();
         other.extend(b"more");
         fs::write(&paths[1], other).unwrap();
@@ -1831,13 +1845,30 @@ mod tests {
         library.until("the tags taken back", |library| {
             !library.written.is_empty() && albums(library).contains(&"Old Album".to_owned())
         });
-        assert!(!library.undoable);
-        assert_eq!(albums(&library), ["Old Album", "New Album", "New Album", "Old Album"]);
+        assert_eq!(albums(&library), ["Old Album", "New Album", "New Album", "New Album"]);
         assert_eq!(library.writing, [(1, 3), (2, 3), (3, 3)]);
         // The last that was written first.
         let results: Vec<_> =
             library.written.iter().map(|file| (file.track, file.result.is_ok())).collect();
-        assert_eq!(results, [(ids[3], true), (ids[1], false), (ids[0], true)]);
+        assert_eq!(results, [(ids[3], false), (ids[1], false), (ids[0], true)]);
+        assert_eq!(library.written[1].result, Err(WriteError::Changed));
+
+        // The two that may be taken back yet are, once they can be.
+        assert!(library.undoable);
+        read_only(&paths[3], false);
+        library.written.clear();
+        library.writing.clear();
+        library.send(LibraryCommand::UndoTags {
+            ticket: 9,
+            of: 2,
+            leave: Vec::new(),
+        });
+        library.until("the rest taken back", |library| {
+            !library.written.is_empty()
+                && albums(library) == ["Old Album", "New Album", "Old Album", "Old Album"]
+        });
+        assert_eq!(library.writing, [(1, 2), (2, 2)]);
+        assert!(!library.undoable);
 
         // Only once.
         library.written.clear();

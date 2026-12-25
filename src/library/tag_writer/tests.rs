@@ -2038,7 +2038,7 @@ fn a_file_that_changed_since_its_save_is_left_as_it_is() {
         title: text(title),
         ..Edit::default()
     };
-    let refused = || Err(WriteError::Failed(CHANGED_SINCE.to_owned()));
+    let refused = || Err(WriteError::Changed);
 
     // Its tags are others.
     let mut undo = Undo::new(kept.path().to_owned());
@@ -2123,4 +2123,220 @@ fn a_musicbrainz_id_takes_the_place_of_its_own_and_of_no_other() {
         assert_eq!(read.recording_id.as_deref(), Some(RECORDING), "{name}");
         assert_eq!(read.release_id.as_deref(), Some(RELEASE), "{name}");
     }
+}
+
+#[test]
+fn an_edit_that_emptied_a_tag_is_taken_back_with_the_tag_as_it_was() {
+    use lofty::flac::FlacFile;
+    use lofty::id3::v2::{Frame, FrameId, Id3v2Tag, TextInformationFrame};
+    use lofty::iff::aiff::AiffFile;
+    use lofty::mp4::{Ilst, Mp4File};
+    use lofty::ogg::{OpusFile, VorbisComments, VorbisFile};
+    use std::io::Seek as _;
+
+    // A title is all each of them has.
+    let alone = |comments: &mut VorbisComments| {
+        let _ = comments.take_items();
+        comments.push("title".to_owned(), "Only Title".to_owned());
+        comments.set_vendor("What made it".to_owned());
+    };
+    let options = WriteOptions::default();
+    for name in ["old.mp3", "tone.mp3", "tone.aac", "tone.aiff", "tone.flac", "tone.ogg", "tone.opus", "tone.m4a"]
+    {
+        let (_folder, path) = copy(if name == "old.mp3" { "tone.mp3" } else { name });
+        if name == "old.mp3" {
+            give_id3v23(&path, &[("TIT2", latin1("Only Title"))]);
+        } else {
+            let mut file = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            let read = ParseOptions::new();
+            let mut tag = Id3v2Tag::default();
+            tag.insert(Frame::Text(TextInformationFrame::new(
+                FrameId::Valid("TIT2".into()),
+                lofty::TextEncoding::UTF8,
+                "Only Title".to_owned(),
+            )));
+            match name {
+                "tone.flac" => {
+                    let mut flac = FlacFile::read_from(&mut file, read).unwrap();
+                    if flac.vorbis_comments().is_none() {
+                        flac.set_vorbis_comments(VorbisComments::default());
+                    }
+                    alone(flac.vorbis_comments_mut().unwrap());
+                    file.rewind().unwrap();
+                    flac.save_to(&mut file, options).unwrap();
+                }
+                "tone.ogg" => {
+                    let mut ogg = VorbisFile::read_from(&mut file, read).unwrap();
+                    alone(ogg.vorbis_comments_mut());
+                    file.rewind().unwrap();
+                    ogg.save_to(&mut file, options).unwrap();
+                }
+                "tone.opus" => {
+                    let mut opus = OpusFile::read_from(&mut file, read).unwrap();
+                    alone(opus.vorbis_comments_mut());
+                    file.rewind().unwrap();
+                    opus.save_to(&mut file, options).unwrap();
+                }
+                "tone.m4a" => {
+                    let mut ilst = Ilst::default();
+                    let title = AtomIdent::Fourcc(*b"\xa9nam");
+                    ilst.insert(Atom::new(title, AtomData::UTF8("Only Title".to_owned())));
+                    ilst.save_to(&mut file, options).unwrap();
+                    file.rewind().unwrap();
+                    let read = Mp4File::read_from(&mut file, read).unwrap();
+                    assert_eq!(read.ilst().unwrap().into_iter().count(), 1);
+                }
+                _ => tag.save_to(&mut file, options).unwrap(),
+            }
+            if name == "tone.aiff" {
+                file.rewind().unwrap();
+                let read = AiffFile::read_from(&mut file, read).unwrap();
+                assert_eq!(read.id3v2().unwrap().into_iter().count(), 1);
+            }
+        }
+        let before = (everything(&path), in_order(&path));
+        assert_eq!(before.1.len(), 1, "{name}");
+        let read = read_by_the_player(&path);
+        assert_eq!(read.title, "Only Title", "{name}");
+
+        let kept = tempdir().unwrap();
+        let mut undo = Undo::new(kept.path().to_owned());
+        let edit = Edit {
+            title: Change::Clear,
+            ..Edit::default()
+        };
+        assert_eq!(undo.write(1, &path, &edit), Ok(Outcome::Written), "{name}");
+        assert_eq!(tags(&path), Tags::default(), "{name}");
+        let (track, kept) = undo.next().unwrap();
+        assert_eq!(undo.take_back(track, &path, &kept), Ok(()), "{name}");
+        assert_eq!((everything(&path), in_order(&path)), before, "{name}");
+        assert_eq!(read_by_the_player(&path), read, "{name}");
+    }
+
+    // The year of an ID3v2.3 tag is one only in such a tag.
+    let (_folder, path) = copy("tone.mp3");
+    give_id3v23(&path, &[("TYER", latin1("1999")), ("TDAT", latin1("0302"))]);
+    let before = raw_frames(&path);
+    assert_eq!(read_by_the_player(&path).year, Some(1999));
+    let kept = tempdir().unwrap();
+    let mut undo = Undo::new(kept.path().to_owned());
+    let edit = Edit {
+        date: Change::Clear,
+        ..Edit::default()
+    };
+    assert_eq!(undo.write(1, &path, &edit), Ok(Outcome::Written));
+    assert_eq!(read_by_the_player(&path).year, None);
+    let (track, kept) = undo.next().unwrap();
+    assert_eq!(undo.take_back(track, &path, &kept), Ok(()));
+    assert_eq!(raw_frames(&path), before);
+    assert_eq!(read_by_the_player(&path).year, Some(1999));
+}
+
+#[test]
+fn only_a_uuid_is_written_as_a_musicbrainz_id() {
+    let (_folder, path) = copy("tagged.flac");
+    let untouched = fs::read(&path).unwrap();
+    let two = format!("{RELEASE}; {RECORDING}");
+    for wrong in ["an id", &RELEASE[1..], &two, "00000000-0000-0000-0000-000000000000"] {
+        for edit in [
+            Edit { recording_id: text(wrong), ..Edit::default() },
+            Edit { release_id: text(wrong), title: text("New"), ..Edit::default() },
+        ] {
+            assert!(matches!(write(&path, &edit), Err(WriteError::Invalid(_))), "{wrong}");
+        }
+    }
+    assert_eq!(fs::read(&path).unwrap(), untouched);
+    // In whichever letters it is given, it is written in small ones.
+    let edit = Edit {
+        release_id: text(&format!(" {} ", RELEASE.to_uppercase())),
+        ..Edit::default()
+    };
+    assert_eq!(write(&path, &edit), Ok(Outcome::Written));
+    assert_eq!(read_by_the_player(&path).release_id.as_deref(), Some(RELEASE));
+}
+
+/// Gives the M4A file at `path` its tags anew: these atoms, by hand, as
+/// Lofty makes one of two of a name.
+fn give_atoms(path: &Path, atoms: &[(&str, &str)]) {
+    use lofty::mp4::Ilst;
+
+    // Lofty makes the list, each under a name of its own as long as the
+    // one it is given then.
+    let mut ilst = Ilst::default();
+    let mut names = Vec::new();
+    for (index, (name, value)) in atoms.iter().enumerate() {
+        let stand_in = format!("{index:0>width$}", width = name.chars().count());
+        let bytes: Vec<u8> = name.chars().map(|letter| letter as u8).collect();
+        let ident = match <[u8; 4]>::try_from(stand_in.as_bytes()) {
+            Ok(code) => AtomIdent::Fourcc(code),
+            Err(_) => AtomIdent::Freeform {
+                mean: "com.apple.iTunes".into(),
+                name: stand_in.clone().into(),
+            },
+        };
+        ilst.insert(Atom::new(ident, AtomData::UTF8((*value).to_owned())));
+        names.push((stand_in.into_bytes(), bytes));
+    }
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+    ilst.save_to(&mut file, WriteOptions::default()).unwrap();
+    drop(file);
+    let mut bytes = fs::read(path).unwrap();
+    let list = bytes.windows(4).position(|bytes| bytes == b"ilst").unwrap();
+    for (stand_in, name) in names {
+        let at = bytes[list..].windows(name.len()).position(|bytes| bytes == stand_in).unwrap();
+        bytes[list + at..][..name.len()].copy_from_slice(&name);
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn atoms_of_one_name_stay_apart_through_an_edit_and_its_undo() {
+    let (_folder, path) = copy("tone.m4a");
+    let atoms = [
+        ("Their Own Name", "one"),
+        ("\u{a9}ART", "Ann"),
+        ("\u{a9}cmt", "a comment"),
+        ("\u{a9}ART", "Bob"),
+        ("Their Own Name", "two"),
+        ("\u{a9}cmt", "another"),
+        ("\u{a9}nam", "Old Title"),
+    ];
+    give_atoms(&path, &atoms);
+    let before = (everything(&path), in_order(&path));
+    assert_eq!(before.1.len(), atoms.len(), "{:?}", before.1);
+
+    let edits = [
+        Edit { title: text("New Title"), ..Edit::default() },
+        Edit { artist: text("Cy; Di"), title: Change::Clear, ..Edit::default() },
+        Edit { cover: Change::Set(cover("cover.png")), ..Edit::default() },
+    ];
+    let kept = tempdir().unwrap();
+    let mut undo = Undo::new(kept.path().to_owned());
+    for edit in &edits {
+        assert_eq!(undo.write(1, &path, edit), Ok(Outcome::Written));
+        let said = everything(&path);
+        let apart = said.iter().filter(|line| line.contains("Their Own Name#")).count();
+        assert_eq!(apart, 2, "{said:?}");
+    }
+    while let Some((track, kept)) = undo.next() {
+        assert_eq!(undo.take_back(track, &path, &kept), Ok(()));
+    }
+    assert_eq!((everything(&path), in_order(&path)), before);
+}
+
+#[test]
+fn an_id_atom_in_other_letters_is_replaced_not_joined_by_a_second() {
+    let (_folder, path) = copy("tone.m4a");
+    give_atoms(&path, &[("MUSICBRAINZ ALBUM ID", "another"), ("MusicBrainz Release Group Id", "kept")]);
+    let edit = Edit {
+        release_id: text(RELEASE),
+        ..Edit::default()
+    };
+    assert_eq!(write(&path, &edit), Ok(Outcome::Written));
+    let said = everything(&path);
+    let named = |name: &str| {
+        said.iter().filter(|line| line.to_ascii_lowercase().contains(&format!(":{name}#"))).count()
+    };
+    assert_eq!((named("musicbrainz album id"), named("musicbrainz release group id")), (1, 1));
+    assert_eq!(read_by_the_player(&path).release_id.as_deref(), Some(RELEASE));
 }

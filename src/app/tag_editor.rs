@@ -573,7 +573,7 @@ pub(super) fn written(model: &mut Model, ticket: u64, written: &[TagsWritten]) {
             Ok(Outcome::Written) => (true, "Written.".to_owned()),
             Ok(Outcome::Unchanged) => (true, "It said all of it already.".to_owned()),
             Err(WriteError::Failed(why)) => (false, format!("The write failed: {why}")),
-            Err(error) => (false, tag_saves::why(error).to_owned()),
+            Err(error) => (false, error.to_string()),
         };
         Some(Line {
             name: name.into(),

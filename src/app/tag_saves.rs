@@ -9,8 +9,10 @@
 //! whoever is there is about to press it, and while something is open over
 //! it: the tag editor with what it could not write, or the album the song
 //! was edited from. One that names files that were
-//! left as they are stays until it is closed.
+//! left as they are stays until it is closed, and offers those again that
+//! something passing was in the way of, as a full disk.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use nsh_core::prelude::*;
@@ -63,14 +65,19 @@ enum Notice {
         files: usize,
         left: Vec<Left>,
         ticks: u32,
+        /// What the library knows those by that may be taken back yet.
+        again: Option<u64>,
     },
 }
 
 /// A file that was left as it is, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Left {
+    track: i64,
     name: String,
     why: String,
+    /// What is in the way may pass: a full disk, a song that plays.
+    passes: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -81,6 +88,9 @@ pub(super) struct State {
     notice: Option<Notice>,
     /// The pointer is on the notice.
     hovered: bool,
+    /// The tracks a cover was written into whose tags are not read again
+    /// yet, and the album each was still shown with then.
+    covered: HashMap<i64, String>,
 }
 
 impl State {
@@ -202,21 +212,31 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
 }
 
 /// Takes the last save back, all of it but the files that cannot be
-/// written now.
+/// written now; or those an undo left that may be taken back yet.
 fn undo(model: &mut Model) -> Vec<Effect> {
-    let Some(Notice::Saved { ticket: of, tracks, .. }) = &model.tag_saves.notice else {
-        return Vec::new();
+    let (of, tracks, mut left) = match &model.tag_saves.notice {
+        Some(Notice::Saved { ticket, tracks, .. }) => (*ticket, tracks.clone(), Vec::new()),
+        Some(Notice::Undone {
+            left,
+            again: Some(ticket),
+            ..
+        }) => {
+            let (again, left): (Vec<Left>, Vec<Left>) =
+                left.iter().cloned().partition(|left| left.passes);
+            (*ticket, again.into_iter().map(|left| left.track).collect(), left)
+        }
+        _ => return Vec::new(),
     };
-    let of = *of;
     let mut leave = Vec::new();
-    let mut left = Vec::new();
-    for &track in tracks {
+    for &track in &tracks {
         if let Some(why) = refused(model, track) {
             let why = if why == HELD { HELD_FROM_UNDO } else { why };
             leave.push(track);
             left.push(Left {
+                track,
                 name: name(model, track),
                 why: why.to_owned(),
+                passes: true,
             });
         }
     }
@@ -227,8 +247,9 @@ fn undo(model: &mut Model) -> Vec<Effect> {
             files: 0,
             left,
             ticks: UNDONE_TICKS,
+            again: Some(of),
         });
-        return vec![Effect::Library(LibraryCommand::ForgetTagUndo(of))];
+        return Vec::new();
     }
     let ticket = state.ticket();
     state.notice = Some(Notice::Undoing {
@@ -248,7 +269,13 @@ fn end(model: &mut Model) -> Vec<Effect> {
     }
     state.hovered = false;
     match state.notice.take() {
-        Some(Notice::Saved { ticket, .. }) => {
+        Some(
+            Notice::Saved { ticket, .. }
+            | Notice::Undone {
+                again: Some(ticket),
+                ..
+            },
+        ) => {
             vec![Effect::Library(LibraryCommand::ForgetTagUndo(ticket))]
         }
         _ => Vec::new(),
@@ -292,8 +319,13 @@ pub(super) fn written(
             covers.note(file.track, &file.album);
             // Its tags may have been read again already, and say another
             // album: its cover is asked for under that one now.
-            if let Some(&position) = model.track_positions.get(&file.track) {
-                covers.note(file.track, model.tracks[position].album_identity());
+            let shown = model
+                .track_positions
+                .get(&file.track)
+                .map(|&position| model.tracks[position].album_identity().to_owned());
+            if let Some(shown) = shown {
+                covers.note(file.track, &shown);
+                model.tag_saves.covered.insert(file.track, shown);
             }
         }
     }
@@ -314,14 +346,17 @@ pub(super) fn written(
         let mut left = std::mem::take(left);
         left.extend(written.iter().filter_map(|file| {
             Some(Left {
+                track: file.track,
                 name: name(model, file.track),
-                why: why(file.result.as_ref().err()?).to_owned(),
+                why: file.result.as_ref().err()?.to_string(),
+                passes: file.result != Err(WriteError::Changed),
             })
         }));
         model.tag_saves.notice = Some(Notice::Undone {
             files: written.iter().filter(done).count(),
             left,
             ticks: UNDONE_TICKS,
+            again: undoable.then_some(ticket),
         });
     } else if undoable && model.tag_saves.latest == Some(ticket) {
         let mut tracks: Vec<i64> = written.iter().filter(done).map(|file| file.track).collect();
@@ -336,11 +371,28 @@ pub(super) fn written(
     effects
 }
 
-/// What a write says of why it did not happen, by itself.
-pub(super) fn why(error: &WriteError) -> &str {
-    match error {
-        WriteError::Unwritable(why) | WriteError::Invalid(why) | WriteError::Failed(why) => why,
+/// The tags of tracks were read again. A file whose cover was written may
+/// be of another album by them: what is kept as that album's cover may be
+/// from before, from when an earlier save, or its undo, had the file say
+/// the same.
+pub(super) fn read(model: &mut Model, tracks: impl Iterator<Item = i64>) -> Vec<Effect> {
+    if model.tag_saves.covered.is_empty() {
+        return Vec::new();
     }
+    let mut covers = thumbnails::Written::default();
+    for track in tracks {
+        if let Some(shown) = model.tag_saves.covered.remove(&track)
+            && let Some(&position) = model.track_positions.get(&track)
+            && model.tracks[position].album_identity() != shown
+        {
+            covers.note(track, model.tracks[position].album_identity());
+        }
+    }
+    if covers.is_empty() {
+        return Vec::new();
+    }
+    model.playlists.forget_art();
+    vec![Effect::ForgetCovers(covers)]
 }
 
 /// Whether the notice counts down.
@@ -386,7 +438,7 @@ pub(super) fn said(model: &Model) -> Option<SharedString> {
                 (_, 1) => format!("Undone in {}. This one was left as it is:", files(*count)),
                 (_, _) => format!("Undone in {}. These were left as they are:", files(*count)),
             };
-            for Left { name, why } in left.iter().take(MOST_NAMED) {
+            for Left { name, why, .. } in left.iter().take(MOST_NAMED) {
                 said.push_str(&format!("\n{name}: {why}"));
             }
             if left.len() > MOST_NAMED {
@@ -398,9 +450,12 @@ pub(super) fn said(model: &Model) -> Option<SharedString> {
     Some(said.into())
 }
 
-/// Whether the notice offers to undo the save.
+/// Whether the notice offers to undo the save, or what is left of it.
 pub(super) fn undoable(model: &Model) -> bool {
-    matches!(model.tag_saves.notice, Some(Notice::Saved { .. }))
+    matches!(
+        model.tag_saves.notice,
+        Some(Notice::Saved { .. } | Notice::Undone { again: Some(_), .. })
+    )
 }
 
 /// Whether the notice stays until it is closed.
@@ -616,14 +671,27 @@ mod tests {
         let _ = update_app(&mut app, AppMessage::LibraryEvent(event));
         assert_eq!(says(&app).as_deref(), Some("Undoing 1 of 2\u{2026}"));
 
-        let changed = WriteError::Failed("The file changed.".to_owned());
-        let files = vec![file(2, Err(changed)), file(1, Ok(Outcome::Written))];
-        told(&mut app, ticket, files, false);
+        let files = vec![file(2, Err(WriteError::Changed)), file(1, Ok(Outcome::Written))];
+        told(&mut app, ticket, files, true);
         let expected = "Undone in 1 file. These were left as they are:\n\
-                        3.flac: Its file is not there.\n2.flac: The file changed.";
+                        3.flac: Its file is not there.\n2.flac: The file changed since its tags were saved.";
         assert_eq!(says(&app).as_deref(), Some(expected));
         assert!(stays(&app) && !ticking(&app));
-        let _ = send(&mut app, Message::Closed);
+
+        // The one that was gone is back: that one is offered yet.
+        app.tracks[gone].present = true;
+        assert!(undoable(&app));
+        let effects = send(&mut app, Message::UndoPressed);
+        let next = ticket + 1;
+        assert_eq!(
+            library(&effects),
+            [format!("UndoTags {{ ticket: {next}, of: {ticket}, leave: [] }}")]
+        );
+        let full = WriteError::Failed("No space left on device".to_owned());
+        told(&mut app, next, vec![file(3, Err(full))], true);
+        assert!(undoable(&app) && stays(&app));
+        let effects = send(&mut app, Message::Closed);
+        assert_eq!(library(&effects), [format!("ForgetTagUndo({next})")]);
         assert_eq!(says(&app), None);
     }
 
@@ -661,5 +729,57 @@ mod tests {
             assert!(effects.iter().any(|effect| matches!(effect, Effect::ForgetCovers(_))));
             let _ = send(&mut app, Message::UndoPressed);
         }
+    }
+
+    #[test]
+    fn a_cover_is_read_again_under_the_album_an_undo_gives_its_song_back() {
+        let mut app = app(3);
+        let first = app.tracks[app.track_positions[&1]].clone();
+        let old = first.album_identity().to_owned();
+        // The library reads the tags of track 1 again: of this release.
+        let reads = |app: &mut Model, release: &str| {
+            let mut read = first.clone();
+            if !release.is_empty() {
+                let mut update = crate::library::test_update(1, "Title 1");
+                update.metadata.release_id = Some(release.to_owned());
+                read.apply(update);
+            }
+            let identity = read.album_identity().to_owned();
+            let event = LibraryEvent::MetadataBatch(vec![read]);
+            (identity, update_app(app, AppMessage::LibraryEvent(event)))
+        };
+        let forgets = |effects: &[Effect], album: &str| {
+            let mut covers = thumbnails::Written::default();
+            covers.note(1, album);
+            effects.contains(&Effect::ForgetCovers(covers))
+        };
+        let written = |app: &mut Model, ticket, undoable| {
+            let event = LibraryEvent::TagsWritten {
+                ticket,
+                written: vec![TagsWritten {
+                    album: app.tracks[app.track_positions[&1]].album_identity().to_owned(),
+                    cover_changed: true,
+                    ..file(1, Ok(Outcome::Written))
+                }],
+                undoable,
+            };
+            update_app(app, AppMessage::LibraryEvent(event))
+        };
+
+        let ticket = save(&mut app, edits(&[1])).ticket.unwrap();
+        // The rows still show the old album, and ask for its cover again:
+        // what they get is the new one.
+        assert!(forgets(&written(&mut app, ticket, true), &old));
+        let (new, effects) = reads(&mut app, "5f1d3b7c-1111-4222-8333-444455556666");
+        assert_ne!(new, old);
+        assert!(forgets(&effects, &new));
+
+        let _ = send(&mut app, Message::UndoPressed);
+        assert!(forgets(&written(&mut app, ticket + 1, false), &new));
+        let (back, effects) = reads(&mut app, "");
+        assert_eq!(back, old);
+        assert!(forgets(&effects, &old));
+        // And that is all: no other read asks for covers.
+        assert!(!reads(&mut app, "").1.iter().any(|e| matches!(e, Effect::ForgetCovers(_))));
     }
 }

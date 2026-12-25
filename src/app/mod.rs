@@ -933,6 +933,7 @@ impl Model {
                 LibraryEvent::MetadataBatch(tracks) => {
                     let current = self.queue.current().map(|entry| entry.track_id);
                     let mut current_track_updated = false;
+                    let read: Vec<i64> = tracks.iter().map(|track| track.id).collect();
 
                     for track in tracks {
                         let id = track.id;
@@ -943,9 +944,11 @@ impl Model {
                         }
                     }
 
+                    let mut effects = tag_saves::read(self, read.into_iter());
                     if current_track_updated {
-                        return self.reconcile_current_track();
+                        effects.extend(self.reconcile_current_track());
                     }
+                    return effects;
                 }
                 LibraryEvent::Complete => {
                     // Tags that came in batches sorted nothing again: the

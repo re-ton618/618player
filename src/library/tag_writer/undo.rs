@@ -85,6 +85,9 @@ pub(crate) struct Undo {
     shelf: Shelf,
     /// By track, in the order they were written.
     files: Vec<(i64, Kept)>,
+    /// Those that could not be taken back now, and may be another time: the
+    /// last that was written first.
+    later: Vec<(i64, Kept)>,
     /// Every file that was written is among them.
     complete: bool,
 }
@@ -96,6 +99,7 @@ impl Undo {
         Self {
             shelf: Shelf::new(folder),
             files: Vec::new(),
+            later: Vec::new(),
             complete: true,
         }
     }
@@ -108,13 +112,19 @@ impl Undo {
         path: &Path,
         edit: &Edit,
     ) -> Result<Outcome, WriteError> {
-        let (outcome, kept) = write(path, edit, Some(&mut self.shelf), &Hooks::default())?;
+        let shelf = self.complete.then_some(&mut self.shelf);
+        let (outcome, kept) = write(path, edit, shelf, &Hooks::default())?;
         match kept {
             Some(kept) => self.files.push((track, kept)),
-            // It could not be kept, for want of room on the disk: that is
-            // no reason not to write, but half of a batch is not taken
-            // back as if it were all of it.
-            None => self.complete &= outcome == Outcome::Unchanged,
+            None if outcome == Outcome::Unchanged => {}
+            // It could not be kept, for want of room on the disk. Half of
+            // a batch is not taken back as if it were all of it: nothing
+            // of it is kept any more, and the room is left to the files.
+            None => {
+                self.complete = false;
+                self.shelf.clear();
+                self.files = Vec::new();
+            }
         }
         Ok(outcome)
     }
@@ -124,9 +134,25 @@ impl Undo {
         self.complete && !self.files.is_empty()
     }
 
-    /// Leaves the files of these tracks as they are.
+    /// Leaves the files of these tracks for another time.
     pub(crate) fn leave(&mut self, tracks: &[i64]) {
-        self.files.retain(|(track, _)| !tracks.contains(track));
+        let (left, files) =
+            std::mem::take(&mut self.files).into_iter().partition(|(track, _)| tracks.contains(track));
+        self.files = files;
+        self.later = left;
+        self.later.reverse();
+    }
+
+    /// Leaves a file that [`Self::next`] gave for another time.
+    pub(crate) fn put_off(&mut self, track: i64, kept: Kept) {
+        self.later.push((track, kept));
+    }
+
+    /// Has what was left for another time be what there is to take back.
+    pub(crate) fn again(mut self) -> Self {
+        self.files = std::mem::take(&mut self.later);
+        self.files.reverse();
+        self
     }
 
     /// How many files are left to take back.
@@ -184,6 +210,13 @@ impl Shelf {
             end: 0,
             known: HashMap::new(),
         }
+    }
+
+    /// Lets go of all that is kept, and of the room it takes.
+    pub(super) fn clear(&mut self) {
+        self.file = None;
+        self.end = 0;
+        self.known.clear();
     }
 
     pub(super) fn keep(&mut self, bytes: &[u8]) -> io::Result<Shelved> {
@@ -263,5 +296,43 @@ mod tests {
         }
         drop(shelf);
         assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn what_cannot_be_kept_leaves_its_room_to_the_files_and_no_more_is_kept() {
+        use crate::library::tag_writer::{Change, Cover};
+
+        let folder = tempfile::tempdir().unwrap();
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/library/tag_writer/fixtures");
+        let cover = |name: &str| Edit {
+            cover: Change::Set(Cover::read(&fixtures.join(name)).unwrap()),
+            ..Edit::default()
+        };
+        let paths: Vec<PathBuf> = (0..3)
+            .map(|index| {
+                let path = folder.path().join(format!("{index}.flac"));
+                std::fs::copy(fixtures.join("tagged.flac"), &path).unwrap();
+                Undo::new(folder.path().to_owned()).write(0, &path, &cover("cover.jpg")).unwrap();
+                path
+            })
+            .collect();
+        let new = Cover::read(&fixtures.join("cover.png")).unwrap();
+        let mut undo = Undo::new(folder.path().to_owned());
+        assert_eq!(undo.write(0, &paths[0], &cover("cover.png")), Ok(Outcome::Written));
+        assert!(undo.is_offered() && undo.shelf.file.is_some());
+
+        // No byte more goes on the shelf, as on a disk that is full.
+        undo.shelf.known.clear();
+        undo.shelf.file = Some(File::open(&paths[0]).unwrap());
+        for (track, path) in paths.iter().enumerate().skip(1) {
+            assert_eq!(undo.write(track as i64, path, &cover("cover.png")), Ok(Outcome::Written));
+            assert!(undo.shelf.file.is_none() && undo.files.is_empty(), "{track}");
+        }
+        assert!(!undo.is_offered());
+        for path in &paths {
+            let shown = crate::library::artwork::load_embedded_picture(path).unwrap();
+            assert_eq!(shown.as_deref(), Some(new.data()));
+        }
     }
 }

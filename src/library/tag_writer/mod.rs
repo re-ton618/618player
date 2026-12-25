@@ -52,7 +52,6 @@ use undo::{Kept, Left, Shelf};
 /// block holds, less what else is in one.
 const MOST_COVER: usize = 16 * 1024 * 1024 - 4096;
 
-const CHANGED_SINCE: &str = "The file changed since its tags were saved.";
 const CHANGES_OTHERS: &str =
     "Its tags cannot be written back as they are: other tags of it would change.";
 
@@ -329,12 +328,16 @@ pub(crate) enum WriteError {
     Invalid(String),
     /// The write was tried and did not come through.
     Failed(String),
+    /// The file is not as the save that is taken back left it: it is not
+    /// that save's any more.
+    Changed,
 }
 
 impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unwritable(why) | Self::Invalid(why) | Self::Failed(why) => f.write_str(why),
+            Self::Changed => f.write_str("The file changed since its tags were saved."),
         }
     }
 }
@@ -458,15 +461,25 @@ fn written(
     shelf: Option<&mut Shelf>,
     hooks: &Hooks,
 ) -> Result<(Outcome, Option<Kept>), WriteError> {
-    let edit = edit.tidied();
+    let mut edit = edit.tidied();
     if edit.is_empty() {
         return Ok((Outcome::Unchanged, None));
+    }
+    for id in [&mut edit.recording_id, &mut edit.release_id] {
+        if let Change::Set(id) = id {
+            *id = musicbrainz_id(id).ok_or_else(|| {
+                WriteError::Invalid(format!("\u{201c}{id}\u{201d} is no MusicBrainz id."))
+            })?;
+        }
     }
     let mut file = Opened::at(path)?;
     let was = file.loaded.snapshot();
     // What cannot be kept, for want of room on the disk, is no reason not
-    // to write.
-    let before = shelf.and_then(|shelf| file.loaded.before(&edit, shelf).ok());
+    // to write: what is kept already leaves that room to the file.
+    let before = shelf.and_then(|shelf| {
+        let before = file.loaded.before(&edit, shelf);
+        before.inspect_err(|_| shelf.clear()).ok()
+    });
     file.loaded.apply(&edit).map_err(WriteError::Invalid)?;
     let wanted = file.loaded.snapshot();
     if wanted == was {
@@ -500,10 +513,9 @@ fn taken_back(
     shelf: &mut Shelf,
     hooks: &Hooks,
 ) -> Result<(), WriteError> {
-    let changed = || WriteError::Failed(CHANGED_SINCE.to_owned());
     let mut file = Opened::at(path)?;
     if !kept.left.is(&file.metadata) || undo::whole(&file.loaded.snapshot()) != kept.left.said {
-        return Err(changed());
+        return Err(WriteError::Changed);
     }
     file.loaded.put_back(&kept.before, shelf).map_err(failed)?;
     file.replace(
@@ -511,6 +523,13 @@ fn taken_back(
         kept.modified,
         hooks,
     )
+}
+
+/// The MusicBrainz id `text` is, a UUID in small letters; none when it is
+/// anything else, as a list of them. The library tells albums apart by a
+/// release's, whatever it says.
+fn musicbrainz_id(text: &str) -> Option<String> {
+    super::identity::recording_id(text).filter(|id| id.eq_ignore_ascii_case(text))
 }
 
 /// A file whose tags are read, to be written with others.

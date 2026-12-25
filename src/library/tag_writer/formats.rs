@@ -29,7 +29,7 @@ use lofty::file::{AudioFile, FileType};
 use lofty::flac::FlacFile;
 use lofty::id3::v2::{
     AttachedPictureFrame, BinaryFrame, ExtendedTextFrame, Frame, FrameFlags, FrameId, Id3v2Tag,
-    Id3v2Version, TextInformationFrame, TimestampFrame, UniqueFileIdentifierFrame,
+    Id3v2TagFlags, Id3v2Version, TextInformationFrame, TimestampFrame, UniqueFileIdentifierFrame,
 };
 use lofty::iff::aiff::AiffFile;
 use lofty::iff::wav::WavFile;
@@ -122,6 +122,8 @@ pub(super) enum Loaded {
         beside: String,
         /// The file has none yet: this is what one starts with.
         made: bool,
+        /// The version it is written as.
+        version: Id3v2Version,
     },
     Flac(Box<FlacFile>),
     Ogg(VorbisComments),
@@ -212,7 +214,12 @@ fn read(path: &Path, kind: Kind, mode: ParsingMode) -> Result<Loaded, LoftyError
 fn id3(tag: Option<Id3v2Tag>, older: Option<Tag>, beside: String) -> Loaded {
     let made = tag.is_none();
     let tag = tag.unwrap_or_else(|| older.map(upgraded).unwrap_or_default());
-    Loaded::Id3 { tag, beside, made }
+    Loaded::Id3 {
+        version: tag.original_version(),
+        tag,
+        beside,
+        made,
+    }
 }
 
 /// An older tag as an ID3v2.4 one. Its year is that tag's date, which is
@@ -296,8 +303,16 @@ impl Loaded {
     pub(super) fn snapshot(&self) -> Vec<Said> {
         let mut all = Snapshot::default();
         match self {
-            Self::Id3 { tag, beside, .. } => {
-                all.say("flags".to_owned(), format!("{:?}", tag.flags()));
+            Self::Id3 {
+                tag,
+                beside,
+                version,
+                ..
+            } => {
+                // A tag of nothing is written as none, and none has these.
+                if tag.into_iter().next().is_some() {
+                    all.say(TAG.to_owned(), format!("{version:?} {:?}", tag.flags()));
+                }
                 all.say("beside".to_owned(), beside.clone());
                 for frame in tag {
                     all.say(frame_name(frame), frame_said(frame));
@@ -322,14 +337,15 @@ impl Loaded {
                 say_pictures(comments.pictures(), &mut all);
             }
             Self::Mp4(ilst) => {
+                // An atom with all it holds: two of a name with a value
+                // each are not one with both.
                 for atom in ilst {
-                    for data in atom.data() {
-                        let picture = match data {
-                            AtomData::Picture(picture) => hash(picture.data()),
-                            _ => String::new(),
-                        };
-                        all.say(atom_name(atom.ident()), format!("{data:?} {picture}"));
-                    }
+                    let data = atom.data().map(|data| match data {
+                        AtomData::Picture(picture) => format!("{data:?} {}", hash(picture.data())),
+                        data => format!("{data:?}"),
+                    });
+                    let data: Vec<String> = data.collect();
+                    all.say(atom_name(atom.ident()), data.join("\0"));
                 }
             }
         }
@@ -574,9 +590,18 @@ impl Loaded {
             },
             ..edit.clone()
         };
+        let tag = match self {
+            Self::Id3 { tag, version, .. } => Itself::Id3(*version, *tag.flags()),
+            Self::Flac(file) => Itself::Comments(
+                file.vorbis_comments().map(|comments| comments.vendor().to_owned()),
+            ),
+            Self::Ogg(comments) => Itself::Comments(Some(comments.vendor().to_owned())),
+            Self::Mp4(_) => Itself::Atoms,
+        };
         Ok(Before {
             edit,
             made: matches!(self, Self::Id3 { made: true, .. }),
+            tag,
             items,
             pictures,
         })
@@ -587,7 +612,11 @@ impl Loaded {
     pub(super) fn put_back(&mut self, before: &Before, shelf: &mut Shelf) -> io::Result<()> {
         let edit = &before.edit;
         match self {
-            Self::Id3 { tag, .. } => {
+            Self::Id3 { tag, version, .. } => {
+                if let Itself::Id3(was, flags) = &before.tag {
+                    *version = *was;
+                    tag.set_flags(*flags);
+                }
                 let mut frames: Vec<Frame<'static>> = if before.made {
                     Vec::new()
                 } else {
@@ -614,13 +643,15 @@ impl Loaded {
                     };
                     frames.insert((*place).min(frames.len()), frame);
                 }
-                // Emptied, not made anew: the tag keeps its version.
                 tag.retain(|_| false);
                 for frame in frames {
                     tag.insert(frame);
                 }
             }
             Self::Flac(file) => {
+                if file.vorbis_comments().is_none() {
+                    file.set_vorbis_comments(VorbisComments::default());
+                }
                 if let Some(comments) = file.vorbis_comments_mut() {
                     put_back_comments(comments, before);
                     if edit.changes_cover() {
@@ -666,9 +697,8 @@ impl Loaded {
                         atoms.insert((*place).min(atoms.len()), atom);
                     }
                 }
-                for atom in atoms {
-                    ilst.insert(atom);
-                }
+                *ilst = as_listed(atoms)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
             }
         }
         Ok(())
@@ -680,7 +710,11 @@ impl Loaded {
         file.rewind()?;
         let options = WriteOptions::default();
         match self {
-            Self::Id3 { tag, .. } if tag.original_version() == Id3v2Version::V3 => {
+            Self::Id3 {
+                tag,
+                version: Id3v2Version::V3,
+                ..
+            } => {
                 let mut options = options;
                 let options = options.use_id3v23(true);
                 let flags = *tag.flags();
@@ -724,6 +758,7 @@ pub(super) struct Before {
     edit: Edit,
     /// The file had no tag of this form. The one the edit made goes.
     made: bool,
+    tag: Itself,
     /// The frames, comments or atoms, each with the place it had among all
     /// of the tag's, in that order.
     items: Vec<(usize, Item)>,
@@ -735,6 +770,16 @@ impl Before {
     pub(super) fn changes_cover(&self) -> bool {
         self.edit.changes_cover()
     }
+}
+
+/// What a tag is beside what it holds. An edit that empties a tag takes it
+/// out of the file, and this with it.
+#[derive(Debug)]
+enum Itself {
+    Id3(Id3v2Version, Id3v2TagFlags),
+    /// The name of what made the comments, where there are any.
+    Comments(Option<String>),
+    Atoms,
 }
 
 #[derive(Debug)]
@@ -807,6 +852,9 @@ fn kept_comments(comments: &VorbisComments, edit: &Edit) -> Vec<(usize, Item)> {
 }
 
 fn put_back_comments(comments: &mut VorbisComments, before: &Before) {
+    if let Itself::Comments(Some(vendor)) = &before.tag {
+        comments.set_vendor(vendor.clone());
+    }
     let mut items: Vec<(String, String)> = comments
         .take_items()
         .filter(|(key, _)| !touches(&before.edit, key))
@@ -907,6 +955,11 @@ impl Snapshot {
     }
 }
 
+/// What an ID3v2 tag goes by itself, and the name of what made comments.
+/// Both go with the last thing a tag holds.
+const TAG: &str = "tag";
+const VENDOR: &str = "vendor";
+
 /// What the pictures of a FLAC or Ogg file go by.
 const PICTURE: &str = "picture";
 
@@ -978,8 +1031,7 @@ pub(super) fn touches(edit: &Edit, name: &str) -> bool {
             ],
         ),
         (cover, &["APIC", PICTURE, "covr"]),
-        // The name of what made the comments goes with the last of them.
-        (true, &["vendor"]),
+        (true, &[TAG, VENDOR]),
     ];
     fields
         .iter()
@@ -1288,7 +1340,7 @@ fn apply_id3(tag: &mut Id3v2Tag, edit: &Edit) -> Result<(), String> {
 /// Says the comments, but for the pictures among them: each by its key,
 /// which is one in any case.
 fn say_comments(comments: &VorbisComments, all: &mut Snapshot) {
-    all.say("vendor".to_owned(), comments.vendor().to_owned());
+    all.say(VENDOR.to_owned(), comments.vendor().to_owned());
     for (key, value) in comments.items() {
         all.say(key.to_ascii_uppercase(), format!("{key}={value}"));
     }
@@ -1429,9 +1481,43 @@ fn atom_pair(ilst: &Ilst, ident: &[u8; 4]) -> (Option<u16>, Option<u16>) {
     (read(2), read(4))
 }
 
-/// Has `ilst` hold `atom` in the place of whatever it has of `ident`.
+/// The atoms in this order, two of one name apart. Lofty adds an atom to
+/// the one of its name and keeps them apart only as it reads them: so they
+/// are written, into a file of nothing else in memory, and read.
+fn as_listed(atoms: Vec<Atom<'static>>) -> Result<Ilst, LoftyError> {
+    let holding = |name: &[u8; 4], held: &[u8]| -> io::Result<Vec<u8>> {
+        let size = u32::try_from(held.len() + 8)
+            .map_err(|_| io::Error::other("the tags are larger than an M4A file holds"))?;
+        Ok([&size.to_be_bytes(), name, held].concat())
+    };
+    let mut held = Vec::new();
+    for atom in atoms {
+        let mut alone = Ilst::default();
+        alone.insert(atom);
+        let mut bytes = Vec::new();
+        alone.dump_to(&mut bytes, WriteOptions::default())?;
+        // Within a list of its own, whose size and name come first.
+        held.extend_from_slice(bytes.get(8..).unwrap_or_default());
+    }
+    if held.is_empty() {
+        return Ok(Ilst::default());
+    }
+    let mut file = holding(b"ftyp", b"M4A \0\0\0\0")?;
+    let list = [&[0; 4], holding(b"ilst", &held)?.as_slice()].concat();
+    file.extend(holding(b"moov", &holding(b"udta", &holding(b"meta", &list)?)?)?);
+    let options = ParseOptions::new().read_properties(false).parsing_mode(ParsingMode::Strict);
+    let read = Mp4File::read_from(&mut io::Cursor::new(file), options)?;
+    Ok(read.ilst().cloned().unwrap_or_default())
+}
+
+/// Has `ilst` hold `atom` in the place of whatever it has of `ident`, in
+/// whichever letters that is named.
 fn set_atom(ilst: &mut Ilst, ident: &AtomIdent<'_>, atom: Option<Atom<'static>>) {
-    ilst.retain(|other| other.ident() != ident);
+    let name = atom_name(ident);
+    ilst.retain(|other| match other.ident() {
+        AtomIdent::Fourcc(_) => other.ident() != ident,
+        AtomIdent::Freeform { .. } => !atom_name(other.ident()).eq_ignore_ascii_case(&name),
+    });
     if let Some(atom) = atom {
         ilst.insert(atom);
     }
