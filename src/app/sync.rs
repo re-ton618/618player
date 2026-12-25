@@ -747,6 +747,13 @@ fn linked(model: &mut Model, event: Event) -> Vec<Effect> {
             if state.strayed.is_some_and(|device| state.ready(device).is_some()) {
                 state.strayed = None;
             }
+            if was_ready
+                && !state.is_ready()
+                && let Some(Run { stage: Stage::Going(going), .. }) = &mut state.run
+            {
+                going.to.halt();
+                going.from.halt();
+            }
             if !was_ready && state.is_ready() {
                 return came_back(model);
             }

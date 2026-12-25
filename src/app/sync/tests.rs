@@ -1055,6 +1055,37 @@ fn an_app_that_says_it_closes_ends_the_sync_at_once_and_a_silent_one_is_not_prom
 }
 
 #[test]
+fn a_sync_whose_device_is_away_tells_how_much_came_and_no_speed() {
+    let mut pair = Pair::new(&["One", "Two"], &[]);
+    pair.holds = true;
+    pair.compare(COMPUTER);
+    pair.press(COMPUTER, Message::StartPressed);
+    let from = pair.apps[COMPUTER].id;
+    let moves = |pair: &mut Pair, file, step| {
+        pair.tell(PHONE, Event::File { device: from, way: Way::From, file, step });
+        pair.run();
+    };
+    moves(&mut pair, 1, Step::Begun { of: 0, name: "One.flac".to_owned(), size: 1_000 });
+    // What is told first may be there from before.
+    moves(&mut pair, 1, Step::Moved(100));
+    moves(&mut pair, 1, Step::Moved(300));
+    pair.apps[PHONE].model.clock = || moment(102_000);
+    moves(&mut pair, 1, Step::Moved(500));
+    let figures = |pair: &Pair| match pair.apps[PHONE].shown() {
+        Shown::Going { from: Some(from), .. } => from.figures,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(figures(&pair), "500 bytes of 2.0 KB \u{b7} 100 bytes/s \u{b7} 15 seconds left");
+    pair.meet(false);
+    assert_eq!(figures(&pair), "500 bytes of 2.0 KB");
+    // Nor is the time away counted once it goes on.
+    pair.apps[PHONE].model.clock = || moment(110_000);
+    pair.meet(true);
+    moves(&mut pair, 1, Step::Moved(600));
+    assert_eq!(figures(&pair), "600 bytes of 2.0 KB");
+}
+
+#[test]
 fn what_cannot_be_read_ends_the_sync() {
     let mut pair = Pair::new(&["One"], &[]);
     pair.meet(true);
