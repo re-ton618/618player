@@ -11,7 +11,7 @@ use super::columns;
 use crate::app::listing::Listing;
 use crate::app::selection::{self, About, Item, Of};
 use crate::app::store::Store;
-use crate::app::{opinions, tag_editor, Layout, Message};
+use crate::app::{musicbrainz, opinions, tag_editor, Layout, Message};
 use crate::library::Rating;
 use crate::ui::{
     menu_choice, menu_divider, menu_line, menu_row, menu_submenu, menu_submenu_showing,
@@ -49,7 +49,11 @@ fn send(store: Store, songs: &Rc<[i64]>, message: fn(Vec<i64>) -> Message) -> im
 
 fn rows(menu: MenuRows, store: Store, item: Item, about: &About) -> MenuRows {
     let one = about.songs.first().copied().filter(|_| about.rows == 1);
-    let in_playlist = matches!(item, Item::Listed(Listing::Playlist, _));
+    // Out of one that fills itself no song is taken by hand.
+    let in_playlist = matches!(item, Item::Listed(Listing::Playlist, _))
+        && store.peek(|model| {
+            model.playlists.chosen().is_some_and(|playlist| playlist.smart.is_none())
+        });
     // Files that are gone, which the queue still names, can be thought of
     // and kept in a playlist, but not played or shown.
     let present = !about.files.is_empty();
@@ -99,6 +103,12 @@ fn rows(menu: MenuRows, store: Store, item: Item, about: &About) -> MenuRows {
         });
         menu.when(one.is_none(), |menu| menu.child(menu_divider()))
             .child(menu_row("Edit Tags\u{2026}", edit))
+            .when_some(one, |menu, track| {
+                menu.child(menu_row("Look Up on MusicBrainz\u{2026}", move || {
+                    let look = musicbrainz::Message::TrackPressed(track);
+                    store.dispatch(Message::MusicBrainz(look))
+                }))
+            })
     })
     .when(present, |menu| delete(menu, store, about))
 }
@@ -122,8 +132,7 @@ fn add_to_playlist(store: Store, about: &About) -> impl IntoElement {
     let playlists = store.select(|model| {
         model
             .playlists
-            .list()
-            .iter()
+            .by_hand()
             .map(|playlist| (playlist.id, SharedString::from(playlist.name.clone())))
             .collect::<Vec<_>>()
     });

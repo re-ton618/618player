@@ -6,6 +6,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use std::num::NonZeroU32;
+
+use super::smart::{By, Limit, Smart};
 use super::cache::Cache;
 use super::catalog::Catalog;
 use super::filter::{matching_track_indices, SortColumn, SortDirection};
@@ -76,7 +79,7 @@ fn metadata(index: usize) -> Metadata {
 }
 
 /// The `index`th track of the made-up library, as the model holds it.
-pub(super) fn generated_track(index: usize) -> Track {
+pub(crate) fn generated_track(index: usize) -> Track {
     let relative_path = relative_path(index);
     Track::new(
         FileRecord {
@@ -231,6 +234,23 @@ fn scale_of_search_sort_and_catalog_at_50_000_tracks() {
             matching_track_indices(&tracks, "", column, SortDirection::Descending)
         });
     }
+    for (what, rules, by, limit) in [
+        ("all by artist", "", By::Artist, None),
+        ("50 most played", "", By::Plays, NonZeroU32::new(50).map(Limit::Songs)),
+        ("random, by three rules", "genre:genre year:1990-1999 plays:0", By::Random(1), None),
+        ("an hour of random", "", By::Random(1), NonZeroU32::new(60).map(Limit::Minutes)),
+    ] {
+        let smart = Smart {
+            rules: super::query::rules(rules),
+            by,
+            descending: true,
+            limit,
+        };
+        let songs = timed(&format!("smart playlist: {what}"), || {
+            smart.fill(&tracks, super::Moment::now())
+        });
+        println!("    {} tracks", songs.len());
+    }
     let catalog = timed("catalog: albums and artists of 50,000 tracks", || {
         Catalog::of(&tracks)
     });
@@ -316,18 +336,18 @@ fn scale_of_a_scan_of_50_000_files() {
         }
     });
     let found = timed("disk: walking 50,000 files, with their identities", || {
-        scanner::scan(&root, &root, &mut |_: &Path, _, _| false)
+        scanner::scan(&root, &root, &mut |_: &Path, _, _| false).unwrap()
     });
     assert_eq!(found.len(), TRACKS);
     assert!(found.iter().all(|file| file.file_identity.is_some()));
     // A launch with nothing changed: no file is opened for its identity.
     let found = timed("disk: walking 50,000 files, every one known", || {
-        scanner::scan(&root, &root, &mut |_: &Path, _, _| true)
+        scanner::scan(&root, &root, &mut |_: &Path, _, _| true).unwrap()
     });
     assert_eq!(found.len(), TRACKS);
     let album = root.join("Artist 0").join("Album 3");
     let found = timed("disk: walking one album folder", || {
-        scanner::scan(&root, &album, &mut |_: &Path, _, _| false)
+        scanner::scan(&root, &album, &mut |_: &Path, _, _| false).unwrap()
     });
     assert_eq!(found.len(), ALBUM_SIZE);
 }

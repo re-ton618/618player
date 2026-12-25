@@ -34,6 +34,11 @@
 //! it is and no longer than a room sends, and counts once its hash is the
 //! one the guest said.
 //!
+//! Two players whose users trust each other know each other again over the
+//! connection itself, before the host's user is asked about the guest
+//! ([`trust`]): what they write of it goes between the other frames, on the
+//! same stream.
+//!
 //! Whoever connects is another player too, and one that has shown nothing
 //! yet. An endpoint takes of a connection only what a room's own end
 //! sends, and says so as the connection is made ([`host_transport`],
@@ -43,6 +48,8 @@
 //!
 //! The link's thread waits for a room to be opened or joined, and runs a
 //! runtime only while there is one.
+
+mod trust;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
@@ -62,14 +69,16 @@ use tokio::sync::mpsc::{channel, unbounded_channel, Sender, UnboundedReceiver, U
 use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout, MissedTickBehavior};
 
-use super::wire::{self, Frame, Stand};
+use super::friends::{Book, Meeting, News, Role, Standing, Together, Word, RECOGNISE_TIME};
+use super::wire::{self, Frame, Sealed, Stand};
 use super::{
-    note, Carrying, Command, Entered, Event, Heard, Invite, Mine, Programme, Reactions, Reply, Requested, Timing,
+    note, Carrying, Command, Entered, Event, Heard, Invite, Member, Mine, Programme, Reactions, Reply, Requested, Timing,
     COVER_SIDE, HASH_LENGTH, KEY_LENGTH, MOST_ARRIVED, MOST_COVER, MOST_LISTED, MOST_PLAYS,
     MOST_REQUESTS, MOST_TRACK, SECRET_LENGTH,
 };
 use crate::audio::{Arriving, Clock, Timeline};
 use crate::library::{Gains, TrackIdentity};
+use trust::{coming, Coming, Trusting, Waiting};
 
 /// What the two ends of a room's connection agree to speak.
 const ALPN: &[u8] = b"618player/room/1";
@@ -79,6 +88,7 @@ const REFUSED: u32 = 1;
 const FULL: u32 = 2;
 const REMOVED: u32 = 3;
 const CLOSED: u32 = 4;
+const TOO_MUCH: u32 = 5;
 /// Why a file's stream was cut short: its guest wants other bytes, or the
 /// host has the file no more.
 const MOVED_ON: u32 = 1;
@@ -93,6 +103,9 @@ const MOST_ADMITTING: usize = 8;
 /// The bytes of the frame that asks, and of any a guest says after, at
 /// most.
 const MOST_ASK: usize = 4096;
+/// The frames a guest reads before its host's word, at most: a friend sends
+/// one more than that word.
+const MOST_BEFORE: usize = 16;
 /// The streams a guest takes files on at once: one for what plays, one for
 /// what follows, and those being cut short as others take over.
 const MOST_STREAMS: u32 = 8;
@@ -253,6 +266,7 @@ pub(super) fn run(
     mut emit: impl FnMut(Event) -> bool,
     carrying: &Carrying,
     clock: &Clock,
+    book: &Book,
 ) {
     let mut next = None;
     while let Some(command) = next.take().or_else(|| commands.blocking_recv()) {
@@ -269,7 +283,7 @@ pub(super) fn run(
             .build();
         match runtime {
             Ok(runtime) => {
-                next = runtime.block_on(room(command, &mut commands, &mut emit, clock));
+                next = runtime.block_on(room(command, &mut commands, &mut emit, (clock, book)));
                 if next.is_none() {
                     carrying.set(false);
                 }
@@ -295,7 +309,7 @@ async fn room(
     first: Command,
     commands: &mut UnboundedReceiver<Command>,
     emit: &mut impl FnMut(Event) -> bool,
-    clock: &Clock,
+    (clock, book): (&Clock, &Book),
 ) -> Option<Command> {
     match first {
         Command::Open {
@@ -322,6 +336,7 @@ async fn room(
                     name,
                     keeping,
                     clock: clock.clone(),
+                    book: book.clone(),
                 };
                 let next = host(endpoint, session, invite, hosting, commands, emit).await;
                 note("the room is closed");
@@ -369,6 +384,7 @@ async fn room(
                         patience: CONNECT_TIME,
                         folder,
                         own,
+                        book: book.clone(),
                     };
                     guest(endpoint, asking, session, commands, emit).await
                 }
@@ -376,6 +392,7 @@ async fn room(
         }
         Command::Answer { .. }
         | Command::Remove(_)
+        | Command::Trust { .. }
         | Command::Tell(_)
         | Command::Show(_)
         | Command::Carry { .. }
@@ -413,6 +430,7 @@ async fn until_left<T>(
                 Some(
                     Command::Answer { .. }
                     | Command::Remove(_)
+                    | Command::Trust { .. }
                     | Command::Tell(_)
                     | Command::Show(_)
                     | Command::Carry { .. }
@@ -488,6 +506,8 @@ struct Hosting {
     keeping: bool,
     /// Where the engine tells what is heard.
     clock: Clock,
+    /// Whom this player's user trusts.
+    book: Book,
 }
 
 /// Someone who showed the invite, as the host's loop keeps them.
@@ -506,9 +526,16 @@ enum Met {
         name: String,
         sound: bool,
         votes: bool,
+        standing: Standing,
         connection: Connection,
         decide: oneshot::Sender<bool>,
         orders: UnboundedSender<Order>,
+    },
+    /// How the host's user and the guest's stand has changed.
+    Trust {
+        peer: u64,
+        standing: Standing,
+        news: Option<News>,
     },
     /// The guest asks for tracks of its own to be queued: all of them.
     Requested {
@@ -547,6 +574,8 @@ enum Order {
     Reply { request: u32, reply: Reply },
     /// The file of a track of a request the host took is fetched into `to`.
     Fetch { request: u32, index: u32, to: PathBuf },
+    /// What the host's user says about trusting the guest.
+    Trust(Word),
 }
 
 /// What a guest asked its host to queue, as the guest's task keeps it
@@ -706,6 +735,9 @@ struct Door {
     secret: [u8; SECRET_LENGTH],
     /// What the host is called.
     name: Arc<str>,
+    /// The host's own endpoint, and whom its user trusts.
+    me: EndpointId,
+    book: Book,
     met: UnboundedSender<Met>,
     said: watch::Receiver<Said>,
     /// When the room was opened: where the host's clock starts.
@@ -732,6 +764,8 @@ async fn host(
     let door = Door {
         secret: invite.secret,
         name: hosting.name.into(),
+        me: endpoint.id(),
+        book: hosting.book,
         met,
         said,
         opened,
@@ -859,6 +893,11 @@ async fn host(
                         relayed.pop_first();
                     }
                 }
+                Some(Command::Trust { peer, word }) => {
+                    if let Some(peer) = peers.get(&peer) {
+                        let _ = peer.orders.send(Order::Trust(word));
+                    }
+                }
                 // A guest's to be asked.
                 Some(Command::Own { .. } | Command::React { .. } | Command::Vote { .. }) => {}
                 // Who is gone is asked nothing: the app is told it left.
@@ -910,14 +949,19 @@ async fn host(
                 }
             }
             Some(met) = meets.recv() => match met {
-                Met::Asked { peer, name, sound, votes, connection, decide, orders } => {
+                Met::Asked { peer, name, sound, votes, standing, connection, decide, orders } => {
                     if peers.len() < MOST_PEOPLE {
                         let decide = Some(decide);
                         peers.insert(peer, Peer { connection, decide, orders });
-                        listening = emit(Heard::Asked { peer, name, sound, votes });
+                        listening = emit(Heard::Asked { peer, name, sound, votes, standing });
                     } else {
                         note(format_args!("connection {peer} was turned away: the room is full"));
                         connection.close(VarInt::from_u32(FULL), b"full");
+                    }
+                }
+                Met::Trust { peer, standing, news } => {
+                    if peers.contains_key(&peer) {
+                        listening = emit(Heard::Trust { peer, standing, news });
                     }
                 }
                 // Not of who was removed meanwhile.
@@ -1003,8 +1047,9 @@ fn micros(time: Duration) -> u64 {
 }
 
 /// One connection to the host, from its handshake to its end: it has
-/// [`ASK_TIME`] to show the invite, then waits for the host's word, and
-/// once let in is told what plays and shown its cover whenever they
+/// [`ASK_TIME`] to show the invite, and a moment more to prove that it is a
+/// friend when it says so, then waits for the host's word, and once let in
+/// is told what plays and shown its cover whenever they
 /// change, and sent its sound when its player has any.
 async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphorePermit) {
     let asked = timeout(ASK_TIME, async {
@@ -1037,7 +1082,7 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
             return;
         }
     };
-    let (name, sound, own, plays, reacts, votes) = match Frame::read(&frame) {
+    let (name, sound, own, plays, reacts, votes, friends) = match Frame::read(&frame) {
         Some(Frame::Ask {
             secret,
             name,
@@ -1046,7 +1091,8 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
             plays,
             reacts,
             votes,
-        }) if same(&secret, &door.secret) => (name, sound, own, plays, reacts, votes),
+            friends,
+        }) if same(&secret, &door.secret) => (name, sound, own, plays, reacts, votes, friends),
         _ => {
             note(format_args!(
                 "connection {peer} was turned away: it did not show the room's invite"
@@ -1056,14 +1102,51 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
         }
     };
 
-    let (decide, decided) = oneshot::channel();
+    let mut waiting = Waiting::new(recv);
+    // One whose player knows of friends may be one, whatever it is called.
+    let greeted = friends.filter(|_| sound).and_then(|greeting| {
+        let meeting = trust::meeting(&door.book, &connection, door.me, Role::Host, &door.secret, &name);
+        meeting.map(|meeting| (meeting, greeting))
+    });
+    let mut meeting = None;
+    if let Some((mut met, Sealed(greeting))) = greeted {
+        let answer = tokio::task::block_in_place(|| met.greeted(&greeting));
+        if let Some(answer) = answer {
+            if send.write_all(&trust::written(vec![answer])).await.is_err() {
+                return;
+            }
+            let proving = timeout(RECOGNISE_TIME, async {
+                while met.awaits_proof() {
+                    let letter = waiting.letter().await?;
+                    tokio::task::block_in_place(|| met.hear(&letter));
+                }
+                Some(())
+            });
+            tokio::select! {
+                // One that takes longer is asked about like any other.
+                proved = proving => if let Ok(None) = proved {
+                    turn_away(peer, &connection);
+                    return;
+                },
+                why = connection.closed() => {
+                    note(format_args!("connection {peer} went before it was asked about: {why}"));
+                    return;
+                }
+            }
+        }
+        meeting = Some(met);
+    }
+
+    let mut standing = meeting.as_ref().map(Meeting::standing).unwrap_or_default();
+    let (decide, mut decided) = oneshot::channel();
     let (order, orders) = unbounded_channel();
     let asked = Met::Asked {
         peer,
-        name,
+        name: name.clone(),
         sound,
         // Without sound, nothing it says is heard.
         votes: votes && sound,
+        standing,
         connection: connection.clone(),
         decide,
         orders: order,
@@ -1072,13 +1155,31 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
         return;
     }
     note(format_args!("connection {peer} showed the invite and asks to be let in"));
-    let accepted = tokio::select! {
-        // No word: the room is full, or closed.
-        decided = decided => decided.unwrap_or(false),
-        why = connection.closed() => {
-            note(format_args!("connection {peer} went before the host's word: {why}"));
-            let _ = door.met.send(Met::Gone(peer));
-            return;
+    let accepted = loop {
+        tokio::select! {
+            // No word: the room is full, or closed.
+            decided = &mut decided => break decided.unwrap_or(false),
+            why = connection.closed() => {
+                note(format_args!("connection {peer} went before the host's word: {why}"));
+                let _ = door.met.send(Met::Gone(peer));
+                return;
+            }
+            letter = waiting.letter() => match (letter, &mut meeting) {
+                // It proved late who it is.
+                (Some(letter), Some(meeting)) => {
+                    let said = tokio::task::block_in_place(|| meeting.hear(&letter));
+                    if said.news.is_some() {
+                        standing = meeting.standing();
+                        let _ = door.met.send(Met::Trust { peer, standing, news: said.news });
+                    }
+                }
+                (Some(_), None) => {}
+                (None, _) => {
+                    turn_away(peer, &connection);
+                    let _ = door.met.send(Met::Gone(peer));
+                    return;
+                }
+            },
         }
     };
     if !accepted {
@@ -1102,26 +1203,37 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
         keeping: door.said.borrow().keeping,
         me: Some(peer),
         reacts: true,
+        friends: meeting.is_some(),
     };
     match send.write_all(&accepted.written()).await {
         Ok(()) => {
-            let recv = sound.then_some(recv);
+            let says = sound.then(|| waiting.let_in()).flatten();
             let Frame::Accepted { keeping, .. } = accepted else {
                 return;
             };
+            // From here on the two may trust each other: it reads the same
+            // in what it was sent.
+            let together = tokio::task::block_in_place(|| meeting.map(|meeting| meeting.let_in(&name)));
             let room = (door.opened, keeping, own, reacts);
             let host = (orders, door.met.clone());
-            serve(peer, &mut send, recv, door.said, &connection, room, host).await;
+            let trusting = Trusting::new(together, standing);
+            serve(peer, &mut send, (says, sound), door.said, &connection, room, (host, trusting)).await;
         }
         Err(error) => note(format_args!("connection {peer} could not be let in: {error}")),
     }
     let _ = door.met.send(Met::Gone(peer));
 }
 
+/// Ends the connection of one that waits and does not stop saying things.
+fn turn_away(peer: u64, connection: &Connection) {
+    note(format_args!("connection {peer} was turned away: it says too much for one who waits"));
+    connection.close(VarInt::from_u32(TOO_MUCH), b"too much");
+}
+
 /// Has a guest told what plays and shown its cover, as the host said them
 /// last and whenever it says either anew, until the guest's connection
-/// ends or the room does. One whose player has sound (`recv`, what it
-/// says) is offered the files of what plays and what follows, sent the
+/// ends or the room does. One whose player has sound (and `says` this) is
+/// offered the files of what plays and what follows, sent the
 /// bytes of them it wants (one that plays its own copies, `own`, is told
 /// what song each is, and sent no byte of a named one it does not want),
 /// and told where what plays is, what the host's
@@ -1132,19 +1244,19 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
 /// on what it makes of them itself. One the host lets (`orders`, what the host asks of this task)
 /// is taken requests of, which the host's loop is told (`met`) once they
 /// are whole, and sends the files the host fetches of those it took: one
-/// at a time, on streams taken only meanwhile.
+/// at a time, on streams taken only meanwhile. The letters of the two about
+/// trusting each other are read and written here too (`trusting`).
 async fn serve(
     peer: u64,
     send: &mut SendStream,
-    recv: Option<RecvStream>,
+    (says, sound): (Option<Coming>, bool),
     mut said: watch::Receiver<Said>,
     connection: &Connection,
     (opened, kept, own, reacts): (Instant, bool, bool, bool),
-    (mut orders, met): (UnboundedReceiver<Order>, UnboundedSender<Met>),
+    ((mut orders, met), mut trusting): ((UnboundedReceiver<Order>, UnboundedSender<Met>), Trusting),
 ) {
-    let sound = recv.is_some();
     let (asked, mut asks) = channel(FRAMES_WAITING);
-    let reading = recv.map(|recv| tokio::spawn(read_frames(recv, MOST_ASK, asked)));
+    let reading = says.map(|says| tokio::spawn(read_frames(says, MOST_ASK, asked)));
     let (summed, mut sums) = unbounded_channel();
     let mut has = Said::default();
     // The files it was offered, whether it was told it may keep what
@@ -1192,6 +1304,14 @@ async fn serve(
                 let _ = met.send(Met::Voted { peer, play, skip });
             } else if let Some((play, reactions)) = reactions.pop_last() {
                 let _ = met.send(Met::Reacted { peer, play, reactions });
+            }
+        }
+        while let Some(came) = trusting.read() {
+            if let Some((standing, news)) = came.told {
+                let _ = met.send(Met::Trust { peer, standing, news });
+            }
+            if send.write_all(&trust::written(came.letters)).await.is_err() {
+                break 'served;
             }
         }
         let latest = said.borrow_and_update().clone();
@@ -1328,6 +1448,10 @@ async fn serve(
                         vote = Some((play, skip));
                         None
                     }
+                    Some(Frame::Friend(letter)) => {
+                        trusting.take(letter);
+                        None
+                    }
                     Some(Frame::React { play, reactions: now }) => {
                         reactions.insert(play, now);
                         while reactions.len() > MOST_PLAYS {
@@ -1422,6 +1546,18 @@ async fn serve(
             }
             Some(order) = orders.recv() => {
                 let frame = match order {
+                    Order::Trust(word) => {
+                        let Some(came) = trusting.say(word) else {
+                            continue;
+                        };
+                        if let Some((standing, news)) = came.told {
+                            let _ = met.send(Met::Trust { peer, standing, news });
+                        }
+                        if send.write_all(&trust::written(came.letters)).await.is_err() {
+                            break;
+                        }
+                        None
+                    }
                     Order::Let(now) => {
                         let news = lets != now;
                         lets = now;
@@ -1712,21 +1848,26 @@ impl Pace {
     }
 }
 
-/// Passes on the frames that come in on `recv`, none longer than `most`,
-/// until the stream ends or nobody takes them: no faster than a room's
+/// Passes on the frames that come in, `first` the one that is waited for
+/// already, and none after it longer than `most`, until the stream ends or nobody takes them: no faster than a room's
 /// frames come ([`Pace`]) and no further ahead of whoever takes them than
 /// `frames` holds, so that what an end sends beyond that waits at that
 /// end, and is held nowhere here.
-async fn read_frames(mut recv: RecvStream, most: usize, frames: Sender<Vec<u8>>) {
+async fn read_frames(first: Coming, most: usize, frames: Sender<Vec<u8>>) {
     let each = Duration::from_secs(1) / FRAMES_A_SECOND;
     let mut pace = Pace::new(MOST_FRAMES, each, Instant::now());
-    while let Some(frame) = read(&mut recv, most).await {
+    let Some((mut recv, frame)) = first.await else {
+        return;
+    };
+    let mut next = Some(frame);
+    while let Some(frame) = next {
         while let Some(wait) = pace.take(Instant::now()) {
             tokio::time::sleep(wait).await;
         }
         if frames.send(frame).await.is_err() {
             return;
         }
+        next = read(&mut recv, most).await;
     }
 }
 
@@ -1743,6 +1884,8 @@ struct Asking {
     /// This player plays its own copy of what the room plays, when it
     /// has one.
     own: bool,
+    /// Whom this player's user trusts.
+    book: Book,
 }
 
 /// Asks the host to be let into its room and stays in it until it ends or
@@ -1772,10 +1915,14 @@ async fn guest(
                     let _ = own.send((track, mine));
                 }
                 Some(Command::React { play, reactions }) => {
-                    let _ = word.send(Frame::React { play, reactions });
+                    let _ = word.send(Says::Of(Frame::React { play, reactions }));
                 }
                 Some(Command::Vote { play, skip }) => {
-                    let _ = word.send(Frame::Vote { play, skip });
+                    let _ = word.send(Says::Of(Frame::Vote { play, skip }));
+                }
+                // The host is who a guest's connection is to.
+                Some(Command::Trust { peer: _, word: said }) => {
+                    let _ = word.send(Says::Trust(said));
                 }
                 // A host's to be asked.
                 Some(
@@ -1818,18 +1965,26 @@ type Asks = (u32, Option<String>, Vec<(Requested, PathBuf)>);
 /// track, and its own file of the song when it has one.
 type Owns = (u32, Option<Mine>);
 
+/// What a guest's user says, as its link is given it.
+enum Says {
+    /// Of what plays, as it is told.
+    Of(Frame),
+    /// About trusting the host.
+    Trust(Word),
+}
+
 /// A guest's side of its connection: what came of asking, then what the
 /// host tells, then why it ended. What the guest asks its host to queue
 /// meanwhile comes in on `asks`, its word on the tracks the host names on
-/// `owns`, and what it says of what plays on `words`.
+/// `owns`, and what else it says on `words`.
 async fn visit(
     endpoint: Endpoint,
     mut asking: Asking,
     heard: UnboundedSender<Heard>,
-    says: (UnboundedReceiver<Asks>, UnboundedReceiver<Owns>, UnboundedReceiver<Frame>),
+    says: (UnboundedReceiver<Asks>, UnboundedReceiver<Owns>, UnboundedReceiver<Says>),
 ) {
     let folder = std::mem::take(&mut asking.folder);
-    let (connection, send, mut recv, entered) = match enter(&endpoint, asking).await {
+    let (connection, send, mut recv, entered, trusting) = match enter(&endpoint, asking).await {
         Ok(entered) => entered,
         Err(why) => {
             note(format_args!("the room was not joined: {why}"));
@@ -1846,7 +2001,7 @@ async fn visit(
         return;
     }
     if sound {
-        listen(&connection, send, recv, folder, &heard, says).await;
+        listen(&connection, send, recv, folder, &heard, says, trusting).await;
     } else {
         // A host from before rooms had sound tells what plays, no more.
         while let Some(frame) = read(&mut recv, wire::MOST_FRAME).await {
@@ -2012,13 +2167,16 @@ async fn listen(
     (mut asks, mut owns, mut words): (
         UnboundedReceiver<Asks>,
         UnboundedReceiver<Owns>,
-        UnboundedReceiver<Frame>,
+        UnboundedReceiver<Says>,
     ),
+    mut trusting: Trusting,
 ) {
     connection.set_max_concurrent_uni_streams(VarInt::from_u32(MOST_STREAMS));
     let entered = Instant::now();
-    // What a host that reads nothing is not told is not kept for it.
+    // What a host that reads nothing is not told is not kept for it, but
+    // for what is said of trust: one side alone would think it true.
     let (say, mut says) = channel::<Frame>(MOST_UNSAID);
+    let mut unsaid: VecDeque<String> = VecDeque::new();
     let saying = tokio::spawn(async move {
         while let Some(frame) = says.recv().await {
             if send.write_all(&frame.written()).await.is_err() {
@@ -2027,7 +2185,7 @@ async fn listen(
         }
     });
     let (told, mut frames) = channel(FRAMES_WAITING);
-    let reading = tokio::spawn(read_frames(recv, wire::MOST_FRAME, told));
+    let reading = tokio::spawn(read_frames(coming(recv, wire::MOST_FRAME), wire::MOST_FRAME, told));
     let (did, mut done) = unbounded_channel();
     let files = Files::default();
     let taking = tokio::spawn(take_streams(connection.clone(), Arc::clone(&files), did.clone()));
@@ -2079,6 +2237,20 @@ async fn listen(
     };
 
     loop {
+        // Each letter to the host goes in its turn once there is room for
+        // it, and none of the host's is read before: one that reads nothing
+        // has nothing more kept for it.
+        while !unsaid.is_empty() && let Ok(place) = say.try_reserve() {
+            if let Some(letter) = unsaid.pop_front() {
+                place.send(Frame::Friend(Sealed(letter)));
+            }
+        }
+        if unsaid.is_empty()
+            && let Some(came) = trusting.read()
+        {
+            tell(came, &mut unsaid, heard);
+            continue;
+        }
         tokio::select! {
             frame = frames.recv() => {
                 let Some(frame) = frame else {
@@ -2100,6 +2272,10 @@ async fn listen(
                     Some(Frame::Lets(now)) => {
                         lets = now;
                         Some(Heard::Lets(now))
+                    }
+                    Some(Frame::Friend(letter)) => {
+                        trusting.take(letter);
+                        None
                     }
                     Some(Frame::Reply { request, reply }) => {
                         let known = requested.contains_key(&request);
@@ -2362,9 +2538,16 @@ async fn listen(
                     }
                 }
             }
-            Some(word) = words.recv() => {
-                let _ = say.try_send(word);
-            }
+            Some(says) = words.recv() => match says {
+                Says::Of(frame) => {
+                    let _ = say.try_send(frame);
+                }
+                Says::Trust(word) => {
+                    if let Some(came) = trusting.say(word) {
+                        tell(came, &mut unsaid, heard);
+                    }
+                }
+            },
             Some((track, mine)) = owns.recv() => {
                 // Of a track that is not offered any more, it has none.
                 let Some(taking) = tracks.get_mut(&track) else {
@@ -2475,6 +2658,16 @@ async fn listen(
     // What is not whole is no file: nothing reads it any more.
     for taking in tracks.values().filter(|taking| !taking.source.is_whole()) {
         taking.source.withdraw();
+    }
+}
+
+/// Passes on what a letter or a word about trusting the host came to: its
+/// letters to `unsaid`, and the rest to the app.
+fn tell(came: trust::Came, unsaid: &mut VecDeque<String>, heard: &UnboundedSender<Heard>) {
+    unsaid.extend(came.letters);
+    if let Some((standing, news)) = came.told {
+        let peer = Member::HOST;
+        let _ = heard.send(Heard::Trust { peer, standing, news });
     }
 }
 
@@ -2594,7 +2787,7 @@ async fn take_file(mut stream: RecvStream, files: Files, did: UnboundedSender<Di
 async fn enter(
     endpoint: &Endpoint,
     asking: Asking,
-) -> Result<(Connection, SendStream, RecvStream, Entered), &'static str> {
+) -> Result<(Connection, SendStream, RecvStream, Entered, Trusting), &'static str> {
     let Asking {
         host,
         secret,
@@ -2602,6 +2795,7 @@ async fn enter(
         patience,
         folder: _,
         own,
+        book,
     } = asking;
     let reaching = async {
         loop {
@@ -2623,6 +2817,10 @@ async fn enter(
         note(format_args!("no stream to the host opened: {error}"));
         LOST
     })?;
+    let mut meeting = trust::meeting(&book, &connection, endpoint.id(), Role::Guest, &secret, "");
+    // The same to look at whether or not there is a friend, and said to
+    // whoever hosts: one that is none learns nothing by it.
+    let greeting = meeting.as_mut().map(|meeting| tokio::task::block_in_place(|| meeting.greeting()));
     let ask = Frame::Ask {
         secret,
         name,
@@ -2631,39 +2829,58 @@ async fn enter(
         plays: true,
         reacts: true,
         votes: true,
+        friends: greeting.map(Sealed),
     }
     .written();
     send.write_all(&ask).await.map_err(|error| {
         note(format_args!("the invite could not be shown: {error}"));
         LOST
     })?;
-    let answer = read(&mut recv, wire::MOST_FRAME).await;
-    match answer.as_deref().and_then(Frame::read) {
-        Some(Frame::Accepted {
-            host,
-            sound,
-            keeping,
-            me,
-            reacts,
-        }) => {
-            let entered = Entered {
+    for _ in 0..MOST_BEFORE {
+        let Some(frame) = read(&mut recv, wire::MOST_FRAME).await else {
+            return Err(match closed_for(&connection).await {
+                Some(REFUSED) => WRONG,
+                Some(FULL) => CROWDED,
+                Some(CLOSED) => HOST_CLOSED,
+                _ => LOST,
+            });
+        };
+        match Frame::read(&frame) {
+            Some(Frame::Accepted {
                 host,
                 sound,
                 keeping,
                 me,
                 reacts,
-            };
-            Ok((connection, send, recv, entered))
+                friends,
+            }) => {
+                let meeting = meeting.filter(|_| friends);
+                let together = meeting.map(|meeting| tokio::task::block_in_place(|| meeting.let_in(&host)));
+                let standing = together.as_ref().map(Together::standing).unwrap_or_default();
+                let trusting = Trusting::new(together, standing);
+                let entered = Entered {
+                    host,
+                    sound,
+                    keeping,
+                    me,
+                    reacts,
+                    standing,
+                };
+                return Ok((connection, send, recv, entered, trusting));
+            }
+            Some(Frame::Declined) => return Err(DECLINED),
+            // The host is a friend, or says so, and is shown who asks.
+            Some(Frame::Friend(letter)) => {
+                let Some(meeting) = &mut meeting else { continue };
+                let said = tokio::task::block_in_place(|| meeting.hear(&letter.0));
+                send.write_all(&trust::written(said.letters)).await.map_err(|_| LOST)?;
+            }
+            // A later version's to say.
+            _ => {}
         }
-        Some(Frame::Declined) => Err(DECLINED),
-        Some(_) => Err(LOST),
-        None => Err(match closed_for(&connection).await {
-            Some(REFUSED) => WRONG,
-            Some(FULL) => CROWDED,
-            Some(CLOSED) => HOST_CLOSED,
-            _ => LOST,
-        }),
     }
+    note("the host says much and does not say whether this player is let in");
+    Err(LOST)
 }
 
 /// The next frame's JSON, when it is no longer than `most` bytes; none
@@ -2708,6 +2925,7 @@ fn same(one: &[u8; SECRET_LENGTH], other: &[u8; SECRET_LENGTH]) -> bool {
 mod tests {
     use tokio::task::JoinHandle;
 
+    use super::super::friends::test_book;
     use super::super::{Member, Reacted, Reaction, Song, Tally};
     use crate::library::Gain;
     use super::*;
@@ -2752,12 +2970,22 @@ mod tests {
         builder.bind().await.unwrap()
     }
 
+    /// The list of a player that trusts nobody, and so has no key for it.
+    fn nobody() -> Book {
+        test_book(std::env::temp_dir().join("618player-tests/nobody"))
+    }
+
     fn hosting(endpoint: Endpoint, invite: Invite) -> Side {
         hosting_by(endpoint, invite, Clock::default())
     }
 
     /// As `hosting`, by a host whose engine tells `clock` what is heard.
     fn hosting_by(endpoint: Endpoint, invite: Invite, clock: Clock) -> Side {
+        hosting_as(endpoint, invite, clock, nobody())
+    }
+
+    /// As `hosting_by`, by a host whose user trusts who is in `book`.
+    fn hosting_as(endpoint: Endpoint, invite: Invite, clock: Clock, book: Book) -> Side {
         let (commands, mut asked) = unbounded_channel();
         let (tell, events) = unbounded_channel();
         let left = tokio::spawn(async move {
@@ -2766,6 +2994,7 @@ mod tests {
                 name: "Studio".to_owned(),
                 keeping: true,
                 clock,
+                book,
             };
             host(endpoint, 1, invite, hosting, &mut asked, &mut emit).await
         });
@@ -2799,6 +3028,17 @@ mod tests {
         folder: PathBuf,
         own: bool,
     ) -> Side {
+        visiting_by(host, secret, name, (folder, own), nobody()).await
+    }
+
+    /// As `visiting_as`, by a guest whose user trusts who is in `book`.
+    async fn visiting_by(
+        host: &EndpointAddr,
+        secret: [u8; SECRET_LENGTH],
+        name: &str,
+        (folder, own): (PathBuf, bool),
+        book: Book,
+    ) -> Side {
         let endpoint = local(false).await;
         let (commands, mut asked) = unbounded_channel();
         let (tell, events) = unbounded_channel();
@@ -2809,6 +3049,7 @@ mod tests {
             patience: Duration::from_secs(2),
             folder,
             own,
+            book,
         };
         let left = tokio::spawn(async move {
             let mut emit = |event| tell.send(event).is_ok();
@@ -2834,6 +3075,10 @@ mod tests {
             keeping: true,
             me: Some(peer),
             reacts: true,
+            standing: Standing {
+                knows: true,
+                ..Standing::default()
+            },
         }
     }
 
@@ -3369,6 +3614,7 @@ mod tests {
             keeping: true,
             me: Some(1),
             reacts: true,
+            friends: true,
         };
         send.write_all(&accepted.written()).await.unwrap();
         assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
@@ -3847,6 +4093,7 @@ mod tests {
         let joined = Entered {
             me: None,
             reacts: false,
+            standing: Standing::default(),
             ..entered()
         };
         assert_eq!(ada.heard().await, Heard::Joined(Ok(joined)));
@@ -4083,7 +4330,6 @@ mod tests {
             assert_eq!(ada.heard().await, Heard::Reactions { play, by: by(play) });
         }
 
-        host.send(Command::Tell(programme("End")));
         let mut kinds = Vec::new();
         loop {
             let frame = read(&mut recv, wire::MOST_FRAME).await.unwrap();
@@ -4091,9 +4337,12 @@ mod tests {
             if said["playing"]["title"] == "End" {
                 break;
             }
+            // It is in by now, and was told of the play that was reacted to.
+            if said["is"] == "told" && !kinds.contains(&"told".to_owned()) {
+                host.send(Command::Tell(programme("End")));
+            }
             kinds.push(said["is"].as_str().unwrap().to_owned());
         }
-        assert!(kinds.contains(&"told".to_owned()), "{kinds:?}");
         assert!(!kinds.contains(&"reactions".to_owned()), "{kinds:?}");
     }
 
@@ -4117,6 +4366,7 @@ mod tests {
             keeping: true,
             me: Some(1),
             reacts: true,
+            friends: true,
         };
         send.write_all(&accepted.written()).await.unwrap();
         assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
@@ -4209,6 +4459,7 @@ mod tests {
             keeping: true,
             me: Some(1),
             reacts: true,
+            friends: true,
         };
         send.write_all(&accepted.written()).await.unwrap();
         assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
@@ -4306,5 +4557,279 @@ mod tests {
         let later = start + every * 1000;
         assert!((0..3).all(|_| take(later)));
         assert!(!take(later));
+    }
+
+    /// Two players who are in one room: its host and its guest.
+    async fn room_of(host_book: &Book, guest_book: &Book) -> (Side, Side, Standing) {
+        let endpoint = local(true).await;
+        let host_addr = endpoint.addr();
+        let invite = Invite {
+            host: *endpoint.id().as_bytes(),
+            secret: SECRET,
+        };
+        let mut host = hosting_as(endpoint, invite.clone(), Clock::default(), host_book.clone());
+        assert_eq!(host.heard().await, Heard::Opened(Ok(invite)));
+        let folder = (std::env::temp_dir(), true);
+        let mut guest = visiting_by(&host_addr, SECRET, "Ada", folder, guest_book.clone()).await;
+        let (peer, asked) = match host.heard().await {
+            Heard::Asked { peer, standing, .. } => (peer, standing),
+            other => panic!("nobody asked: {other:?}"),
+        };
+        assert_eq!(peer, 1);
+        host.send(Command::Answer { peer, accepted: true });
+        let joined = match guest.heard().await {
+            Heard::Joined(Ok(entered)) => entered.standing,
+            other => panic!("not let in: {other:?}"),
+        };
+        // Either knows the other, or neither does.
+        assert_eq!(asked.friend.is_some(), joined.friend.is_some());
+        (host, guest, asked)
+    }
+
+    /// What the side is told next of how it and `peer` stand.
+    async fn stands(side: &mut Side, with: u64) -> (Standing, Option<News>) {
+        match side.heard().await {
+            Heard::Trust { peer, standing, news } if peer == with => (standing, news),
+            other => panic!("not of trust: {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_who_trust_each_other_in_a_room_are_known_in_the_next_before_its_host_is_asked() {
+        let folder = tempfile::tempdir().unwrap();
+        let (sam, ada) = (test_book(folder.path().join("sam")), test_book(folder.path().join("ada")));
+        let trust = |peer, word| Command::Trust { peer, word };
+        {
+            let (mut host, mut guest, asked) = room_of(&sam, &ada).await;
+            assert_eq!(asked, Standing { knows: true, ..Standing::default() });
+
+            guest.send(trust(Member::HOST, Word::Trust));
+            let (at_guest, news) = stands(&mut guest, Member::HOST).await;
+            assert!(at_guest.waiting && news.is_none(), "{at_guest:?} {news:?}");
+            let (at_host, news) = stands(&mut host, 1).await;
+            assert!(at_host.wished && at_host.friend.is_none(), "{at_host:?}");
+            assert_eq!(news, Some(News::Wished));
+            // One yes makes no friends.
+            assert!(sam.friends().is_empty() && ada.friends().is_empty());
+
+            host.send(trust(1, Word::Trust));
+            for (side, with) in [(&mut host, 1), (&mut guest, Member::HOST)] {
+                let friend = loop {
+                    if let (Standing { friend: Some(friend), .. }, news) = stands(side, with).await {
+                        break (friend, news);
+                    }
+                };
+                assert_eq!(friend.1, Some(News::Trusted(friend.0)));
+            }
+            guest.send(Command::Leave);
+        }
+        assert_eq!(sam.friends()[0].name, "Ada");
+        assert_eq!(ada.friends()[0].name, "Studio");
+
+        // The other hosts now, whoever it was that asked before.
+        let (mut host, mut guest, asked) = room_of(&ada, &sam).await;
+        assert_eq!(asked.friend.map(|friend| friend.id()), Some(ada.friends()[0].id));
+
+        // One who is let go of in the list first is told in the room too.
+        ada.forget(ada.friends()[0].id);
+        host.send(trust(1, Word::End));
+        assert_eq!(stands(&mut host, 1).await.0.friend, None);
+        let (at_guest, news) = stands(&mut guest, Member::HOST).await;
+        assert_eq!((at_guest.friend, sam.friends().len()), (None, 0));
+        assert!(matches!(news, Some(News::Ended(_))), "{news:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_friend_let_go_of_as_it_is_let_in_is_told_to_be_none() {
+        let folder = tempfile::tempdir().unwrap();
+        let (sam, ada) = (test_book(folder.path().join("sam")), test_book(folder.path().join("ada")));
+        let line = local(true).await;
+        let guest = local(false).await;
+        let (at_host, at_guest) = tokio::join!(
+            async { line.accept().await.unwrap().await.unwrap() },
+            async { guest.connect(line.addr(), ALPN).await.unwrap() },
+        );
+        let meet = || {
+            let host = trust::meeting(&sam, &at_host, line.id(), Role::Host, &SECRET, "Ada");
+            let guest = trust::meeting(&ada, &at_guest, guest.id(), Role::Guest, &SECRET, "");
+            (host.unwrap(), guest.unwrap())
+        };
+        let (host, guest) = meet();
+        let (mut host, mut guest) = (host.let_in("Ada"), guest.let_in("Studio"));
+        let wish = host.say(Word::Trust).letters;
+        let _ = guest.hear(&wish[0]);
+        for letter in guest.say(Word::Trust).letters {
+            for answer in host.hear(&letter).letters {
+                let _ = guest.hear(&answer);
+            }
+        }
+        let friend = sam.friends()[0].id;
+
+        // Told to be a friend as it asked, and none by when it is in.
+        let (mut host, mut guest) = meet();
+        let known = host.greeted(&guest.greeting()).unwrap();
+        for proof in guest.hear(&known).letters {
+            let _ = host.hear(&proof);
+        }
+        let told = host.standing();
+        assert_eq!(told.friend.map(|proven| proven.id()), Some(friend));
+        sam.forget(friend);
+        let mut trusting = Trusting::new(Some(host.let_in("Ada")), told);
+        let came = trusting.say(Word::End).unwrap();
+        assert_eq!(came.letters, ["gone"]);
+        assert_eq!(came.told.map(|(standing, _)| standing.friend), Some(None));
+    }
+
+    /// Asks a host to be let in as a player does, and then says what it
+    /// likes: its connection, and the stream it speaks on.
+    async fn outsider(
+        host: &EndpointAddr,
+        greets: impl FnOnce(&Connection, EndpointId) -> String,
+    ) -> (Endpoint, Connection, SendStream, RecvStream) {
+        let endpoint = local(false).await;
+        let connection = endpoint.connect(host.clone(), ALPN).await.unwrap();
+        let (mut send, recv) = connection.open_bi().await.unwrap();
+        let ask = Frame::Ask {
+            secret: SECRET,
+            name: "Ada".to_owned(),
+            sound: true,
+            own: false,
+            plays: true,
+            reacts: true,
+            votes: true,
+            friends: Some(Sealed(greets(&connection, endpoint.id()))),
+        };
+        send.write_all(&ask.written()).await.unwrap();
+        (endpoint, connection, send, recv)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn who_waits_to_be_let_in_says_little_and_none_of_it_makes_a_friend() {
+        let folder = tempfile::tempdir().unwrap();
+        let endpoint = local(true).await;
+        let addr = endpoint.addr();
+        let invite = Invite {
+            host: *endpoint.id().as_bytes(),
+            secret: SECRET,
+        };
+        let book = test_book(folder.path().join("sam"));
+        let mut host = hosting_as(endpoint, invite, Clock::default(), book.clone());
+        let _ = host.heard().await;
+
+        let (_endpoint, connection, mut send, _recv) = outsider(&addr, |_, _| "5e".repeat(1024)).await;
+        let peer = host.asked("Ada").await;
+        let says = |letter: &str| Frame::Friend(Sealed(letter.to_owned())).written();
+        // It wishes, says no and shows what is no proof, over and over.
+        for letter in ["wish", "no", "gone", "proof 00", "known 00 00", "card a b c"].iter().cycle().take(20) {
+            if send.write_all(&says(letter)).await.is_err() {
+                break;
+            }
+        }
+        assert_eq!(host.heard().await, Heard::Left(peer));
+        assert_eq!(closed_for(&connection).await, Some(TOO_MUCH));
+        assert!(book.friends().is_empty());
+
+        // One that sends more in one frame than anyone is read no further,
+        // and may be let in or not all the same.
+        let (_endpoint, _connection, mut send, mut recv) = outsider(&addr, |_, _| String::new()).await;
+        let peer = host.asked("Ada").await;
+        send.write_all(&says(&"5".repeat(MOST_ASK))).await.unwrap();
+        host.send(Command::Answer { peer, accepted: true });
+        let answer = read(&mut recv, wire::MOST_FRAME).await.unwrap();
+        assert!(matches!(Frame::read(&answer), Some(Frame::Accepted { friends: true, .. })));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_friend_that_proves_it_late_is_asked_about_and_then_known() {
+        let folder = tempfile::tempdir().unwrap();
+        let (sam, ada) = (test_book(folder.path().join("sam")), test_book(folder.path().join("ada")));
+        {
+            let (host, guest, _) = room_of(&sam, &ada).await;
+            host.send(Command::Trust { peer: 1, word: Word::Trust });
+            guest.send(Command::Trust { peer: Member::HOST, word: Word::Trust });
+            let both = async {
+                while sam.friends().is_empty() || ada.friends().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            timeout(Duration::from_secs(10), both).await.unwrap();
+        }
+        let endpoint = local(true).await;
+        let addr = endpoint.addr();
+        let invite = Invite {
+            host: *endpoint.id().as_bytes(),
+            secret: SECRET,
+        };
+        let mut host = hosting_as(endpoint, invite, Clock::default(), sam.clone());
+        let _ = host.heard().await;
+        let mut meeting = None;
+        let (_endpoint, _connection, mut send, mut recv) = outsider(&addr, |connection, me| {
+            let met = trust::meeting(&ada, connection, me, Role::Guest, &SECRET, "").unwrap();
+            meeting.insert(met).greeting()
+        })
+        .await;
+        let known = read(&mut recv, wire::MOST_FRAME).await.unwrap();
+        let Some(Frame::Friend(known)) = Frame::read(&known) else {
+            panic!("a friend is not answered");
+        };
+        // It says nothing for longer than a host waits.
+        let peer = match host.heard().await {
+            Heard::Asked { peer, standing, .. } => {
+                assert_eq!(standing.friend, None);
+                peer
+            }
+            other => panic!("nobody asked: {other:?}"),
+        };
+        let proof = meeting.unwrap().hear(&known.0).letters;
+        send.write_all(&trust::written(proof)).await.unwrap();
+        let (standing, _) = stands(&mut host, peer).await;
+        assert_eq!(standing.friend.map(|friend| friend.id()), Some(sam.friends()[0].id));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_guest_says_of_trust_reaches_a_host_that_was_slow_to_read() {
+        let folder = tempfile::tempdir().unwrap();
+        let endpoint = local(true).await;
+        let addr = endpoint.addr();
+        let hosting = tokio::spawn(async move {
+            let connection = endpoint.accept().await.unwrap().await.unwrap();
+            let (send, mut recv) = connection.accept_bi().await.unwrap();
+            let _ = read(&mut recv, MOST_ASK).await;
+            (endpoint, connection, send, recv)
+        });
+        let book = test_book(folder.path().join("ada"));
+        let to = (folder.path().join("arrived"), true);
+        let mut ada = visiting_by(&addr, SECRET, "Ada", to, book).await;
+        let (_endpoint, _connection, mut send, mut recv) = hosting.await.unwrap();
+        let accepted = Frame::Accepted {
+            host: "Studio".to_owned(),
+            sound: true,
+            keeping: true,
+            me: Some(1),
+            reacts: true,
+            friends: true,
+        };
+        send.write_all(&accepted.written()).await.unwrap();
+        assert!(matches!(ada.heard().await, Heard::Joined(Ok(_))));
+        // More than is kept for a host that reads nothing.
+        for play in 0..6_000 {
+            ada.send(Command::Vote { play, skip: true });
+        }
+        ada.send(Command::Trust { peer: Member::HOST, word: Word::Trust });
+        assert!(stands(&mut ada, Member::HOST).await.0.waiting);
+        let letter = async {
+            let mut votes = 0;
+            loop {
+                let frame = read(&mut recv, MOST_ASK).await.expect("still connected");
+                match Frame::read(&frame) {
+                    Some(Frame::Friend(letter)) => return (letter.0, votes),
+                    Some(Frame::Vote { .. }) => votes += 1,
+                    _ => {}
+                }
+            }
+        };
+        let (letter, votes) = timeout(Duration::from_secs(20), letter).await.unwrap();
+        assert_eq!(letter, "wish");
+        assert!(votes < 6_000, "none was kept back: {votes}");
     }
 }

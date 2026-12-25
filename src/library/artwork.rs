@@ -16,9 +16,7 @@ pub(crate) fn load_embedded_data_uri(path: &Path) -> lofty::error::Result<Option
     }))
 }
 
-/// The embedded cover of `path`, its bytes as the file holds them (the
-/// system's media controls read them).
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+/// The embedded cover of `path`, its bytes as the file holds them.
 pub(crate) fn load_embedded_picture(path: &Path) -> lofty::error::Result<Option<Vec<u8>>> {
     Ok(embedded(path)?.map(Picture::into_data))
 }
@@ -47,6 +45,22 @@ pub(crate) fn load_embedded_cover(path: &Path, side: u32) -> Result<Option<Strin
     load_embedded_thumbnail(path, side)?
         .map(encoded_cover)
         .transpose()
+}
+
+/// The picture `bytes` are, scaled to a square of `side` pixels, as
+/// [`load_embedded_cover`] gives one.
+pub(crate) fn picture_cover(bytes: &[u8], side: u32) -> Result<String, String> {
+    encoded_cover(thumbnail(bytes, side)?)
+}
+
+/// How large the picture `bytes` are is, its width and height, without
+/// decoding it.
+pub(crate) fn picture_size(bytes: &[u8]) -> Result<(u32, u32), String> {
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| error.to_string())?
+        .into_dimensions()
+        .map_err(|error| error.to_string())
 }
 
 /// `cover` as a `data:` URI: a JPEG, or a PNG when some of it is

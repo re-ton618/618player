@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use nsh_base::dock::DockAreaApi;
 use nsh_base::{alert_dialog, DockArea};
+use nsh_core::desktop::QuitMode;
+use nsh_core::element::desktop;
 use nsh_core::file_dialog::{FileDialog, FileFilter};
 use nsh_core::prelude::*;
 use tokio::sync::mpsc::unbounded_channel;
@@ -16,13 +18,14 @@ use super::tabs::Kind;
 use super::thumbnails::{self, Limits, Thumbnails};
 use super::waveform::Waveforms;
 use super::{
-    Effect, Listing, Message, Model, albums, artists, backup, deletion, lyrics, playback, playlists,
-    session, tag_editor, update,
+    Effect, Listing, Message, Model, albums, artists, backup, deletion, leaving, lyrics, playback,
+    playlists, session, tag_editor, update,
 };
 use crate::audio;
 use crate::audio::waveform::Shape;
 use crate::library::{self, Library, m3u, tag_writer};
 use crate::platform::mornye;
+use crate::platform::room::friends::Friends;
 use crate::platform::room::Link;
 
 /// How many deleted files are told at a time.
@@ -66,11 +69,15 @@ pub(crate) struct Store {
     keyed: Stored<Option<Instant>>,
     /// The search field of the top bar.
     search: ElementRef,
+    /// The main window is open.
+    window_open: Signal<bool>,
     player: Stored<audio::Player>,
     library: Stored<Library>,
     session: Stored<session::Writer>,
     /// What carries the room this player hosts or is in.
     room: Stored<Link>,
+    /// What shows the room to trusted friends, and looks for theirs.
+    friends: Stored<Friends>,
     /// The covers the lists show beside their tracks.
     thumbnails: Thumbnails,
     /// The covers of the Albums tab's tiles.
@@ -93,6 +100,7 @@ impl Store {
         let (events, mut reports) = unbounded_channel();
         let (library_events, mut library_reports) = unbounded_channel();
         let (room_events, mut room_reports) = unbounded_channel();
+        let (friend_events, mut friend_reports) = unbounded_channel();
         let model = Model::restored();
         // The theme the last run was in, before anything is drawn; a
         // cover's, if it follows the album art, once one is read.
@@ -108,6 +116,8 @@ impl Store {
         player.send(audio::Command::Equalizer(model.equalizer.curve()));
         let player_for_media = player.sender();
         let scans = model.playback.leveling.chosen() != library::Leveling::Off;
+        let friends = Friends::spawn(move |event| friend_events.send(event).is_ok());
+        let link = Link::spawn(heard, friends.book(), move |event| room_events.send(event).is_ok());
         let store = Self {
             model: signal_with(model, SignalEquals::Never),
             lists: Listing::ALL.map(|_| element_ref()),
@@ -121,14 +131,14 @@ impl Store {
             pane_lights: stored(0),
             keyed: stored(None),
             search: element_ref(),
+            window_open: signal(true),
             player: stored(player),
             library: stored(Library::spawn(scans, move |event| {
                 library_events.send(event).is_ok()
             })),
             session: stored(session::Writer::spawn()),
-            room: stored(Link::spawn(heard, move |event| {
-                room_events.send(event).is_ok()
-            })),
+            room: stored(link),
+            friends: stored(friends),
             thumbnails: Thumbnails::new(Limits::ROWS),
             album_covers: Thumbnails::new(Limits::TILES),
             waveforms: Waveforms::new(),
@@ -143,10 +153,16 @@ impl Store {
             while let Some(event) = library_reports.recv().await {
                 store.dispatch(Message::LibraryEvent(event));
             }
+            store.dispatch(Message::Leaving(leaving::Message::LibraryEnded));
         });
         spawn(async move {
             while let Some(event) = room_reports.recv().await {
                 store.dispatch(Message::Room(RoomMessage::Linked(event)));
+            }
+        });
+        spawn(async move {
+            while let Some(event) = friend_reports.recv().await {
+                store.dispatch(Message::Friends(super::friends::Message::Told(event)));
             }
         });
         // What a run that was killed left of its rooms' files.
@@ -157,6 +173,8 @@ impl Store {
         super::selection::bind(store);
         super::media_session::bind(store, player_for_media);
         super::sleep_timer::bind(store);
+        super::friends::bind(store);
+        super::smart::bind(store);
         super::tag_saves::bind(store);
         super::links::bind(store);
         store.request_audio_access();
@@ -452,6 +470,63 @@ impl Store {
         self.dispatch(Message::Closing);
     }
 
+    /// The window closes, or the user quits (`quits`): what closing saves is
+    /// saved, once, and the app may go on without a window for tags that are
+    /// being written ([`leaving`]).
+    pub(crate) fn window_closing(&self, quits: bool) {
+        let closed = self.peek(|model| model.leaving.is_closed());
+        self.dispatch(Message::Leaving(leaving::Message::WindowClosed { quits }));
+        if !closed {
+            self.closing();
+        }
+    }
+
+    pub(crate) fn window_open(&self) -> Signal<bool> {
+        self.window_open
+    }
+
+    /// Hears the app be launched again, be quit and end, for as long as it
+    /// runs, whether it has a window or not.
+    pub(crate) fn bind_window(&self) {
+        let store = *self;
+        // The window that is open comes to the front by itself
+        // ([`super::root`]).
+        desktop::on_reopen(move || {
+            store.dispatch(Message::Leaving(leaving::Message::Launched));
+            store.window_open.set(true);
+        });
+        // By its key or the Quit item, which end it without a word to the
+        // window.
+        desktop::on_quit_request(move || store.quit());
+        // However else it ends, as when the user signs out or an update
+        // starts it again: the system does not let it go on, only take its
+        // time. A phone's music plays on without its UI.
+        if cfg!(not(target_os = "android")) {
+            desktop::on_app_quit(move || {
+                store.ending();
+                std::future::ready(())
+            });
+        }
+    }
+
+    /// The app ends now: what closing does is done, if it was not, and tags
+    /// that are being written are waited for. In silence.
+    fn ending(&self) {
+        let (closed, waits) =
+            self.peek(|model| (model.leaving.is_closed(), leaving::waits(model)));
+        if !closed || waits {
+            self.player.with(|player| player.send(audio::Command::Pause));
+            crate::platform::media::show(None);
+        }
+        if !closed {
+            self.dispatch(Message::Leaving(leaving::Message::Ending));
+            self.closing();
+        }
+        if waits {
+            self.library.with(|library| library.finish_tags(leaving::PATIENCE));
+        }
+    }
+
     /// Closes the app as its window's close button does: what closing
     /// saves is saved first (the session, the queue, what was listened
     /// to), and a room is left. Where the app has no window of its own to
@@ -461,8 +536,12 @@ impl Store {
         // Once the update that asked is carried out whole: what it saves is
         // then written before what closing does, which is the last word.
         spawn(async move {
-            store.closing();
-            nsh_core::element::desktop::quit();
+            store.window_closing(true);
+            if store.peek(|model| model.leaving.is_away()) {
+                store.window_open.set(false);
+            } else {
+                desktop::quit();
+            }
         });
     }
 
@@ -497,6 +576,7 @@ impl Store {
                     self.load_lyrics(path, request_id);
                 }
                 Effect::LyricsLookup(work) => super::lyrics_lookup::carry_out(*self, work),
+                Effect::MusicBrainz(work) => super::musicbrainz::carry_out(*self, work),
                 Effect::ScrollToTop(listing) => {
                     self.list(listing).scroll_to_offset(px(0.0), false);
                 }
@@ -594,7 +674,15 @@ impl Store {
                     self.room.with(|room| room.send(command));
                 }
                 Effect::LoadRoomCover { track, path } => self.load_room_cover(track, path),
-                Effect::AwaitRoomLeft => self.room.with(|room| room.wait_until_left()),
+                Effect::AwaitRoomLeft => {
+                    self.room.with(|room| room.wait_until_left());
+                    self.friends.with(|friends| friends.wait_until_hidden());
+                }
+                Effect::Friends(command) => self.friends.with(|friends| friends.send(command)),
+                Effect::ConfirmFriendRemoval { friend, called } => {
+                    self.confirm_friend_removal(friend, called);
+                }
+                Effect::SaveFriendsChoices(choices) => super::friends::save(choices),
                 Effect::SaveRoomName(name) => super::room::save_name(&name),
                 Effect::SaveRoomPlayed(played) => super::room::save_played(&played),
                 Effect::SaveRoomKeeping(keeping) => super::room::save_keeping(keeping),
@@ -647,6 +735,13 @@ impl Store {
                     spawn(async move {
                         let _ = blocking(move || std::thread::sleep(after)).await;
                         store.dispatch(Message::Links(super::links::Message::Ready(turn)));
+                    });
+                }
+                Effect::SettleRoom { turn, after } => {
+                    let store = *self;
+                    spawn(async move {
+                        let _ = blocking(move || std::thread::sleep(after)).await;
+                        store.dispatch(Message::Room(RoomMessage::Settled(turn)));
                     });
                 }
                 Effect::ForgetRoomAnswer {
@@ -741,11 +836,31 @@ impl Store {
                 Effect::RemoveDuplicateFiles { removals, mode } => {
                     self.remove_duplicate_files(removals, mode);
                 }
-                Effect::BackUp { folders, at } => self.back_up(folders, at),
+                Effect::BackUp {
+                    folders,
+                    playlists,
+                    at,
+                } => self.back_up(folders, playlists, at),
                 Effect::PickBackup => self.pick_backup(),
                 Effect::CopyPreferences(folders) => self.copy_preferences(folders),
                 Effect::PastePreferences => self.paste_preferences(),
                 Effect::Quit => self.quit(),
+                Effect::StayForTags(turn) => {
+                    // The system ends it with its last window otherwise.
+                    desktop::set_quit_mode(QuitMode::Explicit);
+                    self.library.with(|library| library.leave());
+                    let store = *self;
+                    spawn(async move {
+                        timer(leaving::PATIENCE).await;
+                        store.dispatch(Message::Leaving(leaving::Message::WaitedLong(turn)));
+                    });
+                }
+                Effect::OpenAgain => {
+                    desktop::set_quit_mode(QuitMode::Platform);
+                    self.library.with(|library| library.stay());
+                    self.window_open.set(true);
+                }
+                Effect::End => desktop::quit(),
                 Effect::CheckForUpdates => {
                     use crate::platform::updates::{Feed, Origin};
                     Feed::App.check(Origin::User)
@@ -956,6 +1071,30 @@ impl Store {
         });
     }
 
+    /// Asks the user, in the system's alert, whether to trust the friend no
+    /// more: that ends it on both sides, and takes both to begin again.
+    fn confirm_friend_removal(&self, friend: crate::platform::room::friends::FriendId, called: String) {
+        let store = *self;
+        spawn(async move {
+            let answer = alert_dialog()
+                .title(format!("Stop trusting {called}?"))
+                .description(
+                    "You are asked again before they come into your room, and they no longer see \
+                     when you have one open. To trust each other again, both of you have to say \
+                     so in a room.",
+                )
+                .cancel("cancel", "Cancel")
+                .destructive("remove", "Stop trusting")
+                .show();
+            let sure = answer
+                .await
+                .is_ok_and(|answer| answer.action.as_deref() == Some("remove"));
+            if sure {
+                store.dispatch(Message::Friends(super::friends::Message::RemoveConfirmed(friend)));
+            }
+        });
+    }
+
     /// Reads what the file of a room's track says of itself off the UI
     /// thread: its tags, its kind and its cover. One that cannot be read
     /// tells nothing.
@@ -1131,7 +1270,12 @@ impl Store {
     /// Asks the user where to back the settings up to, in the system's
     /// dialog, and writes the backup there off the UI thread. Nothing when
     /// the user chose nowhere.
-    fn back_up(&self, folders: Vec<std::path::PathBuf>, at: crate::library::Moment) {
+    fn back_up(
+        &self,
+        folders: Vec<std::path::PathBuf>,
+        playlists: Vec<backup::SmartPlaylist>,
+        at: crate::library::Moment,
+    ) {
         let store = *self;
         let day = at.local().format("%Y-%m-%d");
         let dialog = file_dialog()
@@ -1148,7 +1292,7 @@ impl Store {
                     return;
                 }
             };
-            let done = blocking(move || backup::back_up(&path, &folders, at))
+            let done = blocking(move || backup::back_up(&path, &folders, &playlists, at))
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()));
             store.dispatch(Message::BackedUp(done.map(|()| at)));

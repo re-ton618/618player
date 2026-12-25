@@ -44,7 +44,7 @@ use lofty::TextEncoding;
 use sha2::{Digest, Sha256};
 
 use super::replace::Rewrite;
-use super::undo::{Shelf, Shelved};
+use super::undo::{Shelf, Shelved, Whole};
 use super::{Change, Cover, CoverKind, Edit, Tags};
 use crate::library::values::{self, BETWEEN};
 
@@ -374,22 +374,40 @@ impl Loaded {
                     track_total,
                     disc_number,
                     disc_total,
-                    cover: tag.into_iter().any(|frame| matches!(frame, Frame::Picture(_))),
+                    recording_id: tag.into_iter().find_map(|frame| match frame {
+                        Frame::UniqueFileIdentifier(id) if id.owner == MUSICBRAINZ => {
+                            shown(String::from_utf8_lossy(&id.identifier).into_owned())
+                        }
+                        _ => None,
+                    }),
+                    release_id: tag.into_iter().find_map(|frame| match frame {
+                        Frame::UserText(text)
+                            if text.description.eq_ignore_ascii_case(RELEASE_ID) =>
+                        {
+                            shown(text.content.replace('\0', BETWEEN))
+                        }
+                        _ => None,
+                    }),
+                    cover: pictures(tag.into_iter().filter_map(|frame| match frame {
+                        Frame::Picture(frame) => Some(frame.picture.data()),
+                        _ => None,
+                    })),
                 }
             }
             Self::Flac(file) => {
                 let comments = file.vorbis_comments();
                 let mut tags = comments.map(comment_tags).unwrap_or_default();
-                tags.cover |= !file.pictures().is_empty();
+                let among = comments.map(VorbisComments::pictures).unwrap_or_default();
+                let all = among.iter().chain(file.pictures());
+                tags.cover = pictures(all.map(|(picture, _)| picture.data()));
                 tags
             }
             Self::Ogg(comments) => comment_tags(comments),
             Self::Mp4(ilst) => {
-                let text = |ident: &[u8; 4]| {
-                    let ident = AtomIdent::Fourcc(*ident);
+                let said = |named: &dyn Fn(&AtomIdent<'_>) -> bool| {
                     let values: Vec<&str> = ilst
                         .into_iter()
-                        .filter(|atom| *atom.ident() == ident)
+                        .filter(|atom| named(atom.ident()))
                         .flat_map(Atom::data)
                         .filter_map(|data| match data {
                             AtomData::UTF8(text) | AtomData::UTF16(text) => Some(text.as_str()),
@@ -397,6 +415,15 @@ impl Loaded {
                         })
                         .collect();
                     shown(values.join(BETWEEN))
+                };
+                let text = |code: &[u8; 4]| said(&|ident| *ident == AtomIdent::Fourcc(*code));
+                let id = |name: &str| {
+                    said(&|ident| match ident {
+                        AtomIdent::Freeform { mean, name: of } => {
+                            mean == ITUNES && of.eq_ignore_ascii_case(name)
+                        }
+                        AtomIdent::Fourcc(_) => false,
+                    })
                 };
                 let (track_number, track_total) = atom_pair(ilst, b"trkn");
                 let (disc_number, disc_total) = atom_pair(ilst, b"disk");
@@ -413,7 +440,9 @@ impl Loaded {
                     track_total: number(track_total),
                     disc_number: number(disc_number),
                     disc_total: number(disc_total),
-                    cover: ilst.pictures().is_some_and(|mut pictures| pictures.next().is_some()),
+                    recording_id: id(RECORDING_ID),
+                    release_id: id(RELEASE_ID),
+                    cover: pictures(ilst.pictures().into_iter().flatten().map(Picture::data)),
                 }
             }
         }
@@ -1042,6 +1071,15 @@ fn hash(bytes: &[u8]) -> String {
     crate::hex(&Sha256::digest(bytes))
 }
 
+/// What tells these pictures from others; none when there is none.
+pub(super) fn pictures<'a>(pictures: impl IntoIterator<Item = &'a [u8]>) -> Option<Whole> {
+    let mut all = None;
+    for picture in pictures {
+        all.get_or_insert_with(Sha256::new).update(Sha256::digest(picture));
+    }
+    all.map(|all| all.finalize().into())
+}
+
 /// `text` as a field shows it: none when it is blank.
 fn shown(text: String) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
@@ -1390,7 +1428,9 @@ fn comment_tags(comments: &VorbisComments) -> Tags {
         track_total,
         disc_number,
         disc_total,
-        cover: !comments.pictures().is_empty(),
+        recording_id: text(&["MUSICBRAINZ_TRACKID"]),
+        release_id: text(&["MUSICBRAINZ_ALBUMID"]),
+        cover: pictures(comments.pictures().iter().map(|(picture, _)| picture.data())),
     }
 }
 

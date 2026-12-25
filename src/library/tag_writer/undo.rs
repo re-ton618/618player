@@ -12,7 +12,7 @@
 //! A file that is not as it was left is not touched: what was done to it
 //! since is not this one's to take back.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -22,10 +22,12 @@ use std::time::SystemTime;
 use sha2::{Digest, Sha256};
 
 use super::formats::{Before, Said};
-use super::{Edit, Hooks, Outcome, WriteError, take_back, write};
+use super::{
+    Edit, Folders, Hooks, Outcome, Patience, Tags, WriteError, hindrance, take_back, write,
+};
 
 /// Everything the tags of a file say, as a number that no other tags give.
-type Whole = [u8; 32];
+pub(super) type Whole = [u8; 32];
 
 pub(super) fn whole(said: &[Said]) -> Whole {
     let mut hash = Sha256::new();
@@ -90,6 +92,10 @@ pub(crate) struct Undo {
     later: Vec<(i64, Kept)>,
     /// Every file that was written is among them.
     complete: bool,
+    /// The tracks whose files were written.
+    written: HashSet<i64>,
+    /// The album each was of, where what albums are told by was written.
+    albums: HashMap<i64, String>,
 }
 
 impl Undo {
@@ -101,25 +107,33 @@ impl Undo {
             files: Vec::new(),
             later: Vec::new(),
             complete: true,
+            written: HashSet::new(),
+            albums: HashMap::new(),
         }
     }
 
     /// Writes `edit` into the file at `path`, that of `track`, and keeps
-    /// what takes it back.
+    /// what takes it back. Not into a file that does not say any more what
+    /// is `expected` of it, unless this wrote it before.
     pub(crate) fn write(
         &mut self,
         track: i64,
         path: &Path,
         edit: &Edit,
+        expected: Option<&Tags>,
     ) -> Result<Outcome, WriteError> {
+        let expected = expected.filter(|_| !self.written.contains(&track));
         let shelf = self.complete.then_some(&mut self.shelf);
-        let done = write(path, edit, shelf, &Hooks::default());
+        let done = write(path, edit, expected, shelf, &Hooks::default());
         // It may have been cleared for this file, whatever became of the
         // write then: the files before it have their pictures no more.
         if self.shelf.cleared {
             self.give_up();
         }
         let (outcome, kept) = done?;
+        if outcome == Outcome::Written {
+            self.written.insert(track);
+        }
         match kept {
             Some(kept) => self.files.push((track, kept)),
             None if outcome == Outcome::Unchanged => {}
@@ -142,13 +156,91 @@ impl Undo {
         self.complete && !self.files.is_empty()
     }
 
-    /// Leaves the files of these tracks for another time.
-    pub(crate) fn leave(&mut self, tracks: &[i64]) {
+    /// Leaves the files of these tracks for another time, and with them the
+    /// others of their albums, where what those are told by would go back
+    /// into some of their files only: also for a file that cannot be written
+    /// now, as far as it is told before any is. Gives those that were not
+    /// among `tracks`, and why. One that is gone holds back no other; one
+    /// that changed since does this once, and is not asked for again.
+    /// `path` is where the file of a track is, or why it is nowhere.
+    pub(crate) fn leave(
+        &mut self,
+        tracks: &[i64],
+        path: impl Fn(i64) -> Result<PathBuf, WriteError>,
+    ) -> Vec<(i64, WriteError)> {
+        let mut told = Vec::new();
+        let (mut stays, mut changed) = (HashSet::new(), HashSet::new());
+        let mut held_back = HashSet::new();
+        let of_several = self.of_several();
+        let mut asked = HashSet::new();
+        let (mut folders, mut patience) = (Folders::new(), Patience::default());
+        // One that was written twice is as the last write left it.
+        for (track, kept) in self.files.iter().rev().filter(|(track, _)| asked.insert(*track)) {
+            let left = tracks.contains(track);
+            if left {
+                stays.insert(*track);
+            }
+            let Some(album) = self.albums.get(track).filter(|album| of_several.contains(*album))
+            else {
+                continue;
+            };
+            let why = match path(*track) {
+                Ok(path) if left && path.exists() => Some(WriteError::Together),
+                Ok(path) => hindrance(&path, kept, &mut folders, &mut patience),
+                Err(why) => Some(why),
+            };
+            let Some(why) = why.filter(|why| *why != WriteError::Gone) else {
+                continue;
+            };
+            held_back.insert(album.clone());
+            if !left {
+                match why {
+                    WriteError::Changed => changed.insert(*track),
+                    _ => stays.insert(*track),
+                };
+                told.push((*track, why));
+            }
+        }
+        let known: HashSet<i64> = tracks.iter().copied().chain(told.iter().map(|(track, _)| *track)).collect();
+        for (track, _) in &self.files {
+            let held = self.albums.get(track).is_some_and(|album| held_back.contains(album));
+            if held && !known.contains(track) && stays.insert(*track) {
+                told.push((*track, WriteError::Together));
+            }
+        }
+        self.files.retain(|(track, _)| !changed.contains(track));
         let (left, files) =
-            std::mem::take(&mut self.files).into_iter().partition(|(track, _)| tracks.contains(track));
+            std::mem::take(&mut self.files).into_iter().partition(|(track, _)| stays.contains(track));
         self.files = files;
         self.later = left;
         self.later.reverse();
+        told
+    }
+
+    /// The albums that more than one of the files is of.
+    fn of_several(&self) -> HashSet<String> {
+        let mut first: HashMap<&str, i64> = HashMap::new();
+        let mut several = HashSet::new();
+        for (track, _) in &self.files {
+            if let Some(album) = self.albums.get(track)
+                && *first.entry(album).or_insert(*track) != *track
+            {
+                several.insert(album.clone());
+            }
+        }
+        several
+    }
+
+    /// `track`, into whose file something was written that albums are told
+    /// by, was of this one before.
+    pub(crate) fn note_album(&mut self, track: i64, album: &str) {
+        if !album.is_empty() && self.written.contains(&track) {
+            self.albums.entry(track).or_insert_with(|| album.to_owned());
+        }
+    }
+
+    pub(crate) fn album(&self, track: i64) -> Option<&str> {
+        self.albums.get(&track).map(String::as_str)
     }
 
     /// Leaves a file that [`Self::next`] gave for another time.
@@ -161,6 +253,23 @@ impl Undo {
         self.files = std::mem::take(&mut self.later);
         self.files.reverse();
         self
+    }
+
+    /// Whether a file of it is there and cannot be taken back now, as far as
+    /// that is told before any is; `path` is where that of a track is, or
+    /// why it is nowhere.
+    pub(crate) fn is_hindered(&self, path: impl Fn(i64) -> Result<PathBuf, WriteError>) -> bool {
+        let (mut folders, mut patience) = (Folders::new(), Patience::default());
+        let mut asked = HashSet::new();
+        // One that was written twice is as the last write left it.
+        let mut files = self.files.iter().rev().filter(|(track, _)| asked.insert(*track));
+        files.any(|(track, kept)| {
+            let why = match path(*track) {
+                Ok(path) => hindrance(&path, kept, &mut folders, &mut patience),
+                Err(why) => Some(why),
+            };
+            why.is_some_and(|why| why != WriteError::Gone)
+        })
     }
 
     /// How many files are left to take back.
@@ -326,20 +435,20 @@ mod tests {
             .map(|index| {
                 let path = folder.path().join(format!("{index}.flac"));
                 std::fs::copy(fixtures.join("tagged.flac"), &path).unwrap();
-                Undo::new(folder.path().to_owned()).write(0, &path, &cover("cover.jpg")).unwrap();
+                Undo::new(folder.path().to_owned()).write(0, &path, &cover("cover.jpg"), None).unwrap();
                 path
             })
             .collect();
         let new = Cover::read(&fixtures.join("cover.png")).unwrap();
         let mut undo = Undo::new(folder.path().to_owned());
-        assert_eq!(undo.write(0, &paths[0], &cover("cover.png")), Ok(Outcome::Written));
+        assert_eq!(undo.write(0, &paths[0], &cover("cover.png"), None), Ok(Outcome::Written));
         assert!(undo.is_offered() && undo.shelf.file.is_some());
 
         // No byte more goes on the shelf, as on a disk that is full.
         undo.shelf.known.clear();
         undo.shelf.file = Some(File::open(&paths[0]).unwrap());
         for (track, path) in paths.iter().enumerate().skip(1) {
-            assert_eq!(undo.write(track as i64, path, &cover("cover.png")), Ok(Outcome::Written));
+            assert_eq!(undo.write(track as i64, path, &cover("cover.png"), None), Ok(Outcome::Written));
             assert!(undo.shelf.file.is_none() && undo.files.is_empty(), "{track}");
         }
         assert!(!undo.is_offered());
@@ -364,11 +473,11 @@ mod tests {
             let [first, second] = ["1.flac", "2.flac"].map(|name| {
                 let path = folder.path().join(name);
                 std::fs::copy(fixtures.join("tagged.flac"), &path).unwrap();
-                Undo::new(folder.path().to_owned()).write(0, &path, &cover("cover.jpg")).unwrap();
+                Undo::new(folder.path().to_owned()).write(0, &path, &cover("cover.jpg"), None).unwrap();
                 path
             });
             let mut undo = Undo::new(folder.path().to_owned());
-            assert_eq!(undo.write(1, &first, &cover("cover.png")), Ok(Outcome::Written));
+            assert_eq!(undo.write(1, &first, &cover("cover.png"), None), Ok(Outcome::Written));
             assert!(undo.is_offered());
 
             // The next cover finds no room, and its file is not written:
@@ -379,10 +488,10 @@ mod tests {
                 let mut permissions = std::fs::metadata(&second).unwrap().permissions();
                 permissions.set_readonly(true);
                 std::fs::set_permissions(&second, permissions).unwrap();
-                let done = undo.write(2, &second, &cover("cover.png"));
+                let done = undo.write(2, &second, &cover("cover.png"), None);
                 assert!(matches!(done, Err(WriteError::Unwritable(_))), "{done:?}");
             } else {
-                let done = undo.write(2, &second, &cover("cover.jpg"));
+                let done = undo.write(2, &second, &cover("cover.jpg"), None);
                 assert_eq!(done, Ok(Outcome::Unchanged));
             }
             assert!(!undo.is_offered(), "fails: {fails}");

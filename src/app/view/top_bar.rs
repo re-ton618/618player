@@ -8,6 +8,7 @@ use nsh_core::prelude::*;
 use super::search_offers::{search_offers, Look};
 use super::{BAR_CELL_WIDTH, BAR_ICON_SIZE, TOP_BAR_HEIGHT};
 use crate::app::bar;
+use crate::app::room::Sync;
 use crate::app::store::store;
 use crate::app::tabs::{Kind, Message as TabMessage};
 use crate::app::Message;
@@ -33,7 +34,10 @@ const OFFERS: Look = Look {
     text_size: 11.0,
 };
 /// The cell beside the search that shows while this player is in a room.
-const ROOM_WIDTH: f32 = 56.0;
+const ROOM_WIDTH: f32 = 68.0;
+/// The mark in it that says whether the room is heard where its host is.
+const SYNC_MARK_SIZE: f32 = 6.0;
+const SYNC_MARK_GAP: f32 = 6.0;
 
 /// The window's title bar: quick access on the left, the search centered,
 /// Settings and the window buttons on the right (macOS: the system's
@@ -165,11 +169,16 @@ pub(super) fn top_bar() -> impl IntoElement {
 /// host first, over how the room is heard here when that is not simply
 /// the room, and the row that opens the Listen Together tab (`opened` is told),
 /// where the rest of the room is. The room goes on whether that tab is
-/// open or not.
+/// open or not. A guest that is to hear the room sees by a mark in the cell
+/// whether it does where the host is, and the menu says it in words.
 pub(in crate::app) fn room_cell(opened: impl Fn() + 'static) -> nsh_base::MenuElement {
     let store = store();
     let people = store.select(|model| model.room.people());
-    let note = store.select(|model| model.room.note().or_else(|| model.room.host_note()));
+    let sync = store.select(|model| model.room.sync());
+    let note = store.select(|model| {
+        let note = model.room.note().or_else(|| model.room.host_note());
+        note.or_else(|| model.room.sync().map(|sync| sync.label().to_owned()))
+    });
     let rows = dynamic(move || {
         let people = people.get().into_iter();
         let list = people.fold(view().w_full(), |list, (name, said)| {
@@ -181,7 +190,17 @@ pub(in crate::app) fn room_cell(opened: impl Fn() + 'static) -> nsh_base::MenuEl
         }
         .into_element()
     });
-    bar_menu(chrome_text_glyph("Room"))
+    let mark = when(computed(move || sync.get().is_some()), move || {
+        view()
+            .w(px(SYNC_MARK_SIZE))
+            .h(px(SYNC_MARK_SIZE))
+            .ml(px(SYNC_MARK_GAP))
+            .bg(move || match sync.get() {
+                Some(Sync::With) => tokens::success(),
+                _ => tokens::warning(),
+            })
+    });
+    bar_menu(chrome_text_glyph("Room").child(mark))
         .child(rows)
         .child(menu_divider())
         .child(menu_row("Open Listen Together", move || {

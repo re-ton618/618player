@@ -30,6 +30,9 @@ pub(crate) use system::{
 /// and hands it to the system's installer.
 pub(crate) mod updates;
 
+/// Questions to services on the web.
+pub(crate) mod web;
+
 /// Discord shows no phone's music.
 #[cfg(target_os = "android")]
 pub(crate) mod presence {
@@ -43,6 +46,9 @@ pub(crate) mod presence {
 /// The Mornye that fetches music, which the app asks for a link or for
 /// what a search found.
 pub(crate) mod mornye;
+
+/// The keys this install is known by, and keeps for good.
+pub(crate) mod keys;
 
 /// The key two devices agree on over a code one shows and the other is
 /// typed.

@@ -9,6 +9,7 @@ mod deletion;
 mod duplicates;
 mod equalizer;
 mod folders;
+mod friends;
 mod genres;
 mod input;
 mod interruption;
@@ -25,6 +26,8 @@ mod media_session;
 mod mixes_tab;
 mod mobile;
 mod mornye;
+mod leaving;
+mod musicbrainz;
 mod opinions;
 #[cfg_attr(
     target_os = "android",
@@ -44,6 +47,7 @@ mod selection;
 mod session;
 mod settings_tab;
 mod sleep_timer;
+mod smart;
 mod stats_tab;
 mod store;
 mod tab_store;
@@ -200,6 +204,8 @@ pub(crate) struct Model {
     room: room::State,
     /// The links the system opens the app with.
     links: links::State,
+    /// The friends this player trusts, and which of them have a room open.
+    friends: friends::State,
     /// Tracks in a row the player failed on.
     playback_failures: u8,
     /// Where in the current track the last run was, until the library has
@@ -207,10 +213,15 @@ pub(crate) struct Model {
     resume_at: Option<u64>,
     /// What of the session was last given out to be saved.
     saved: Saved,
+    /// The day it is here, as it was last looked at ([`smart::sync`]).
+    day: Option<chrono::NaiveDate>,
     /// The user's playlists, and what the Playlists tab shows of them.
     playlists: playlists::State,
     /// The tag editor, while it is open.
     tag_editor: tag_editor::State,
+    /// What is looked up on MusicBrainz, while that is open.
+    leaving: leaving::State,
+    musicbrainz: musicbrainz::State,
     /// The last save of tags, while it can be undone.
     tag_saves: tag_saves::State,
     /// What the Albums tab shows, and the album open over the window.
@@ -296,11 +307,15 @@ impl Default for Model {
             selection: selection::State::default(),
             room: room::State::default(),
             links: links::State::default(),
+            friends: friends::State::default(),
             playback_failures: 0,
             resume_at: None,
             saved: Saved::default(),
+            day: None,
             playlists: playlists::State::default(),
             tag_editor: tag_editor::State::default(),
+            leaving: leaving::State::default(),
+            musicbrainz: musicbrainz::State::default(),
             tag_saves: tag_saves::State::default(),
             albums: albums::State::default(),
             artists: artists::State::default(),
@@ -541,6 +556,8 @@ enum Message {
     CheckForUpdatesPressed,
     /// A playlist file was asked for, or what was asked of one came back.
     Playlists(playlists::Message),
+    /// The editor of a playlist that fills itself was used, or its menu.
+    Smart(smart::Message),
     /// The Playlists tab is to show the playlist of this id.
     PlaylistChosen(i64),
     /// The naming prompt is to ask for a new playlist's name; the
@@ -672,6 +689,8 @@ enum Message {
     },
     /// The sleep timer was set or called off, or is to look at the clock.
     SleepTimer(sleep_timer::Message),
+    /// What is told of trusted friends, or what was chosen of them.
+    Friends(friends::Message),
     /// Songs are to play as loud as each other (the Settings tab).
     Leveling(leveling::Message),
     /// Songs are to come in this many seconds over the end of the one
@@ -682,6 +701,10 @@ enum Message {
     /// The tag editor was asked for or used, or what it asked for came
     /// back.
     TagEditor(tag_editor::Message),
+    /// A song or an album is to be looked up on MusicBrainz, or what that
+    /// asked for came back.
+    Leaving(leaving::Message),
+    MusicBrainz(musicbrainz::Message),
     TagSaves(tag_saves::Message),
     /// The system opened the app with a link.
     Links(links::Message),
@@ -702,6 +725,8 @@ enum Effect {
     LoadLyrics(lyrics::Request),
     /// What looking up lyrics asks for.
     LyricsLookup(lyrics_lookup::Work),
+    /// What looking a song or an album up asks for.
+    MusicBrainz(musicbrainz::Work),
     ScrollToTop(Listing),
     /// Scrolls the listing's list to have this row in its middle.
     ScrollToRow(Listing, usize),
@@ -787,6 +812,21 @@ enum Effect {
     /// What a link asks takes a yes once this much time went by
     /// ([`links::Message::Ready`]).
     ReadyLink { turn: u64, after: std::time::Duration },
+    /// Asks for what is to be done about trusted friends; what is told of
+    /// them comes back as [`friends::Message::Told`].
+    Friends(crate::platform::room::friends::Command),
+    /// Asks the user whether to trust the friend, who is called so, no more;
+    /// when they are sure it comes back as
+    /// [`friends::Message::RemoveConfirmed`].
+    ConfirmFriendRemoval {
+        friend: crate::platform::room::friends::FriendId,
+        called: String,
+    },
+    /// Keeps what was chosen of trusted friends for the next launch.
+    SaveFriendsChoices(friends::Choices),
+    /// The cells that say yes to somebody in the room take a press once this
+    /// much time went by ([`room::Message::Settled`]).
+    SettleRoom { turn: u64, after: std::time::Duration },
     /// Keeps what this player calls itself in a room for the next launch.
     SaveRoomName(String),
     /// Keeps what played in the rooms this player was in for the next
@@ -922,7 +962,11 @@ enum Effect {
     /// Shows the system's save dialog and writes a backup of every setting
     /// and these folders where the user chose; what came of it comes back
     /// as [`Message::BackedUp`].
-    BackUp { folders: Vec<PathBuf>, at: Moment },
+    BackUp {
+        folders: Vec<PathBuf>,
+        playlists: Vec<backup::SmartPlaylist>,
+        at: Moment,
+    },
     /// Shows the system's open dialog for a backup and takes it up; it
     /// comes back as [`Message::SettingsImported`].
     PickBackup,
@@ -939,6 +983,14 @@ enum Effect {
     /// Waits a moment for the library to write what it was sent: the app
     /// is closing.
     SyncLibrary,
+    /// The app goes on without its window for tags that are being written,
+    /// ahead of whatever else the library does, and says when it did for
+    /// long: the closing of this turn.
+    StayForTags(u64),
+    /// It has its window again, and ends with that.
+    OpenAgain,
+    /// It ends, with nothing left to wait for.
+    End,
 }
 
 /// Takes `message`, and with it keeps two promises whatever it was: the
@@ -974,7 +1026,10 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     }
     effects.extend(model.record_listens());
     if closing {
-        effects.push(Effect::SyncLibrary);
+        // The window is not to wait for what the app goes on for.
+        if !model.leaving.is_away() {
+            effects.push(Effect::SyncLibrary);
+        }
         // A move of the equalizer that never ended.
         effects.extend(model.save_equalizer());
     }
@@ -982,8 +1037,10 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     model.sync_albums();
     model.sync_artists();
     genres::sync(model);
+    smart::sync(model);
     model.sync_listings();
     selection::sync(model);
+    musicbrainz::sync(model);
     effects.extend(model.sync_stats());
     effects.extend(model.sync_duplicates());
     effects.extend(mixes_tab::sync(model));
@@ -994,10 +1051,15 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     effects.extend(lyrics_lookup::sync(model));
     effects.extend(model.sync_mornye());
     effects.extend(room::sync(model));
+    effects.extend(room::watch_rows(model));
+    effects.extend(friends::sync(model));
     effects.extend(model.save_session(closing));
-    if leaves_room {
-        effects.push(Effect::AwaitRoomLeft);
+    match leaves_room {
+        true if model.leaving.is_away() => model.leaving.leaves_room(),
+        true => effects.push(Effect::AwaitRoomLeft),
+        false => {}
     }
+    effects.extend(leaving::settle(model));
     effects
 }
 
@@ -1097,17 +1159,21 @@ impl Model {
                     ticket,
                     done,
                     total,
+                    again,
                 } => {
                     tag_editor::writing(self, ticket, done, total);
                     tag_saves::writing(self, ticket, done, total);
+                    musicbrainz::writing(self, ticket, done, total, again);
                 }
                 LibraryEvent::TagsWritten {
                     ticket,
                     written,
                     undoable,
+                    album,
                 } => {
                     tag_editor::written(self, ticket, &written);
-                    return tag_saves::written(self, ticket, &written, undoable);
+                    musicbrainz::written(self, ticket, &written, undoable, album);
+                    return tag_saves::written(self, ticket, &written, undoable, album);
                 }
                 LibraryEvent::LyricsLookup { track, lookup } => {
                     lyrics_lookup::told(self, track, lookup);
@@ -1446,6 +1512,7 @@ impl Model {
                         room::request_playlist(self, playlist)
                     }
                     room::Message::Get(message) => room::getting::update(self, message),
+                    room::Message::Linked(event) => self.hear_room(event),
                     message => self.room.update(message),
                 };
                 // What a guest picks a track from is listed anew when it
@@ -1521,6 +1588,7 @@ impl Model {
             Message::BackUpPressed => {
                 return vec![Effect::BackUp {
                     folders: self.folder_paths(),
+                    playlists: self.smart_playlists().collect(),
                     at: (self.clock)(),
                 }];
             }
@@ -1554,6 +1622,7 @@ impl Model {
             },
             Message::CheckForUpdatesPressed => return vec![Effect::CheckForUpdates],
             Message::Playlists(message) => return playlists::update(self, message),
+            Message::Smart(message) => return smart::update(self, message),
             Message::PlaylistChosen(id) => {
                 if self.playlists.choose(id) {
                     self.mark_stale(Listing::Playlist);
@@ -1579,7 +1648,7 @@ impl Model {
             }
             Message::AddToPlaylistPressed { playlist, tracks } => {
                 let tracks = self.known(tracks);
-                if !tracks.is_empty() {
+                if !tracks.is_empty() && !self.playlists.refuses(playlist) {
                     return vec![Effect::Library(LibraryCommand::AddToPlaylist {
                         playlist,
                         tracks,
@@ -1589,6 +1658,9 @@ impl Model {
             Message::RemoveFromPlaylistPressed(tracks) => {
                 if let Some(playlist) = self.playlists.chosen() {
                     let playlist = playlist.id;
+                    if self.playlists.refuses(playlist) {
+                        return Vec::new();
+                    }
                     self.selection.left(Listing::Playlist, &tracks);
                     return vec![Effect::Library(LibraryCommand::RemoveFromPlaylist {
                         playlist,
@@ -1781,12 +1853,15 @@ impl Model {
             Message::Opinions(message) => return opinions::update(self, message),
             Message::LyricsLookup(message) => return lyrics_lookup::update(self, message),
             Message::TagEditor(message) => return tag_editor::update(self, message),
+            Message::Leaving(message) => return leaving::update(self, message),
+            Message::MusicBrainz(message) => return musicbrainz::update(self, message),
             Message::TagSaves(message) => return tag_saves::update(self, message),
             Message::Links(message) => return links::update(self, message),
             // The session is given out by `update`, which also waits for
             // the room to be left.
             Message::Closing => return self.room.close(),
             Message::SleepTimer(message) => return sleep_timer::update(self, message),
+            Message::Friends(message) => return friends::update(self, message),
             Message::Leveling(message) => return leveling::update(self, message),
             Message::CrossfadeChosen(seconds) => return crossfade::choose(self, seconds),
             Message::Interruption(message) => return interruption::update(self, message),
@@ -1898,6 +1973,7 @@ impl Model {
             keybinds,
             tabs,
             folders,
+            playlists,
         } = restored;
         let mut effects = Vec::new();
         // Its file is written already; the store draws the app in it.
@@ -1939,7 +2015,24 @@ impl Model {
                 effects.push(Effect::Library(LibraryCommand::AddFolder(folder)));
             }
         }
+        // One that is here already is not made twice, and none takes the
+        // place of another of its name.
+        let here: Vec<_> = self.smart_playlists().collect();
+        for playlist in playlists.into_iter().filter(|playlist| !here.contains(playlist)) {
+            let backup::SmartPlaylist { name, smart } = playlist;
+            effects.push(Effect::Library(LibraryCommand::CreateSmartPlaylist { name, smart }));
+        }
         effects
+    }
+
+    /// The playlists that fill themselves, as a backup holds them.
+    fn smart_playlists(&self) -> impl Iterator<Item = backup::SmartPlaylist> {
+        self.playlists.list().iter().filter_map(|playlist| {
+            Some(backup::SmartPlaylist {
+                name: playlist.name.clone(),
+                smart: playlist.smart.clone()?,
+            })
+        })
     }
 
     /// `listed` plays, in its order, up next (`next`) or after everything
@@ -1973,6 +2066,7 @@ impl Model {
             mornye: mornye::State::restored(),
             lyrics_lookup: lyrics_lookup::State::restored(),
             room: room::State::restored(),
+            friends: friends::State::restored(),
             list_preferences: lists::saved(),
             dates: dates::saved(),
             deletion: deletion::saved(),
@@ -2213,6 +2307,20 @@ impl Model {
                     .map(|&position| &self.tracks[position])
             })
         })
+    }
+
+    /// Takes what the room's link tells. A friend whom the user wants let in
+    /// is, and nobody is called to answer for that.
+    fn hear_room(&mut self, event: crate::platform::room::Event) -> Vec<Effect> {
+        let friend = friends::lets_in(self, &event);
+        let mut effects = self.room.update(room::Message::Linked(event));
+        friends::recognise(self);
+        let waits = |peer: &u64| self.room.asking().iter().any(|person| person.id == *peer);
+        if let Some(peer) = friend.filter(waits) {
+            effects.retain(|effect| *effect != Effect::Chime(audio::Chime::JoinRequest));
+            effects.extend(self.room.let_in(peer));
+        }
+        effects
     }
 
     /// The engine plays one thing: the user's own track or, for a guest
@@ -2582,6 +2690,7 @@ impl Model {
         self.artists.tracks_changed();
         self.folder_tab.library_changed();
         self.genres.tracks_changed();
+        self.playlists.tracks_changed();
         self.retagged = false;
     }
 
@@ -2621,15 +2730,24 @@ impl Model {
     /// that is searched when the search asks for it.
     fn plays_changed(&mut self) {
         self.mark_stale(Listing::MostPlayed);
-        self.search_follows(&[Field::Plays, Field::LastPlayed]);
+        self.fields_changed(&[Field::Plays, Field::LastPlayed]);
     }
 
     /// Something of `fields` changed: all that is searched is behind when
-    /// the search asks for it.
-    fn search_follows(&mut self, fields: &[Field]) {
+    /// the search asks for it, and the playlists that fill themselves by
+    /// it.
+    fn fields_changed(&mut self, fields: &[Field]) {
         if crate::library::Search::of(&self.search_query).follows(fields) {
             self.mark_searched_stale();
         }
+        self.playlists.fields_changed(fields);
+    }
+
+    /// Whether a search finds others as the days go by.
+    fn search_follows_the_day(&self) -> bool {
+        [self.search_query.as_str(), self.room.pick_query()]
+            .into_iter()
+            .any(|typed| crate::library::Search::of(typed).follows_the_day())
     }
 
     /// The rows of `listing` are behind. They go, so that none of them
@@ -2825,6 +2943,14 @@ impl Model {
     }
 }
 
+/// A moment goes by in which nobody's row in the room moves.
+#[cfg(test)]
+fn settle_rows(app: &mut Model) {
+    for turn in 0..100 {
+        let _ = update(app, Message::Room(room::Message::Settled(turn)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -2833,6 +2959,13 @@ mod tests {
     use crate::library::test_track;
 
     use super::*;
+
+    /// Lets in who asks on this connection, once their row was there for a
+    /// moment.
+    fn accept(app: &mut Model, peer: u64) -> Vec<Effect> {
+        settle_rows(app);
+        update(app, Message::Room(room::Message::AcceptPressed(peer)))
+    }
 
     /// Three tracks of one album, listed by title: 1, 2, 3.
     fn app_with_three_tracks() -> Model {
@@ -3953,10 +4086,14 @@ mod tests {
             name: "Ada".to_owned(),
             sound: true,
             votes: true,
+            standing: crate::platform::room::friends::Standing::default(),
         };
-        let chimed = [Effect::Chime(audio::Chime::JoinRequest)];
-        assert_eq!(update(&mut app, linked(asked)), chimed);
-        let effects = update(&mut app, Message::Room(room::Message::AcceptPressed(1)));
+        let effects = update(&mut app, linked(asked));
+        assert!(matches!(
+            effects[..],
+            [Effect::Chime(audio::Chime::JoinRequest), Effect::SettleRoom { turn: 1, .. }]
+        ));
+        let effects = accept(&mut app, 1);
         let accepted = Command::Answer {
             peer: 1,
             accepted: true,
@@ -4005,9 +4142,10 @@ mod tests {
             name: "Ada".to_owned(),
             sound: true,
             votes: true,
+            standing: crate::platform::room::friends::Standing::default(),
         };
         let _ = update(&mut app, linked(ada));
-        let effects = update(&mut app, Message::Room(room::Message::AcceptPressed(7)));
+        let effects = accept(&mut app, 7);
         assert_eq!(told(&effects), one(1));
 
         // Sought through and paused, it is the same time it plays.
@@ -4084,9 +4222,10 @@ mod tests {
                 name: format!("P{peer}"),
                 sound: true,
                 votes: peer != 4,
+                standing: crate::platform::room::friends::Standing::default(),
             };
             let _ = update(&mut app, linked(asked));
-            let effects = update(&mut app, Message::Room(room::Message::AcceptPressed(peer)));
+            let effects = accept(&mut app, peer);
             let needs = [1, 1, 2, 2][usize::try_from(peer).unwrap() - 1];
             if peer != 4 {
                 assert_eq!(votes(&effects), Some((0, needs)));
@@ -4461,9 +4600,10 @@ mod tests {
                 name: "Ada".to_owned(),
                 sound: true,
                 votes: true,
+                standing: crate::platform::room::friends::Standing::default(),
             };
             let _ = update(&mut app, linked(ada));
-            let _ = update(&mut app, Message::Room(room::Message::AcceptPressed(1)));
+            let _ = accept(&mut app, 1);
             for second in 1..=2 {
                 let position = Duration::from_secs(second);
                 let _ = update(&mut app, Message::Player(audio::Event::Position { ticket, position }));
@@ -4550,9 +4690,10 @@ mod tests {
             name: "Ada".to_owned(),
             sound: true,
             votes: true,
+            standing: crate::platform::room::friends::Standing::default(),
         };
         let _ = update(&mut app, linked(ada));
-        let _ = update(&mut app, Message::Room(room::Message::AcceptPressed(1)));
+        let _ = accept(&mut app, 1);
         let chosen = room::Message::QueueingChosen(1, room::Queueing::Asks);
         let lets = Command::Let {
             peer: 1,
@@ -5187,9 +5328,10 @@ mod tests {
             name: "Ada".to_owned(),
             sound: true,
             votes: true,
+            standing: crate::platform::room::friends::Standing::default(),
         };
         let _ = update(&mut app, linked(ada));
-        let _ = update(&mut app, Message::Room(room::Message::AcceptPressed(1)));
+        let _ = accept(&mut app, 1);
         let all = room::Message::QueueingChosen(1, room::Queueing::All);
         let _ = update(&mut app, Message::Room(all));
 
@@ -5316,9 +5458,10 @@ mod tests {
                 name: name.to_owned(),
                 sound: true,
                 votes: true,
+                standing: crate::platform::room::friends::Standing::default(),
             };
             let _ = update(&mut app, linked(asked));
-            let _ = update(&mut app, Message::Room(room::Message::AcceptPressed(peer)));
+            let _ = accept(&mut app, peer);
             let all = room::Message::QueueingChosen(peer, room::Queueing::All);
             let _ = update(&mut app, Message::Room(all));
         }
@@ -6240,10 +6383,22 @@ mod tests {
             ..Model::default()
         };
 
+        // Playlists filled by hand are this library's.
+        let smart = |name: &str| backup::SmartPlaylist {
+            name: name.to_owned(),
+            smart: crate::library::smart::Kept::read("{}".to_owned()),
+        };
+        let here = crate::library::Playlist {
+            smart: Some(smart("Here").smart),
+            ..playlist(1, "Here", &[])
+        };
+        app.playlists.set(vec![here, playlist(2, "By hand", &[])]);
+
         let effects = update(&mut app, Message::BackUpPressed);
         assert!(effects.iter().any(|effect| matches!(
             effect,
-            Effect::BackUp { folders, .. } if folders == &[PathBuf::from("/music")]
+            Effect::BackUp { folders, playlists, .. }
+                if folders == &[PathBuf::from("/music")] && playlists == &[smart("Here")]
         )));
 
         let theme = crate::theme::Choice {
@@ -6268,6 +6423,7 @@ mod tests {
             keybinds: keybinds::Keybinds::default(),
             tabs: None,
             folders: vec![PathBuf::from("/music"), PathBuf::from("/more music")],
+            playlists: vec![smart("Here"), smart("Other")],
         };
         let effects = update(
             &mut app,
@@ -6285,6 +6441,14 @@ mod tests {
             })
             .collect();
         assert_eq!(added, [PathBuf::from("/more music")]);
+        let backup::SmartPlaylist { name, smart } = smart("Other");
+        let made = |effect: &&Effect| {
+            matches!(effect, Effect::Library(LibraryCommand::CreateSmartPlaylist { .. }))
+        };
+        assert_eq!(
+            effects.iter().filter(made).collect::<Vec<_>>(),
+            [&Effect::Library(LibraryCommand::CreateSmartPlaylist { name, smart })]
+        );
         assert_eq!(app.playback.leveling.chosen(), crate::library::Leveling::Album);
         assert_eq!(app.crossfade, 6);
         assert!(effects.contains(&Effect::Library(LibraryCommand::ScanLoudness(true))));
@@ -6571,6 +6735,7 @@ mod tests {
             id,
             name: name.to_owned(),
             tracks: tracks.to_vec(),
+            smart: None,
         }
     }
 
