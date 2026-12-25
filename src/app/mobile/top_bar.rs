@@ -111,6 +111,9 @@ pub(super) fn top_bar(split: Signal<Split>) -> impl IntoElement {
         .gap(px(SEARCH_ICON_GAP))
         .px(px(SEARCH_PADDING))
         .focus_within(|s| s.bg(move || theme().popover))
+        // The lists are filtered while something is typed, wherever the
+        // focus is.
+        .style_when(move || typed.get(), |s| s.bg(move || theme().popover))
         // All of it is typed in, not the line of text alone. The field is
         // what a screen reader and a keyboard come to.
         .focusable(false)
@@ -133,6 +136,7 @@ pub(super) fn top_bar(split: Signal<Split>) -> impl IntoElement {
             move || store.dispatch(Message::SearchChanged(String::new())),
         )
         .w(px(SETTINGS_WIDTH))
+        .bg(move || theme().popover)
         .border_l_1()
         .border_color(border)
     });

@@ -10,6 +10,7 @@ use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
 use super::format::total_duration;
+use super::tag_saves::tag_saves_over_panel;
 use super::track_list::{track_list, HEADER_HEIGHT as TITLES_HEIGHT};
 use super::track_rows::row_height;
 use super::BAR_ICON_SIZE;
@@ -372,6 +373,7 @@ pub(super) fn overlay(
             .border_color(move || theme().border)
             .child(header)
             .child(track_list(listing))
+            .child(tag_saves_over_panel())
     };
     // Escape and a phone's Back let go of what is selected first.
     let cancel = move || leave_or(store, listing, close);

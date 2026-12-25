@@ -6,9 +6,8 @@
 //! all there is of it: the library keeps what the files said only as long
 //! ([`crate::library::tag_writer::Undo`]). The offer ends with the notice,
 //! and with the next save. The offer stays while the pointer is on it, as
-//! whoever is there is about to press it, and while something is open over
-//! it: the tag editor with what it could not write, or the album the song
-//! was edited from. One that names files that were
+//! whoever is there is about to press it, and while the tag editor is open
+//! over it, as with what it could not write. One that names files that were
 //! left as they are stays until it is closed, and offers those again that
 //! something passing was in the way of, as a full disk.
 
@@ -37,9 +36,10 @@ pub(super) const ABSENT: &str = "Its file is not there.";
 /// The files the notice names, at most; the rest are counted.
 const MOST_NAMED: usize = 4;
 
-/// How often the notice counts down, and from how much: ten seconds.
+/// How often the notice counts down, and from how much: fifteen
+/// seconds.
 const TICK: Duration = Duration::from_millis(500);
-const TICKS: u32 = 20;
+const TICKS: u32 = 30;
 /// What it says of an undo that left no file asks for nothing: five.
 const UNDONE_TICKS: u32 = 10;
 /// What it has left at least once the pointer goes from it.
@@ -454,13 +454,16 @@ fn ticking(model: &Model) -> bool {
     passes && !covered(model)
 }
 
-/// Whether something is open over the window that the notice lies under,
-/// where it cannot be pressed: the editor, or what the edited song was
-/// opened from.
+/// Whether what tags are edited in is open over the notice, which cannot be
+/// pressed there.
 fn covered(model: &Model) -> bool {
-    model.tag_editor.editor().is_some()
-        || model.musicbrainz.look().is_some()
-        || model.albums.opened().is_some()
+    model.tag_editor.editor().is_some() || model.musicbrainz.look().is_some()
+}
+
+/// Whether an album or the like is open over the window: the edited song
+/// may have been opened from it, and the notice is over that then.
+pub(super) fn under_panel(model: &Model) -> bool {
+    model.albums.opened().is_some()
         || model.artists.opened().is_some()
         || model.genres.opened().is_some()
         || model.mixes.opened().is_some()
@@ -556,7 +559,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::app::{Message as AppMessage, update as update_app};
+    use crate::app::{Message as AppMessage, tag_editor, update as update_app};
     use crate::library::tag_writer::{Change, Edit};
     use crate::library::{LibraryEvent, test_track};
 
@@ -629,12 +632,12 @@ mod tests {
     }
 
     #[test]
-    fn a_save_is_offered_to_be_undone_for_ten_seconds() {
+    fn a_save_is_offered_to_be_undone_for_fifteen_seconds() {
         let mut app = app(3);
         let ticket = saved(&mut app, &[1, 2]);
         assert_eq!(says(&app).as_deref(), Some("Tags saved in 2 files"));
         assert!(undoable(&app));
-        assert_eq!(TICK * TICKS, Duration::from_secs(10));
+        assert_eq!(TICK * TICKS, Duration::from_secs(15));
         for _ in 1..TICKS {
             assert!(library(&send(&mut app, Message::Tick)).is_empty());
         }
@@ -671,15 +674,19 @@ mod tests {
     }
 
     #[test]
-    fn the_offer_waits_under_what_is_open_over_it() {
+    fn the_offer_is_over_an_open_album_and_waits_under_the_editor() {
         let mut app = app(3);
         let album: SharedString = app.tracks[0].album_identity().to_owned().into();
         let _ = update_app(&mut app, AppMessage::AlbumPressed(album));
         assert!(app.albums.opened().is_some());
         saved(&mut app, &[1]);
-        assert!(!ticking(&app));
+        assert!(under_panel(&app) && ticking(&app));
+        let editor = tag_editor::Message::TrackPressed(1);
+        let _ = update_app(&mut app, AppMessage::TagEditor(editor));
+        assert!(app.tag_editor.editor().is_some() && !ticking(&app));
+        let _ = update_app(&mut app, AppMessage::TagEditor(tag_editor::Message::Closed));
         let _ = update_app(&mut app, AppMessage::AlbumClosed);
-        assert!(ticking(&app));
+        assert!(!under_panel(&app) && ticking(&app));
     }
 
     #[test]

@@ -15,7 +15,7 @@ use crate::app::tabs::{Kind, Message as TabMessage};
 use crate::app::Message;
 #[cfg(target_os = "macos")]
 use crate::settings::TRAFFIC_LIGHTS_CELL_WIDTH;
-use crate::theme as tokens;
+use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 #[cfg(not(target_os = "macos"))]
 use crate::ui::chrome_glyph;
 use crate::ui::{
@@ -29,6 +29,9 @@ const SEARCH_WIDTH: f32 = 300.0;
 const SEARCH_PADDING: f32 = 10.0;
 const SEARCH_ICON_GAP: f32 = 6.0;
 const SEARCH_TEXT_SIZE: f32 = 11.0;
+/// The cell that empties it: a square inside the bar's lines, and its left
+/// line.
+const CLEAR_WIDTH: f32 = TOP_BAR_HEIGHT - 2.0 * CHROME_BORDER_WIDTH + CHROME_BORDER_WIDTH;
 /// What the search offers, in rows as tall as a menu's.
 const OFFERS: Look = Look {
     row_height: 30.0,
@@ -73,6 +76,7 @@ pub(super) fn top_bar() -> impl IntoElement {
     .border_color(border);
 
     let query = store.select(|model| bar::text(model).to_owned());
+    let typed = store.select(|model| !bar::text(model).is_empty());
     let focused = signal(false);
     let cell = element_ref();
     let search = input()
@@ -89,8 +93,22 @@ pub(super) fn top_bar() -> impl IntoElement {
         .selection_color(|| selection(theme().popover))
         .flex_1()
         .min_w(px(0.0))
+        .mr(px(SEARCH_PADDING))
         .text_size(px(SEARCH_TEXT_SIZE))
         .text_color(move || theme().foreground);
+    // While there is something in it, the cell that empties it.
+    let clear = when(typed, move || {
+        chrome_button(
+            Icon::Close,
+            BAR_ICON_SIZE,
+            "Clear search",
+            Tone::Quiet,
+            move || store.dispatch(Message::SearchChanged(String::new())),
+        )
+        .w(px(CLEAR_WIDTH))
+        .border_l_1()
+        .border_color(border)
+    });
 
     // As wide a gap before the search as the room's cell is behind it,
     // so that the search stays in the middle.
@@ -115,18 +133,22 @@ pub(super) fn top_bar() -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap(px(SEARCH_ICON_GAP))
-                .px(px(SEARCH_PADDING))
+                .pl(px(SEARCH_PADDING))
                 .border_l_1()
                 .border_r_1()
                 .border_color(border)
                 .focus_within(|s| s.bg(move || theme().popover))
+                // The lists are filtered while something is typed, wherever
+                // the focus is.
+                .style_when(move || typed.get(), |s| s.bg(move || theme().popover))
                 .window_drag(false)
                 .child(
                     Icon::Search
                         .view(BAR_ICON_SIZE)
                         .text_color(tokens::text_faint),
                 )
-                .child(search),
+                .child(search)
+                .child(clear),
         )
         .child(search_offers(cell, || SEARCH_WIDTH, focused, OFFERS, |_| {}))
         .child(when(in_room, move || {
