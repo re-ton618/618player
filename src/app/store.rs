@@ -799,7 +799,11 @@ impl Store {
                 Effect::SaveKeybinds(keybinds) => super::keybinds::save(&keybinds),
                 Effect::FocusPane(kind) => self.focus_pane(kind),
                 Effect::LightPane(kind) => self.light_pane(kind),
-                Effect::FocusSearch => self.search.focus(),
+                Effect::FocusSearch => {
+                    self.search.focus();
+                    // What is typed next takes the place of the last search.
+                    self.peek(|model| crate::ui::select_text(self.search, super::bar::text(model)));
+                }
                 Effect::ZoomPane(pane) => {
                     if let Some(dock) = self.dock.api::<DockAreaApi>() {
                         dock.toggle_zoom(pane);

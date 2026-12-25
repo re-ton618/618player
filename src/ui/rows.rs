@@ -210,11 +210,13 @@ pub(crate) fn field<P: IntoReactive<String>>(
 /// both are there.
 pub(crate) fn select_once_open(field: Input, value: Memo<String>) -> Input {
     let at = element_ref();
-    request_animation_frame(move |_| {
-        let end = value.with_untracked(|value| value.encode_utf16().count());
-        at.set_selection(0, end as u32);
-    });
+    request_animation_frame(move |_| value.with_untracked(|value| select_text(at, value)));
     field.value(value).element_ref(&at).auto_focus(true).select_text_on_focus(true)
+}
+
+/// Selects all of `text`, which is what the field `at` holds.
+pub(crate) fn select_text(at: ElementRef, text: &str) {
+    at.set_selection(0, text.encode_utf16().count() as u32);
 }
 
 /// The title of a section of a page: 28 and its bottom line on `card`, a

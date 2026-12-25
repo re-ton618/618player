@@ -28,7 +28,7 @@ pub(crate) use panel::{window_panel, window_view, PanelFit};
 pub(crate) use progress::{progress_fill, progress_line};
 pub(crate) use rows::{
     accent_button, button, choice, field, label_column_row, section_title, select_once_open,
-    Field,
+    select_text, Field,
     LABEL_COLUMN_WIDTH, ROW_HEIGHT,
 };
 pub(crate) use scrollbar::use_app_scrollbars;
