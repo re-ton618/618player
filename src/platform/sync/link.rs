@@ -4,6 +4,16 @@
 //! on this network ([`super::find`]) or typed. Either end of a connection
 //! proves the key it is known by, and only the two read what is sent.
 //!
+//! Once two are connected, iroh looks for further ways between them by
+//! itself, and has no switch for it: each end tells the other every address
+//! it has, those of a VPN or of a computer's own inner networks among them,
+//! and tries the ones it is told. A line that found a way off this device's
+//! networks is closed ([`strays`]), so nothing is sent there for longer than
+//! a moment. What remains is that the other device learns those addresses,
+//! and that a few empty packets go to whatever address it names: this holds
+//! for a device that is paired, and for one that is let in while a code is
+//! shown.
+//!
 //! One loop ([`Syncing`]) decides everything; tasks do what waits, and tell
 //! it what came of it ([`Met`]). It keeps one line ([`Line`]) to each
 //! device it wants one to: those it is paired with, and while it shows a
@@ -31,14 +41,14 @@ use iroh::endpoint::{
     presets, ApplicationClose, Connection, ConnectionError, Incoming, IncomingAddr,
     NetReportConfig, PortmapperConfig, QuicTransportConfig, RecvStream, VarInt,
 };
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr};
 use tokio::sync::mpsc::{channel, unbounded_channel, Receiver, Sender, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::AbortHandle;
 use tokio::time::{interval, timeout, MissedTickBehavior};
 
 use super::files::{self, Brought, Offer, Shelf, Taken, Talk, Trouble, Word};
-use super::find::{is_near, own_addresses, Found, Search, Seen};
+use super::find::{is_near, own_addresses, Found, Networks, Search, Seen};
 use super::pair::{self, Between, Shown};
 use super::paired::Paired;
 use super::place::Spot;
@@ -253,6 +263,15 @@ pub(super) fn run(
 /// gone; of one of each, that of the device with the lower key stays.
 pub(super) fn replaces(me: DeviceId, other: DeviceId, there: bool, dialed: bool) -> bool {
     there == dialed || dialed == (me < other)
+}
+
+/// Whether any way there is between the two ends of `connection` goes to an
+/// address that is on none of `networks`.
+fn strays(connection: &Connection, networks: &Networks) -> bool {
+    connection.paths().iter().any(|path| match path.remote_addr() {
+        TransportAddr::Ip(at) => !networks.have(at.ip()),
+        _ => true,
+    })
 }
 
 /// A line to a device.
@@ -620,6 +639,16 @@ impl<'a> Syncing<'a> {
         for device in over {
             self.lines[&device].close(STRANGER);
             self.end_line(device);
+        }
+        if !self.lines.is_empty() {
+            let networks = Networks::now();
+            let astray = self.lines.iter().filter(|(_, line)| strays(&line.talk.connection, &networks));
+            let astray: Vec<DeviceId> = astray.map(|(device, _)| *device).collect();
+            for device in astray {
+                note(format_args!("the line to {device:?} left the network"));
+                self.lines[&device].close(CLOSED);
+                self.end_line(device);
+            }
         }
         self.lost.retain(|_, since| now.saturating_duration_since(*since) < LOOKS_FOR);
         self.look(now);

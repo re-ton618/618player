@@ -35,6 +35,13 @@ fn a_file_outlives_another_address_a_killed_app_and_a_pulled_cable() {
     run("breaks", "a_file_outlives_another_address_a_killed_app_and_a_pulled_cable");
 }
 
+/// The phone is where the computer has a way to but no network of its own,
+/// as over a VPN: a line that goes there does not last.
+#[test]
+fn a_line_that_goes_off_the_network_is_closed() {
+    run("strays", "a_line_that_goes_off_the_network_is_closed");
+}
+
 fn run(scene: &str, test: &'static str) {
     match std::env::var(PART).as_deref() {
         Ok("app") => app(),
@@ -83,6 +90,7 @@ fn app() {
                 }
             }
             Event::Code { digits, .. } => println!("\n@code {digits}"),
+            Event::Opened(at) => println!("\n@at {}", at[0]),
             Event::Paired(device) => println!("\n@paired {device}"),
             Event::File { step, .. } => match step {
                 Step::Begun { size, .. } => println!("\n@begun {size}"),
@@ -105,6 +113,7 @@ fn app() {
         match words[..] {
             ["search"] => link.send(Command::Search(true)),
             ["rest"] => link.send(Command::Search(false)),
+            ["dial", at] => link.send(Command::Dial(Address::read(at).unwrap())),
             ["show"] => link.send(Command::ShowCode),
             ["pair", device, code] => link.send(Command::Pair {
                 device: DeviceId::read(device).unwrap(),
@@ -124,9 +133,20 @@ fn app() {
     link.finish();
 }
 
+/// A process that does not outlive what is done with it, however that ends:
+/// one that is left has the test wait for it.
+struct Ends(Child);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// An app that runs, as the network has it.
 struct App {
-    process: Child,
+    process: Ends,
     tell: ChildStdin,
     told: Receiver<String>,
     name: &'static str,
@@ -154,7 +174,7 @@ impl App {
         });
         let tell = process.stdin.take().unwrap();
         Self {
-            process,
+            process: Ends(process),
             tell,
             told,
             name,
@@ -209,13 +229,11 @@ impl App {
 
     fn ends(mut self) {
         drop(self.tell);
-        assert!(self.process.wait().unwrap().success());
+        assert!(self.process.0.wait().unwrap().success());
     }
 
-    fn killed(mut self) {
-        self.process.kill().unwrap();
-        self.process.wait().unwrap();
-    }
+    /// It is cut off in the middle of whatever it does.
+    fn killed(self) {}
 }
 
 /// Runs a program to its end: what it said.
@@ -228,8 +246,9 @@ fn sh(line: &str) -> String {
 /// Both of the network's ends, and what happens on it.
 fn network(scene: &str, test: &str) {
     // The phone is in a namespace that lives as long as this process.
-    let mut phones = Process::new("unshare").args(["-n", "sleep", "600"]).spawn().unwrap();
-    let phone = phones.id();
+    let phones = Process::new("unshare").args(["-n", "sleep", "600"]).spawn().unwrap();
+    let phones = Ends(phones);
+    let phone = phones.0.id();
     sh(&format!(
         "while [ \"$(readlink /proc/{phone}/ns/net)\" = \"$(readlink /proc/self/ns/net)\" ]; do sleep 0.02; done
          ip link set lo up
@@ -269,11 +288,41 @@ END"
     for name in ["Computer", "Phone"] {
         fs::create_dir_all(at(name).join("Music")).unwrap();
     }
+    if scene == "strays" {
+        // The computer is on the phone's network, which is the wider one.
+        on_phone("ip addr del 10.61.8.2/24 dev sync618b; ip addr add 10.99.0.2/8 dev sync618b");
+        sh("ip route add 10.99.0.0/24 dev sync618a");
+        let id = |name: &str| -> DeviceId {
+            let keys = crate::platform::keys::hold(&at(name).join("keys"), crate::platform::keys::Purpose::Sync);
+            keys.unwrap().key().public().into()
+        };
+        for (one, other) in [("Computer", "Phone"), ("Phone", "Computer")] {
+            Paired::load(&at(one).join("sync")).unwrap().keep(id(other), other).unwrap();
+        }
+    }
     let runs_computer = || App::runs("Computer", &at("Computer"), Process::new("env"), test);
     let mut computer = runs_computer();
     let mut inside = Process::new("nsenter");
     inside.args(["-t", &phone.to_string(), "-n"]);
     let mut mobile = App::runs("Phone", &at("Phone"), inside, test);
+
+    if scene == "strays" {
+        let phone_at = mobile.until("open", |line| match line {
+            ["at", at] => Some((*at).to_owned()),
+            _ => None,
+        });
+        computer.tell(&format!("dial {phone_at}"));
+        computer.ready();
+        let begun = Instant::now();
+        computer.until("the line is closed", |line| {
+            matches!(line, ["device", .., "false"]).then_some(())
+        });
+        // Not for its silence, which takes longer to tell.
+        assert!(begun.elapsed() < Duration::from_secs(3));
+        computer.killed();
+        mobile.killed();
+        return;
+    }
 
     // Neither tells of itself before it is asked to look.
     mobile.tell("search");
@@ -347,6 +396,4 @@ END"
         rules.lines().enumerate().filter(|(_, line)| line.contains("\"away\"")).collect();
     assert_eq!(away.len(), 2, "{rules}");
     assert!(away.values().all(|line| line.contains("packets 0 ")), "{rules}");
-    phones.kill().unwrap();
-    phones.wait().unwrap();
 }

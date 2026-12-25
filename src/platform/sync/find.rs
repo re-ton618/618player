@@ -164,20 +164,35 @@ pub(super) fn own_addresses(bound: SocketAddr) -> Vec<SocketAddr> {
         .collect()
 }
 
-/// Whether `ip` is an address of a network this device is on, or of this
-/// computer itself: neither is anything else dialed, nor is anyone let in
-/// from elsewhere.
+/// The networks this device is on, as they are now: each by an address of
+/// this device's and its netmask.
+pub(super) struct Networks(Vec<(Ipv4Addr, Ipv4Addr)>);
+
+impl Networks {
+    pub(super) fn now() -> Self {
+        let all = if_addrs::get_if_addrs().unwrap_or_default();
+        let own = all.iter().filter_map(|own| match &own.addr {
+            IfAddr::V4(own) => Some((own.ip, own.netmask)),
+            IfAddr::V6(_) => None,
+        });
+        Self(own.collect())
+    }
+
+    /// Whether `ip` is an address of one of them, or of this computer
+    /// itself: neither is anything else dialed, nor is anyone let in from
+    /// elsewhere, nor is a line kept that goes there.
+    pub(super) fn have(&self, ip: IpAddr) -> bool {
+        let IpAddr::V4(ip) = ip.to_canonical() else {
+            return false;
+        };
+        ip.is_loopback() || self.0.iter().any(|(own, netmask)| is_within(ip, *own, *netmask))
+    }
+}
+
+/// Whether `ip` is an address of a network this device is on now
+/// ([`Networks::have`]).
 pub(super) fn is_near(ip: IpAddr) -> bool {
-    let IpAddr::V4(ip) = ip.to_canonical() else {
-        return false;
-    };
-    ip.is_loopback()
-        || if_addrs::get_if_addrs().is_ok_and(|all| {
-            all.iter().any(|own| match &own.addr {
-                IfAddr::V4(own) => is_within(ip, own.ip, own.netmask),
-                IfAddr::V6(_) => false,
-            })
-        })
+    Networks::now().have(ip)
 }
 
 /// Whether `ip` is an address of the network `own` is on.
