@@ -57,7 +57,6 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
 /// Takes what was said of these tracks on another device, where it is the
 /// later word, and has the library keep it. Nothing counts as said later
 /// than now, here or there: the clock of either may be, or have been, ahead.
-#[allow(dead_code, reason = "the screens that sync are yet to come")]
 pub(super) fn settle(model: &mut Model, said: Vec<(i64, Opinion)>) -> Vec<Effect> {
     let now_ms = (model.clock)().utc_ms;
     take_as(model, &said, |opinion| opinion.held_to(now_ms));

@@ -227,6 +227,63 @@ pub(crate) fn may_analyse() -> bool {
     charging.unwrap_or(false)
 }
 
+/// What this phone is called, as its user's other devices are told: the name
+/// they gave it, else its model.
+pub(crate) fn device_name() -> String {
+    use nsh_android::jni::objects::JString;
+
+    static NAME: OnceLock<String> = OnceLock::new();
+    let named = || {
+        nsh_android::with_env(|env| -> JniResult<Option<String>> {
+            let context = context();
+            let resolver = env
+                .call_method(&context, "getContentResolver", "()Landroid/content/ContentResolver;", &[])?
+                .l()?;
+            let key = JObject::from(env.new_string("device_name")?);
+            let given = env
+                .call_static_method(
+                    "android/provider/Settings$Global",
+                    "getString",
+                    "(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(&resolver), JValue::Object(&key)],
+                )?
+                .l()?;
+            let name = if given.is_null() {
+                env.get_static_field("android/os/Build", "MODEL", "Ljava/lang/String;")?.l()?
+            } else {
+                given
+            };
+            if name.is_null() {
+                return Ok(None);
+            }
+            let name: String = env.get_string(&JString::from(name))?.into();
+            Ok(Some(name).filter(|name| !name.trim().is_empty()))
+        })
+    };
+    let name = NAME.get_or_init(|| {
+        let name = named().unwrap_or_else(|error| {
+            log::warn!("The phone's name is not known: {error}");
+            None
+        });
+        name.unwrap_or_else(|| "Phone".to_owned())
+    });
+    name.clone()
+}
+
+/// Whether songs may be put in the shared Music folder: from Android 11 on,
+/// by their paths as anywhere else.
+pub(crate) fn takes_songs() -> bool {
+    /// `Build.VERSION_CODES.R`, Android 11.
+    const ANDROID_11: i32 = 30;
+    static TAKES: OnceLock<bool> = OnceLock::new();
+    *TAKES.get_or_init(|| {
+        let version = nsh_android::with_env(|env| {
+            env.get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?.i()
+        });
+        version.is_ok_and(|version| version >= ANDROID_11)
+    })
+}
+
 /// The shared Music folder, the library's first.
 pub(crate) fn audio_dir() -> Option<PathBuf> {
     Some(PathBuf::from("/storage/emulated/0/Music"))

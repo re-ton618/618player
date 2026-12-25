@@ -10,7 +10,6 @@ mod analyser;
 mod artwork;
 mod cache;
 mod catalog;
-#[allow(dead_code, reason = "the screens that sync are yet to come")]
 pub(crate) mod compare;
 mod duplicates;
 mod features;
@@ -64,9 +63,7 @@ pub(crate) use leveling::{Gain, Gains, Leveling};
 pub(crate) use listens::{Listen, ListenEnd, Moment};
 pub(crate) use scanner::{is_supported_audio, modified_ns};
 pub(crate) use mixes::{Awaited, Mix, Mixes, Rule};
-pub(crate) use opinion::{Opinion, Rating};
-#[cfg(test)]
-pub(crate) use opinion::Said;
+pub(crate) use opinion::{Opinion, Rating, Said};
 pub(crate) use query::{
     FILTERS, Search, Typing, asked, quoted, rules as search_rules, typed, unfinished, unread,
     unread_filters,
@@ -157,8 +154,7 @@ pub(crate) enum LibraryCommand {
     /// [`Self::KeepOpinions`] does what is said here, but that nothing on
     /// either counts as said later than now: a clock that is ahead must not
     /// win for good.
-    #[allow(dead_code, reason = "the screens that sync are yet to come")]
-    SettleOpinions {
+        SettleOpinions {
         said: Vec<(i64, Opinion)>,
         now_ms: i64,
     },

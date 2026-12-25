@@ -114,10 +114,10 @@ impl Frame {
                 json!({"is": "have", "file": file, "already": already})
             }
             Self::Refuse { file, why } => {
-                json!({"is": "refuse", "file": file, "why": failure_code(*why)})
+                json!({"is": "refuse", "file": file, "why": why.code()})
             }
             Self::Gone { file, why } => {
-                json!({"is": "gone", "file": file, "why": failure_code(*why)})
+                json!({"is": "gone", "file": file, "why": why.code()})
             }
             Self::Stop => json!({"is": "stop"}),
         };
@@ -137,7 +137,7 @@ impl Frame {
             Some(text.to_owned())
         };
         let file = || u32::try_from(said["file"].as_u64()?).ok();
-        let failure = || said["why"].as_str().map(failure_of);
+        let failure = || said["why"].as_str().map(Failure::of_code);
         Some(match said["is"].as_str()? {
             "hello" => Self::Hello {
                 name: text("name", MOST_NAMED).unwrap_or_default(),
@@ -225,36 +225,6 @@ fn refusal_of(code: &str, left: u32) -> Unpaired {
         "wrong" => Unpaired::Wrong { left },
         "unkept" => Unpaired::Unkept,
         _ => Unpaired::Closed,
-    }
-}
-
-fn failure_code(why: Failure) -> &'static str {
-    match why {
-        Failure::Unread => "unread",
-        Failure::Changed => "changed",
-        Failure::Unwilling => "unwilling",
-        Failure::Unfit => "unfit",
-        Failure::Full => "full",
-        Failure::Unwritten => "unwritten",
-        Failure::Garbled => "garbled",
-        Failure::Stopped => "stopped",
-        Failure::Unpaired => "unpaired",
-    }
-}
-
-/// The failure a device told of. One this version does not know is told as
-/// the least it can be: the file was not taken.
-fn failure_of(code: &str) -> Failure {
-    match code {
-        "unread" => Failure::Unread,
-        "changed" => Failure::Changed,
-        "unwilling" => Failure::Unwilling,
-        "full" => Failure::Full,
-        "unwritten" => Failure::Unwritten,
-        "garbled" => Failure::Garbled,
-        "stopped" => Failure::Stopped,
-        "unpaired" => Failure::Unpaired,
-        _ => Failure::Unfit,
     }
 }
 

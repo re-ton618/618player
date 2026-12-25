@@ -58,6 +58,31 @@ pub(crate) fn may_analyse() -> bool {
     true
 }
 
+/// What this computer is called, as its user's other devices are told.
+pub(crate) fn device_name() -> String {
+    #[cfg(unix)]
+    let name = {
+        let mut name = [0u8; 256];
+        // SAFETY: `name` is as long as is said, and all of it is there. Where
+        // the call fails it stays empty.
+        unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) };
+        let end = name.iter().position(|&byte| byte == 0).unwrap_or(0);
+        String::from_utf8_lossy(&name[..end]).into_owned()
+    };
+    #[cfg(windows)]
+    let name = std::env::var("COMPUTERNAME").unwrap_or_default();
+    // Without the network it is on, as macOS tells it.
+    match name.split('.').next() {
+        Some(name) if !name.is_empty() && name != "localhost" => name.to_owned(),
+        _ => "Computer".to_owned(),
+    }
+}
+
+/// Whether songs may be put in the library's folders.
+pub(crate) fn takes_songs() -> bool {
+    true
+}
+
 /// Nothing to ask: the desktop lets the app read the user's files.
 pub(crate) async fn request_audio_access() -> AudioAccess {
     AudioAccess::Held

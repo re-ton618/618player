@@ -22,8 +22,8 @@ pub(crate) use system::is_replayed;
 #[cfg(not(target_os = "android"))]
 pub(crate) use system::presence;
 pub(crate) use system::{
-    audio_dir, cache_dir, config_dir, data_local_dir, export_dir, init, may_analyse,
-    report_error, request_audio_access,
+    audio_dir, cache_dir, config_dir, data_local_dir, device_name, export_dir, init, may_analyse,
+    report_error, request_audio_access, takes_songs,
 };
 
 /// The app's own updates: on a phone, the app downloads the release's APK

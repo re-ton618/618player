@@ -238,6 +238,7 @@ pub(in crate::app) fn content(kind: Kind) -> AnyElement {
         Kind::Visualizer => visualizer::visualizer().into_element(),
         Kind::Equalizer => equalizer::equalizer().into_element(),
         Kind::Duplicates => super::duplicates::duplicates().into_element(),
+        Kind::Sync => super::sync::sync().into_element(),
         Kind::SleepTimer => sleep_timer::sleep_timer().into_element(),
         Kind::Settings => settings::settings().into_element(),
     }

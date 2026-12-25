@@ -24,7 +24,6 @@ const HEADER: &str = "618player-key-v1";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Purpose {
     /// Syncing with the user's own other devices ([`super::sync`]).
-    #[cfg_attr(not(test), allow(dead_code, reason = "nothing syncs yet"))]
     Sync,
     /// Being known again by trusted friends ([`super::room::friends`]).
     Friends,

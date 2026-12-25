@@ -27,6 +27,7 @@ mod sleep_timer;
 mod smart_editor;
 mod song_information;
 mod stats;
+mod sync;
 mod tab_strip;
 mod tag_editor;
 mod tag_saves;

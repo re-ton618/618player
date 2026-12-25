@@ -36,7 +36,9 @@
 //!   were told, whole or not at all. The link does not look into them, so
 //!   what comes in is to be read as what it is: another device's word.
 //!   A letter to a device that is not ready goes nowhere, and one on its
-//!   way when the line breaks is lost with it. Whoever read one lets go of
+//!   way when the line breaks is lost with it. A device that lets more than
+//!   [`MOST_UNSENT`] of them wait is taken for gone, so what is long is told
+//!   a piece at a time, each once the one before was answered. Whoever read one lets go of
 //!   it ([`Letter`]): the device's next ones wait for that.
 //! - [`Command::Send`] sends it files. Each is told of as it goes
 //!   ([`Event::File`]). What is not across when the line breaks waits, and
@@ -47,8 +49,6 @@
 //!
 //! Nothing that comes in ever takes the place of a file that is there, and
 //! nothing is ever deleted but what is left of files that did not arrive.
-
-#![allow(dead_code, reason = "the screens that sync are yet to come")]
 
 mod files;
 mod find;
@@ -140,6 +140,7 @@ pub(crate) struct Address {
 
 impl Address {
     /// The address that was `written`, as [`fmt::Display`] writes one.
+    #[cfg_attr(not(test), allow(dead_code, reason = "no address is typed in the app yet"))]
     pub(crate) fn read(written: &str) -> Option<Self> {
         let (id, at) = written.trim().strip_prefix(PREFIX)?.split_once('@')?;
         Some(Self {
@@ -217,6 +218,7 @@ pub(crate) enum Command {
     /// Looks for other devices and lets this one be found, or no longer.
     Search(bool),
     /// Takes this for where a device is, as if it had been found there.
+    #[cfg_attr(not(test), allow(dead_code, reason = "no address is typed in the app yet"))]
     Dial(Address),
     /// Shows a new code here for another device to be typed, in place of the
     /// one before: once, for a few minutes and a few tries.
@@ -312,6 +314,17 @@ impl Deref for Letter {
 
     fn deref(&self) -> &[u8] {
         &self.bytes
+    }
+}
+
+#[cfg(test)]
+impl From<Vec<u8>> for Letter {
+    fn from(bytes: Vec<u8>) -> Self {
+        let held = Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned();
+        Self {
+            bytes: Arc::new(bytes),
+            _held: Arc::new(held.expect("nobody else has it")),
+        }
     }
 }
 
@@ -438,6 +451,39 @@ pub(crate) enum Failure {
     Unpaired,
 }
 
+impl Failure {
+    /// What it is called on the way to another device.
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Unread => "unread",
+            Self::Changed => "changed",
+            Self::Unwilling => "unwilling",
+            Self::Unfit => "unfit",
+            Self::Full => "full",
+            Self::Unwritten => "unwritten",
+            Self::Garbled => "garbled",
+            Self::Stopped => "stopped",
+            Self::Unpaired => "unpaired",
+        }
+    }
+
+    /// The failure a device told of. One this version does not know is told
+    /// as the least it can be: the file was not taken.
+    pub(crate) fn of_code(code: &str) -> Self {
+        match code {
+            "unread" => Self::Unread,
+            "changed" => Self::Changed,
+            "unwilling" => Self::Unwilling,
+            "full" => Self::Full,
+            "unwritten" => Self::Unwritten,
+            "garbled" => Self::Garbled,
+            "stopped" => Self::Stopped,
+            "unpaired" => Self::Unpaired,
+            _ => Self::Unfit,
+        }
+    }
+}
+
 impl fmt::Display for Failure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
@@ -452,6 +498,11 @@ impl fmt::Display for Failure {
             Self::Unpaired => "The two devices are not paired any more.",
         })
     }
+}
+
+/// How many bytes are free where `path` is.
+pub(crate) fn free(path: &Path) -> std::io::Result<u64> {
+    place::free(path)
 }
 
 /// Tells how many bytes are free where a path is.

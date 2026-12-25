@@ -4,8 +4,9 @@
 //! none of is made. A song that is not on that side comes along only when
 //! it is sent as well.
 //!
-//! Playlists of rules hold no songs and are not among these: they are to be
-//! sent as their rules, when none of their name is there.
+//! A playlist that fills itself goes as its rules, whole: one of the same
+//! rules there is it, whatever it is called, and beside another of its name
+//! it gets the name of the device it comes from behind its own.
 
 use std::collections::{HashMap, HashSet};
 
@@ -17,6 +18,8 @@ use super::{Item, There};
 pub(crate) struct Listed {
     pub(crate) name: String,
     pub(crate) songs: Vec<usize>,
+    /// What it fills itself by; its songs are not told then.
+    pub(crate) rules: Option<String>,
 }
 
 /// What one playlist gains on the side the sync goes to.
@@ -30,6 +33,8 @@ pub(crate) struct Addition {
     /// list; none when one is to be made.
     pub(crate) onto: Option<usize>,
     pub(crate) songs: Vec<Item>,
+    /// What it is made with, if it fills itself.
+    pub(crate) rules: Option<String>,
     /// The songs that stay behind, as they are neither there nor sent.
     pub(crate) left: usize,
 }
@@ -37,8 +42,10 @@ pub(crate) struct Addition {
 /// What `into` gains from `from`: for each playlist of `from` that has
 /// something `into` has not. `there` is what the side of `into` has of the
 /// songs of `from`, and `back` the other way round; `goes` tells which
-/// songs of `from` are sent.
+/// songs of `from` are sent, and `device` is what the device they are of is
+/// called.
 pub(crate) fn additions(
+    device: &str,
     from: &[Listed],
     into: &[Listed],
     there: &[There],
@@ -46,9 +53,25 @@ pub(crate) fn additions(
     goes: impl Fn(usize) -> bool,
 ) -> Vec<Addition> {
     // Two of one name on a side are told apart by their order.
-    let names: HashMap<(String, usize), usize> = numbered(into).into_iter().zip(0..).collect();
+    let by_hand = numbered(into).into_iter().zip(into).zip(0..);
+    let names: HashMap<(String, usize), usize> =
+        by_hand.filter(|((_, list), _)| list.rules.is_none()).map(|((name, _), at)| (name, at)).collect();
     let mut additions = Vec::new();
     for (at, (list, name)) in from.iter().zip(numbered(from)).enumerate() {
+        if let Some(rules) = &list.rules {
+            if !into.iter().any(|there| there.rules.as_ref() == Some(rules)) {
+                let is_taken = into.iter().any(|there| is_called(&there.name, &list.name));
+                additions.push(Addition {
+                    from: at,
+                    name: if is_taken { format!("{} ({device})", list.name) } else { list.name.clone() },
+                    onto: None,
+                    songs: Vec::new(),
+                    rules: Some(rules.clone()),
+                    left: 0,
+                });
+            }
+            continue;
+        }
         let onto = names.get(&name).copied();
         let held = onto.map(|at| into[at].songs.as_slice()).unwrap_or_default();
         // A song counts as held in whatever copy of it the playlist has.
@@ -60,6 +83,7 @@ pub(crate) fn additions(
             name: list.name.clone(),
             onto,
             songs: Vec::new(),
+            rules: None,
             left: 0,
         };
         let mut told = HashSet::new();
@@ -83,13 +107,18 @@ pub(crate) fn additions(
     additions
 }
 
+fn is_called(one: &str, other: &str) -> bool {
+    one.trim().to_lowercase() == other.trim().to_lowercase()
+}
+
 /// What each playlist is known by on both sides: its name, however it is
-/// written, and how many of that name come before it.
+/// written, and how many of that name come before it, among those that fill
+/// themselves or among those that do not.
 fn numbered(lists: &[Listed]) -> Vec<(String, usize)> {
-    let mut before: HashMap<String, usize> = HashMap::new();
+    let mut before: HashMap<(String, bool), usize> = HashMap::new();
     let number = |list: &Listed| {
         let name = list.name.trim().to_lowercase();
-        let count = before.entry(name.clone()).or_default();
+        let count = before.entry((name.clone(), list.rules.is_some())).or_default();
         *count += 1;
         (name, *count)
     };
@@ -104,6 +133,7 @@ mod tests {
         Listed {
             name: name.to_owned(),
             songs: songs.to_vec(),
+            rules: None,
         }
     }
 
@@ -117,17 +147,18 @@ mod tests {
         let back = [There::Has(3), There::Has(2), There::Has(1), There::Has(0)];
         let ours = [list("Road Trip", &[0, 1, 2, 3])];
         let theirs = [list("Chill", &[0]), list(" road trip", &[1, 3])];
-        let added = additions(&ours, &theirs, &there, &back, NONE);
+        let added = additions("Phone", &ours, &theirs, &there, &back, NONE);
         let expected = Addition {
             from: 0,
             name: "Road Trip".to_owned(),
             onto: Some(1),
             songs: vec![Item::There(2), Item::There(0)],
+            rules: None,
             left: 0,
         };
         assert_eq!(added, [expected]);
         // The other way: "Chill" is made here, and nothing else is new.
-        let added = additions(&theirs, &ours, &back, &there, NONE);
+        let added = additions("Phone", &theirs, &ours, &back, &there, NONE);
         assert_eq!(added.len(), 1);
         assert_eq!((added[0].name.as_str(), added[0].onto), ("Chill", None));
         assert_eq!(added[0].songs, [Item::There(3)]);
@@ -135,8 +166,8 @@ mod tests {
         // Once it is done there is nothing to do.
         let theirs = [list("Chill", &[0]), list("road trip", &[1, 3, 2, 0])];
         let ours = [ours[0].clone(), list("Chill", &[3])];
-        assert!(additions(&ours, &theirs, &there, &back, ALL).is_empty());
-        assert!(additions(&theirs, &ours, &back, &there, ALL).is_empty());
+        assert!(additions("Phone", &ours, &theirs, &there, &back, ALL).is_empty());
+        assert!(additions("Phone", &theirs, &ours, &back, &there, ALL).is_empty());
     }
 
     #[test]
@@ -150,7 +181,7 @@ mod tests {
         ];
         let back = [There::Has(1), There::Apart { at: 3, sure: false }, There::Apart { at: 4, sure: true }];
         let ours = [list("Mix", &[0, 1, 2, 3, 4])];
-        let added = |goes: fn(usize) -> bool| additions(&ours, &[], &there, &back, goes).remove(0);
+        let added = |goes: fn(usize) -> bool| additions("Phone", &ours, &[], &there, &back, goes).remove(0);
         let some = added(|song| song == 2);
         assert_eq!(some.songs, [Item::There(0), Item::Comes(2), Item::There(2)]);
         assert_eq!(some.left, 2);
@@ -162,18 +193,18 @@ mod tests {
         assert_eq!((all.songs.as_slice(), all.left), (&expected[..], 0));
 
         // One of which nothing can go is told of, with no song.
-        let added = additions(&[list("New", &[0])], &[], &there, &back, NONE);
+        let added = additions("Phone", &[list("New", &[0])], &[], &there, &back, NONE);
         assert_eq!((added[0].songs.len(), added[0].left), (0, 1));
-        assert!(additions(&[list("Empty", &[])], &[], &there, &back, ALL).is_empty());
+        assert!(additions("Phone", &[list("Empty", &[])], &[], &there, &back, ALL).is_empty());
     }
 
     #[test]
     fn a_copy_stands_for_the_song_on_either_side() {
         // Of two copies here the better goes, for the playlist of the other.
         let there = [There::Twice(1), There::Lacks];
-        let added = additions(&[list("Mix", &[0, 1])], &[], &there, &[], |song| song == 1);
+        let added = additions("Phone", &[list("Mix", &[0, 1])], &[], &there, &[], |song| song == 1);
         assert_eq!((added[0].songs.as_slice(), added[0].left), (&[Item::Comes(1)][..], 0));
-        let added = additions(&[list("Mix", &[0])], &[], &there, &[], NONE);
+        let added = additions("Phone", &[list("Mix", &[0])], &[], &there, &[], NONE);
         assert_eq!((added[0].songs.len(), added[0].left), (0, 1));
 
         // The playlist there has the song in another copy than the one this
@@ -181,23 +212,45 @@ mod tests {
         let there = [There::Has(0)];
         let back = [There::Has(0), There::Apart { at: 0, sure: true }];
         let (ours, theirs) = ([list("Mix", &[0])], [list("Mix", &[1])]);
-        assert!(additions(&ours, &theirs, &there, &back, ALL).is_empty());
+        assert!(additions("Phone", &ours, &theirs, &there, &back, ALL).is_empty());
     }
 
     #[test]
     fn playlists_of_one_name_are_told_apart_by_their_order() {
         let there = [There::Has(0), There::Has(1)];
         let both = [list("Mix", &[0]), list("Mix", &[1])];
-        assert!(additions(&both, &both, &there, &there, ALL).is_empty());
-        let added = additions(&both, &both[..1], &there, &there, ALL);
+        assert!(additions("Phone", &both, &both, &there, &there, ALL).is_empty());
+        let added = additions("Phone", &both, &both[..1], &there, &there, ALL);
         assert_eq!(added.len(), 1);
         assert_eq!((added[0].onto, added[0].songs.as_slice()), (None, &[Item::There(1)][..]));
     }
 
     #[test]
+    fn a_playlist_that_fills_itself_goes_as_its_rules_beside_any_of_its_name() {
+        let smart = |name: &str, rules: &str| Listed { rules: Some(rules.to_owned()), ..list(name, &[]) };
+        let added = |from: &[Listed], into: &[Listed]| {
+            let added = additions("Phone", from, into, &[There::Has(0)], &[There::Has(0)], ALL);
+            added.into_iter().map(|list| (list.name, list.onto, list.rules)).collect::<Vec<_>>()
+        };
+        let made = |name: &str, rules: &str| (name.to_owned(), None, Some(rules.to_owned()));
+        assert_eq!(added(&[smart("Loved", "a")], &[]), [made("Loved", "a")]);
+        assert_eq!(added(&[smart("Loved", "a")], &[smart("loved", "b")]), [made("Loved (Phone)", "a")]);
+        assert_eq!(added(&[smart("Loved", "a")], &[list("Loved", &[0])]), [made("Loved (Phone)", "a")]);
+        // Once it is there, by whatever name, it does not come again: not
+        // from here, nor what came from there back to it.
+        let ours = [smart("Loved", "a"), smart("Loved (Computer)", "b")];
+        let theirs = [smart("Loved", "b"), smart("Loved (Phone)", "a")];
+        assert!(added(&ours, &theirs).is_empty() && added(&theirs, &ours).is_empty());
+        // One that is filled by hand never goes onto one that is not.
+        let hand = added(&[list("Loved", &[0])], &[smart("Loved", "b")]);
+        assert_eq!(hand, [("Loved".to_owned(), None, None)]);
+        assert!(added(&[list("Loved", &[0])], &[smart("Loved", "b"), list("Loved", &[0])]).is_empty());
+    }
+
+    #[test]
     fn a_song_that_is_in_no_list_is_passed_over() {
         let there = [There::Has(9)];
-        let added = additions(&[list("Mix", &[7, 0, 0])], &[list("mix", &[8])], &there, &[], ALL);
+        let added = additions("Phone", &[list("Mix", &[7, 0, 0])], &[list("mix", &[8])], &there, &[], ALL);
         assert_eq!(added[0].songs, [Item::There(9)]);
     }
 }

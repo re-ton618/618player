@@ -74,6 +74,8 @@ pub(crate) struct Store {
     room: Stored<Link>,
     /// What shows the room to trusted friends, and looks for theirs.
     friends: Stored<Friends>,
+    /// What carries a sync with another device, until the app closes.
+    sync: Stored<Option<crate::platform::sync::Link>>,
     /// The covers the lists show beside their tracks.
     thumbnails: Thumbnails,
     /// The covers of the Albums tab's tiles.
@@ -97,6 +99,7 @@ impl Store {
         let (library_events, mut library_reports) = unbounded_channel();
         let (room_events, mut room_reports) = unbounded_channel();
         let (friend_events, mut friend_reports) = unbounded_channel();
+        let (sync_events, mut sync_reports) = unbounded_channel();
         let model = Model::restored();
         // The theme the last run was in, before anything is drawn; a
         // cover's, if it follows the album art, once one is read.
@@ -134,6 +137,9 @@ impl Store {
             session: stored(session::Writer::spawn()),
             room: stored(link),
             friends: stored(friends),
+            sync: stored(Some(super::sync::spawn_link(move |event| {
+                sync_events.send(event).is_ok()
+            }))),
             thumbnails: Thumbnails::new(Limits::ROWS),
             album_covers: Thumbnails::new(Limits::TILES),
             waveforms: Waveforms::new(),
@@ -157,6 +163,11 @@ impl Store {
         spawn(async move {
             while let Some(event) = friend_reports.recv().await {
                 store.dispatch(Message::Friends(super::friends::Message::Told(event)));
+            }
+        });
+        spawn(async move {
+            while let Some(event) = sync_reports.recv().await {
+                store.dispatch(Message::Sync(super::sync::Message::Linked(event)));
             }
         });
         // What a run that was killed left of its rooms' files.
@@ -768,6 +779,7 @@ impl Store {
                 Effect::RemoveDuplicateFiles { removals, mode } => {
                     self.remove_duplicate_files(removals, mode);
                 }
+                Effect::Sync(work) => self.work_on_sync(work),
                 Effect::BackUp {
                     folders,
                     playlists,
@@ -940,6 +952,38 @@ impl Store {
                 super::duplicates::Message::FilesRemoved { gone, left },
             ));
         });
+    }
+
+    /// Does what a sync asks for: the link's part at once, and what takes
+    /// its time with a large library off the UI thread.
+    fn work_on_sync(&self, work: super::sync::Work) {
+        use super::sync::{work as done, Message as SyncMessage, Work};
+
+        let store = *self;
+        match work {
+            Work::Link(command) => self.sync.with(|link| {
+                if let Some(link) = link {
+                    link.send(command);
+                }
+            }),
+            Work::Wait { turn, after } => {
+                set_timeout(after, move || store.dispatch(Message::Sync(SyncMessage::Waited(turn))));
+            }
+            Work::Finish => {
+                if let Some(link) = self.sync.replace(None) {
+                    link.finish();
+                }
+            }
+            work => {
+                spawn(async move {
+                    match blocking(move || done(work)).await {
+                        Ok(Some(message)) => store.dispatch(Message::Sync(message)),
+                        Ok(None) => {}
+                        Err(error) => crate::platform::report_error(&format!("Sync failed: {error}")),
+                    }
+                });
+            }
+        }
     }
 
     /// Reads the artwork embedded in the file at `path` off the UI thread,
