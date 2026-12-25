@@ -182,7 +182,8 @@ pub(crate) struct Programme {
     /// The number of this time that plays, among all the times a track
     /// plays in the room: another each time, of the same file too, so that
     /// what a guest says of it is never taken to be of the next. None while
-    /// nothing plays, and by a host from before plays had one.
+    /// nothing plays, or what does was stopped and only shows, and by a host
+    /// from before plays had one.
     pub(crate) play: Option<u64>,
     /// The guest that asked for what plays, as it was called then: it may
     /// have left since. None for what the host queued itself.

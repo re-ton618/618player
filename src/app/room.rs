@@ -2856,7 +2856,8 @@ pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
     let playing = model.current_track().map(Song::of);
     let current = model.queue.current().filter(|_| playing.is_some());
     let by = current.and_then(|entry| model.room.adder(entry.key)).cloned();
-    let play = playing.as_ref().and_then(|_| model.room.play_of(model.playback.listen()));
+    let listen = model.playback.listen().filter(|_| playing.is_some());
+    let play = listen.and_then(|listen| model.room.play_of(listen));
     let guests = model.room.guests().iter();
     let now = Programme {
         playing,
@@ -3206,10 +3207,10 @@ fn steers(c: char) -> bool {
 }
 
 /// What a player that calls itself `name` is called: [`NAMELESS`] when
-/// that is nothing.
+/// that is nothing, or what only the player reading it is called ([`YOU`]).
 fn called(name: &str) -> String {
     match name.trim() {
-        "" => NAMELESS.to_owned(),
+        name if name.is_empty() || name.to_lowercase() == YOU => NAMELESS.to_owned(),
         name => name.to_owned(),
     }
 }
@@ -3461,6 +3462,10 @@ pub(super) mod tests {
         hear(&mut room, asked(2, " \n"));
         assert_eq!(room.asking()[0].name, "a".repeat(MOST_NAME));
         assert_eq!(room.asking()[1].name, NAMELESS);
+        // Nor is it what a player calls its own user.
+        hear(&mut room, asked(4, "You"));
+        assert_eq!(room.asking().last().unwrap().name, NAMELESS);
+        let _ = room.update(Message::DeclinePressed(4));
         // Nor does it read the other way round than it was written.
         hear(&mut room, asked(3, "\u{202e}adA\u{202c} \u{2066}Eve\u{2069}"));
         assert_eq!(room.asking()[2].name, "adA Eve");
@@ -3633,8 +3638,13 @@ pub(super) mod tests {
         let long = format!("\u{202e}B\no{}", "o".repeat(MOST_NAME));
         hear(&mut room, told("Three", Some((3, &long))));
         assert_eq!(by(&room)[0].1, Some(format!("B{}", "o".repeat(MOST_NAME - 1)).as_str()));
-        hear(&mut room, told("Three", Some((3, " "))));
-        assert_eq!(by(&room)[0].1, Some(NAMELESS));
+        // One that is no name, or passes for this player's own, is none.
+        for (track, name) in [("Four", " "), ("Five", "you"), ("Six", " YOU ")] {
+            hear(&mut room, told(track, Some((3, name))));
+            assert_eq!(by(&room)[0], (track, Some(NAMELESS)));
+        }
+        hear(&mut room, told("Three", Some((3, "Yousef"))));
+        assert_eq!(by(&room)[0].1, Some("Yousef"));
 
         // It goes with the room. Let in again while that still plays, it
         // says so again, on the row there is.

@@ -3688,6 +3688,31 @@ mod tests {
         assert_eq!(told(&effects), one(2));
         let effects = update(&mut app, Message::TrackPressed(Listing::Library, 1));
         assert_eq!(told(&effects), one(3));
+
+        // The queue at its end, the last track still shows and plays no
+        // more: it has no number, and none is spent on it.
+        let _ = update(&mut app, Message::RepeatPressed);
+        let effects = update(&mut app, Message::NextPressed);
+        let two = |play| Some(("Track 002".to_owned(), play, vec![Some(7)]));
+        assert_eq!(told(&effects), two(Some(4)));
+        let finished = audio::Event::Finished {
+            ticket: loaded(&effects).0,
+        };
+        let effects = update(&mut app, Message::Player(finished));
+        assert_eq!(told(&effects), two(None));
+        assert_eq!(told(&update(&mut app, Message::VolumeChanged(40))), None);
+        let effects = update(&mut app, Message::PlayPausePressed);
+        assert_eq!(told(&effects), two(Some(5)));
+
+        // Paused and taken out of the queue, the one behind it shows and
+        // waits: it has its number once it plays, and not the last one's.
+        let effects = update(&mut app, Message::TrackPressed(Listing::Library, 1));
+        assert_eq!(told(&effects), one(6));
+        let _ = update(&mut app, Message::PlayPausePressed);
+        let effects = remove_entry(&mut app, 1);
+        assert_eq!(told(&effects), two(None));
+        let effects = update(&mut app, Message::PlayPausePressed);
+        assert_eq!(told(&effects), two(Some(7)));
     }
 
     /// What `effects` ask of a room's link.

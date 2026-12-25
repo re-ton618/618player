@@ -284,8 +284,9 @@ impl State {
 
     /// The listen under way: another one each time a track starts or plays
     /// again, and the same however the track is sought through or paused.
-    pub(super) fn listen(&self) -> u64 {
-        self.listen.serial
+    /// None while nothing is loaded: stopped, the current track is no play.
+    pub(super) fn listen(&self) -> Option<u64> {
+        self.listen.track_id.map(|_| self.listen.serial)
     }
 
     pub(super) fn transport(&self) -> Transport {
