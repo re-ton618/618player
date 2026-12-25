@@ -80,8 +80,10 @@ const DOUBLE: u32 = 3;
 /// What came in is nothing a device of this app's sends.
 const UNFIT: u32 = 4;
 const FULL: u32 = 5;
-/// The line had only a way left that nothing goes ([`strays`]).
-const ASTRAY: u32 = 6;
+/// The line had only a way left that nothing goes ([`strays`]). Six is
+/// [`FLOODED`].
+const ASTRAY: u32 = 7;
+const _: () = assert!(ASTRAY != FLOODED);
 
 /// The bytes that are taken of a device and not read yet, on all its
 /// streams: before it is known to be paired, and after. And on one stream.

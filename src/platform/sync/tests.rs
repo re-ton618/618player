@@ -1348,7 +1348,16 @@ fn a_device_that_takes_no_letters_does_not_have_them_pile_up_here() {
             letter: vec![0; MOST_LETTER],
         });
     }
-    assert_eq!(peer.closed(&talks.connection), u64::from(files::FLOODED));
+    match peer.wait(talks.connection.closed()) {
+        ConnectionError::ApplicationClosed(closed) => {
+            assert_eq!(closed.error_code.into_inner(), u64::from(files::FLOODED));
+        }
+        // Why is said once. When that is lost, the side that closed has
+        // forgotten the line by the time it is asked again, and says only
+        // that: it is over all the same.
+        ConnectionError::Reset => {}
+        other => panic!("not closed by the other: {other:?}"),
+    }
 }
 
 #[cfg(target_os = "linux")]
