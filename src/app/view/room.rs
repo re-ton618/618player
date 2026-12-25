@@ -972,7 +972,8 @@ fn standing(row: &Row) -> Vec<(String, Option<String>)> {
     let got = row.got.as_ref().map(|got| match got {
         Got::Coming(far) => (far.clone(), None),
         Got::Sent => ("Sent to Mornye".to_owned(), None),
-        Got::Done(says) => ((*says).to_owned(), None),
+        Got::Fetched => ("Fetched".to_owned(), None),
+        Got::Had => ("Had it already".to_owned(), None),
         Got::Failed(why) => ("Not fetched".to_owned(), Some(why.clone())),
     });
     let kept = match &row.cell {

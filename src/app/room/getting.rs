@@ -27,8 +27,15 @@ const MOST_ENDED: usize = 64;
 /// of is not waited for: it ended before it was told, or goes by another
 /// name there. Two may have been asked for before it was taken.
 const LOOKS: u64 = 4;
+/// The askings in a row that Mornye does not answer after which a download
+/// is not waited for: it was closed halfway.
+const MISSED: u64 = 3;
 
 const NOTHING: &str = "Mornye found nothing to queue.";
+const SILENT: &str = "Mornye stopped answering.";
+const BUSY: &str = "It has to be picked in the Mornye tab, which is busy. Try again in a moment.";
+/// The words by which an album says that it is not a studio's.
+const STAGED: [&str; 4] = ["live", "unplugged", "concert", "concerts"];
 
 /// What is asked of the songs that played, and what comes of it.
 #[derive(Debug, Clone)]
@@ -54,8 +61,11 @@ pub(in crate::app) enum Got {
     Coming(String),
     /// Mornye took it, and tells no more of it.
     Sent,
-    /// Mornye has it: how it says so.
-    Done(&'static str),
+    /// Its download is told of no more, as one that is whole: it was taken
+    /// out by hand or lost there, for all this player knows.
+    Fetched,
+    /// Mornye had it already.
+    Had,
     /// Why it was not had.
     Failed(String),
 }
@@ -64,6 +74,8 @@ pub(in crate::app) enum Got {
 pub(super) struct State {
     gets: Vec<Get>,
     last: u64,
+    /// How many of Mornye's answers were taken in.
+    followed: u64,
 }
 
 /// A song that is being had, or was.
@@ -115,8 +127,8 @@ impl Get {
                 Far::Queued => coming("Getting"),
                 Far::Downloading => Got::Coming(format!("Getting {}%", percent.min(&100))),
                 Far::Finalizing => coming("Finishing"),
-                Far::Completed => Got::Done("Fetched"),
-                Far::Skipped => Got::Done("Had it already"),
+                Far::Completed => Got::Fetched,
+                Far::Skipped => Got::Had,
                 Far::Failed => Got::Failed("Mornye could not download it.".to_owned()),
             },
             Stage::Sent => Got::Sent,
@@ -149,10 +161,10 @@ impl State {
         self.gets.iter_mut().find(|get| get.key == key)
     }
 
-    /// Takes in what `downloads` tell, the newest first, Mornye having answered `looks`
-    /// times, and lets go what was asked of a Mornye that is not `paired`.
-    fn follow(&mut self, paired: Option<&Paired>, downloads: &[&Download], looks: u64) {
-        self.gets.retain(|get| !get.under_way() || Some(&get.of) == paired);
+    /// Takes in what `downloads` tell, the newest first, Mornye having been
+    /// asked for them `looks` times and not having answered the last
+    /// `missed` of those.
+    fn follow(&mut self, downloads: &[&Download], looks: u64, missed: u64) {
         let mut claimed: HashSet<String> = HashSet::new();
         for get in &self.gets {
             if let Stage::Coming { id, .. } = &get.stage {
@@ -160,10 +172,17 @@ impl State {
             }
         }
         for get in &mut self.gets {
+            let waits = matches!(get.stage, Stage::Taken { .. } | Stage::Coming { .. });
+            if waits && get.under_way() && missed >= MISSED {
+                get.stage = Stage::Failed(SILENT.to_owned());
+                continue;
+            }
             let download = match &get.stage {
                 Stage::Coming { id, far, .. } if !far.ended() => {
                     downloads.iter().find(|download| download.id == *id)
                 }
+                // What was told before it was taken is not it.
+                Stage::Taken { looks: at, .. } if looks <= *at => continue,
                 Stage::Taken { found, known, .. } => downloads.iter().find(|download| {
                     !known.contains(&download.id)
                         && !claimed.contains(&download.id)
@@ -208,9 +227,16 @@ fn matched(song: &Song, long: Option<u64>, album: bool) -> Folded {
     identity.folded()
 }
 
+/// Whether `album` says that it was played before people, or for a stage.
+fn is_staged(album: &str) -> bool {
+    let album = album.to_lowercase();
+    album.split(|c: char| !c.is_alphanumeric()).any(|word| STAGED.contains(&word))
+}
+
 /// The one of `found` that is `song` beyond doubt: by the same artist,
 /// called the same, and as long as it, give or take what two masterings
-/// differ by. Of several, one of the same album, then the nearest in
+/// differ by. Not where one of the two albums says it is a concert and the
+/// other does not: a song is often called the same on both. Of several, one of the same album, then the nearest in
 /// length, then the first. None for a song that does not say how long it
 /// is.
 fn surely<'a>(song: &Song, long: Option<u64>, found: &'a [Found]) -> Option<&'a Found> {
@@ -227,7 +253,10 @@ fn surely<'a>(song: &Song, long: Option<u64>, found: &'a [Found]) -> Option<&'a 
         matched(&song, crate::library::known_ms(Some(long)), album).compare(of)
     };
     let strong = Some(MatchLevel::Strong);
-    let sure = found.iter().filter(|found| level(found, &names, false) == strong);
+    let staged = is_staged(&song.album);
+    let sure = found.iter().filter(|found| {
+        is_staged(&found.album) == staged && level(found, &names, false) == strong
+    });
     sure.min_by_key(|found| {
         let apart = (u64::from(found.seconds) * 1000).abs_diff(long.unwrap_or_default());
         (level(found, &whole, true) != strong, apart)
@@ -235,12 +264,12 @@ fn surely<'a>(song: &Song, long: Option<u64>, found: &'a [Found]) -> Option<&'a 
 }
 
 /// Whether a row whose file offers `cell` offers its song from Mornye,
-/// being as far as `got`: not one that comes, or is there already.
+/// being as far as `got`: not one that comes, or that Mornye says it has.
 pub(super) fn offered(model: &Model, cell: &Cell, got: Option<&Got>) -> bool {
     !cfg!(target_os = "android")
         && model.mornye.paired().is_some()
         && *cell != Cell::Own
-        && !matches!(got, Some(Got::Coming(_) | Got::Done(_)))
+        && !matches!(got, Some(Got::Coming(_) | Got::Had))
 }
 
 /// Takes `message`: what was pressed of the rows, and what was answered.
@@ -255,10 +284,13 @@ pub(in crate::app) fn update(model: &mut Model, message: Message) -> Vec<Effect>
             };
             let long = model.room.length(row.key);
             let state = &mut model.room.getting;
-            // The same song under other tags is had once.
+            // The same song under other tags is had once; one that is not as
+            // long is another take of it.
             let song = matched(&row.song, long, false);
             let same = |get: &Get| {
-                let known = |known: &Song| matched(known, get.long, false).compare(&song).is_some();
+                let known = |known: &Song| {
+                    matched(known, get.long, false).compare(&song) == Some(MatchLevel::Strong)
+                };
                 get.under_way() && get.songs.iter().any(known)
             };
             if let Some(get) = state.gets.iter_mut().find(|get| same(get)) {
@@ -307,7 +339,12 @@ pub(in crate::app) fn update(model: &mut Model, message: Message) -> Vec<Effect>
                 };
                 return vec![Effect::FetchForRoom { get: key, found }];
             }
-            // Which of them it is is the user's to say.
+            // Which of them it is is the user's to say, in a tab that shows
+            // nothing else just then.
+            if model.mornye.busy() {
+                get.stage = Stage::Failed(BUSY.to_owned());
+                return Vec::new();
+            }
             let query = query(&get.songs[0]);
             model.room.getting.gets.retain(|get| get.key != key);
             model.mornye.look_for(query, found);
@@ -338,20 +375,32 @@ pub(in crate::app) fn update(model: &mut Model, message: Message) -> Vec<Effect>
     }
 }
 
-/// What the catalog is searched for to find `song`.
+/// What the catalog is searched for to find `song`: words, whatever its
+/// host calls it. Every link and every service's own address has a colon
+/// after its first word ([`super::super::mornye::is_link`]), and a search is
+/// none the worse without.
 fn query(song: &Song) -> String {
-    format!("{} {}", song.artist, song.title).trim().to_owned()
+    let words = format!("{} {}", song.artist, song.title).replace(':', " ");
+    words.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Has the songs that are being had follow what Mornye tells of its
-/// downloads.
+/// downloads, once it told something new; what was asked of a Mornye that
+/// is not paired with any more is let go.
 pub(in crate::app) fn follow(model: &mut Model) {
-    if !model.room.getting.under_way() {
+    let state = &mut model.room.getting;
+    if !state.under_way() {
         return;
     }
+    let paired = model.mornye.paired();
+    state.gets.retain(|get| !get.under_way() || Some(&get.of) == paired);
+    let looks = model.mornye.looks();
+    if state.followed == looks {
+        return;
+    }
+    state.followed = looks;
     let downloads: Vec<&Download> = model.mornye.known().collect();
-    let (paired, looks) = (model.mornye.paired(), model.mornye.looks());
-    model.room.getting.follow(paired, &downloads, looks);
+    state.follow(&downloads, looks, model.mornye.missed());
 }
 
 #[cfg(test)]
@@ -503,6 +552,18 @@ mod tests {
         };
         assert_eq!(sure(&[other]), None);
 
+        // A concert's song is often called what the studio's is.
+        assert_eq!(sure(&[one("1", "Live at Wembley", 215)]), None);
+        assert_eq!(sure(&[one("1", "MTV Unplugged", 215)]), None);
+        assert_eq!(sure(&[one("1", "Alive", 215)]).as_deref(), Some("1"));
+        let staged = Song {
+            album: "Live at Wembley".to_owned(),
+            ..song("One")
+        };
+        let of = |album| [one("1", album, 215)];
+        assert_eq!(surely(&staged, long, &of("Songs")), None);
+        assert!(surely(&staged, long, &of("Live at Wembley (Deluxe)")).is_some());
+
         // Of several: the album's own, then the nearest, then the first.
         let several = [one("1", "Hits", 215), one("2", "Songs", 217), one("3", "Songs", 216)];
         assert_eq!(sure(&several).as_deref(), Some("3"));
@@ -563,10 +624,10 @@ mod tests {
         assert_eq!(told(download("new", "One", Far::Queued, 0)), coming("Getting"));
         assert_eq!(told(download("new", "One", Far::Downloading, 42)), coming("Getting 42%"));
         assert_eq!(told(download("new", "One", Far::Finalizing, 100)), coming("Finishing"));
-        // Taken out of its queue as it completed, it is there; and is not
-        // offered again.
+        // Taken out of its queue as it completed, or by hand: it reads as
+        // fetched, and can be asked for again.
         tells(&mut model, vec![old()]);
-        assert_eq!(rows(&model), [("One".to_owned(), Some(Got::Done("Fetched")), false)]);
+        assert_eq!(rows(&model), [("One".to_owned(), Some(Got::Fetched), true)]);
         assert!(!room::getting(&model));
     }
 
@@ -584,14 +645,111 @@ mod tests {
         // The row is as it was: it can be asked for again.
         assert_eq!(rows(&model), [("One".to_owned(), None, true)]);
 
-        // While the tab waits for an answer of its own, that one shows.
+        // While the tab waits for an answer of its own, its field and what
+        // it found are left alone, and the row says why.
         let _ = update(&mut model, AppMessage::MornyeEntered("two".to_owned()));
         assert_eq!(model.mornye.filled(), None);
         let _ = press(&mut model, 0);
         let _ = got(&mut model, Message::Searched { get: 2, found: Ok(Vec::new()) });
         assert!(model.mornye.busy());
-        assert_eq!(model.mornye.found(), near);
-        assert_eq!(model.mornye.filled(), Some(&(2, "Someone One".to_owned())));
+        assert_eq!((model.mornye.filled(), model.mornye.found()), (None, near.as_slice()));
+        assert_eq!(rows(&model), [("One".to_owned(), Some(Got::Failed(BUSY.to_owned())), true)]);
+    }
+
+    #[test]
+    fn what_a_host_calls_a_song_is_searched_for_and_never_queued_as_a_link() {
+        let links = [
+            "https://music.example/playlist/1",
+            "HTTP://music.example/a",
+            "spotify:album:4aawyAB9vmqN3uQ7FjRGTy",
+            "x1:y",
+            " deezer:playlist:1\u{a0}",
+            "tidal://album/1",
+        ];
+        for link in links {
+            assert!(crate::app::mornye::is_link(link.trim()), "{link}");
+            for (artist, title) in [("", link), (link, ""), (" ", link)] {
+                let named = Song {
+                    title: title.to_owned(),
+                    artist: artist.to_owned(),
+                    ..song("")
+                };
+                let query = query(&named);
+                assert!(!crate::app::mornye::is_link(&query), "{query}");
+            }
+
+            // The whole way, by a host that names no artist: what Search in
+            // the tab then asks for, again and again.
+            let mut model = Model::default();
+            pair(&mut model);
+            join(&mut model);
+            let told = Programme {
+                playing: Some(Song {
+                    artist: String::new(),
+                    ..song(link)
+                }),
+                ..Programme::default()
+            };
+            let _ = linked(&mut model, Heard::Told(told));
+            let _ = press(&mut model, 0);
+            let _ = got(&mut model, Message::Searched { get: 1, found: Ok(Vec::new()) });
+            let (_, filled) = model.mornye.filled().unwrap().clone();
+            for _ in 0..2 {
+                let effects = update(&mut model, AppMessage::MornyeEntered(filled.clone()));
+                assert!(effects.contains(&Effect::SearchForMornye(filled.clone())), "{effects:?}");
+                let _ = update(&mut model, AppMessage::MornyeSearched(filled.clone(), Ok(Vec::new())));
+            }
+        }
+    }
+
+    #[test]
+    fn a_mornye_that_stops_answering_is_not_asked_for_ever() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut model = guest(folder.path());
+        let sure = || Ok(vec![found("7", "One", "Songs", 215)]);
+        let silent = |model: &mut Model| {
+            let _ = update(model, AppMessage::MornyeWatched(Err("No answer.".to_owned())));
+        };
+        let _ = press(&mut model, 0);
+        // Not running as it is asked, it is opened: that it was silent
+        // before it took the song is no matter.
+        for _ in 0..MISSED + 1 {
+            silent(&mut model);
+        }
+        let _ = got(&mut model, Message::Searched { get: 1, found: sure() });
+        let _ = got(&mut model, Message::Asked { get: 1, queued: Ok(1) });
+        tells(&mut model, vec![download("new", "One", Far::Downloading, 42)]);
+        for _ in 1..MISSED {
+            silent(&mut model);
+            assert_eq!(rows(&model)[0].1, coming("Getting 42%"));
+        }
+        // One answer, and it is waited for as before.
+        tells(&mut model, vec![download("new", "One", Far::Downloading, 50)]);
+        for _ in 0..MISSED {
+            assert!(room::getting(&model));
+            silent(&mut model);
+        }
+        let failed = Some(Got::Failed(SILENT.to_owned()));
+        assert_eq!(rows(&model), [("One".to_owned(), failed, true)]);
+        assert!(!room::getting(&model));
+        assert_eq!(asked(&press(&mut model, 0)).len(), 1);
+    }
+
+    #[test]
+    fn a_download_that_was_there_before_is_not_taken_for_the_one_asked_for() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut model = guest(folder.path());
+        let _ = press(&mut model, 0);
+        let sure = Ok(vec![found("7", "One", "Songs", 215)]);
+        let _ = got(&mut model, Message::Searched { get: 1, found: sure });
+        // First told of as Mornye is asked: one of that name that failed
+        // long ago.
+        let old = || download("old", "One", Far::Failed, 0);
+        tells(&mut model, vec![old()]);
+        let _ = got(&mut model, Message::Asked { get: 1, queued: Ok(1) });
+        assert_eq!(rows(&model)[0].1, coming("Getting"));
+        tells(&mut model, vec![old(), download("new", "One", Far::Downloading, 10)]);
+        assert_eq!(rows(&model)[0].1, coming("Getting 10%"));
     }
 
     #[test]
@@ -677,7 +835,8 @@ mod tests {
         }
         let downloads = [("a", "One"), ("b", "Two")];
         tells(&mut model, downloads.map(|(id, title)| download(id, title, Far::Skipped, 0)).into());
-        assert!(shown(&model).iter().all(|got| *got == Some(Got::Done("Had it already"))));
+        assert!(shown(&model).iter().all(|got| *got == Some(Got::Had)));
+        assert!(rows(&model).iter().all(|(_, _, gets)| !gets));
 
         // One asked for only then is as sure.
         join(&mut model);
@@ -686,5 +845,15 @@ mod tests {
         let _ = press(&mut model, 0);
         let sure = Ok(vec![found("9", "Three", "Songs", 215)]);
         assert_eq!(asked(&got(&mut model, Message::Searched { get: 3, found: sure })).len(), 1);
+
+        // Another take of it, which is not as long, is another song to have.
+        let live = Song {
+            title: "Three (2020 Remaster)".to_owned(),
+            ..song("Three")
+        };
+        let row = model.room.played.last_mut().unwrap();
+        (row.song, row.long) = (live, Some(222_000));
+        let last = rows(&model).len() - 1;
+        assert_eq!(asked(&press(&mut model, last)).len(), 1);
     }
 }

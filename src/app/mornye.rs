@@ -75,10 +75,15 @@ pub(super) struct State {
     /// How many times Mornye was asked for its downloads and answered, or
     /// did not.
     looks: u64,
+    /// How many times in a row Mornye did not answer that.
+    missed: u64,
     /// What the tab's field is to say, asked for elsewhere, and which such
     /// asking it is.
     filled: Option<(u64, String)>,
     fills: u64,
+    /// What the field was last filled with: another player's word, which is
+    /// searched for and never Mornye's to queue, whatever it looks like.
+    foreign: Option<String>,
     /// Why Mornye did not tell its downloads when last asked.
     silent: Option<String>,
     /// A download that ended has no track yet, and the library or the
@@ -211,14 +216,14 @@ impl State {
         self.filled.as_ref()
     }
 
-    /// The tab is to have `query` in its field, over what a search for that
-    /// `found`: unless it waits for an answer of its own, which then shows.
+    /// The tab is to have `query` in its field, which another player's song
+    /// is called by, over what a search for that `found`. Not while the tab
+    /// waits for an answer of its own ([`Self::busy`]).
     pub(super) fn look_for(&mut self, query: String, found: Vec<Found>) {
         self.fills += 1;
         self.filled = Some((self.fills, query.clone()));
-        if self.waiting.is_none() {
-            self.searched(query, Ok(found));
-        }
+        self.foreign = Some(query.clone());
+        self.searched(query, Ok(found));
     }
 
     /// Every download Mornye is known to have or have had, the newest
@@ -235,9 +240,16 @@ impl State {
         self.looks
     }
 
-    /// Mornye took something: it is asked for its downloads at once.
+    /// How many of the last of them, in a row, it did not answer.
+    pub(super) fn missed(&self) -> u64 {
+        self.missed
+    }
+
+    /// Mornye took something, and so answers: it is asked for its downloads
+    /// at once.
     pub(super) fn nudge(&mut self) {
         self.nudged = true;
+        self.missed = 0;
     }
 
     /// The user entered `typed` in the Mornye tab: a link is Mornye's to
@@ -248,7 +260,8 @@ impl State {
             return None;
         }
         self.filled = None;
-        if is_link(typed) {
+        let foreign = self.foreign.as_ref().is_some_and(|query| query.trim() == typed);
+        if !foreign && is_link(typed) {
             self.ask(Waiting::Queuing, Effect::QueueInMornye(typed.to_owned()))
         } else {
             self.ask(
@@ -349,10 +362,12 @@ impl State {
             Ok(told) => told,
             Err(why) => {
                 self.silent = Some(why);
+                self.missed += 1;
                 return;
             }
         };
         self.silent = None;
+        self.missed = 0;
         let before = self.before.get_or_insert_with(|| {
             told.iter()
                 .filter(|download| download.stage.ended())
