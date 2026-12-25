@@ -59,7 +59,7 @@ mod name;
 mod own;
 mod played;
 mod reacting;
-mod trusting;
+pub(super) mod trusting;
 mod voting;
 
 use std::collections::{HashMap, HashSet};
@@ -144,6 +144,7 @@ const NO_SOUND: &str = "This room's host runs an older 618 Player: you see what 
 const NOT_PLAYABLE: &str = "This track cannot be played here.";
 const OWN_MUSIC: &str = "You are listening to your own music.";
 const PAUSED_HERE: &str = "Paused here: the room plays on.";
+pub(super) const NOTHING_PLAYS: &str = "Nothing is playing.";
 const HOST_PAUSED: &str = "The host has paused.";
 const WAITING: &str = "Waiting for the room's track to arrive.";
 const NOWHERE_TO_KEEP: &str = "Add a folder to your library to keep tracks in.";
@@ -269,6 +270,8 @@ pub(super) enum Message {
     OfferPressed(Option<u64>),
     /// The user hosts the room, being asked to, or does not.
     HostAnswered(bool),
+    /// Whether they host is not answered now.
+    HostPutAway,
     /// The host goes on without those who are out of reach.
     GoOnPressed,
     /// The room of this session began to stand still a while ago.
@@ -551,6 +554,14 @@ struct Hearing {
     /// When the engine went on to the queued track by itself, until the
     /// host says the room is in that track.
     advanced: Option<Instant>,
+    /// The track of the host before that plays to its end, until the one
+    /// that hosts from here on says that something plays.
+    plays_out: Option<u32>,
+    /// That one did not say yet where the room is: `timing` is of before.
+    unsaid: bool,
+    /// The track that ended while no host said what comes after it: nothing
+    /// plays then, until one does.
+    ended: Option<u32>,
     /// Where the engine is in the track it has, and how long that is.
     position_ms: u64,
     duration_ms: Option<u64>,
@@ -1106,6 +1117,9 @@ pub(super) struct State {
     placed: Vec<Placed>,
     turn: u64,
     pressed: bool,
+    /// The user put away the question whether they host: it waits for its
+    /// answer in the room's tab.
+    put_away: bool,
     /// Why this player is outside: what kept the last room from being
     /// opened or joined, or ended it.
     said: Option<String>,
@@ -1122,6 +1136,8 @@ pub(super) struct State {
     last_played: u64,
     /// Those of them that are being had from Mornye, and what came of it.
     getting: getting::State,
+    /// The row of a song heard while there was no host to say that it plays.
+    unnamed: Option<u64>,
     /// Whether what played changed since it was given out to be kept.
     played_changed: bool,
     /// Whether the guests of this player's rooms may keep what plays.
@@ -1158,6 +1174,7 @@ impl Default for State {
             placed: Vec::new(),
             turn: 0,
             pressed: false,
+            put_away: false,
             said: None,
             session: 0,
             name: String::new(),
@@ -1165,6 +1182,7 @@ impl Default for State {
             played: Vec::new(),
             last_played: 0,
             getting: getting::State::default(),
+            unnamed: None,
             played_changed: false,
             keeping: false,
             threshold: Threshold::default(),
@@ -1436,6 +1454,26 @@ impl State {
         !self.placed.iter().any(|row| row.peer == peer && row.held.is_some())
     }
 
+    /// Has the yes to what this player's user is asked take no press for a
+    /// moment: the app is in front of them only now.
+    pub(super) fn asks_anew(&mut self) -> Option<Effect> {
+        self.host_question()?;
+        let row = self.placed.iter_mut().find(|row| row.peer == HOST_PEER)?;
+        self.turn += 1;
+        row.held = Some(self.turn);
+        Some(Effect::SettleRoom {
+            turn: self.turn,
+            after: SETTLES_AFTER,
+        })
+    }
+
+    /// `peer` is answered where no row moves.
+    pub(super) fn settled(&mut self, peer: u64) {
+        for row in self.placed.iter_mut().filter(|row| row.peer == peer) {
+            row.held = None;
+        }
+    }
+
     /// Has the yes of whoever's rows are elsewhere than they were take no
     /// press for a moment: one that was on its way to another is not theirs.
     /// `above` is what stands over the people and moves them all. Rows that
@@ -1612,8 +1650,14 @@ impl State {
         let Place::Guest { told, hearing, .. } = &self.place else {
             return None;
         };
-        let told = told.playing.as_ref()?;
-        Some(hearing.playing().and_then(Copy::song).unwrap_or(told))
+        if hearing.ended.is_some() {
+            return None;
+        }
+        hearing.ahead_as().or_else(|| {
+            let told = told.playing.as_ref()?;
+            let heard = hearing.playing().filter(|_| !hearing.is_ahead());
+            Some(heard.and_then(Copy::song).unwrap_or(told))
+        })
     }
 
     /// The cover of what plays in the room this player is a guest of, as a
@@ -1623,8 +1667,12 @@ impl State {
         let Place::Guest { cover, hearing, .. } = &self.place else {
             return None;
         };
+        if hearing.ended.is_some() {
+            return None;
+        }
         let read = hearing.playing().and_then(|copy| copy.cover.as_ref());
-        read.or(cover.as_ref())
+        // What the host shows is of what it plays.
+        read.or(cover.as_ref().filter(|_| !hearing.is_ahead()))
     }
 
     /// What the file of what plays in the room this player is a guest of
@@ -1757,8 +1805,59 @@ impl State {
 
     /// Whether the host of the room a guest is in plays, as far as it said.
     pub(super) fn host_plays(&self) -> bool {
-        let timing = self.hearing().and_then(|hearing| hearing.timing);
-        timing.is_none_or(|timing| timing.timeline.playing)
+        self.hearing().is_none_or(|hearing| {
+            hearing.plays_out.is_some() || hearing.timing.is_none_or(|timing| timing.timeline.playing)
+        })
+    }
+
+    /// Whether what plays there goes on, and is not paused. A room without sound
+    /// says nothing of that.
+    fn goes_on(&self) -> bool {
+        self.hearing().is_some_and(|hearing| {
+            !hearing.sound
+                || hearing.plays_out.is_some()
+                || hearing.away() && hearing.is_ahead()
+                || hearing.timing.is_some_and(|timing| timing.timeline.playing)
+        })
+    }
+
+    /// Has what is heard while there is no host be the last that played: the
+    /// player went on to the next song by itself, and nobody says so.
+    fn row_what_is_heard(&mut self) {
+        let row = self.played.first().filter(|row| Some(row.key) == self.unnamed);
+        let Place::Guest { hearing, told, .. } = &self.place else {
+            self.unnamed = None;
+            return;
+        };
+        let ahead = hearing.is_ahead();
+        let heard = hearing.ahead_as().filter(|_| hearing.away());
+        if let Some(song) = heard.filter(|&song| row.is_none_or(|row| row.song != *song)) {
+            self.last_played += 1;
+            let played = Played {
+                key: self.last_played,
+                song: song.clone(),
+                by: None,
+                long: None,
+                play: None,
+                reacted: Vec::new(),
+                mine: None,
+            };
+            self.unnamed = Some(played.key);
+            self.played.insert(0, played);
+            self.played.truncate(MOST_PLAYED);
+            self.played_changed = true;
+        } else if let Some(row) = row
+            && !hearing.away()
+            && !ahead
+            && !hearing.unsaid
+        {
+            // The room is not in it after all.
+            if told.playing.as_ref() != Some(&row.song) {
+                self.played.remove(0);
+                self.played_changed = true;
+            }
+            self.unnamed = None;
+        }
     }
 
     /// Whether a guest that went on to music of its own can listen to the
@@ -1834,12 +1933,25 @@ impl State {
 
     /// Where what plays in the room is, in milliseconds, and how long it
     /// is, as the engine has it; where the host said, while it has not.
+    /// None of a track that is not the one shown ([`Self::playing`]).
     pub(super) fn position_ms(&self) -> u64 {
-        self.hearing().map_or(0, |hearing| hearing.position_ms)
+        self.timed().map_or(0, |hearing| hearing.position_ms)
     }
 
     pub(super) fn duration_ms(&self) -> Option<u64> {
-        self.hearing().and_then(|hearing| hearing.duration_ms)
+        self.timed().and_then(|hearing| hearing.duration_ms)
+    }
+
+    fn timed(&self) -> Option<&Hearing> {
+        self.hearing().filter(|hearing| !hearing.is_ahead() || hearing.ahead_as().is_some())
+    }
+
+    /// Whether this player listens to its room and nothing plays there: its
+    /// bar is empty then, and shows no song of its own.
+    pub(super) fn silent(&self) -> bool {
+        let said = matches!(&self.place, Place::Guest { told, .. } if *told != Programme::default());
+        let none = |hearing: &Hearing| hearing.ended.is_some() || hearing.timing.is_none();
+        self.tuned() && said && self.hearing().is_some_and(none) && self.playing().is_none()
     }
 
     /// What a guest is to know of how it hears the room, when that is not
@@ -1859,6 +1971,11 @@ impl State {
         if hearing.away() {
             return None;
         }
+        let nothing = matches!(&self.place, Place::Guest { told, .. }
+            if *told != Programme::default() && told.playing.is_none());
+        if hearing.ended.is_some() || (nothing && hearing.timing.is_none() && hearing.loaded.is_none()) {
+            return Some(NOTHING_PLAYS.to_owned());
+        }
         let timing = hearing.timing?;
         let megabytes = |bytes: u64| bytes.div_ceil(1024 * 1024);
         if let Some((_, size)) = hearing.refused.iter().find(|(track, _)| *track == timing.track) {
@@ -1875,7 +1992,7 @@ impl State {
             NOT_PLAYABLE
         } else if hearing.paused {
             PAUSED_HERE
-        } else if !timing.timeline.playing {
+        } else if !timing.timeline.playing && hearing.plays_out.is_none() {
             HOST_PAUSED
         } else if hearing.waiting || hearing.loaded.is_none() {
             WAITING
@@ -1891,7 +2008,7 @@ impl State {
     pub(super) fn sync(&self) -> Option<Sync> {
         let hearing = self.hearing()?;
         let plays = hearing.timing.is_some_and(|timing| timing.timeline.playing);
-        if !hearing.sound || !hearing.tuned || hearing.paused || !plays || hearing.away() {
+        if !hearing.sound || !hearing.tuned || hearing.paused || !plays || hearing.away() || hearing.plays_out.is_some() {
             return None;
         }
         // One that cannot be heard here is not caught up with.
@@ -1929,6 +2046,7 @@ impl State {
     /// out to be kept for the next launch whenever it changed.
     pub(super) fn update(&mut self, message: Message) -> Vec<Effect> {
         let mut effects = self.handle(message);
+        self.row_what_is_heard();
         if std::mem::take(&mut self.played_changed) {
             let songs = self.played.iter().map(|played| played.song.clone());
             effects.push(Effect::SaveRoomPlayed(songs.collect()));
@@ -2025,6 +2143,7 @@ impl State {
                 }
             }
             (Message::OfferPressed(to), _) => return self.offer(to),
+            (Message::HostPutAway, _) => self.put_away = true,
             (Message::HostAnswered(yes), _) => return self.answer_host(yes),
             (Message::GoOnPressed, _) => return self.go_on_without(),
             (Message::StoodStill(session), _) if session == self.session => self.stands_long(),
@@ -2594,6 +2713,7 @@ impl State {
                     match self.played.first_mut() {
                         Some(last)
                             if same(last)
+                                || self.unnamed == Some(last.key) && last.song == song
                                 || last.song == song
                                     && (entering || last.by == by)
                                     && !again(last) =>
@@ -2800,13 +2920,32 @@ impl State {
             }
             (Heard::Withdrawn(track), Place::Guest { .. }) => {
                 self.remember_lengths();
+                let mut effects = Vec::new();
                 if let Some(hearing) = self.hearing_mut() {
+                    // The host that sent it is not there to send the rest.
+                    if hearing.plays_out == Some(track) {
+                        hearing.end();
+                        effects.push(Effect::Player(audio::Command::Stop));
+                    }
                     hearing.copies.retain(|copy| copy.track != track);
                 }
-                return self.drive();
+                effects.extend(self.drive());
+                return effects;
             }
             (Heard::Timed(timing), Place::Guest { told, hearing, .. }) => {
                 let was = std::mem::replace(&mut hearing.timing, timing);
+                // The first word of another host is behind only when it is of
+                // the song this player just heard the end of.
+                if std::mem::take(&mut hearing.unsaid) {
+                    let left = hearing.timing.and_then(|timing| hearing.copy(timing.track));
+                    let left = left.and_then(|copy| copy.song().or(copy.told.as_ref()));
+                    if left.is_none() || left != told.playing.as_ref() {
+                        hearing.advanced = None;
+                    }
+                }
+                if timing.is_some() {
+                    hearing.ended = None;
+                }
                 let begins = hearing.again || was.map(|was| was.track) != timing.map(|timing| timing.track);
                 // The same track from its start, once more: it is as good as
                 // loaded anew, and plays at what is known of it by now.
@@ -2960,9 +3099,25 @@ impl State {
             hearing.waiting = false;
             hearing.heard = false;
         };
-        if !hearing.sound || !hearing.tuned {
+        if !hearing.sound || !hearing.tuned || hearing.ended.is_some() {
             return effects;
         }
+        if let Some(out) = hearing.plays_out
+            && hearing.loaded.is_some_and(|loaded| loaded.track == out)
+        {
+            // One that is paused elsewhere cuts no song short, and one whose
+            // file is still looked for leaves no silence.
+            let ready = |timing: Timing| {
+                let copy = hearing.copy(timing.track);
+                timing.track == out
+                    || timing.timeline.playing
+                        && copy.is_some_and(|copy| copy.arrived != Arrived::Unplayable && copy.whose != Whose::Asked)
+            };
+            if hearing.unsaid || !hearing.timing.is_some_and(ready) {
+                return effects;
+            }
+        }
+        hearing.plays_out = None;
         let timing = hearing.timing.map(|timing| Timing {
             timeline: sooner(timing.timeline, delay_ms),
             ..timing
@@ -3075,6 +3230,12 @@ impl State {
     /// given up for the room's: the host is asked for that, and it is
     /// played from where the room is once enough of it is here.
     pub(super) fn report(&mut self, event: audio::Event) -> Vec<Effect> {
+        let effects = self.hear_engine(event);
+        self.row_what_is_heard();
+        effects
+    }
+
+    fn hear_engine(&mut self, event: audio::Event) -> Vec<Effect> {
         let delay_ms = self.delay_ms;
         let Some(hearing) = self.hearing_mut() else {
             return Vec::new();
@@ -3118,8 +3279,27 @@ impl State {
                 });
                 hearing.apart = if apart { hearing.apart.saturating_add(1) } else { 0 };
             }
+            // The rest of it does not come any more.
+            audio::Event::Waiting { ticket, waiting: true }
+                if loaded(hearing, ticket)
+                    && hearing.plays_out.and_then(|track| hearing.copy(track)).is_some_and(|copy| {
+                        copy.whose.mine().is_none() && copy.arrived == Arrived::Arriving
+                    }) =>
+            {
+                hearing.end();
+                let mut effects = vec![Effect::Player(audio::Command::Stop)];
+                effects.extend(self.drive());
+                return effects;
+            }
             audio::Event::Waiting { ticket, waiting } if loaded(hearing, ticket) => {
                 hearing.waiting = waiting;
+            }
+            // No host says what comes after it.
+            audio::Event::Finished { ticket }
+                if loaded(hearing, ticket) && (hearing.plays_out.is_some() || hearing.away()) =>
+            {
+                hearing.end();
+                return self.drive();
             }
             audio::Event::Failed { ticket, error } if loaded(hearing, ticket) => {
                 let track = hearing.loaded.take().map(|loaded| loaded.track);
@@ -3201,6 +3381,7 @@ impl State {
             hearing.queued = None;
             hearing.advanced = None;
             hearing.waiting = false;
+            (hearing.plays_out, hearing.ended, hearing.unsaid) = (None, None, false);
         }
     }
 
@@ -3764,9 +3945,35 @@ impl Hearing {
         self.copies.iter_mut().find(|copy| copy.track == track)
     }
 
-    /// The file of what plays in the room now.
+    /// The file of what plays in the room now: of what is heard of it, which
+    /// the host's word may be behind.
     fn playing(&self) -> Option<&Copy> {
-        self.copy(self.timing?.track)
+        let heard = self.loaded.filter(|_| self.tuned).map(|loaded| loaded.track);
+        self.copy(heard.or(self.timing.map(|timing| timing.track))?)
+    }
+
+    /// Whether what is heard is not the track the host last said where it
+    /// is in.
+    fn is_ahead(&self) -> bool {
+        let said = self.timing.map(|timing| timing.track);
+        self.tuned && self.loaded.is_some_and(|loaded| Some(loaded.track) != said)
+    }
+
+    /// What that track is called, when it is known here.
+    fn ahead_as(&self) -> Option<&Song> {
+        let copy = self.playing().filter(|_| self.is_ahead())?;
+        copy.song().or(copy.told.as_ref())
+    }
+
+    /// What the engine had ended, and nothing comes after it.
+    fn end(&mut self) {
+        let ended = self.loaded.take().map(|loaded| loaded.track);
+        // The host that is there plays already, which is not here yet.
+        let goes_on = !self.away() && !self.unsaid && self.timing.is_some();
+        self.ended = ended.filter(|_| !goes_on);
+        (self.queued, self.plays_out, self.advanced) = (None, None, None);
+        (self.waiting, self.heard) = (false, false);
+        (self.position_ms, self.duration_ms) = (0, None);
     }
 
     /// How long the track a row shows as `song` is, in milliseconds.
@@ -4222,6 +4429,13 @@ pub(super) fn showing(model: &Model) -> Option<&Song> {
     }
 }
 
+/// Whether the playback bar shows this player's own track, or that it has
+/// none: not while it listens to its room, whether or not anything plays
+/// there, once its host said so.
+pub(super) fn shows_own(model: &Model) -> bool {
+    !model.room.silent() && showing(model).is_none()
+}
+
 /// After any message: has whoever's rows moved take no yes for a moment. All
 /// that comes and goes over the people counts, but for what a guest could make
 /// come and go to keep the host from answering.
@@ -4254,6 +4468,9 @@ pub(super) fn rows(model: &Model) -> Vec<Row> {
         }
         _ => (None, None, None),
     };
+    // What the host before played is still heard, for a moment, once the next
+    // one said what it plays.
+    let at = model.room.played().iter().take(2).position(|played| playing == Some(&played.song));
     let played = model.room.played().iter().zip(model.room.cells()).enumerate();
     let row = |(index, (played, cell)): (usize, (&Played, Cell))| {
         let got = model.room.getting.of(&played.song);
@@ -4261,7 +4478,7 @@ pub(super) fn rows(model: &Model) -> Vec<Row> {
             key: played.key,
             song: played.song.clone(),
             by: played.by.clone(),
-            plays: (index == 0 && playing == Some(&played.song)).then_some(PLAYING),
+            plays: (at == Some(index)).then_some(if model.room.goes_on() { PLAYING } else { PAUSED }),
             reacts: played.play.filter(|&play| takes(play)),
             badges: reacting::badges(&played.reacted, me, played.mine, |member| model.room.called(member)),
             votes: votes.filter(|_| index == 0),
@@ -4313,10 +4530,14 @@ pub(super) fn hosted(model: &Model) -> Option<Row> {
 /// the room this player hosts or is a guest of; none for what its host
 /// queued itself, and for a track of a guest's own.
 pub(super) fn added_by(model: &Model) -> Option<String> {
-    if showing(model).is_some() {
+    if !shows_own(model) {
         let Place::Guest { told, hearing, .. } = &model.room.place else {
             return None;
         };
+        // The host's word is of the track it plays.
+        if hearing.ended.is_some() || hearing.is_ahead() {
+            return None;
+        }
         return told.by.as_ref().map(|by| hearing.called(by));
     }
     model.current_track()?;
@@ -5393,7 +5614,8 @@ pub(super) mod tests {
         // The engine goes on to the queued track by itself, and the host
         // then says where that is: followed, not loaded again.
         report(&mut room, audio::Event::Started { ticket: second, duration: Some(seconds(100)) });
-        assert_eq!((room.position_ms(), room.duration_ms()), (0, Some(100_000)));
+        // Not of the one before, which is the last its host named.
+        assert_eq!((room.position_ms(), room.duration_ms()), (0, None));
         // The host's word of the track before, late: nothing is loaded for
         // it, and what follows the track the engine went on to is queued
         // behind that one.

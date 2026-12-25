@@ -22,11 +22,13 @@ import com.player618.Screen;
  * The system's side of a room this player hosts or is in: the foreground
  * service that keeps the process and its connections to the others going
  * while another app is in front and nothing sounds, and the notification
- * that says the room is open, and leaves it.
+ * that says the room is open, and leaves it; and the one that pops up with
+ * what waits for the user's answer.
  *
- * <p>Rust tells it how the room stands ({@link #update}, {@link #clear}) from
- * the engine's thread; the notification's button goes back through
- * {@link #command}, which Rust registers. Everything here runs on the main
+ * <p>Rust tells it how the room stands ({@link #update}, {@link #clear}) and
+ * what is asked ({@link #ask}, {@link #unask}) from the engine's thread; the
+ * notifications' buttons go back through {@link #command} and
+ * {@link #answer}, which Rust registers. Everything here runs on the main
  * thread.
  */
 public final class Room {
@@ -37,10 +39,17 @@ public final class Room {
     private static final int GONE = 2;
 
     static final String ACTION_LEAVE = "com.player618.room.LEAVE";
+    static final String ACTION_ANSWER = "com.player618.room.ANSWER";
+    private static final String SESSION = "session";
+    private static final String WHO = "who";
+    private static final String YES = "yes";
     private static final String CHANNEL = "room";
+    /** What is asked: apart, as its importance is the channel's. */
+    private static final String QUESTIONS = "room-questions";
     private static final int NOTIFICATION = 622;
     /** That a room was closed by itself: apart, as the service takes its own away with it. */
     private static final int OVER = 623;
+    private static final int QUESTION = 624;
     /**
      * How long the phone is kept awake at most without another word: ten
      * minutes more than a host is alone in a silent room for before Rust
@@ -53,6 +62,8 @@ public final class Room {
     private static Application app;
     /** How the room stands, as Rust last told it; null: there is none. */
     private static State state;
+    /** What the user is asked; null: nothing. */
+    private static Question question;
     private static Service service;
     /** The app's activity went away: what its engine still says is not shown. */
     private static boolean closed;
@@ -76,8 +87,29 @@ public final class Room {
         }
     }
 
+    private static final class Question {
+        final long session;
+        final long who;
+        final String title;
+        final String text;
+        final String yes;
+        final String no;
+
+        Question(long session, long who, String title, String text, String yes, String no) {
+            this.session = session;
+            this.who = who;
+            this.title = title;
+            this.text = text;
+            this.yes = yes;
+            this.no = no;
+        }
+    }
+
     /** Into Rust. Registered by Rust as it first calls in. */
     private static native void command(int code);
+
+    /** Into Rust, as {@link #command}: what was asked of {@code session} as {@code who} is answered. */
+    private static native void answer(long session, long who, boolean yes);
 
     private static boolean send(int code) {
         try {
@@ -112,13 +144,32 @@ public final class Room {
         MAIN.post(() -> {
             if (closed || Screen.inFront()) return;
             init(application);
-            manager().notify(OVER, builder()
+            manager().notify(OVER, builder(CHANNEL)
                     .setContentTitle(title)
                     .setContentText(text)
                     .setStyle(new Notification.BigTextStyle().bigText(text))
                     .setAutoCancel(true)
                     .build());
         });
+    }
+
+    /** Rust's: the user is asked this, and nothing else any more. Any thread. */
+    public static void ask(Context context, long session, long who, String title, String text, String yes, String no) {
+        Application application = (Application) context.getApplicationContext();
+        MAIN.post(() -> {
+            if (closed) return;
+            init(application);
+            Question before = question;
+            question = new Question(session, who, title, text, yes, no);
+            // Another pops up as the first did.
+            if (before != null && (before.session != session || before.who != who)) manager().cancel(QUESTION);
+            if (!Screen.inFront()) showQuestion();
+        });
+    }
+
+    /** Rust's: it is answered, or not asked any more. Any thread. */
+    public static void unask() {
+        MAIN.post(Room::endQuestion);
     }
 
     /** Rust's: it is in no room any more. Any thread. */
@@ -134,6 +185,13 @@ public final class Room {
         channel.setDescription("That a room is open, and who is in it");
         channel.setShowBadge(false);
         manager().createNotificationChannel(channel);
+        NotificationChannel questions = new NotificationChannel(QUESTIONS, "Room questions",
+                NotificationManager.IMPORTANCE_HIGH);
+        questions.setDescription("Somebody asks to be let into your room, or you are asked to host one");
+        // The app itself plays the sound of it, whether or not it is in front.
+        questions.setSound(null, null);
+        questions.enableVibration(true);
+        manager().createNotificationChannel(questions);
 
         Screen.follow(app, new Screen.Follower() {
             @Override public void opened() {
@@ -144,8 +202,13 @@ public final class Room {
             }
             @Override public void resumed() {
                 manager().cancel(OVER);
+                // The app asks it itself.
+                manager().cancel(QUESTION);
                 // Refused while the app was in the background, the service may start now.
                 if (state != null && service == null) begin();
+            }
+            @Override public void hidden() {
+                if (question != null && !Screen.inFront()) showQuestion();
             }
         });
     }
@@ -170,7 +233,7 @@ public final class Room {
     static void attach(Service s) {
         if (app == null) init(s.getApplication());
         service = s;
-        Notification notification = state != null ? notification() : builder().build();
+        Notification notification = state != null ? notification() : builder(CHANNEL).build();
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 // The players of the others, over the network. Unlike a data
@@ -206,6 +269,23 @@ public final class Room {
         end();
     }
 
+    /** A button of what is asked, which is of the room or left by a process that is gone. */
+    static void answerPressed(Service s, Intent intent) {
+        if (app == null) init(s.getApplication());
+        if (state != null) {
+            try {
+                answer(intent.getLongExtra(SESSION, 0), intent.getLongExtra(WHO, 0), intent.getBooleanExtra(YES, false));
+            } catch (UnsatisfiedLinkError e) {
+                Log.w(TAG, "nobody to answer", e);
+            }
+            // Started for the button alone.
+            if (service == null) s.stopSelf();
+            return;
+        }
+        service = s;
+        end();
+    }
+
     /** The app was swiped away from the recent apps. */
     static void taskRemoved() {
         close();
@@ -219,8 +299,14 @@ public final class Room {
         end();
     }
 
+    private static void endQuestion() {
+        question = null;
+        if (app != null) manager().cancel(QUESTION);
+    }
+
     private static void end() {
         state = null;
+        endQuestion();
         letSleep();
         if (service != null) {
             service.stopForeground(Service.STOP_FOREGROUND_REMOVE);
@@ -260,7 +346,7 @@ public final class Room {
         PendingIntent leave = PendingIntent.getService(app, 0,
                 new Intent(app, RoomService.class).setAction(ACTION_LEAVE),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        return builder()
+        return builder(CHANNEL)
                 .setOngoing(true)
                 .setContentTitle(state.title)
                 .setContentText(state.text)
@@ -271,8 +357,30 @@ public final class Room {
                 .build();
     }
 
-    private static Notification.Builder builder() {
-        Notification.Builder builder = new Notification.Builder(app, CHANNEL)
+    private static void showQuestion() {
+        manager().notify(QUESTION, builder(QUESTIONS)
+                .setCategory(Notification.CATEGORY_SOCIAL)
+                .setContentTitle(question.title)
+                .setContentText(question.text)
+                .setStyle(new Notification.BigTextStyle().bigText(question.text))
+                .addAction(answers(question.no, false, android.R.drawable.ic_menu_close_clear_cancel))
+                .addAction(answers(question.yes, true, android.R.drawable.ic_menu_add))
+                .build());
+    }
+
+    private static Notification.Action answers(String says, boolean yes, int icon) {
+        PendingIntent pressed = PendingIntent.getService(app, yes ? 1 : 2,
+                new Intent(app, RoomService.class)
+                        .setAction(ACTION_ANSWER)
+                        .putExtra(SESSION, question.session)
+                        .putExtra(WHO, question.who)
+                        .putExtra(YES, yes),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        return new Notification.Action.Builder(Icon.createWithResource(app, icon), says, pressed).build();
+    }
+
+    private static Notification.Builder builder(String channel) {
+        Notification.Builder builder = new Notification.Builder(app, channel)
                 .setSmallIcon(android.R.drawable.ic_menu_share)
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setShowWhen(false)

@@ -64,7 +64,7 @@ impl State {
 /// Whether the bar's button pauses: what sounds, or what would again once
 /// the interruption is over.
 pub(super) fn pausable(model: &Model) -> bool {
-    room::sounding(model) || model.interruption.waiting()
+    (room::sounding(model) && !model.room.silent()) || model.interruption.waiting()
 }
 
 /// The update of the interruption's part of the model.
@@ -145,8 +145,12 @@ fn hold(model: &mut Model) -> Vec<Effect> {
 }
 
 /// The bar's own pause, and only of what sounds: pressed on a silent
-/// player it would start it.
+/// player it would start it. A room that is listened to is paused also while
+/// nothing plays there, which takes no press: something may, any moment.
 fn pause(model: &mut Model) -> Vec<Effect> {
+    if let Some(effects) = model.room.listening().then(|| model.room.toggle()).flatten() {
+        return effects;
+    }
     if room::sounding(model) {
         model.handle(super::Message::PlayPausePressed)
     } else {

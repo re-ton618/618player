@@ -316,7 +316,7 @@ pub(super) fn offered(track: &Track) -> bool {
 /// user's own track, never the track of the room this player is a guest
 /// of, which is its host's.
 pub(super) fn offered_for_current(model: &Model) -> bool {
-    room::showing(model).is_none() && model.current_track().is_some_and(offered)
+    room::shows_own(model) && model.current_track().is_some_and(offered)
 }
 
 impl State {

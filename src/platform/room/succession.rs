@@ -1430,7 +1430,10 @@ impl Room {
             self.roster.goes_on_in(self.term, books);
             lead.pulsed = None;
         }
-        if let Some(offer) = lead.offer.take_if(|offer| now >= offer.since + ANSWER) {
+        // One of whom nothing is heard any more answers nothing either.
+        let quiet = |offer: &Offer| now >= offer.since + SILENT && !lead.is_kept(offer.to, me, awake, SILENT);
+        if let Some(offer) = lead.offer.filter(|offer| now >= offer.since + ANSWER || quiet(offer)) {
+            lead.offer = None;
             step.news.push(News::NotTaken(offer.to));
         }
         lead.settle(&self.roster, books, me);

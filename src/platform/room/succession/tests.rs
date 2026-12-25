@@ -743,6 +743,21 @@ fn a_room_that_is_not_taken_stays_with_its_host() {
 }
 
 #[test]
+fn an_offer_goes_with_the_guest_it_was_made_to() {
+    let mut world = World::plain(3);
+    world.player(1).says = None;
+    world.tell(0, Input::Offers(Some(1)));
+    world.run(20);
+    assert_eq!(world.heard(0, News::NotTaken(1)), 0, "it is there, and may take a minute");
+    world.dies(1);
+    world.run(10);
+    assert_eq!(world.heard(0, News::NotTaken(1)), 1);
+    // Another can have it at once.
+    world.tell(0, Input::Offers(Some(2)));
+    world.until(20, |world| world.host() == Some(2));
+}
+
+#[test]
 fn a_host_takes_the_room_back_from_one_that_said_yes_and_is_gone() {
     let mut world = World::plain(4);
     world.player(1).says = None;

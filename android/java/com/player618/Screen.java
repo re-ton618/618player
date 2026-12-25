@@ -33,6 +33,9 @@ public final class Screen {
         /** The user looks at it. */
         public void resumed() {}
 
+        /** The user looks at something else, or at nothing. */
+        public void hidden() {}
+
         /** It is gone for good, and its engine: whatever that still says comes too late. */
         public abstract void closed();
     }
@@ -88,7 +91,10 @@ public final class Screen {
         }
 
         @Override public void onActivityStarted(Activity a) {}
-        @Override public void onActivityStopped(Activity a) {}
+        @Override public void onActivityStopped(Activity a) {
+            if (!isApps(a) || current != a || a.isChangingConfigurations()) return;
+            for (Follower follower : followers) follower.hidden();
+        }
         @Override public void onActivitySaveInstanceState(Activity a, Bundle state) {}
     }
 }

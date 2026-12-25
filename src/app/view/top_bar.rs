@@ -9,6 +9,7 @@ use super::search_offers::{search_offers, Look};
 use super::{BAR_CELL_WIDTH, BAR_ICON_SIZE, TOP_BAR_HEIGHT};
 use crate::app::bar;
 use crate::app::room::Sync;
+use crate::app::room_shade::waits_for_answer;
 use crate::app::store::store;
 use crate::app::tabs::{Kind, Message as TabMessage};
 use crate::app::Message;
@@ -170,7 +171,9 @@ pub(super) fn top_bar() -> impl IntoElement {
 /// the room, and the row that opens the Listen Together tab (`opened` is told),
 /// where the rest of the room is. The room goes on whether that tab is
 /// open or not. A guest that is to hear the room sees by a mark in the cell
-/// whether it does where the host is, and the menu says it in words.
+/// whether it does where the host is, and the menu says it in words. What
+/// waits for the user's answer has a mark of its own in place of that, and is
+/// what the menu says first.
 pub(in crate::app) fn room_cell(opened: impl Fn() + 'static) -> nsh_base::MenuElement {
     let store = store();
     let people = store.select(|model| model.room.people());
@@ -179,9 +182,15 @@ pub(in crate::app) fn room_cell(opened: impl Fn() + 'static) -> nsh_base::MenuEl
         let note = model.room.note().or_else(|| model.room.host_note());
         note.or_else(|| model.room.sync().map(|sync| sync.label().to_owned()))
     });
+    let waits = store.select(waits_for_answer);
     let rows = dynamic(move || {
         let people = people.get().into_iter();
-        let list = people.fold(view().w_full(), |list, (name, said)| {
+        let list = view().w_full();
+        let list = match waits.get() {
+            Some(asked) => list.child(menu_line(asked, "")).child(menu_divider()),
+            None => list,
+        };
+        let list = people.fold(list, |list, (name, said)| {
             list.child(menu_line(name, said))
         });
         match note.get() {
@@ -190,12 +199,13 @@ pub(in crate::app) fn room_cell(opened: impl Fn() + 'static) -> nsh_base::MenuEl
         }
         .into_element()
     });
-    let mark = when(computed(move || sync.get().is_some()), move || {
+    let mark = when(computed(move || sync.get().is_some() || waits.with(Option::is_some)), move || {
         view()
             .w(px(SYNC_MARK_SIZE))
             .h(px(SYNC_MARK_SIZE))
             .ml(px(SYNC_MARK_GAP))
             .bg(move || match sync.get() {
+                _ if waits.with(Option::is_some) => theme().primary,
                 Some(Sync::With) => tokens::success(),
                 _ => tokens::warning(),
             })

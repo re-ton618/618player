@@ -131,7 +131,7 @@ pub(super) fn bar(drag: impl Fn(View) -> View, open: impl Fn() + 'static) -> imp
     let track = store.select(|model| {
         let own = model
             .current_track()
-            .filter(|_| room::showing(model).is_none());
+            .filter(|_| room::shows_own(model));
         own.map(|track| track.id)
     });
     let artwork = store.select(current_artwork);

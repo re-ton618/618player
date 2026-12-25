@@ -58,7 +58,7 @@ pub(super) use playlist_notice::playlist_notice;
 pub(super) use playlist_prompt::playlist_prompt;
 pub(super) use smart_editor::smart_editor;
 pub(super) use update_prompt::update_prompt;
-pub(super) use join_prompt::join_prompt;
+pub(super) use join_prompt::{host_prompt, join_prompt};
 pub(super) use playlists::{
     add_menu, confirm_delete, kind_tag, no_songs, smart_rows, track_count, year_span, EXPORT,
 };
@@ -132,6 +132,7 @@ pub(crate) fn root() -> impl IntoElement {
         .child(playlist_prompt::playlist_prompt())
         .child(smart_editor::smart_editor())
         .child(playlist_notice::playlist_notice())
+        .child(join_prompt::host_prompt())
         .child(join_prompt::join_prompt())
         .child(update_prompt::update_prompt())
 }

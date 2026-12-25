@@ -97,7 +97,7 @@ pub(super) fn playback_bar() -> impl IntoElement {
     };
     // A guest that listens to its room has the room's track here: the cell
     // stops and starts listening.
-    let playing = store.select(room::sounding);
+    let playing = store.select(|model| room::sounding(model) && !model.room.silent());
     // The modes of the queue: accent while on, as the transport's cell is.
     let mode = move |icon, label, tone, message: Message| {
         chrome_button(icon, BAR_ICON_SIZE, label, tone, move || {
@@ -245,7 +245,7 @@ fn inset() -> View {
 /// ([`room::showing`]), the line shows where that is and takes nothing:
 /// where a room's track is is its host's word.
 pub(in crate::app) fn progress(store: Store, hit_height: f32, text_size: f32) -> impl IntoElement {
-    let own = |model: &crate::app::Model| room::showing(model).is_none();
+    let own = |model: &crate::app::Model| room::shows_own(model);
     let position = store.select(move |model| {
         if own(model) {
             model.playback.position_ms()
@@ -396,14 +396,16 @@ fn track_info() -> impl IntoElement {
     let store = store();
     let title = store.select(|model| {
         let title = match room::showing(model) {
-            Some(song) => Some(&song.title),
-            None => model.current_track().map(|track| &track.title),
+            Some(song) => &song.title,
+            None if model.room.silent() => return SharedString::from(room::NOTHING_PLAYS),
+            None => return model.current_track().map(|track| track.title.clone().into()).unwrap_or_default(),
         };
-        title.cloned().map(SharedString::from).unwrap_or_default()
+        SharedString::from(title.clone())
     });
     let artist = store.select(|model| {
         let artist = match room::showing(model) {
             Some(song) => Some(Some(&song.artist).filter(|artist| !artist.is_empty())),
+            None if model.room.silent() => None,
             None => model.current_track().map(|track| track.artist.as_ref()),
         };
         artist

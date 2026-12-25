@@ -286,7 +286,7 @@ impl Store {
         let wanted = self.select(|model| {
             let cover = if !model.adaptive_theme {
                 Cover::None
-            } else if super::room::showing(model).is_none()
+            } else if super::room::shows_own(model)
                 && model.current_track().is_some()
                 && model.playback.artwork_reading()
             {

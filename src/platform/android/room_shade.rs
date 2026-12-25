@@ -8,7 +8,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use nsh_android::jni::errors::Result;
 use nsh_android::jni::objects::{GlobalRef, JClass, JObject, JValue};
-use nsh_android::jni::sys::jint;
+use nsh_android::jni::sys::{jboolean, jint, jlong};
 use nsh_android::jni::{JNIEnv, NativeMethod};
 
 /// `Room`, as its class loader names it.
@@ -21,6 +21,8 @@ pub(crate) enum Said {
     Leave,
     /// The app's activity went for good: the room goes with it.
     Gone,
+    /// What was asked of the room `session` as `who` was answered.
+    Answered { session: u64, who: u64, yes: bool },
 }
 
 type Listener = Box<dyn Fn(Said) + Send + Sync>;
@@ -58,6 +60,40 @@ pub(crate) fn show(title: &str, text: &str, leave: &str, busy: bool) {
     });
 }
 
+/// Asks the user, who does not look at the app, `title` in a notification
+/// that pops up, with buttons that say `yes` and `no`. What was asked before
+/// is taken back; the same of `(session, who)` again is not heard twice.
+pub(crate) fn ask((session, who): (u64, u64), title: &str, text: &str, yes: &str, no: &str) {
+    call(|env, class, context| {
+        let [title, text, yes, no] = [
+            JObject::from(env.new_string(title)?),
+            JObject::from(env.new_string(text)?),
+            JObject::from(env.new_string(yes)?),
+            JObject::from(env.new_string(no)?),
+        ];
+        env.call_static_method(
+            class,
+            "ask",
+            "(Landroid/content/Context;JJLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+            &[
+                JValue::Object(&context),
+                JValue::Long(session.cast_signed()),
+                JValue::Long(who.cast_signed()),
+                JValue::Object(&title),
+                JValue::Object(&text),
+                JValue::Object(&yes),
+                JValue::Object(&no),
+            ],
+        )
+        .map(drop)
+    });
+}
+
+/// It is answered, or not asked any more.
+pub(crate) fn unask() {
+    call(|env, class, _| env.call_static_method(class, "unask", "()V", &[]).map(drop));
+}
+
 /// Says that the room was closed by itself, to a user who does not look at
 /// the app.
 pub(crate) fn over(title: &str, text: &str) {
@@ -82,18 +118,26 @@ pub(crate) fn clear() {
     });
 }
 
-/// Calls into `Room`, its `command` bound to [`command`] the first time.
+/// Calls into `Room`, its `command` and `answer` bound to
+/// [`command`] and [`answer`] the first time.
 fn call(with: impl FnOnce(&mut JNIEnv<'_>, &GlobalRef, JObject<'_>) -> Result<()>) {
     static ROOM: OnceLock<GlobalRef> = OnceLock::new();
     let called = nsh_android::with_env(|env| {
         let class = match ROOM.get() {
             Some(class) => class,
             None => {
-                let natives = [NativeMethod {
-                    name: "command".into(),
-                    sig: "(I)V".into(),
-                    fn_ptr: command as *mut c_void,
-                }];
+                let natives = [
+                    NativeMethod {
+                        name: "command".into(),
+                        sig: "(I)V".into(),
+                        fn_ptr: command as *mut c_void,
+                    },
+                    NativeMethod {
+                        name: "answer".into(),
+                        sig: "(JJZ)V".into(),
+                        fn_ptr: answer as *mut c_void,
+                    },
+                ];
                 let class = super::app_class(env, CLASS, &natives)?;
                 ROOM.get_or_init(|| class)
             }
@@ -112,6 +156,19 @@ extern "system" fn command(_: JNIEnv<'_>, _: JClass<'_>, code: jint) {
         2 => Said::Gone,
         _ => return,
     };
+    say(said);
+}
+
+/// `Room.answer`, on the main thread.
+extern "system" fn answer(_: JNIEnv<'_>, _: JClass<'_>, session: jlong, who: jlong, yes: jboolean) {
+    say(Said::Answered {
+        session: session.cast_unsigned(),
+        who: who.cast_unsigned(),
+        yes: yes != 0,
+    });
+}
+
+fn say(said: Said) {
     if let Some(listener) = LISTENER.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
         listener(said);
     }

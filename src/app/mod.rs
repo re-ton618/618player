@@ -1310,7 +1310,10 @@ impl Model {
                     return Vec::new();
                 }
                 // A guest's bar is its room's: it stops and starts
-                // listening.
+                // listening. There is nothing to stop while nothing plays.
+                if self.room.silent() && self.room.listening() {
+                    return Vec::new();
+                }
                 if let Some(effects) = self.room.toggle() {
                     return effects;
                 }
@@ -5242,8 +5245,8 @@ mod tests {
             );
             let is = if playing { playback::Transport::Playing } else { playback::Transport::Paused };
             assert_eq!(app.playback.transport(), is);
-            assert!(app.room.can_listen());
-            assert_eq!(app.room.tunes_in(), playing);
+            // Paused, there is nothing to wait for.
+            assert_eq!((app.room.can_listen(), app.room.tunes_in()), (playing, playing));
 
             let source = Arriving::create(folder.path().join(playing.to_string()), 1_000).unwrap();
             let _ = update(&mut app, in_room(Heard::Offered { track: 1, source, next: false }));
@@ -5253,19 +5256,31 @@ mod tests {
                 playing: true,
             };
             let effects = update(&mut app, in_room(Heard::Timed(Some(Timing { track: 1, timeline }))));
-            assert!(streamed(&effects).is_empty());
+            assert_eq!(streamed(&effects).len(), usize::from(!playing));
+            if !playing {
+                assert!(app.room.listening());
+                continue;
+            }
 
             let ended = Message::Player(audio::Event::Finished { ticket });
             let effects = update(&mut app, ended);
-            assert_eq!(app.room.listening(), playing);
-            assert_eq!(streamed(&effects).len(), usize::from(playing));
-            assert_eq!(loads_own(&effects), !playing);
+            assert!(app.room.listening() && !loads_own(&effects));
+            assert_eq!(streamed(&effects).len(), 1);
         }
     }
 
     /// Has `app`, a guest, host the room, whose queue is the tracks 3 and 5 of
     /// its own library, and one it has not; asked for by nobody.
     fn comes_to_host(app: &mut Model, estate: crate::platform::room::Estate) -> Vec<Effect> {
+        comes_to_host_with(app, estate, &[Some(3), None, Some(5)])
+    }
+
+    /// Of the room's songs, its library has those that `holds` says.
+    fn comes_to_host_with(
+        app: &mut Model,
+        estate: crate::platform::room::Estate,
+        holds: &[Option<i64>],
+    ) -> Vec<Effect> {
         use crate::library::TrackIdentity;
         use crate::platform::room::{test_invite, Due, Estate, Heard};
 
@@ -5273,13 +5288,14 @@ mod tests {
             song: TrackIdentity { title: title.to_owned(), ..TrackIdentity::default() },
             by: None,
         };
-        let songs = ["Track 003", "Not here", "Track 005"].map(due).to_vec();
+        let title = |held: &Option<i64>| held.map_or("Not here".to_owned(), |id| format!("Track {id:03}"));
+        let songs = holds.iter().map(|held| due(&title(held))).collect();
         let _ = update(app, in_room(Heard::Estate(Estate { songs, play: 7, ..estate })));
         let mut effects = update(app, in_room(Heard::Hosts(test_invite())));
         let [LibraryCommand::FindHeld { ticket, .. }] = library_commands(&effects)[..] else {
             panic!("the library is not asked: {effects:?}");
         };
-        let held = LibraryEvent::Held { ticket: *ticket, tracks: vec![Some(3), None, Some(5)] };
+        let held = LibraryEvent::Held { ticket: *ticket, tracks: holds.to_vec() };
         effects.extend(update(app, Message::LibraryEvent(held)));
         effects
     }
@@ -5382,6 +5398,185 @@ mod tests {
         };
         let _ = update(&mut app, Message::Room(kept));
         assert!(!warns(&app));
+    }
+
+    #[test]
+    fn a_song_plays_to_its_end_when_the_next_host_has_nothing_to_play_and_then_nothing_does() {
+        use crate::platform::room::{Entered, Heard, Member, Programme, Timing};
+
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = hears_a_room(folder.path());
+        // It has a song of its own on too, which waits.
+        let _ = update(&mut app, Message::TrackPressed(Listing::Library, 5));
+        let effects = update(&mut app, Message::Room(room::Message::ListenPressed));
+        let ticket = streamed(&effects)[0];
+        let seconds = Duration::from_secs;
+        for event in [
+            audio::Event::Started { ticket, duration: Some(seconds(200)) },
+            audio::Event::Position { ticket, position: seconds(40) },
+        ] {
+            let _ = update(&mut app, Message::Player(event));
+        }
+        let title = |app: &Model| view::current_details(app).map(|details| details.title.to_string());
+        let entered = Entered { member: 2, ..Entered::test("Sam") };
+        let effects = update(&mut app, in_room(Heard::Followed(entered)));
+        assert_eq!(commands(&effects), [&audio::Command::Unqueue]);
+        let paused = |track| Heard::Timed(Some(Timing {
+            track,
+            timeline: audio::Timeline { position: seconds(0), at: std::time::Instant::now(), playing: false },
+        }));
+        let people = vec![Member { id: Some(1), name: "Me".to_owned() }];
+        let told = Programme { people, ..Programme::default() };
+        for said in [paused(8), Heard::Told(told), Heard::Timed(None), Heard::Withdrawn(9)] {
+            let effects = update(&mut app, in_room(said));
+            assert_eq!(commands(&effects), Vec::<&audio::Command>::new());
+            assert_eq!(title(&app).as_deref(), Some("Track 003"));
+            assert_eq!((app.room.position_ms(), app.room.duration_ms()), (40_000, Some(200_000)));
+            assert_eq!(app.room.note(), None);
+            assert!(interruption::pausable(&app));
+        }
+
+        let _ = update(&mut app, Message::Player(audio::Event::Finished { ticket }));
+        assert_eq!(title(&app), None);
+        assert!(!room::shows_own(&app) && !interruption::pausable(&app));
+        assert_eq!((app.room.position_ms(), app.room.duration_ms()), (0, None));
+        assert_eq!(app.room.note().as_deref(), Some("Nothing is playing."));
+        // There is nothing to stop, and what comes next is heard.
+        let _ = update(&mut app, Message::PlayPausePressed);
+        assert!(app.room.listening());
+        let effects = update(&mut app, in_room(Heard::Timed(Some(Timing {
+            track: 2,
+            timeline: audio::Timeline { position: seconds(0), at: std::time::Instant::now(), playing: true },
+        }))));
+        assert_eq!(streamed(&effects).len(), 1);
+        assert_eq!(app.room.note(), None);
+    }
+
+    #[test]
+    fn a_guests_bar_has_the_time_of_the_song_it_names_or_none() {
+        use crate::library::received::Received;
+        use crate::platform::room::{Hands, Heard, Programme, Timing};
+
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = hears_a_room(folder.path());
+        let _ = update(&mut app, in_room(Heard::Hands(Hands::Waiting)));
+        let queued = (1 << 62) + 2;
+        for event in [
+            audio::Event::Started { ticket: queued, duration: Some(Duration::from_secs(25)) },
+            audio::Event::Position { ticket: queued, position: Duration::from_secs(9) },
+        ] {
+            let _ = update(&mut app, Message::Player(event));
+        }
+        // The engine went on to a song nobody named yet.
+        assert_eq!(app.room.playing().unwrap().title, "Track 003");
+        assert_eq!((app.room.position_ms(), app.room.duration_ms()), (0, None));
+        let read = Received { title: Some("Next".to_owned()), ..Received::default() };
+        let read = room::Message::TrackRead { session: 1, track: 2, read: Some(Box::new(read)) };
+        let _ = update(&mut app, Message::Room(read));
+        assert_eq!(app.room.playing().unwrap().title, "Next");
+        assert_eq!((app.room.position_ms(), app.room.duration_ms()), (9_000, Some(25_000)));
+        // It is what played last, and one row also once a host says so.
+        let rows = |app: &Model| {
+            let row = |row: room::Row| (row.song.title, row.plays);
+            room::rows(app).into_iter().map(row).collect::<Vec<_>>()
+        };
+        let both = [("Next".to_owned(), Some("Playing")), ("Track 003".to_owned(), None)];
+        assert_eq!(rows(&app), both);
+        let next = app.room.playing().cloned();
+        let _ = update(&mut app, in_room(Heard::Hands(Hands::Back)));
+        let told = Programme { playing: next, play: Some(8), ..Programme::default() };
+        let _ = update(&mut app, in_room(Heard::Told(told)));
+        let timeline = |playing| audio::Timeline {
+            position: Duration::from_secs(9),
+            at: std::time::Instant::now(),
+            playing,
+        };
+        let timed = |playing| Heard::Timed(Some(Timing { track: 2, timeline: timeline(playing) }));
+        let _ = update(&mut app, in_room(timed(true)));
+        assert_eq!(rows(&app), both);
+        let _ = update(&mut app, in_room(timed(false)));
+        assert_eq!(rows(&app)[0].1, Some("Paused"));
+        let _ = update(&mut app, in_room(Heard::Hands(Hands::Waiting)));
+        // It ended, and nobody says what is next.
+        let _ = update(&mut app, Message::Player(audio::Event::Finished { ticket: queued }));
+        assert!(app.room.silent());
+    }
+
+    #[test]
+    fn a_song_plays_on_until_the_next_hosts_is_known_to_be_here_or_not() {
+        use crate::audio::Arriving;
+        use crate::platform::room::{Entered, Hands, Heard, Programme, Song, Timing};
+
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = hears_a_room(folder.path());
+        // It went on to the next by itself as it changed hosts.
+        let started = audio::Event::Started { ticket: (1 << 62) + 2, duration: Some(Duration::from_secs(100)) };
+        let _ = update(&mut app, in_room(Heard::Hands(Hands::Waiting)));
+        let _ = update(&mut app, Message::Player(started));
+        let _ = update(&mut app, in_room(Heard::Followed(Entered { member: 2, ..Entered::test("Sam") })));
+        let else_ = Song { title: "Else".to_owned(), artist: String::new(), album: String::new(), year: None };
+        let told = Programme { playing: Some(else_), play: Some(9), ..Programme::default() };
+        let _ = update(&mut app, in_room(Heard::Told(told)));
+        let song = crate::library::TrackIdentity { title: "Else".to_owned(), ..Default::default() };
+        let _ = update(&mut app, in_room(Heard::Named { track: 7, song }));
+        let source = Arriving::create(folder.path().join("7"), 1_000).unwrap();
+        let _ = update(&mut app, in_room(Heard::Offered { track: 7, source, next: false }));
+        let timeline = audio::Timeline {
+            position: Duration::from_secs(12),
+            at: std::time::Instant::now(),
+            playing: true,
+        };
+        let effects = update(&mut app, in_room(Heard::Timed(Some(Timing { track: 7, timeline }))));
+        assert_eq!(commands(&effects), Vec::<&audio::Command>::new());
+        let effects = update(&mut app, in_room(Heard::Owned { track: 7, source: None }));
+        assert_eq!(streamed(&effects).len(), 1);
+    }
+
+    #[test]
+    fn whether_one_hosts_is_asked_in_front_until_it_is_answered_or_put_away() {
+        use crate::platform::room::{Hands, Heard, HOST_PEER};
+
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = hears_a_room(folder.path());
+        let shown = |app: &Model| room::handing::asks_in_front(app).map(|(question, _)| question);
+        assert_eq!((shown(&app), room_shade::waits_for_answer(&app)), (None, None));
+        for (asks, says, no_more) in [
+            (Hands::OfferedMe, "Alex asks you to host this room.", Hands::OfferedNoMore),
+            (Hands::AskMe, "Alex is gone. Do you want to host this room?", Hands::AskedNoMore),
+        ] {
+            let _ = update(&mut app, in_room(Heard::Hands(asks)));
+            assert_eq!(shown(&app).as_deref(), Some(says));
+            // Not by a press that was on its way as it came, or as the app did.
+            assert!(!app.room.is_settled(HOST_PEER));
+            settle_rows(&mut app);
+            assert!(app.room.is_settled(HOST_PEER));
+            let _ = update(&mut app, Message::Links(links::Message::Focused));
+            assert!(!app.room.is_settled(HOST_PEER));
+            settle_rows(&mut app);
+            // Put away, it still waits.
+            let _ = update(&mut app, Message::Room(room::Message::HostPutAway));
+            assert_eq!(shown(&app), None);
+            assert_eq!(room_shade::waits_for_answer(&app).as_deref(), Some(says));
+            let _ = update(&mut app, in_room(Heard::Hands(no_more)));
+            assert_eq!(room_shade::waits_for_answer(&app), None);
+        }
+    }
+
+    #[test]
+    fn a_new_host_is_told_how_many_of_the_queued_songs_it_does_not_have() {
+        let folder = tempfile::tempdir().unwrap();
+        for (index, holds, said) in [
+            (0, [None, None, None, None], "None of the queued songs are in your library. Play something for the room."),
+            (1, [Some(3), None, None, Some(5)], "2 of 4 queued songs are not in your library and are left out."),
+            (2, [Some(3), None, Some(4), Some(5)], "1 of 4 queued songs is not in your library and is left out."),
+        ] {
+            let folder = folder.path().join(index.to_string());
+            std::fs::create_dir(&folder).unwrap();
+            let mut app = hears_a_room(&folder);
+            let _ = comes_to_host_with(&mut app, plays_the_room(), &holds);
+            let note = app.room.standing_note().unwrap();
+            assert!(note.ends_with(said), "{note}");
+        }
     }
 
     #[test]

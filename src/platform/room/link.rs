@@ -237,8 +237,8 @@ const MOST_POSITION: u64 = 24 * 3600 * 1_000_000;
 const MOST_APART: Duration = Duration::from_secs(600);
 
 const OFFLINE: &str = "The room could not be opened: the network could not be reached.";
-const UNREACHED: &str = "The room could not be reached. Its host may have closed it, or be \
-                         offline.";
+const UNREACHED: &str = "The room could not be reached. Its host may have closed it or handed it \
+                         on, or be offline.";
 const LOST: &str = "The connection to the room was lost.";
 const DECLINED: &str = "The host declined.";
 const STANDS_STILL: &str = "The room is waiting for others who lost their connection. Try again in a \

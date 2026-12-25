@@ -137,6 +137,12 @@ pub(super) fn room() -> impl IntoElement {
     // pasted in open: a code that reached nobody is there to try again.
     let pasted = signal(String::new());
     let joining = signal(false);
+    effect(move || {
+        // Let in, what it is to is done with.
+        if stage.get() == Stage::Guest {
+            pasted.set(String::new());
+        }
+    });
     let width = signal(0.0_f32);
     let wide = computed(move || {
         width.get() >= 2.0 * PIECE_MIN_WIDTH + PIECE_GAP + 2.0 * PIECE_MARGIN

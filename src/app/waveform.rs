@@ -124,7 +124,7 @@ impl Source {
 /// user asked for waveforms and the bar shows a track of their own. None
 /// while it shows what plays in a room this player is a guest of.
 pub(super) fn source(model: &Model) -> Option<Source> {
-    if !model.waveform || super::room::showing(model).is_some() {
+    if !model.waveform || !super::room::shows_own(model) {
         return None;
     }
     model.current_track().map(Source::of)
