@@ -885,6 +885,12 @@ pub(super) fn decomposed(text: &str) -> String {
         .collect()
 }
 
+/// `text` as words with one space between them, folded as titles are: what
+/// says the same in other letters says the same here.
+pub(super) fn words(text: &str) -> String {
+    fold_text(&decomposed(text)).trim().to_owned()
+}
+
 /// Decomposed text as it is when folding leaves nothing of it ("!!!",
 /// "?"): itself, without its space.
 fn unfolded(text: &str) -> Option<String> {
