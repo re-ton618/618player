@@ -132,13 +132,13 @@ fn rows(menu: MenuRows, store: Store, item: Option<Item>, about: &About) -> Menu
     .when(present, |menu| delete(menu, store, about))
 }
 
-/// Last, as it is the one that cannot be taken back. Its label follows
-/// the choice in Settings.
+/// Last and apart from all else, as it is the one that cannot be taken
+/// back. Its label follows the choice in Settings.
 #[cfg(not(target_os = "android"))]
 fn delete(menu: MenuRows, store: Store, about: &About) -> MenuRows {
     let label = store.peek(|model| model.deletion).action(about.files.len());
     let delete = send(store, &about.files, Message::DeleteFilesPressed);
-    menu.child(menu_row(label, delete))
+    menu.child(menu_divider()).child(menu_row(label, delete))
 }
 
 /// A phone deletes no files.
