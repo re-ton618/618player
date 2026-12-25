@@ -44,7 +44,7 @@ pub(crate) use dropdown::dropdown;
 pub(crate) use icons::Icon;
 pub(crate) use menus::{
     bar_menu, close_menu, menu_choice, menu_divider, menu_line, menu_row, menu_submenu,
-    menu_submenu_showing, subject_menu, MenuRows, SHOW_IN_FOLDER,
+    menu_submenu_showing, row_text_size as menu_text_size, subject_menu, MenuRows, SHOW_IN_FOLDER,
 };
 pub(crate) use panel::{kept_panel, window_panel, window_view, PanelFit};
 pub(crate) use progress::{progress_fill, progress_line};
@@ -177,6 +177,22 @@ pub(crate) fn chrome_text_glyph(label: &'static str) -> View {
         .role(AccessibilityRole::Button)
         .label(label)
         .child(cell_label(label))
+}
+
+/// The same whose label has a color of its own while `tint` gives one.
+pub(crate) fn chrome_tinted_glyph(
+    label: &'static str,
+    tint: impl Fn() -> Option<AdaptiveColor> + Copy + 'static,
+) -> View {
+    chrome_states!(view())
+        .px(px(LABEL_CELL_PADDING))
+        .role(AccessibilityRole::Button)
+        .label(label)
+        .child(
+            cell_label(label)
+                .text_color(move || tint().unwrap_or(theme().muted_foreground))
+                .group_hover(move |s| s.text_color(move || tint().unwrap_or(theme().foreground))),
+        )
 }
 
 fn cell_label(label: impl Into<SharedString>) -> Text {
