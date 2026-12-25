@@ -1267,6 +1267,11 @@ impl State {
         ticket > TICKETS
     }
 
+    /// What the engine has the room's track that is heard by.
+    pub(super) fn ticket(&self) -> Option<u64> {
+        Some(self.hearing()?.loaded?.ticket)
+    }
+
     /// Where what plays in the room is, in milliseconds, and how long it
     /// is, as the engine has it; where the host said, while it has not.
     pub(super) fn position_ms(&self) -> u64 {

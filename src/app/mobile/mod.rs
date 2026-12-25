@@ -2,7 +2,7 @@
 //! (`super::view`), laid out for one screen and touch.
 //!
 //! The bars, the workspace's tab group, the Now Playing sheet under it, and
-//! the Playlists and Settings tabs are the phone's own; the other tabs'
+//! the Playlists, Folders and Settings tabs are the phone's own; the other tabs'
 //! bodies, the settings' sections and the playlist prompt are the
 //! desktop's until theirs are drawn here, never flags in the desktop's
 //! views.
@@ -34,6 +34,7 @@
 //! - A row's menu opens on a long press, as the right button opens it on
 //!   the desktop; a menu's rows are 44 pt.
 
+mod folders;
 mod now_playing;
 mod pages;
 mod playback;

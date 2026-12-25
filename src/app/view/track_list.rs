@@ -10,8 +10,9 @@ use nsh_core::prelude::*;
 use super::columns;
 use super::track_rows::{cover, cover_room, has_covers, row_height, Layout};
 use crate::app::dates;
+use crate::app::folders::{self, Message as FoldersMessage};
 use crate::app::listing::Listing;
-use crate::app::lists::{Column, List};
+use crate::app::lists::{Column, Density, List};
 use crate::app::store::{store, Store};
 use crate::app::thumbnails::Source;
 use crate::app::{musicbrainz, tag_editor, Message};
@@ -53,19 +54,39 @@ impl Row {
 /// list is made again when the user chooses how it is laid out. Rows with
 /// covers read those of the rows the list comes near ahead of them.
 pub(in crate::app) fn track_list(listing: Listing) -> impl IntoElement {
+    rows(listing, None)
+}
+
+/// Draws the row of a folder, in lists of this density.
+pub(in crate::app) type FolderRow = fn(Store, folders::Row, Density) -> AnyElement;
+
+/// What the Folders tab lists: the folders in the open one, each as
+/// `folder` draws it, then its songs as every list of tracks has them, in
+/// one list. The column titles are the songs': without any there are none.
+pub(in crate::app) fn folder_list(folder: FolderRow) -> impl IntoElement {
+    rows(Listing::Folder, Some(folder))
+}
+
+fn rows(listing: Listing, folder: Option<FolderRow>) -> impl IntoElement {
     let store = store();
-    let count = store.select(move |model| model.rows(listing).len());
+    let count = store.select(move |model| model.rows_above(listing) + model.rows(listing).len());
+    let titled =
+        store.select(move |model| folder.is_none() || !model.rows(listing).is_empty());
     let layout = store.select(move |model| Layout::of(model, List::of(listing)));
 
     view().flex_1().min_h(px(0.0)).child(dynamic(move || {
         let layout = layout.get();
         untracked(move || {
-            let header = header(store, listing, &layout);
+            let titles = layout.clone();
+            let header = when(titled, move || header(store, listing, &titles));
             let height = row_height(layout.density);
             let covers = has_covers(layout.density);
             let list = list(
                 move || count.get(),
-                move |at| track_row(store, listing, layout.clone(), at),
+                move |at| match folder {
+                    Some(folder) => folder_or_track(store, folder, layout.clone(), at),
+                    None => track_row(store, listing, layout.clone(), at),
+                },
             )
             .estimated_item_size(px(height))
             .when(covers, |list| {
@@ -89,6 +110,22 @@ pub(in crate::app) fn track_list(listing: Listing) -> impl IntoElement {
                 .into_element()
         })
     }))
+}
+
+/// A cell of the Folders tab's list: a folder, or a track under them. It
+/// is made again when it is given another folder.
+fn folder_or_track(store: Store, folder: FolderRow, layout: Layout, at: Position) -> AnyElement {
+    let shown = store.select(move |model| folders::row(model, at.index()));
+    view()
+        .w_full()
+        .child(dynamic(move || {
+            let shown = shown.get();
+            untracked(|| match shown {
+                Some(row) => folder(store, row, layout.density),
+                None => track_row(store, Listing::Folder, layout.clone(), at),
+            })
+        }))
+        .into_element()
 }
 
 /// The column titles: `card`, 10pt semibold and spaced, with their bottom
@@ -221,7 +258,9 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
     let cover = cover(store, density, move |model| {
         model.listed_track(listing, at.index()).map(Source::of)
     });
-    let line = button()
+    // A view rather than a button, whose press does not tell its clicks.
+    let line = view()
+        .role(AccessibilityRole::Button)
         .h(px(row_height(density)))
         .flex_row()
         .border_b_1()
@@ -230,7 +269,16 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
         .style_when(current, |s| s.bg(move || theme().card))
         .hover(|s| s.bg(move || theme().card))
         .active(|s| s.bg(move || theme().border))
-        .on_press(move || ask(&|id| Message::TrackPressed(listing, id)))
+        .on_press(move |event: &PressEvent| {
+            let clicks = event.clicks;
+            ask(&|id| match listing {
+                // It may have come up under a folder's double click.
+                Listing::Folder => {
+                    Message::Folders(FoldersMessage::SongPressed { track: id, clicks })
+                }
+                _ => Message::TrackPressed(listing, id),
+            });
+        })
         .when_some(cover, |line, cover| line.child(cover))
         .child(
             view()

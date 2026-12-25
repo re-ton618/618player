@@ -4,6 +4,7 @@
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
+use super::folders::folders;
 use super::now_playing::{self, now_playing};
 use super::pages::Pages;
 use super::playlists::playlists;
@@ -308,6 +309,7 @@ fn body(deck: Deck, kind: Kind) -> impl IntoElement {
     let made = move || match kind {
         Kind::Playlists => playlists(pages).into_element(),
         Kind::Settings => settings(pages).into_element(),
+        Kind::Folders => folders(pages).into_element(),
         _ => content(kind),
     };
     match kind {
