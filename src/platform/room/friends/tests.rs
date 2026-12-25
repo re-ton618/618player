@@ -211,6 +211,49 @@ fn a_yes_is_taken_back_for_as_long_as_the_other_holds_its_card_back() {
 }
 
 #[test]
+fn removing_a_friend_takes_back_a_yes_it_had_not_answered() {
+    let (ada, eve) = (Player::new(), Player::new());
+    befriend(&ada, &eve);
+    let known = || {
+        let (mut at_ada, mut at_eve) = outside(2, &ada, &eve);
+        greet(&mut at_ada, &mut at_eve);
+        (at_ada.let_in("Eve"), at_eve.let_in("Ada"))
+    };
+    let (mut at_ada, mut at_eve) = known();
+    // Eve asks once more, is told yes, and keeps her card.
+    let mut hers = eve_asks_anew(&mut at_eve);
+    assert_eq!(at_ada.hear(&hers.remove(0)).news, Some(News::Wished));
+    let yes = at_ada.trust().letters;
+    let card = yes.iter().flat_map(|letter| at_eve.hear(letter).letters).last().unwrap();
+    assert!(card.starts_with("card"));
+
+    ada.book.remove(eve.id());
+    assert_eq!(at_ada.hear(&card).letters, ["gone"]);
+    assert!(ada.book.is_empty());
+    assert_eq!(at_ada.hear(&card), Said::default());
+    // A yes said after that is a new one, and says so.
+    let (mut at_ada, mut at_eve) = {
+        befriend(&ada, &eve);
+        known()
+    };
+    let _ = at_ada.hear(&eve_asks_anew(&mut at_eve)[0]);
+    let _ = at_ada.trust();
+    ada.book.remove(eve.id());
+    assert_eq!(at_ada.trust().letters, ["gone", "wish"]);
+    assert!(ada.book.is_empty());
+}
+
+/// Has one that is a friend say yes anew, as it does that lost its list.
+fn eve_asks_anew(at_eve: &mut Together) -> Vec<String> {
+    let _ = at_eve.hear("wish");
+    let _ = at_eve.decline();
+    let _ = at_eve.hear("wish");
+    let mut said = at_eve.trust().letters;
+    said.truncate(1);
+    said
+}
+
+#[test]
 fn a_no_that_crosses_a_yes_leaves_nothing_behind_on_either_side() {
     let (ada, sam) = (Player::new(), Player::new());
     let (mut at_ada, mut at_sam) = meet(1, &ada, &sam);
@@ -701,7 +744,7 @@ async fn who_was_let_go_of_finds_no_door_and_gets_nothing_at_one_it_knows() {
     let at = Board::Folder(board.path().to_owned());
     let friend = sam.book.get(ada.id()).unwrap();
     let sign = friend.sign_of(ada.id()).public();
-    let door = door::Open::start(test_invite(), ada.book.clone(), at.clone());
+    let door = door::Open::start(test_invite(), ada.book.clone(), at.clone(), door::Left::new());
     until(|| written(board.path()).len() == 2).await;
     let door::Told::Door(there) = at.ask(sign).await else {
         panic!("no door is told of");
@@ -777,7 +820,7 @@ async fn a_stranger_at_the_door_is_told_the_same_whatever_it_says() {
     befriend(&ada, &sam);
     let board = tempfile::tempdir().unwrap();
     let at = Board::Folder(board.path().to_owned());
-    let door = door::Open::start(test_invite(), ada.book.clone(), at.clone());
+    let door = door::Open::start(test_invite(), ada.book.clone(), at.clone(), door::Left::new());
     until(|| written(board.path()).len() == 1).await;
     let friend = sam.book.get(ada.id()).unwrap();
     let door::Told::Door(there) = at.ask(friend.sign_of(ada.id()).public()).await else {
@@ -810,7 +853,7 @@ async fn a_door_that_is_not_the_friends_is_not_believed() {
     befriend(&eve, &Player::new());
     let board = tempfile::tempdir().unwrap();
     let at = Board::Folder(board.path().to_owned());
-    let door = door::Open::start(test_invite(), eve.book.clone(), at.clone());
+    let door = door::Open::start(test_invite(), eve.book.clone(), at.clone(), door::Left::new());
     until(|| written(board.path()).len() == 1).await;
     let path = std::fs::read_dir(board.path()).unwrap().next().unwrap().unwrap().path();
     let friend = sam.book.get(ada.id()).unwrap();
@@ -846,6 +889,41 @@ async fn a_friend_that_is_gone_without_a_word_costs_a_moment_and_is_not_shown() 
     let started = Instant::now();
     assert_eq!(door::knock(&endpoint, there, &friend, &sam.book).await, None);
     assert!(started.elapsed() < Duration::from_secs(12));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_is_written_down_before_anything_else_is_done() {
+    let (ada, sam, eve) = (Player::new(), Player::new(), Player::new());
+    befriend(&ada, &sam);
+    befriend(&ada, &eve);
+    let (sam_id, eve_id) = (sam.id(), eve.id());
+    let list = ada.folder.path().join("keys/friends-list-v1.txt");
+    let board = tempfile::tempdir().unwrap();
+    let ada = Side::new(ada, board.path());
+    ada.friends.send(Command::Show(Some(test_invite())));
+    ada.friends.send(Command::Look(true));
+    for id in [sam_id, eve_id] {
+        ada.friends.send(Command::Remove(id));
+        let written = std::fs::read_to_string(&list).unwrap();
+        assert!(!written.contains(&crate::hex(&id.0)));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_that_closes_while_its_door_moves_leaves_no_name_standing() {
+    let (ada, sam) = (Player::new(), Player::new());
+    befriend(&ada, &sam);
+    let board = tempfile::tempdir().unwrap();
+    let at = Board::Folder(board.path().to_owned());
+    let door = door::Open::start(test_invite(), ada.book.clone(), at.clone(), door::Left::new());
+    until(|| written(board.path()).iter().any(|said| said.contains("door1"))).await;
+    let left = door.shut(Shut::Moved).await;
+    assert_eq!(left.len(), 1);
+    assert!(written(board.path())[0].contains("door1"));
+    // The next one is closed before it is open.
+    let next = door::Open::start(test_invite(), ada.book.clone(), at, left);
+    assert!(next.shut(Shut::ForGood).await.is_empty());
+    assert!(written(board.path())[0].contains("none"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -892,7 +970,7 @@ async fn a_friend_is_found_over_the_network_and_no_longer_once_it_hides() {
         panic!("the lookup never says so: {:?}", at.ask(sign).await);
     };
     told(false).await;
-    let door = door::Open::start(test_invite(), ada.book.clone(), at.clone());
+    let door = door::Open::start(test_invite(), ada.book.clone(), at.clone(), door::Left::new());
     let door::Told::Door(there) = told(true).await else {
         unreachable!()
     };

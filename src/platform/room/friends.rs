@@ -131,8 +131,16 @@ impl Friends {
     }
 
     pub(crate) fn send(&self, command: Command) {
-        if matches!(command, Command::Show(Some(_))) {
-            self.showing.set(true);
+        match command {
+            // Written down here and now: the thread may be waiting for a
+            // door to close, and the app be gone before it comes to it.
+            Command::Remove(friend) => {
+                self.book.remove(friend);
+                return;
+            }
+            Command::Call { friend, name } => return self.book.call(friend, &name),
+            Command::Show(Some(_)) => self.showing.set(true),
+            Command::Show(None) | Command::Look(_) => {}
         }
         // The thread only goes away with the app.
         let _ = self.commands.send(command);
@@ -160,14 +168,12 @@ struct Wanted {
 }
 
 impl Wanted {
-    fn take(&mut self, command: Command, book: &Book) {
+    fn take(&mut self, command: Command) {
         match command {
             Command::Show(room) => self.room = room,
             Command::Look(looks) => self.looks = looks,
-            Command::Remove(friend) => {
-                book.remove(friend);
-            }
-            Command::Call { friend, name } => book.call(friend, &name),
+            // The list's own, which the thread hears of from it.
+            Command::Remove(_) | Command::Call { .. } => {}
         }
     }
 
@@ -229,7 +235,7 @@ fn run(
                 tokio::select! {
                     command = commands.recv() => match command {
                         Some(command) => {
-                            wanted.take(command, book);
+                            wanted.take(command);
                             true
                         }
                         None => false,
@@ -302,13 +308,14 @@ async fn work(
             those.iter().all(|friend| friends.contains(friend))
         });
         if open.as_ref().map(|(invite, ..)| invite) != room.as_ref() || !(same || open.is_none()) {
+            let mut left = door::Left::default();
             if let Some((invite, _, door)) = open.take() {
                 let stays = room.as_ref() == Some(&invite);
-                door.shut(if stays { Shut::Moved } else { Shut::ForGood }).await;
+                left = door.shut(if stays { Shut::Moved } else { Shut::ForGood }).await;
             }
             showing.set(room.is_some());
             open = room.map(|invite| {
-                let door = door::Open::start(invite.clone(), book.clone(), board.clone());
+                let door = door::Open::start(invite.clone(), book.clone(), board.clone(), left);
                 (invite, friends, door)
             });
         } else if let Some((_, those, _)) = &mut open {
@@ -334,7 +341,7 @@ async fn work(
         let goes_on = tokio::select! {
             command = commands.recv() => match command {
                 Some(command) => {
-                    wanted.take(command, book);
+                    wanted.take(command);
                     true
                 }
                 None => false,

@@ -251,55 +251,55 @@ pub(super) enum Shut {
 /// A door that is open, or being opened.
 pub(super) struct Open {
     close: oneshot::Sender<Shut>,
-    task: JoinHandle<()>,
+    task: JoinHandle<Left>,
 }
 
+/// The names a door that moved left standing, each with its key: the one
+/// that takes its place writes over them, or takes them down.
+pub(super) type Left = HashMap<FriendId, SecretKey>;
+
 impl Open {
-    /// Opens a door to the room of `invite` for the friends in `book`.
-    pub(super) fn start(invite: Invite, book: Book, board: Board) -> Self {
+    /// Opens a door to the room of `invite` for the friends in `book`, in
+    /// place of one that `left` something behind.
+    pub(super) fn start(invite: Invite, book: Book, board: Board, left: Left) -> Self {
         let (close, closed) = oneshot::channel();
         Self {
             close,
-            task: tokio::spawn(keep(invite, book, board, closed)),
+            task: tokio::spawn(keep(invite, book, board, left, closed)),
         }
     }
 
     /// Closes it: nobody is let in from here on, and the lookup says so as
     /// far as it can be reached in a moment.
-    pub(super) async fn shut(self, why: Shut) {
+    pub(super) async fn shut(self, why: Shut) -> Left {
         let _ = self.close.send(why);
-        let _ = self.task.await;
+        self.task.await.unwrap_or_default()
     }
 }
 
-/// Keeps a door open until it is to be closed.
-async fn keep(invite: Invite, book: Book, board: Board, mut closed: oneshot::Receiver<Shut>) {
-    let endpoint = loop {
-        let opening = async {
-            let endpoint = board.endpoint(true).await?;
-            if matches!(board, Board::N0(_))
-                && timeout(ONLINE_TIME, endpoint.online()).await.is_err()
-            {
-                endpoint.close().await;
-                return Err(format!("no relay was reached within {ONLINE_TIME:?}"));
-            }
-            Ok(endpoint)
-        };
-        let why = tokio::select! {
-            opened = opening => match opened {
-                Ok(endpoint) => break endpoint,
-                Err(why) => why,
-            },
-            _ = &mut closed => return,
-        };
-        note(format_args!("friends are not shown the room: {why}"));
-        tokio::select! {
-            () = tokio::time::sleep(AGAIN_TIME) => {}
-            _ = &mut closed => return,
-        }
+/// Keeps a door open until it is to be closed: what it leaves standing.
+async fn keep(
+    invite: Invite,
+    book: Book,
+    board: Board,
+    left: Left,
+    mut closed: oneshot::Receiver<Shut>,
+) -> Left {
+    let mut signs = Signs {
+        board: board.clone(),
+        up: left,
+    };
+    let opened = tokio::select! {
+        endpoint = open(&board) => Ok(endpoint),
+        why = &mut closed => Err(why.unwrap_or(Shut::ForGood)),
+    };
+    let endpoint = match opened {
+        Ok(endpoint) => endpoint,
+        // What the door before it left stands there still.
+        Err(why) => return signs.hide(why, &book).await,
     };
     note("friends are shown the room");
-    let telling = Arc::new(tokio::sync::Mutex::new(Signs::new(board)));
+    let telling = Arc::new(tokio::sync::Mutex::new(signs));
     let told = tokio::spawn(tell_friends(Arc::clone(&telling), endpoint.clone(), book.clone()));
     let knocking = Arc::new(Semaphore::new(MOST_KNOCKING));
     let why = loop {
@@ -321,18 +321,35 @@ async fn keep(invite: Invite, book: Book, board: Board, mut closed: oneshot::Rec
     // What it was in the middle of telling is let go of by now.
     let _ = told.await;
     let mut signs = telling.lock().await;
-    let stay = match why {
-        Shut::ForGood => Vec::new(),
-        Shut::Moved => book.friends().iter().map(|friend| friend.id).collect(),
-    };
     // Both at once: an endpoint takes its time to close on a bad network,
     // longer than an app that goes waits.
-    let hiding = timeout(HIDE_TIME, signs.take_down(&stay));
-    let _ = tokio::join!(hiding, endpoint.close());
+    let (left, ()) = tokio::join!(signs.hide(why, &book), endpoint.close());
     note(match why {
         Shut::ForGood => "friends are no longer shown the room",
         Shut::Moved => "friends are shown the room by another door",
     });
+    left
+}
+
+/// The endpoint of a door, once it can be reached from outside: however long
+/// that takes.
+async fn open(board: &Board) -> Endpoint {
+    loop {
+        let why = match board.endpoint(true).await {
+            Ok(endpoint) => {
+                let reached = matches!(board, Board::Folder(_))
+                    || timeout(ONLINE_TIME, endpoint.online()).await.is_ok();
+                if reached {
+                    return endpoint;
+                }
+                endpoint.close().await;
+                format!("no relay was reached within {ONLINE_TIME:?}")
+            }
+            Err(why) => why,
+        };
+        note(format_args!("friends are not shown the room: {why}"));
+        tokio::time::sleep(AGAIN_TIME).await;
+    }
 }
 
 /// What a door's host has the board say, a name for each friend.
@@ -343,11 +360,17 @@ struct Signs {
 }
 
 impl Signs {
-    fn new(board: Board) -> Self {
-        Self {
-            board,
-            up: HashMap::new(),
-        }
+    /// Has the board say that there is no door, as far as it is closed for
+    /// good (`why`): what is left to the one that takes its place.
+    async fn hide(&mut self, why: Shut, book: &Book) -> Left {
+        let stay: Vec<FriendId> = match why {
+            Shut::ForGood => Vec::new(),
+            Shut::Moved => book.friends().iter().map(|friend| friend.id).collect(),
+        };
+        let left = self.up.iter().filter(|(id, _)| stay.contains(id));
+        let left = left.map(|(id, sign)| (*id, sign.clone())).collect();
+        let _ = timeout(HIDE_TIME, self.take_down(&stay)).await;
+        left
     }
 
     /// Has every friend told where the door is, and who is a friend no more

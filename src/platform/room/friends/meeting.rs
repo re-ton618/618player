@@ -346,6 +346,7 @@ impl Together {
     /// Takes a letter of the other end's. One this version does not know, or
     /// that comes when it says nothing, is passed over.
     pub(crate) fn hear(&mut self, letter: &str) -> Said {
+        let gone = self.notices_removal();
         let mut words = letter.split(' ');
         let heard = match (words.next(), words.next(), words.next(), words.next()) {
             (Some("wish"), None, ..) => Some(self.wished()),
@@ -356,17 +357,35 @@ impl Together {
             (Some("gone"), None, ..) => self.ended(),
             _ => Some(self.meeting.hear(letter)),
         };
-        heard.unwrap_or_default()
+        let mut said = heard.unwrap_or_default();
+        said.letters.splice(0..0, gone);
+        said
+    }
+
+    /// The friend was removed from the list since: a yes from before that is
+    /// none any more, whatever the other makes of it, and is taken back by
+    /// this letter. The other's own yes stands.
+    fn notices_removal(&mut self) -> Option<String> {
+        if !matches!(self.meeting.known, Known::Yes(_)) || self.friend().is_some() {
+            return None;
+        }
+        self.meeting.known = Known::No;
+        self.ours.then(|| {
+            self.start_over();
+            "gone".to_owned()
+        })
     }
 
     /// This user says yes to trusting the other: at once when the other did,
     /// and otherwise once it does.
     pub(crate) fn trust(&mut self) -> Said {
+        let gone = self.notices_removal();
         if self.ours || (self.friend().is_some() && !self.theirs) {
             return Said::default();
         }
         self.ours = true;
         let mut said = Said::letter("wish".to_owned());
+        said.letters.splice(0..0, gone);
         if self.theirs {
             self.give(&mut said);
         }
