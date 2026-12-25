@@ -20,6 +20,7 @@ mod loudness;
 /// The lyrics of a song that has none, as LRCLIB answers for them.
 pub(crate) mod lrclib;
 mod lyrics;
+pub(crate) mod m3u;
 mod metadata;
 mod migrations;
 /// The day's mixes, made of the library, the listens and the analysis.
@@ -91,6 +92,14 @@ pub(crate) enum LibraryCommand {
     RemoveFolder(i64),
     /// Makes a playlist of this name, holding these tracks.
     CreatePlaylist {
+        name: String,
+        tracks: Vec<i64>,
+    },
+    /// As [`Self::CreatePlaylist`], of a playlist file; whether it was made
+    /// is told back as [`LibraryEvent::PlaylistImported`] under the same
+    /// ticket.
+    ImportPlaylist {
+        ticket: u64,
         name: String,
         tracks: Vec<i64>,
     },
@@ -221,6 +230,12 @@ pub(crate) enum LibraryEvent {
     MetadataBatch(Vec<Track>),
     /// Every playlist, by name: at once, and whenever one changes.
     Playlists(Vec<Playlist>),
+    /// The playlist of a [`LibraryCommand::ImportPlaylist`] was made, or why
+    /// not.
+    PlaylistImported {
+        ticket: u64,
+        made: Result<(), String>,
+    },
     /// The library is as the disk is, and every tag is read; until the
     /// next change.
     Complete,

@@ -21,7 +21,7 @@ use super::{
 };
 use crate::audio;
 use crate::audio::waveform::Shape;
-use crate::library::{self, Library, tag_writer};
+use crate::library::{self, Library, m3u, tag_writer};
 use crate::platform::mornye;
 use crate::platform::room::Link;
 
@@ -495,6 +495,10 @@ impl Store {
                         (model.playback.volume(), model.output_device.chosen_id())
                     });
                     audio::play_chime(chime, volume, output);
+                }
+                Effect::PlaylistFile(playlists::FileRequest::Import) => self.import_playlist(),
+                Effect::PlaylistFile(playlists::FileRequest::Export(playlist)) => {
+                    self.export_playlist(playlist);
                 }
                 Effect::PickFolder => self.pick_folder(),
                 Effect::Library(command) => self.library.with(|library| library.send(command)),
@@ -983,6 +987,83 @@ impl Store {
         });
     }
 
+    /// Asks the user for a playlist file, in the system's dialog, and finds
+    /// its songs in the library off the UI thread. Nothing when the user
+    /// chose none.
+    fn import_playlist(&self) {
+        let store = *self;
+        let dialog = file_dialog()
+            .filter(FileFilter::new("Playlist", m3u::EXTENSIONS))
+            .title("Import playlist file")
+            .button_label("Import");
+        spawn(async move {
+            let Some(path) = pick(dialog, "Playlist file").await else {
+                return;
+            };
+            let file = super::view::file_name(&path);
+            // The tracks as they are now: a scan may have gone on while the
+            // dialog was open.
+            let tracks = store.model.with_untracked(|model| model.tracks.clone());
+            let result = blocking(move || m3u::import(&path, &m3u::Origin::of(&path), &tracks))
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+            store.dispatch(Message::Playlists(playlists::Message::Imported {
+                file,
+                result,
+            }));
+        });
+    }
+
+    /// Writes the playlist of `id` to a file off the UI thread: where the
+    /// user says, in the system's dialog, or on a phone, which has none,
+    /// in the shared Download folder.
+    fn export_playlist(&self, id: i64) {
+        let store = *self;
+        let playlist = self
+            .model
+            .with_untracked(|model| playlists::exported(model, id));
+        let Some((name, tracks)) = playlist else {
+            return;
+        };
+        let file = format!(
+            "{}.{}",
+            super::room::kept::file_name("", &name),
+            m3u::EXTENSIONS[0]
+        );
+        let told = |result| Message::Playlists(playlists::Message::Exported(result));
+        spawn(async move {
+            let phone = cfg!(target_os = "android");
+            let picked = if phone {
+                crate::platform::export_dir()
+                    .map(|folder| Some(folder.join(file)))
+                    .ok_or_else(|| "there is no folder to export to".to_owned())
+            } else {
+                file_dialog()
+                    .file_name(file)
+                    .filter(FileFilter::new("Playlist", m3u::EXTENSIONS))
+                    .title("Export playlist")
+                    .button_label("Export")
+                    .save_file()
+                    .await
+            };
+            let path = match picked {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(error) => {
+                    store.dispatch(told(Err(error)));
+                    return;
+                }
+            };
+            let chosen = (!phone).then(|| path.clone());
+            let done = blocking(move || m3u::export(&name, &tracks, path, phone))
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+            store.dispatch(told(
+                done.map(|path| Some(path).filter(|path| chosen.as_ref() != Some(path))),
+            ));
+        });
+    }
+
     /// Asks the user for folders to add to the library, in the system's
     /// dialog.
     fn pick_folder(&self) {
@@ -1162,22 +1243,26 @@ impl Store {
     }
 }
 
-/// Asks the user for one file, in the system's `dialog`, and reads it off
-/// the UI thread: the name it is shown by, and what `read` made of it.
-/// None when the user chose none, or the dialog failed (`what` names it
-/// then).
-async fn pick_and_read<T: Send + 'static>(
-    dialog: FileDialog,
-    what: &'static str,
-    read: impl FnOnce(&std::path::Path) -> Result<T, String> + Send + 'static,
-) -> Option<(String, Result<T, String>)> {
-    let path = match dialog.open_file().await {
+/// Asks the user for one file, in the system's `dialog`. None when the
+/// user chose none, or the dialog failed (`what` names it then).
+async fn pick(dialog: FileDialog, what: &'static str) -> Option<std::path::PathBuf> {
+    match dialog.open_file().await {
         Ok(picked) => picked,
         Err(error) => {
             crate::platform::report_error(&format!("{what} dialog failed: {error}"));
             None
         }
-    }?;
+    }
+}
+
+/// Asks the user for one file ([`pick`]) and reads it off the UI thread:
+/// the name it is shown by, and what `read` made of it.
+async fn pick_and_read<T: Send + 'static>(
+    dialog: FileDialog,
+    what: &'static str,
+    read: impl FnOnce(&std::path::Path) -> Result<T, String> + Send + 'static,
+) -> Option<(String, Result<T, String>)> {
+    let path = pick(dialog, what).await?;
     let name = super::view::file_name(&path);
     let read = blocking(move || read(&path))
         .await
