@@ -6,13 +6,15 @@ import android.os.IBinder;
 
 /**
  * Keeps a room going while the app is in the background and nothing sounds
- * ({@link Room}), and is the target of its notification's button.
+ * ({@link Room}), and is the target of its notifications' buttons.
  */
 public final class RoomService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && Room.ACTION_LEAVE.equals(intent.getAction())) {
             Room.leavePressed(this);
+        } else if (intent != null && Room.ACTION_ANSWER.equals(intent.getAction())) {
+            Room.answerPressed(this, intent);
         } else {
             Room.attach(this);
         }

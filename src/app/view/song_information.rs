@@ -98,6 +98,7 @@ struct Lead {
 pub(in crate::app) fn current_details(model: &Model) -> Option<Details> {
     let mut details = match room::showing(model) {
         Some(song) => Details::of_room(song, &model.room),
+        None if model.room.silent() => return None,
         None => Details::of(model.current_track()?, model.dates),
     };
     details.added = room::added_by(model).map(|by| format!("Added by {by}").into());
@@ -109,6 +110,7 @@ pub(in crate::app) fn current_details(model: &Model) -> Option<Details> {
 pub(in crate::app) fn current_artwork(model: &Model) -> SharedString {
     let artwork = match room::showing(model) {
         Some(_) => model.room.cover(),
+        None if model.room.silent() => None,
         None => model.current_track().and(model.playback.artwork_image()),
     };
     artwork.cloned().unwrap_or_default()

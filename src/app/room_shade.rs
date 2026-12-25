@@ -1,11 +1,15 @@
 //! What a phone shows of a room while nobody looks at the app: that it is
 //! open, who is in it, and the button that leaves it, in the notification
-//! that keeps the room going ([`crate::platform::room_shade`]). A computer
+//! that keeps the room going ([`crate::platform::room_shade`]); and what waits
+//! for the user's answer, in one that pops up and takes it. A computer
 //! has no use for it.
 
 use super::playback::Transport;
+use super::room::handing::what_hosting_means;
+use super::room::trusting::Remark;
 use super::room::{self, Stage};
 use super::{Effect, Model};
+use crate::platform::room::HOST_PEER;
 
 /// How long a host may be alone in a room where nothing plays, on a phone:
 /// it is kept awake for the room (`Room.java`, a little longer than this).
@@ -32,6 +36,20 @@ pub(super) enum Message {
     /// The host was [`alone`] in this room for as long as it may be.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     AloneLong(u64),
+    /// What a notification asked of this room was answered there: whether who
+    /// asks as `who` is let in, or this player hosts ([`HOST_PEER`]).
+    Answered { session: u64, who: u64, yes: bool },
+}
+
+/// What waits for the user's answer, in a notification of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Question {
+    session: u64,
+    who: u64,
+    title: String,
+    text: String,
+    yes: &'static str,
+    no: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +77,21 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
             model.room_shade.asks = None;
             model.handle(super::Message::Room(room::Message::LeaveConfirmed(session)))
         }
+        // It was of a room, or of somebody, that is no more.
+        Message::Answered { session, who, .. }
+            if question(model).is_none_or(|asked| (asked.session, asked.who) != (session, who)) =>
+        {
+            Vec::new()
+        }
+        Message::Answered { who, yes, .. } => {
+            // Its button is of this one alone, wherever the app's rows are.
+            model.room.settled(who);
+            model.handle(super::Message::Room(match (who, yes) {
+                (HOST_PEER, yes) => room::Message::HostAnswered(yes),
+                (peer, true) => room::Message::AcceptPressed(peer),
+                (peer, false) => room::Message::DeclinePressed(peer),
+            }))
+        }
         // Somebody came, or it is another room, since.
         Message::AloneLong(session) if alone(model) != Some(session) => Vec::new(),
         Message::AloneLong(session) => {
@@ -70,15 +103,43 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     }
 }
 
-/// The room this player hosts, while nobody is in it or waits to be, and
-/// nothing plays.
+/// The room this player hosts, while nobody is in it or waits to be, or it
+/// waits for those who are out of reach; and nothing plays.
 fn alone(model: &Model) -> Option<u64> {
     let room = &model.room;
     let is_alone = room.stage() == Stage::Hosting
-        && room.guests().is_empty()
+        && (room.guests().is_empty() || room.stands_still())
         && room.asking().is_empty()
         && model.playback.transport() != Transport::Playing;
     is_alone.then(|| room.session())
+}
+
+/// What the user is asked, the first first: whether to host, or to let
+/// somebody in.
+fn question(model: &Model) -> Option<Question> {
+    let room = &model.room;
+    let session = room.session();
+    if let Some(title) = room.host_question() {
+        let text = what_hosting_means(model);
+        return Some(Question { session, who: HOST_PEER, title, text, yes: "Host", no: "No" });
+    }
+    let person = room.asking().first()?;
+    let name = person.called();
+    let title = match room.asks_again(person) {
+        true => format!("{name} is already in the room and asks again"),
+        false => format!("{name} asks to be let in"),
+    };
+    let remarks: Vec<String> = (person.trust.remarks(name).into_iter())
+        .map(|remark| match remark {
+            Remark::Beware(said) | Remark::Says(said) => said,
+        })
+        .collect();
+    Some(Question { session, who: person.id, title, text: remarks.join(" "), yes: "Let in", no: "Decline" })
+}
+
+/// The same in a line, for the cell that is there wherever one is in the app.
+pub(super) fn waits_for_answer(model: &Model) -> Option<String> {
+    question(model).map(|asked| asked.title)
 }
 
 /// What there is to show: nothing outside any room.
@@ -106,6 +167,12 @@ fn shade(model: &Model) -> Option<Shade> {
                 let ask = if asking.len() == 1 { "asks" } else { "ask" };
                 text = format!("{} {ask} to be let in. {text}", listed(&asking));
             }
+            // Who is in it is not known while it waits for them.
+            let text = match room.standing_note() {
+                Some(note) if room.stands_still() => note,
+                Some(note) => format!("{note} {text}"),
+                None => text,
+            };
             shade("Room open".to_owned(), text, "Close the room")
         }
         Stage::Guest => {
@@ -124,11 +191,15 @@ fn shade(model: &Model) -> Option<Shade> {
                 1 => format!("{} is in it too.", listed(&others)),
                 _ => format!("{} are in it too.", listed(&others)),
             };
+            // That there is no host comes before anything else.
+            let host = room.host_question().map(|question| format!("{question} Open the app to answer."));
+            let host = host.or_else(|| room.host_away());
             // Why nothing is heard, but not that a track is on its way,
             // which it is for a moment with each.
             let silent = !room.listening() || !room.host_plays();
-            let why = room.note().filter(|_| silent);
-            let text: Vec<String> = why.into_iter().chain(Some(who)).filter(|said| !said.is_empty()).collect();
+            let nothing = |said: &String| said == room::NOTHING_PLAYS;
+            let why = room.note().filter(|said| silent || nothing(said));
+            let text: Vec<String> = host.into_iter().chain(why).chain(Some(who)).filter(|said| !said.is_empty()).collect();
             shade(title, text.join(" "), "Leave")
         }
     }
@@ -162,6 +233,9 @@ pub(super) fn bind(store: super::Store) {
                 Said::Leave => store.dispatch(super::Message::RoomShade(Message::LeavePressed)),
                 // As a closing window does: the others are told.
                 Said::Gone => store.closing(),
+                Said::Answered { session, who, yes } => {
+                    store.dispatch(super::Message::RoomShade(Message::Answered { session, who, yes }));
+                }
             }
         }
     });
@@ -180,6 +254,19 @@ pub(super) fn bind(store: super::Store) {
                 shows.set(true);
             }
             None if shows.replace(false) => room_shade::clear(),
+            None => {}
+        });
+    });
+
+    let asked = store.select(question);
+    let asks = std::cell::Cell::new(false);
+    effect(move || {
+        asked.with(|asked| match asked {
+            Some(Question { session, who, title, text, yes, no }) => {
+                room_shade::ask((*session, *who), title, text, yes, no);
+                asks.set(true);
+            }
+            None if asks.replace(false) => room_shade::unask(),
             None => {}
         });
     });
@@ -230,6 +317,7 @@ mod tests {
                 name: name.to_owned(),
                 sound: true,
                 votes: true,
+                hands: true,
                 standing: crate::platform::room::friends::Standing::default(),
             };
             let _ = update_app(&mut app, linked(asked));
@@ -272,6 +360,7 @@ mod tests {
             name: "Ada".to_owned(),
             sound: true,
             votes: true,
+            hands: true,
             standing: crate::platform::room::friends::Standing::default(),
         };
         let _ = update_app(&mut app, linked(asked));
@@ -293,6 +382,41 @@ mod tests {
         let next = opened(&mut app);
         assert!(next != session && long(&mut app, session).is_empty());
         assert_eq!(alone(&app), Some(next));
+    }
+
+    #[test]
+    fn a_silent_room_that_waits_for_those_out_of_reach_keeps_no_phone_awake() {
+        use crate::platform::room::Hands;
+
+        let mut app = Model::default();
+        let _ = update_app(&mut app, App::Room(room::Message::CreatePressed));
+        let _ = update_app(&mut app, linked(Heard::Opened(Ok(test_invite()))));
+        let ada = Heard::Asked {
+            peer: 1,
+            name: "Ada".to_owned(),
+            sound: true,
+            votes: true,
+            hands: true,
+            standing: crate::platform::room::friends::Standing::default(),
+        };
+        let _ = update_app(&mut app, linked(ada));
+        crate::app::settle_rows(&mut app);
+        let _ = update_app(&mut app, App::Room(room::Message::AcceptPressed(1)));
+        assert_eq!((alone(&app), text(&app).as_str()), (None, "Ada is in it."));
+
+        let _ = update_app(&mut app, linked(Heard::Hands(Hands::Paused)));
+        let session = app.room.session();
+        assert_eq!(alone(&app), Some(session));
+        assert!(!shade(&app).unwrap().busy);
+        assert_eq!(Some(text(&app)), app.room.standing_note());
+        let _ = update_app(&mut app, linked(Heard::Hands(Hands::GoesOn)));
+        assert!(shade(&app).unwrap().busy);
+        assert!(update_app(&mut app, App::RoomShade(Message::AloneLong(session))).is_empty());
+        assert_eq!(text(&app), "Ada is in it.");
+
+        let _ = update_app(&mut app, linked(Heard::Hands(Hands::Paused)));
+        let effects = update_app(&mut app, App::RoomShade(Message::AloneLong(session)));
+        assert!(effects.contains(&Effect::Room(Command::Leave)), "{effects:?}");
     }
 
     #[test]
@@ -331,6 +455,78 @@ mod tests {
         let effects = press(&mut app);
         assert!(effects.contains(&Effect::Room(Command::Leave)), "{effects:?}");
         assert_eq!(shade(&app), None);
+    }
+
+    #[test]
+    fn what_waits_for_an_answer_is_asked_in_a_notification_until_it_is_answered() {
+        use crate::platform::room::Hands;
+
+        let answered = |who, yes| App::RoomShade(Message::Answered { session: 1, who, yes });
+        let asks = |app: &Model| question(app).map(|asked| (asked.title, asked.yes, asked.no));
+
+        let mut app = Model::default();
+        let _ = update_app(&mut app, App::Room(room::Message::CreatePressed));
+        let _ = update_app(&mut app, linked(Heard::Opened(Ok(test_invite()))));
+        assert_eq!(asks(&app), None);
+        for (peer, name) in [(4, "Ada"), (5, "Bo")] {
+            let _ = update_app(&mut app, linked(Heard::Asked {
+                peer,
+                name: name.to_owned(),
+                sound: true,
+                votes: true,
+                hands: true,
+                standing: crate::platform::room::friends::Standing::default(),
+            }));
+        }
+        assert_eq!(asks(&app), Some(("Ada asks to be let in".to_owned(), "Let in", "Decline")));
+        // Only who was asked about is let in, though the rows just moved.
+        let _ = update_app(&mut app, answered(5, true));
+        let _ = update_app(&mut app, App::RoomShade(Message::Answered { session: 2, who: 4, yes: true }));
+        assert!(app.room.guests().is_empty());
+        let effects = update_app(&mut app, answered(4, true));
+        assert!(effects.contains(&Effect::Room(Command::Answer { peer: 4, accepted: true })));
+        // Then the next.
+        assert_eq!(asks(&app).unwrap().0, "Bo asks to be let in");
+        let effects = update_app(&mut app, answered(5, false));
+        assert!(effects.contains(&Effect::Room(Command::Answer { peer: 5, accepted: false })));
+        assert_eq!(asks(&app), None);
+
+        for yes in [true, false] {
+            let mut app = Model::default();
+            let _ = update_app(&mut app, App::Room(room::Message::JoinPressed(test_invite().to_string())));
+            let _ = update_app(&mut app, linked(Heard::Joined(Ok(Entered::test("Sam")))));
+            let _ = update_app(&mut app, linked(Heard::Hands(Hands::OfferedMe)));
+            assert_eq!(asks(&app), Some(("Sam asks you to host this room.".to_owned(), "Host", "No")));
+            let _ = update_app(&mut app, linked(Heard::Hands(Hands::OfferedNoMore)));
+            assert_eq!(asks(&app), None);
+            assert!(update_app(&mut app, answered(HOST_PEER, yes)).is_empty());
+            let _ = update_app(&mut app, linked(Heard::Hands(Hands::OfferedMe)));
+            let effects = update_app(&mut app, answered(HOST_PEER, yes));
+            assert!(effects.contains(&Effect::Room(Command::Host(yes))));
+            assert_eq!(asks(&app), None);
+        }
+    }
+
+    #[test]
+    fn a_room_is_shown_all_the_while_as_another_comes_to_host_it() {
+        use crate::platform::room::{Estate, Hands};
+
+        let mut app = Model::default();
+        let _ = update_app(&mut app, App::Room(room::Message::JoinPressed(test_invite().to_string())));
+        let entered = |host: &str, member| Entered { member, ..Entered::test(host) };
+        let _ = update_app(&mut app, linked(Heard::Joined(Ok(entered("Sam", 0)))));
+        for (heard, title, says, leave) in [
+            (Heard::Hands(Hands::Waiting), "In Sam\u{2019}s room", "Waiting for Sam", "Leave"),
+            (Heard::Hands(Hands::AskMe), "In Sam\u{2019}s room", "Open the app to answer.", "Leave"),
+            (Heard::Estate(Estate::default()), "In Sam\u{2019}s room", "Do you want to host", "Leave"),
+            (Heard::Hosts(test_invite()), "Room open", "Nobody is in it yet.", "Close the room"),
+            (Heard::Followed(entered("Bo", 2)), "In Bo\u{2019}s room", "", "Leave"),
+        ] {
+            let _ = update_app(&mut app, linked(heard));
+            let shown = shade(&app).expect("the service has something to show, or it ends");
+            assert_eq!((shown.title.as_str(), shown.leave), (title, leave));
+            assert!(shown.text.contains(says), "{}", shown.text);
+        }
     }
 
     #[test]

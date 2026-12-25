@@ -30,6 +30,7 @@ mod book;
 mod door;
 mod looking;
 mod meeting;
+mod out;
 mod proof;
 #[cfg(test)]
 mod tests;
@@ -44,6 +45,7 @@ use tokio::sync::{broadcast, watch};
 
 pub(crate) use book::{Book, Friend, FriendId, MOST_FRIENDS};
 pub(crate) use meeting::{Meeting, News, Proven, Said, Standing, Together, Word, RECOGNISE_TIME};
+pub(crate) use out::{PutOut, MOST_MARKS};
 pub(crate) use proof::{Line, Place, Role};
 
 use super::super::keys::Held;

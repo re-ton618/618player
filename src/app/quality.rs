@@ -175,7 +175,7 @@ fn on_the_bar<T>(model: &Model, read: impl FnOnce(&Stream<'_>, Plays) -> T) -> O
         };
         return Some(read(&stream, plays));
     }
-    let track = model.current_track()?;
+    let track = model.current_track().filter(|_| room::shows_own(model))?;
     let format = track.format();
     let stream = Stream::new(
         format.as_deref(),

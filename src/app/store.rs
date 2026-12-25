@@ -286,7 +286,7 @@ impl Store {
         let wanted = self.select(|model| {
             let cover = if !model.adaptive_theme {
                 Cover::None
-            } else if super::room::showing(model).is_none()
+            } else if super::room::shows_own(model)
                 && model.current_track().is_some()
                 && model.playback.artwork_reading()
             {
@@ -724,9 +724,14 @@ impl Store {
                 Effect::Room(command) => {
                     // What a room sends goes in this run's folder, made
                     // and held before the first file comes.
-                    // So does what a host fetches from its guests.
+                    // So does what a host fetches from its guests; and one
+                    // that opens a room may be a guest of it one day.
                     use crate::platform::room::Command;
-                    if matches!(command, Command::Join { .. } | Command::Fetch { .. }) {
+                    let fills = matches!(
+                        command,
+                        Command::Open { .. } | Command::Join { .. } | Command::Fetch { .. }
+                    );
+                    if fills {
                         super::room::hold_files();
                     }
                     self.room.with(|room| room.send(command));
@@ -800,6 +805,13 @@ impl Store {
                     spawn(async move {
                         let _ = blocking(move || std::thread::sleep(after)).await;
                         store.dispatch(Message::Room(RoomMessage::Settled(turn)));
+                    });
+                }
+                Effect::WatchRoomStill { session, after } => {
+                    let store = *self;
+                    spawn(async move {
+                        let _ = blocking(move || std::thread::sleep(after)).await;
+                        store.dispatch(Message::Room(RoomMessage::StoodStill(session)));
                     });
                 }
                 Effect::ForgetRoomAnswer {

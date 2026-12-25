@@ -37,6 +37,7 @@ pub(crate) enum Shown {
 pub(super) fn current_lyrics(model: &Model) -> Shown {
     match room::showing(model) {
         Some(_) => model.room.lyrics(),
+        None if model.room.silent() => Shown::Nothing,
         None => match (model.lyrics.shown(), model.current_track()) {
             (Shown::Missing, Some(track)) => model.lyrics_lookup.shown(track.id),
             (shown, _) => shown,
@@ -48,6 +49,7 @@ pub(super) fn current_lyrics(model: &Model) -> Shown {
 pub(super) fn current_line(model: &Model) -> Option<usize> {
     match room::showing(model) {
         Some(_) => model.room.lyrics_line(),
+        None if model.room.silent() => None,
         None => model.lyrics.line_at(model.playback.position_ms()),
     }
 }

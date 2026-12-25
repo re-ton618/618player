@@ -221,8 +221,13 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
             }
         }
         Message::Ready(turn) => state.ready |= turn == state.turn,
-        Message::Focused if state.asked.is_some() => return state.wait(),
-        Message::Focused => {}
+        Message::Focused => {
+            let mut effects: Vec<Effect> = model.room.asks_anew().into_iter().collect();
+            if state.asked.is_some() {
+                effects.extend(state.wait());
+            }
+            return effects;
+        }
         // Who says no to a room is not asked about the next at once, which
         // may be a page's that has the system open one after another.
         Message::Closed => {
@@ -461,6 +466,7 @@ mod tests {
             name: "Ada".to_owned(),
             sound: true,
             votes: true,
+            hands: true,
             standing: crate::platform::room::friends::Standing::default(),
         };
         heard(&mut app, 1, ada);
