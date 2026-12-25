@@ -10,6 +10,7 @@
 //! what each pair costs is worked out once, and the rest is sums of it.
 
 use crate::audio::analysis::Features;
+use crate::library::values;
 
 /// What neighbours by one artist cost: more than any difference in how
 /// two tracks sound, so that sound never puts them together.
@@ -29,12 +30,13 @@ const UNKNOWN: f32 = 0.5;
 /// How many times the whole path is gone over at most.
 const MOST_PASSES: usize = 12;
 
-/// A track to place: who it is by and what it is off (empty when
-/// unknown, which is nobody's), and what it sounds like.
+/// A track to place: who it is by, everyone of them ([`values`]), and what
+/// it is off (empty when unknown, which is nobody's), and what it sounds
+/// like.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Placed<'a> {
     pub(super) id: i64,
-    pub(super) artist: &'a str,
+    pub(super) artists: &'a str,
     pub(super) album: &'a str,
     pub(super) features: Option<&'a Features>,
 }
@@ -42,7 +44,8 @@ pub(super) struct Placed<'a> {
 /// What it costs to play `right` after `left`.
 pub(super) fn cost(left: &Placed<'_>, right: &Placed<'_>) -> f32 {
     let mut cost = 0.0;
-    if !left.artist.is_empty() && left.artist == right.artist {
+    if values::split(left.artists).any(|one| values::split(right.artists).any(|other| one == other))
+    {
         cost += SAME_ARTIST;
     }
     if !left.album.is_empty() && left.album == right.album {
@@ -171,7 +174,7 @@ mod tests {
         let tracks: Vec<Placed<'_>> = (0..30)
             .map(|at| Placed {
                 id: at as i64 + 1,
-                artist: artists[at * 5 % 8],
+                artists: artists[at * 5 % 8],
                 album: albums[at / 3],
                 features: (at % 7 != 3).then(|| &sounds[at]),
             })

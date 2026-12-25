@@ -37,9 +37,11 @@ use sha2::{Digest, Sha256};
 
 use super::replace::Rewrite;
 use super::{Change, Cover, CoverKind, Edit, Tags};
+use crate::library::values::{self, BETWEEN};
 
-/// Between the values of a field that has several, as they are shown.
-const BETWEEN_VALUES: &str = "; ";
+/// What lists the artists of a credit one by one, beside the credit: a
+/// comment, a user text frame or a free-form atom, in any case.
+const LISTED_ARTISTS: &str = "ARTISTS";
 /// The ID3v2.4 frames an ID3v2.3 tag is written without.
 const NOT_IN_V3: [&str; 14] = [
     "ASPI", "EQU2", "RVA2", "SEEK", "SIGN", "TDEN", "TDRL", "TDTG", "TMOO", "TPRO", "TSOA", "TSOP",
@@ -256,7 +258,7 @@ impl Loaded {
                     album_artist: text_of(tag, "TPE2"),
                     genre: tag
                         .genres()
-                        .map(|genres| genres.collect::<Vec<_>>().join(BETWEEN_VALUES))
+                        .map(|genres| genres.collect::<Vec<_>>().join(BETWEEN))
                         .and_then(shown),
                     composer: text_of(tag, "TCOM"),
                     date: match tag.get(&frame_id("TDRC")) {
@@ -280,15 +282,17 @@ impl Loaded {
             Self::Ogg(comments) => comment_tags(comments),
             Self::Mp4(ilst) => {
                 let text = |ident: &[u8; 4]| {
+                    let ident = AtomIdent::Fourcc(*ident);
                     let values: Vec<&str> = ilst
-                        .get(&AtomIdent::Fourcc(*ident))?
-                        .data()
+                        .into_iter()
+                        .filter(|atom| *atom.ident() == ident)
+                        .flat_map(Atom::data)
                         .filter_map(|data| match data {
                             AtomData::UTF8(text) | AtomData::UTF16(text) => Some(text.as_str()),
                             _ => None,
                         })
                         .collect();
-                    shown(values.join(BETWEEN_VALUES))
+                    shown(values.join(BETWEEN))
                 };
                 let (track_number, track_total) = atom_pair(ilst, b"trkn");
                 let (disc_number, disc_total) = atom_pair(ilst, b"disk");
@@ -322,6 +326,15 @@ impl Loaded {
             if matches!(number, Change::Set(0)) {
                 return Err("A number or a total is 1 at least.".to_owned());
             }
+        }
+        // Artists listed beside a credit are of the credit as it was.
+        let credit = match &edit.artist {
+            Change::Keep => true,
+            Change::Set(artist) => self.tags().artist.as_ref() == Some(artist),
+            Change::Clear => false,
+        };
+        if !credit {
+            self.forget_listed_artists();
         }
         match self {
             Self::Id3 { tag, .. } => apply_id3(tag, edit),
@@ -372,6 +385,25 @@ impl Loaded {
                 Ok(())
             }
             Self::Mp4(ilst) => apply_mp4(ilst, edit),
+        }
+    }
+
+    /// Takes out the list of artists beside the credit, where there is one.
+    fn forget_listed_artists(&mut self) {
+        let listed = |name: &str| name.eq_ignore_ascii_case(LISTED_ARTISTS);
+        match self {
+            Self::Id3 { tag, .. } => tag.retain(
+                |frame| !matches!(frame, Frame::UserText(text) if listed(&text.description)),
+            ),
+            Self::Flac(file) => {
+                if let Some(comments) = file.vorbis_comments_mut() {
+                    comments.remove(LISTED_ARTISTS).for_each(drop);
+                }
+            }
+            Self::Ogg(comments) => comments.remove(LISTED_ARTISTS).for_each(drop),
+            Self::Mp4(ilst) => ilst.retain(
+                |atom| !matches!(atom.ident(), AtomIdent::Freeform { name, .. } if listed(name)),
+            ),
         }
     }
 
@@ -485,7 +517,7 @@ pub(super) fn frame_said(frame: &Frame<'static>) -> String {
 
 fn text_of(tag: &Id3v2Tag, id: &'static str) -> Option<String> {
     match tag.get(&frame_id(id)) {
-        Some(Frame::Text(frame)) => shown(frame.value.replace('\0', BETWEEN_VALUES)),
+        Some(Frame::Text(frame)) => shown(frame.value.replace('\0', BETWEEN)),
         _ => None,
     }
 }
@@ -525,6 +557,19 @@ fn set_text(tag: &mut Id3v2Tag, id: &'static str, value: Option<String>) {
     }
 }
 
+/// The values of `text` as a frame of `tag` holds them: ID3v2.4 has a
+/// null between them. ID3v2.3 has no form for several, and readers of it
+/// stop at a null, so there they are one text, which every reader shows
+/// whole and this player reads as the values they are.
+fn frame_values(tag: &Id3v2Tag, text: &str) -> String {
+    let between = if tag.original_version() == Id3v2Version::V3 {
+        BETWEEN
+    } else {
+        "\0"
+    };
+    values::distinct([text]).join(between)
+}
+
 fn set_timestamp(tag: &mut Id3v2Tag, timestamp: Option<Timestamp>) {
     let encoding = encoding(tag);
     // What an ID3v2.3 tag has in its place, were it left unread.
@@ -539,19 +584,33 @@ fn set_timestamp(tag: &mut Id3v2Tag, timestamp: Option<Timestamp>) {
 
 fn apply_id3(tag: &mut Id3v2Tag, edit: &Edit) -> Result<(), String> {
     let texts = [
-        ("TIT2", &edit.title),
-        ("TPE1", &edit.artist),
-        ("TALB", &edit.album),
-        ("TPE2", &edit.album_artist),
-        ("TCON", &edit.genre),
-        ("TCOM", &edit.composer),
+        ("TIT2", &edit.title, false),
+        ("TPE1", &edit.artist, true),
+        ("TALB", &edit.album, false),
+        ("TPE2", &edit.album_artist, true),
+        ("TCON", &edit.genre, true),
+        ("TCOM", &edit.composer, true),
     ];
-    for (id, change) in texts {
+    for (id, change, several) in texts {
         match change {
             Change::Keep => {}
+            Change::Set(value) if several => {
+                let value = frame_values(tag, value);
+                set_text(tag, id, Some(value));
+            }
             Change::Set(value) => set_text(tag, id, Some(value.clone())),
             Change::Clear => set_text(tag, id, None),
         }
+    }
+    // Genres with a null between them in an ID3v2.3 tag, as some write
+    // them, are not written back as such (Lofty puts all but the last in
+    // brackets): they are written as this writes them.
+    if tag.original_version() == Id3v2Version::V3
+        && let Some(Frame::Text(frame)) = tag.get(&frame_id("TCON"))
+        && frame.value.contains('\0')
+    {
+        let value = frame_values(tag, &frame.value);
+        set_text(tag, "TCON", Some(value));
     }
     match edit.date {
         Change::Keep => {}
@@ -656,7 +715,7 @@ fn comment_pair(
 fn comment_tags(comments: &VorbisComments) -> Tags {
     let text = |keys: &[&str]| {
         keys.iter().find_map(|key| {
-            shown(comments.get_all(key).collect::<Vec<_>>().join(BETWEEN_VALUES))
+            shown(comments.get_all(key).collect::<Vec<_>>().join(BETWEEN))
         })
     };
     let (track_number, track_total) = comment_pair(comments, "TRACKNUMBER", &TRACK_TOTALS);
@@ -677,9 +736,14 @@ fn comment_tags(comments: &VorbisComments) -> Tags {
     }
 }
 
-/// Has `comments` say `value`, or nothing, under the one of `keys` they
-/// used first, else the first; no other of them is left to say otherwise.
-fn set_comment(comments: &mut VorbisComments, keys: &[&str], value: Option<String>) {
+/// Has `comments` say `values`, a comment each, or nothing, under the one
+/// of `keys` they used first, else the first; no other of them is left to
+/// say otherwise.
+fn set_comment(
+    comments: &mut VorbisComments,
+    keys: &[&str],
+    values: impl IntoIterator<Item = String>,
+) {
     // The key as the file spells it, which may be in small letters.
     let used = comments
         .items()
@@ -690,23 +754,27 @@ fn set_comment(comments: &mut VorbisComments, keys: &[&str], value: Option<Strin
     for key in keys {
         comments.remove(key).for_each(drop);
     }
-    if let Some(value) = value {
-        comments.push(used, value);
+    for value in values {
+        comments.push(used.clone(), value);
     }
 }
 
 fn apply_comments(comments: &mut VorbisComments, edit: &Edit) {
-    let texts: [(&[&str], &Change<String>); 6] = [
-        (&["TITLE"], &edit.title),
-        (&["ARTIST"], &edit.artist),
-        (&["ALBUM"], &edit.album),
-        (&["ALBUMARTIST"], &edit.album_artist),
-        (&["GENRE"], &edit.genre),
-        (&["COMPOSER"], &edit.composer),
+    let texts: [(&[&str], &Change<String>, bool); 6] = [
+        (&["TITLE"], &edit.title, false),
+        (&["ARTIST"], &edit.artist, true),
+        (&["ALBUM"], &edit.album, false),
+        (&["ALBUMARTIST"], &edit.album_artist, true),
+        (&["GENRE"], &edit.genre, true),
+        (&["COMPOSER"], &edit.composer, true),
     ];
-    for (keys, change) in texts {
+    for (keys, change, several) in texts {
         match change {
             Change::Keep => {}
+            Change::Set(value) if several => {
+                let values = values::distinct([value.as_str()]);
+                set_comment(comments, keys, values.into_iter().map(str::to_owned));
+            }
             Change::Set(value) => set_comment(comments, keys, Some(value.clone())),
             Change::Clear => set_comment(comments, keys, None),
         }
@@ -761,13 +829,13 @@ fn atom_pair(ilst: &Ilst, ident: &[u8; 4]) -> (Option<u16>, Option<u16>) {
 }
 
 fn apply_mp4(ilst: &mut Ilst, edit: &Edit) -> Result<(), String> {
-    let texts: [(&[u8; 4], Change<String>); 7] = [
-        (b"\xa9nam", edit.title.clone()),
-        (b"\xa9ART", edit.artist.clone()),
-        (b"\xa9alb", edit.album.clone()),
-        (b"aART", edit.album_artist.clone()),
-        (b"\xa9gen", edit.genre.clone()),
-        (b"\xa9wrt", edit.composer.clone()),
+    let texts: [(&[u8; 4], Change<String>, bool); 7] = [
+        (b"\xa9nam", edit.title.clone(), false),
+        (b"\xa9ART", edit.artist.clone(), true),
+        (b"\xa9alb", edit.album.clone(), false),
+        (b"aART", edit.album_artist.clone(), true),
+        (b"\xa9gen", edit.genre.clone(), true),
+        (b"\xa9wrt", edit.composer.clone(), true),
         (
             b"\xa9day",
             match edit.date {
@@ -775,12 +843,20 @@ fn apply_mp4(ilst: &mut Ilst, edit: &Edit) -> Result<(), String> {
                 Change::Set(date) => Change::Set(date.to_string()),
                 Change::Clear => Change::Clear,
             },
+            false,
         ),
     ];
-    for (ident, change) in texts {
+    for (ident, change, several) in texts {
         let ident = AtomIdent::Fourcc(*ident);
         match change {
             Change::Keep => {}
+            Change::Set(value) if several => {
+                let values = values::distinct([value.as_str()]);
+                let data = values.into_iter().map(|value| AtomData::UTF8(value.to_owned()));
+                if let Some(atom) = Atom::from_collection(ident, data.collect()) {
+                    ilst.replace_atom(atom);
+                }
+            }
             Change::Set(value) => ilst.replace_atom(Atom::new(ident, AtomData::UTF8(value))),
             Change::Clear => ilst.remove(&ident).for_each(drop),
         }

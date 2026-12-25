@@ -204,6 +204,10 @@ impl fmt::Debug for Cover {
 /// shows (the front cover, else the first picture) and keeps any other;
 /// clearing it takes every embedded picture out, since the player shows
 /// whichever is left.
+///
+/// The artist, the album artist, the genre and the composer take several
+/// values, a `;` between them ([`super::values`]): each is written as a
+/// value of its own where the tag has a form for that.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Edit {
     pub(crate) title: Change<String>,
@@ -232,19 +236,25 @@ impl Edit {
     }
 
     /// The same edit with blank text cleared rather than set: a tag of
-    /// nothing is no tag.
+    /// nothing is no tag. Several values are each said once.
     fn tidied(&self) -> Self {
         let tidy = |change: &Change<String>| match change {
             Change::Set(text) => Change::text(text),
             other => other.clone(),
         };
+        let several = |change: &Change<String>| match change {
+            Change::Set(text) => {
+                super::values::joined([text.as_str()]).map_or(Change::Clear, Change::Set)
+            }
+            other => other.clone(),
+        };
         Self {
             title: tidy(&self.title),
-            artist: tidy(&self.artist),
+            artist: several(&self.artist),
             album: tidy(&self.album),
-            album_artist: tidy(&self.album_artist),
-            genre: tidy(&self.genre),
-            composer: tidy(&self.composer),
+            album_artist: several(&self.album_artist),
+            genre: several(&self.genre),
+            composer: several(&self.composer),
             ..self.clone()
         }
     }

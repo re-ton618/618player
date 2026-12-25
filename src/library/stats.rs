@@ -228,7 +228,10 @@ pub(crate) struct Month {
 /// made it.
 struct Names {
     title: String,
+    /// As shown under the title.
     artist: Option<String>,
+    /// Each of them.
+    artists: Vec<String>,
     album: Option<(String, Option<String>)>,
 }
 
@@ -237,9 +240,16 @@ fn present(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
-/// Who a track is by: its artist, or else its album's.
+/// Who a track is by, as it is shown: its artist, or else its album's.
 fn artist_of(track: &Track) -> Option<&str> {
     present(track.artist.as_deref()).or_else(|| present(track.album_artist.as_deref()))
+}
+
+/// Everyone a track is by, or else its album is, each by name.
+fn artists_of(track: &Track) -> impl Iterator<Item = &str> {
+    let own = track.artists().next().is_some();
+    let of_album = (!own).then(|| track.album_artists());
+    track.artists().chain(of_album.into_iter().flatten())
 }
 
 impl Names {
@@ -248,14 +258,18 @@ impl Names {
             return Self {
                 title: "Unknown track".to_owned(),
                 artist: None,
+                artists: Vec::new(),
                 album: None,
             };
         };
-        let artist = artist_of(track);
-        let album_artist = present(track.album_artist.as_deref()).or(artist);
+        // An album with no artist of its own is its tracks' first one's:
+        // a guest on one of them makes it no other album.
+        let album_artist =
+            present(track.album_artist.as_deref()).or_else(|| artists_of(track).next());
         Self {
             title: track.title.clone(),
-            artist: artist.map(str::to_owned),
+            artist: artist_of(track).map(str::to_owned),
+            artists: artists_of(track).map(str::to_owned).collect(),
             album: present(track.album.as_deref())
                 .map(|album| (album.to_owned(), album_artist.map(str::to_owned))),
         }
@@ -285,12 +299,15 @@ impl Tally {
     }
 }
 
-/// Where what is heard of a track is added: its own tally, its artist's
-/// and its album's.
+/// Where what is heard of a track is added: its own tally, its artists'
+/// and its album's. A song of several artists counts whole for each of
+/// them, as each was listened to; the totals of the period count it once,
+/// so what the artists were heard for may come to more than those.
 #[derive(Clone, Copy)]
 struct Slots {
     track: usize,
-    artist: Option<usize>,
+    /// Where in [`Tallies::credits`] its artists are, from and to.
+    artists: (usize, usize),
     album: Option<usize>,
 }
 
@@ -303,6 +320,9 @@ struct Tallies {
     /// Each with its track's id.
     tracks: Vec<(i64, Tally)>,
     artists: Vec<Tally>,
+    /// The places among `artists` of who each track is by, one track's
+    /// after another's.
+    credits: Vec<usize>,
     albums: Vec<Tally>,
     /// An artist's tally by their name in lower case.
     artist_keys: HashMap<String, usize>,
@@ -316,7 +336,8 @@ impl Tallies {
             return *slots;
         }
         let names = Names::of(library.get(&id));
-        let artist = names.artist.as_ref().map(|artist| {
+        let credited = self.credits.len();
+        for artist in &names.artists {
             let next = self.artists.len();
             let index = *self
                 .artist_keys
@@ -328,8 +349,8 @@ impl Tallies {
                     ..Tally::default()
                 });
             }
-            index
-        });
+            self.credits.push(index);
+        }
         let album = names.album.as_ref().map(|(album, by)| {
             let key = (
                 album.to_lowercase(),
@@ -348,7 +369,7 @@ impl Tallies {
         });
         let slots = Slots {
             track: self.tracks.len(),
-            artist,
+            artists: (credited, self.credits.len()),
             album,
         };
         self.tracks.push((
@@ -437,7 +458,7 @@ pub(crate) fn report(
                 if report.first_play.is_none() {
                     report.first_play = Some((track.entry(Some(id)), started));
                 }
-                if let Some(artist) = at.artist {
+                for &artist in &tallies.credits[at.artists.0..at.artists.1] {
                     tallies.artists[artist].plays += 1;
                 }
                 if let Some(album) = at.album {
@@ -462,7 +483,7 @@ pub(crate) fn report(
             tallies.tracks[at.track].1.ms += ms;
             let month = by_month.entry((day.year(), day.month())).or_default();
             month.ms += ms;
-            if let Some(artist) = at.artist {
+            for &artist in &tallies.credits[at.artists.0..at.artists.1] {
                 let tally = &mut tallies.artists[artist];
                 tally.ms += ms;
                 tally.days.insert(day);
@@ -662,10 +683,10 @@ fn new_artists(
         if first_ms >= from_ms && track.play_count <= counted {
             continue;
         }
-        if let Some(artist) = artist_of(track)
-            && let Some(&index) = tallies.artist_keys.get(&artist.to_lowercase())
-        {
-            new[index] = false;
+        for artist in artists_of(track) {
+            if let Some(&index) = tallies.artist_keys.get(&artist.to_lowercase()) {
+                new[index] = false;
+            }
         }
     }
     let mut new: Vec<&Tally> = tallies
@@ -891,6 +912,38 @@ mod tests {
             .map(|(at, ms)| (at.format("%d %H").to_string(), ms / MINUTE))
             .collect();
         assert_eq!(hours, [("14 23".to_owned(), 10), ("15 00".to_owned(), 10)]);
+    }
+
+    #[test]
+    fn a_song_of_two_artists_counts_whole_for_each_and_once_in_the_totals() {
+        let mut tracks = library();
+        let shared = tracks.get_mut(&4).unwrap();
+        shared.artist = Some("Cy; Ada".to_owned());
+        let listens = vec![
+            // Ada was heard before the week, on a song of her own.
+            listen(1, at(6, 5, 12, 0), 10, ListenEnd::Finished),
+            listen(4, at(6, 12, 8, 0), 6, ListenEnd::Finished),
+            listen(2, at(6, 13, 8, 0), 3, ListenEnd::Finished),
+        ];
+        let report = report(
+            Period::Week,
+            at(6, 15, 12, 0),
+            &listens,
+            &tracks,
+            &history(&listens),
+        );
+        assert_eq!((report.listened_ms, report.plays), (9 * MINUTE, 2));
+        let artists: Vec<_> = report
+            .top_artists
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.ms / MINUTE, entry.plays))
+            .collect();
+        assert_eq!(artists, [("Ada", 9, 2), ("Cy", 6, 1)]);
+        assert_eq!(report.artists, 2);
+        // The song itself is shown by both; its album is the first one's.
+        assert_eq!(report.top_tracks[0].detail.as_deref(), Some("Cy; Ada"));
+        assert_eq!(report.top_albums[0].detail.as_deref(), Some("Cy"));
+        assert_eq!(report.new_artists, 1);
     }
 
     #[test]

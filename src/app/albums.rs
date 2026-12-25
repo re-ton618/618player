@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use nsh_core::prelude::SharedString;
 
 use super::thumbnails::Source;
-use crate::library::{Album, Catalog, Search, Track, VARIOUS_ARTISTS};
+use crate::library::{Album, Catalog, Search, Track, VARIOUS_ARTISTS, values};
 
 type StoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -310,10 +310,10 @@ fn artists(album: &Album, tracks: &[&Track]) -> String {
     let mut seen: HashSet<String> = HashSet::new();
     let mut names: Vec<&str> = Vec::new();
     let filed = Some(album.artist.as_str()).filter(|&artist| artist != VARIOUS_ARTISTS);
-    let credited = tracks.iter().filter_map(|track| track.artist.as_deref());
-    for name in filed.into_iter().chain(credited) {
-        let name = name.trim();
-        if names.len() < MAX_ARTISTS && !name.is_empty() && seen.insert(name.to_lowercase()) {
+    let filed = filed.into_iter().flat_map(values::split);
+    let credited = tracks.iter().flat_map(|track| track.artists());
+    for name in filed.chain(credited) {
+        if names.len() < MAX_ARTISTS && seen.insert(name.to_lowercase()) {
             names.push(name);
         }
     }
@@ -539,6 +539,17 @@ mod tests {
         };
         assert_eq!(artists("Blue").as_deref(), Some("Ann"));
         assert_eq!(artists("Cyan").as_deref(), Some("Cy, Di"));
+    }
+
+    #[test]
+    fn a_tile_names_each_artist_of_a_song_of_several() {
+        let tracks = [
+            track(1, "Blue", "Ann; Bo", 1990, 1),
+            track(2, "Blue", "Ann; Cy", 1990, 1),
+        ];
+        let mut state = State::default();
+        listed(&mut state, &tracks, "");
+        assert_eq!(state.tiles()[0].artists, "Ann, Bo, Cy");
     }
 
     #[test]

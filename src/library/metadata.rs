@@ -1,12 +1,14 @@
+use std::io::{Read, Seek};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
 use lofty::config::ParseOptions;
-use lofty::file::{AudioFile, FileType, TaggedFileExt};
+use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
+use lofty::mp4::{AtomData, AtomIdent, Mp4File};
 use lofty::probe::Probe;
-use lofty::tag::{Accessor, ItemKey, Tag};
+use lofty::tag::{Accessor, ItemKey, ItemValue, Tag, TagItem, TagType};
 
-use super::identity;
+use super::{identity, values};
 use super::track::{fallback_title, Metadata, MetadataState, ReplayGain, TrackUpdate};
 
 /// What R128 gains (Opus) are measured against sits this far under
@@ -53,14 +55,84 @@ fn extract_with(
     }
 }
 
+/// Reads the file of `probe`, whose `options` are given a second time as
+/// it does not tell them, with every value of its tags. Lofty takes only
+/// the first of an MP4 atom that has several; the rest are put back.
+pub(super) fn read_tagged<R: Read + Seek>(
+    probe: Probe<R>,
+    options: ParseOptions,
+) -> lofty::error::Result<TaggedFile> {
+    if probe.file_type() != Some(FileType::Mp4) {
+        return probe.options(options).read();
+    }
+    let file = Mp4File::read_from(&mut probe.into_inner(), options)?;
+    let mut others = Vec::new();
+    for atom in file.ilst().into_iter().flatten() {
+        let name = match atom.ident() {
+            AtomIdent::Fourcc(code) => code.iter().map(|&byte| char::from(byte)).collect(),
+            AtomIdent::Freeform { mean, name } => format!("----:{mean}:{name}"),
+        };
+        for data in atom.data().skip(1) {
+            if let AtomData::UTF8(text) | AtomData::UTF16(text) = data {
+                others.push(TagItem::new(
+                    ItemKey::from_key(TagType::Mp4Ilst, &name),
+                    ItemValue::Text(text.clone()),
+                ));
+            }
+        }
+    }
+    let mut tagged = TaggedFile::from(file);
+    if let Some(tag) = tagged.tag_mut(TagType::Mp4Ilst) {
+        for other in others {
+            tag.push(other);
+        }
+    }
+    Ok(tagged)
+}
+
+/// Every value `tag` has under `key`, as a track keeps them.
+pub(super) fn every(tag: &Tag, key: ItemKey) -> Option<String> {
+    values::joined(tag.get_strings(&key))
+}
+
+/// Who `tag` says the track is by, as shown and, where that does not list
+/// them, one by one. Of a file that lists its artists beside a credit
+/// ("A feat. B" by A and B), the list tells them apart; several values of
+/// the credit itself are artists as well.
+pub(super) fn artists(tag: &Tag) -> (Option<String>, Option<String>) {
+    let credit = every(tag, ItemKey::TrackArtist);
+    let Some(listed) = every(tag, ItemKey::TrackArtists) else {
+        return (credit, None);
+    };
+    let Some(credit) = credit else {
+        return (Some(listed), None);
+    };
+    let several = (values::split(&credit).count() > 1).then_some(credit.as_str());
+    let all = values::joined([listed.as_str()].into_iter().chain(several));
+    let all = all.filter(|all| *all != credit);
+    (Some(credit), all)
+}
+
+/// The first album artist of `tag`, as it is written, and every one of
+/// them where that does not list them.
+fn album_artists(tag: &Tag) -> (Option<String>, Option<String>) {
+    let first = tag.get_string(&ItemKey::AlbumArtist).and_then(clean);
+    let all = every(tag, ItemKey::AlbumArtist);
+    let told = values::joined(first.as_deref());
+    (first, all.filter(|all| Some(all) != told.as_ref()))
+}
+
 fn read(path: &Path) -> lofty::error::Result<Metadata> {
     let options = ParseOptions::new().read_cover_art(false);
-    let tagged_file = Probe::open(path)?.options(options).read()?;
+    let tagged_file = read_tagged(Probe::open(path)?, options)?;
     let tag = tagged_file
         .primary_tag()
         .or_else(|| tagged_file.first_tag());
     let properties = tagged_file.properties();
     let text = |key: ItemKey| tag.and_then(|tag| tag.get_string(&key)).and_then(clean);
+    let every = |key: ItemKey| tag.and_then(|tag| every(tag, key));
+    let (artist, artists) = tag.map(artists).unwrap_or_default();
+    let (album_artist, album_artists) = tag.map(album_artists).unwrap_or_default();
 
     Ok(Metadata {
         title: tag
@@ -68,11 +140,13 @@ fn read(path: &Path) -> lofty::error::Result<Metadata> {
             .as_deref()
             .and_then(clean)
             .unwrap_or_else(|| fallback_title(path)),
-        artist: tag.and_then(Accessor::artist).as_deref().and_then(clean),
+        artist,
+        artists,
         album: tag.and_then(Accessor::album).as_deref().and_then(clean),
-        album_artist: text(ItemKey::AlbumArtist),
-        genre: text(ItemKey::Genre),
-        composer: text(ItemKey::Composer),
+        album_artist,
+        album_artists,
+        genre: every(ItemKey::Genre),
+        composer: every(ItemKey::Composer),
         year: tag.and_then(Accessor::year),
         duration_ms: Some(properties.duration().as_millis().min(u64::MAX as u128) as u64),
         track_number: tag.and_then(Accessor::track),
