@@ -886,6 +886,41 @@ mod tests {
 
         #[test]
         #[ignore = "needs a sound server of its own: scripts/test-sound-server.sh"]
+        fn a_server_that_hangs_as_one_song_fades_into_the_next_is_noticed() {
+            let mut playing = playing();
+            playing.player.send(Command::Queue {
+                ticket: 2,
+                path: playing._folder.path().join("quiet.wav"),
+                level: 0,
+                fade: Duration::from_secs(12),
+            });
+            // Two seconds into the twelve they overlap for.
+            playing.player.send(Command::Seek {
+                ticket: 3,
+                position: Duration::from_secs(287),
+            });
+            playing.ticket = 3;
+            let mut into = playing.position();
+            while into < Duration::from_secs(290) {
+                // The next song is the one told of once it is heard.
+                match playing.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    Event::Position { ticket: 3, position } => into = position,
+                    Event::Started { ticket: 2, .. } => break,
+                    _ => {}
+                }
+            }
+            server("stop");
+            let since = Instant::now();
+            let output = playing.output();
+            let took = since.elapsed();
+            server("continue");
+            assert_eq!(output, None);
+            println!("on the default {took:?} after the server hung in a fade");
+            assert!(took < Duration::from_secs(5), "{took:?}");
+        }
+
+        #[test]
+        #[ignore = "needs a sound server of its own: scripts/test-sound-server.sh"]
         fn a_server_that_starts_anew_has_the_chosen_output_play_on() {
             let playing = playing();
             for round in 0..3 {
