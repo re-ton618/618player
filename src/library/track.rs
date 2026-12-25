@@ -58,8 +58,10 @@ impl fmt::Display for Quality {
     }
 }
 
-/// The ReplayGain tags of a file, as they are written: gains in dB, peaks
-/// as a share of full scale. Only stored for now; nothing applies them.
+/// The gains that bring a file to ReplayGain's level, in dB, and its peaks,
+/// as a share of full scale: its tags', as they are written, or what was
+/// measured of it ([`super::loudness`]). What is made of the two is
+/// [`super::leveling`]'s.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct ReplayGain {
     pub(crate) track_gain_db: Option<f64>,

@@ -377,20 +377,7 @@ impl Resampler {
 fn remap(samples: &[f32], from: usize, to: usize, out: &mut Vec<f32>) {
     out.reserve(samples.len() / from * to);
     for frame in samples.chunks_exact(from) {
-        let (left, right) = match *frame {
-            [mono] => (mono, mono),
-            [left, right] => (left, right),
-            // 5.1 and wider: left, right, center, LFE, surrounds.
-            [left, right, center, _, side_left, side_right, ..] => {
-                let scale = 1.0 / (1.0 + 2.0 * FOLD);
-                (
-                    (left + FOLD * (center + side_left)) * scale,
-                    (right + FOLD * (center + side_right)) * scale,
-                )
-            }
-            [left, right, ..] => (left, right),
-            [] => (0.0, 0.0),
-        };
+        let (left, right) = folded(frame);
         match to {
             1 => out.push((left + right) * 0.5),
             2 => out.extend([left, right]),
@@ -400,6 +387,24 @@ fn remap(samples: &[f32], from: usize, to: usize, out: &mut Vec<f32>) {
             }
             _ => out.extend((0..to).map(|channel| frame.get(channel).copied().unwrap_or(0.0))),
         }
+    }
+}
+
+/// What two speakers are given of a frame of any layout.
+pub(super) fn folded(frame: &[f32]) -> (f32, f32) {
+    match *frame {
+        [mono] => (mono, mono),
+        [left, right] => (left, right),
+        // 5.1 and wider: left, right, center, LFE, surrounds.
+        [left, right, center, _, side_left, side_right, ..] => {
+            let scale = 1.0 / (1.0 + 2.0 * FOLD);
+            (
+                (left + FOLD * (center + side_left)) * scale,
+                (right + FOLD * (center + side_right)) * scale,
+            )
+        }
+        [left, right, ..] => (left, right),
+        [] => (0.0, 0.0),
     }
 }
 

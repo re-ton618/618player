@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use nsh_core::prelude::SharedString;
 
+use super::leveling;
 use crate::audio::{Command, Event};
 use crate::library::{ListenEnd, Track};
 
@@ -116,6 +117,10 @@ pub(super) const DEFAULT_LISTEN_PERCENT: u8 = 10;
 /// The most a report of the position may move on from the one before and
 /// still be heard as playback: anything further is a jump.
 const MAX_HEARD_STEP_MS: u64 = 5_000;
+/// How long before the end of a track the one behind it may be ready in the
+/// player: the two seconds it is ahead of what is heard, and what its last
+/// word of where it is may be late by.
+const READY_MS: u64 = 3_000;
 /// How much more of a listen is heard before it is told again while it is
 /// under way: what a crash can lose of it.
 const LISTEN_REPORT_STEP_MS: u64 = 15_000;
@@ -160,6 +165,12 @@ pub(super) struct State {
     ticket: u64,
     /// The last ticket given out.
     last_ticket: u64,
+    /// What the current track plays at, in hundredths of a dB.
+    level: i32,
+    /// It was played since it was loaded.
+    begun: bool,
+    /// How the user has songs evened out: what each plays at.
+    pub(super) leveling: leveling::State,
     /// The track the player plays on with when the current one ends.
     queued: Option<Queued>,
     /// The tickets of tracks that were queued behind the current one
@@ -185,6 +196,7 @@ struct Queued {
     entry: u64,
     path: PathBuf,
     duration_ms: Option<u64>,
+    level: i32,
 }
 
 impl Default for State {
@@ -197,6 +209,9 @@ impl Default for State {
             transport: Transport::Stopped,
             ticket: 0,
             last_ticket: 0,
+            level: 0,
+            begun: false,
+            leveling: leveling::State::default(),
             queued: None,
             replaced: Vec::new(),
             position_ms: 0,
@@ -314,9 +329,12 @@ impl State {
         self.replaced.clear();
         self.begin_listen(Some(track.id), ListenEnd::Skipped);
         self.ticket = self.next_ticket();
+        self.level = self.leveling.level(track);
+        self.begun = true;
         Command::Load {
             ticket: self.ticket,
             path: track.path.clone(),
+            level: self.level,
         }
     }
 
@@ -332,10 +350,13 @@ impl State {
         self.replaced.clear();
         self.begin_listen(Some(track.id), ListenEnd::Skipped);
         self.ticket = self.next_ticket();
+        self.level = self.leveling.level(track);
+        self.begun = false;
         Command::Cue {
             ticket: self.ticket,
             path: track.path.clone(),
             position: Duration::from_millis(self.position_ms),
+            level: self.level,
         }
     }
 
@@ -348,17 +369,73 @@ impl State {
         }
         self.forget_queued();
         let ticket = self.next_ticket();
+        let level = self.leveling.level(track);
         self.queued = Some(Queued {
             ticket,
             track_id: track.id,
             entry,
             path: track.path.clone(),
             duration_ms: track.duration_ms,
+            level,
         });
         Some(Command::Queue {
             ticket,
             path: track.path.clone(),
+            level,
         })
+    }
+
+    /// Has the player play the tracks it holds, which `track` finds, at the
+    /// levels they have by now, where those are others than it was told. A
+    /// track that has begun keeps its own to its end, unless what the user
+    /// chose is to be heard `at_once`; so does the one behind it once the
+    /// player has it ready to follow without a gap.
+    pub(super) fn relevel<'a>(
+        &mut self,
+        track: impl Fn(i64) -> Option<&'a Track>,
+        at_once: bool,
+    ) -> Vec<Command> {
+        if self.transport == Transport::Stopped {
+            return Vec::new();
+        }
+        let mut commands = Vec::new();
+        if (at_once || !self.begun)
+            && let Some(current) = self.current.as_ref().and_then(|current| track(current.track_id))
+        {
+            let level = self.leveling.level(current);
+            if level != self.level {
+                self.level = level;
+                commands.push(Command::Level {
+                    ticket: self.ticket,
+                    level,
+                });
+            }
+        }
+        let ending = self
+            .duration_ms
+            .is_some_and(|end| end.saturating_sub(self.position_ms) < READY_MS);
+        if (at_once || !ending)
+            && let Some(queued) = &mut self.queued
+            && let Some(following) = track(queued.track_id)
+        {
+            let level = self.leveling.level(following);
+            if level != queued.level {
+                queued.level = level;
+                commands.push(Command::Level {
+                    ticket: queued.ticket,
+                    level,
+                });
+            }
+        }
+        commands
+    }
+
+    /// The tracks the player holds: the current one, and the one behind it.
+    pub(super) fn held_tracks(&self) -> Vec<i64> {
+        let current = self.current.as_ref().filter(|_| self.transport != Transport::Stopped);
+        let current = current.map(|current| current.track_id);
+        let queued = self.queued.as_ref().map(|queued| queued.track_id);
+        current.into_iter().chain(queued).collect()
     }
 
     /// Has the player end with the loaded track; nothing when none is
@@ -395,6 +472,7 @@ impl State {
             }
             Transport::Paused => {
                 self.transport = Transport::Playing;
+                self.begun = true;
                 Some(Command::Play)
             }
             Transport::Stopped => None,
@@ -437,6 +515,8 @@ impl State {
             self.hear_rest();
             self.begin_listen(Some(queued.track_id), ListenEnd::Finished);
             self.ticket = queued.ticket;
+            self.level = queued.level;
+            self.begun = true;
             self.replaced.clear();
             self.position_ms = 0;
             self.duration_ms = duration.map(millis).or(queued.duration_ms);
@@ -743,7 +823,7 @@ mod tests {
         assert_eq!(playback.seek(1_000), None);
 
         let _ = playback.select(&track);
-        let Command::Load { ticket, path } = playback.play(&track) else {
+        let Command::Load { ticket, path, .. } = playback.play(&track) else {
             panic!("playing loads the track");
         };
         assert_eq!(path, track.path);
@@ -836,6 +916,7 @@ mod tests {
         let Some(Command::Queue {
             ticket: second,
             path,
+            ..
         }) = playback.queue(&two, 9)
         else {
             panic!("a playing track takes one behind it");
@@ -1207,6 +1288,7 @@ mod tests {
             ticket,
             path,
             position,
+            ..
         } = playback.cue(&track, 90_000)
         else {
             panic!("cueing loads the track paused");
