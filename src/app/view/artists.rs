@@ -10,9 +10,9 @@ use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
 use super::albums::{
-    columns_in, cover_square, least_side, overlay, side_in, stat, tag, ARTISTS_TEXT_SIZE,
-    ARTIST_TEXT_SIZE, CLOSE_CELL_SIZE, HEADER_HEIGHT, HEADER_PADDING_X, HEADER_PADDING_Y, INFO_GAP,
-    INFO_HEIGHT, INFO_PADDING, NAME_TEXT_SIZE, STAT_GAP, TILE_EXTRA, TITLE_TEXT_SIZE,
+    columns_in, cover_square, least_side, overlay, side_in, stat, stats_row, tag,
+    ARTISTS_TEXT_SIZE, ARTIST_TEXT_SIZE, CLOSE_CELL_SIZE, HEADER_HEIGHT, HEADER_PADDING_X, HEADER_PADDING_Y, INFO_GAP,
+    INFO_HEIGHT, INFO_PADDING, NAME_TEXT_SIZE, TILE_EXTRA, TITLE_TEXT_SIZE,
 };
 use super::format::total_duration;
 use super::BAR_ICON_SIZE;
@@ -313,11 +313,7 @@ fn header(store: Store, shelf: Shelf, close: impl Fn() + Copy + 'static) -> View
                 .number_of_lines(1)
                 .text_color(move || theme().muted_foreground),
         );
-    let stats = view()
-        .w_full()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(STAT_GAP))
+    let stats = stats_row()
         .child(stat(
             "SONGS",
             read(|summary| summary.songs.to_string().into()),
