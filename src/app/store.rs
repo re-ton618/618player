@@ -773,6 +773,10 @@ impl Store {
                 }
             }
             let asked = files.len();
+            // None of them is played next from here on: the one that plays
+            // may be told gone long before the last of them is.
+            let all: Vec<i64> = files.iter().map(|file| file.track).collect();
+            store.dispatch(Message::DeletionStarted(all.clone()));
             let mut gone = Vec::new();
             let mut left: Vec<(String, String)> = Vec::new();
             for deletion::File { track, path, title } in files {
@@ -792,6 +796,7 @@ impl Store {
             if !gone.is_empty() {
                 store.dispatch(Message::FilesDeleted(gone));
             }
+            store.dispatch(Message::DeletionEnded(all));
             if let Some((title, error)) = left.first() {
                 let title = if asked == 1 {
                     format!("\u{201c}{title}\u{201d} could not be deleted")

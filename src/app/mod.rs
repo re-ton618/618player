@@ -54,7 +54,7 @@ mod visualizer;
 mod volume_style;
 mod waveform;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use nsh_core::geometry::{Points, Size};
@@ -174,6 +174,10 @@ pub(crate) struct Model {
     /// The tracks that play one after another, and which of them is
     /// current.
     queue: queue::State,
+    /// The tracks whose files are being deleted, one after another: none of
+    /// them is what plays next ([`Self::can_play`]), though its file may
+    /// still be there.
+    deleting: HashSet<i64>,
     /// Which rows of the lists are selected.
     selection: selection::State,
     /// The room friends are let into, or the one of a friend's this player
@@ -270,6 +274,7 @@ impl Default for Model {
             equalizer: equalizer::State::default(),
             equalizer_notice: None,
             queue: queue::State::default(),
+            deleting: HashSet::new(),
             selection: selection::State::default(),
             room: room::State::default(),
             playback_failures: 0,
@@ -609,6 +614,11 @@ enum Message {
         allow(dead_code, reason = "a phone deletes no files")
     )]
     DeleteFilesPressed(Vec<i64>),
+    /// The files of the tracks of these ids are being deleted from here on:
+    /// the user is sure.
+    DeletionStarted(Vec<i64>),
+    /// That is over; those that were not told as deleted are still there.
+    DeletionEnded(Vec<i64>),
     /// The files of the tracks of these ids were deleted.
     FilesDeleted(Vec<i64>),
     /// Rows of a list were selected, or what is selected is to be let go
@@ -1750,6 +1760,12 @@ impl Model {
                     }];
                 }
             }
+            Message::DeletionStarted(tracks) => self.deleting.extend(tracks),
+            Message::DeletionEnded(tracks) => {
+                for track in &tracks {
+                    self.deleting.remove(track);
+                }
+            }
             Message::FilesDeleted(tracks) => return self.files_deleted(&tracks),
             Message::Selection(message) => return selection::update(self, message),
             Message::Duplicates(message) => return duplicates::update(self, message),
@@ -2331,8 +2347,10 @@ impl Model {
             .filter(|&position| self.tracks[position].present)
     }
 
+    /// Whether the track may be played next: its file is there, and is not
+    /// about to go.
     fn can_play(&self, track_id: i64) -> bool {
-        self.playable(track_id).is_some()
+        self.playable(track_id).is_some() && !self.deleting.contains(&track_id)
     }
 
     /// Follows the current track through a change of the library: its
@@ -4093,13 +4111,13 @@ mod tests {
             skip: false,
         };
         let _ = update(&mut app, linked(back));
-        let _ = update(&mut app, Message::AddToQueuePressed(2));
+        let _ = update(&mut app, Message::AddToQueuePressed(vec![2]));
         assert_eq!(plays(&app), Some(4));
         let _ = update(&mut app, Message::QueueClearPressed);
         let _ = update(&mut app, Message::TrackPressed(Listing::Library, 4));
         let _ = update(&mut app, vote(1, 7));
         assert_eq!(plays(&app), Some(4));
-        let effects = update(&mut app, Message::AddToQueuePressed(2));
+        let effects = update(&mut app, Message::AddToQueuePressed(vec![2]));
         assert_eq!((plays(&app), votes(&effects)), (Some(2), Some((0, 1))));
 
         // Where guests do not vote, none counts, nor any from before.
@@ -6157,6 +6175,58 @@ mod tests {
         let gone = absent(&app, 3);
         let _ = update(&mut app, gone);
         assert_eq!(deleted(update(&mut app, Message::DeleteFilesPressed(vec![3]))), None);
+    }
+
+    #[test]
+    fn a_long_deletion_moves_the_music_on_once_to_a_song_that_stays() {
+        // Every song but the last two goes, the playing one early among them.
+        let mut app = app_with_tracks(150);
+        let order: Vec<i64> = app.listed_tracks(Listing::Library);
+        let (goes, stays) = order.split_at(148);
+        let _ = update(&mut app, Message::TrackPressed(Listing::Library, goes[10]));
+
+        // The song that is ready behind it is one that stays from the start.
+        let effects = update(&mut app, Message::DeletionStarted(goes.to_vec()));
+        let behind = |effects: &[Effect]| {
+            commands(effects).into_iter().find_map(|command| match command {
+                audio::Command::Queue { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(behind(&effects), Some(track_path(stays[0])));
+        assert_eq!(current_id(&app), Some(goes[10]));
+
+        // The deletion is told a few at a time; the music moves on with the
+        // first, and is left alone by the rest.
+        let mut started = Vec::new();
+        for gone in goes.chunks(64) {
+            let effects = update(&mut app, Message::FilesDeleted(gone.to_vec()));
+            started.extend(commands(&effects).into_iter().filter_map(|command| match command {
+                audio::Command::Load { path, .. } => Some(path.clone()),
+                audio::Command::Stop => panic!("the music stopped"),
+                _ => None,
+            }));
+        }
+        let _ = update(&mut app, Message::DeletionEnded(goes.to_vec()));
+        assert_eq!(started, [track_path(stays[0])]);
+        assert_eq!(current_id(&app), Some(stays[0]));
+        assert!(app.deleting.is_empty());
+    }
+
+    #[test]
+    fn a_playing_song_whose_file_would_not_go_plays_on_and_can_be_played_after() {
+        let mut app = app_with_tracks(5);
+        let order: Vec<i64> = app.listed_tracks(Listing::Library);
+        let _ = update(&mut app, Message::TrackPressed(Listing::Library, order[0]));
+        let goes = order[..3].to_vec();
+        let _ = update(&mut app, Message::DeletionStarted(goes.clone()));
+        let effects = update(&mut app, Message::FilesDeleted(vec![order[1]]));
+        assert!(commands(&effects).is_empty());
+        let _ = update(&mut app, Message::DeletionEnded(goes));
+        assert_eq!(current_id(&app), Some(order[0]));
+        // The other that was left is next again, as its file is there.
+        let next = app.queue.upcoming(|id| app.can_play(id)).unwrap();
+        assert_eq!(app.queue.entries()[next].track_id, order[2]);
     }
 
     #[test]

@@ -25,6 +25,7 @@ use super::store::Store;
 use super::tabs::Kind;
 use super::{folders, tag_editor, Effect, Message as AppMessage, Model};
 use crate::library::Rating;
+use crate::platform::updates::Feed;
 
 /// A row that can be selected, named by what it shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +160,20 @@ impl Selection {
 
     fn is_active(&self) -> bool {
         !self.keys.is_empty() || self.picking
+    }
+
+    /// The list has these rows and no others, for good: what else was
+    /// selected is let go. With nothing left of it, this was of another
+    /// list, and selecting ends with it.
+    fn keep_only(&mut self, rows: impl Iterator<Item = u64>) {
+        let rows: HashSet<u64> = rows.collect();
+        let any = !self.keys.is_empty();
+        self.keys.retain(|key| rows.contains(key));
+        self.anchor = self.anchor.filter(|key| rows.contains(key));
+        self.shown = None;
+        if self.keys.is_empty() && (any || self.anchor.is_none()) {
+            *self = Self::default();
+        }
     }
 }
 
@@ -378,7 +393,10 @@ fn worked(model: &Model) -> Option<Place> {
 pub(super) fn sync(model: &mut Model) {
     if model.selection.queue_revision != model.queue.revision() {
         model.selection.queue_revision = model.queue.revision();
-        model.selection.places[Place::Queue.index()].shown = None;
+        let selection = &mut model.selection.places[Place::Queue.index()];
+        if !selection.is_idle() {
+            selection.keep_only(model.queue.entries().iter().map(|entry| entry.key));
+        }
     }
     for place in Place::all() {
         let selection = &model.selection.places[place.index()];
@@ -524,21 +542,12 @@ pub(super) fn leave_or(store: Store, listing: Listing, close: impl Fn()) {
 /// selected. Neither while a panel is up that has uses of its own for them,
 /// and neither that the user gave to an action.
 pub(super) fn bind(store: Store) {
-    let keys = store.select(|model| {
-        let busy = model.tag_editor.editor().is_some()
-            || model.playlists.prompt.is_some()
-            || model.opening.is_some()
-            || model.room.picking().is_some()
-            || model.rebinding().is_some();
-        let free = |keystroke: &str| !busy && !taken(&model.keybinds, keystroke);
-        (
-            free(ALL_KEY) && worked(model).is_some(),
-            // The panel over the window hears its own Escape.
-            free(ESCAPE_KEY)
-                && model.selection.any_active()
-                && over_the_window(model).is_none(),
-        )
+    // The update prompt is not of the model.
+    let updating = computed(|| {
+        let update = Feed::App.state();
+        update.with(|update| update.prompt && update.release.is_some())
     });
+    let keys = store.select(move |model| bound(model, updating.get()));
     effect(move || {
         let (all, escape) = keys.get();
         if all {
@@ -552,6 +561,24 @@ pub(super) fn bind(store: Store) {
             });
         }
     });
+}
+
+/// Whether the key for all of a list and Escape do anything here, while
+/// the update prompt is up (`updating`) or not.
+fn bound(model: &Model, updating: bool) -> (bool, bool) {
+    let busy = updating
+        || model.tag_editor.editor().is_some()
+        || model.playlists.prompt.is_some()
+        || model.playlists.notice().is_some()
+        || model.opening.is_some()
+        || model.room.picking().is_some()
+        || model.rebinding().is_some();
+    let free = |keystroke: &str| !busy && !taken(&model.keybinds, keystroke);
+    (
+        free(ALL_KEY) && worked(model).is_some(),
+        // The panel over the window hears its own Escape.
+        free(ESCAPE_KEY) && model.selection.any_active() && over_the_window(model).is_none(),
+    )
 }
 
 const ALL_KEY: &str = "mod+a";
@@ -797,6 +824,54 @@ mod tests {
         // An entry that left the queue is counted no more.
         app_send(&mut app, AppMessage::QueueRemovePressed(keys[0]));
         assert_eq!(app.selection.shown(Place::Queue), 2);
+    }
+
+    #[test]
+    fn another_queue_starts_with_nothing_selected_and_plays_what_is_pressed() {
+        let mut app = app(4);
+        press(&mut app, 1, PLAIN);
+        let entries = |app: &Model| -> Vec<Item> {
+            app.queue.entries().iter().map(|entry| Item::Queued(entry.key)).collect()
+        };
+        let queued = entries(&app);
+        send(&mut app, Message::SelectPressed(queued[1]));
+        send(&mut app, Message::Pressed(queued[2], PLAIN));
+        // One leaves the queue, one is added: what is left stays selected.
+        let Item::Queued(gone) = queued[1] else { unreachable!() };
+        app_send(&mut app, AppMessage::QueueRemovePressed(gone));
+        app_send(&mut app, AppMessage::AddToQueuePressed(vec![1]));
+        assert!(app.selection.picking(Place::Queue));
+        assert_eq!(app.selection.shown(Place::Queue), 1);
+
+        // Played from the library, the queue is another one.
+        press(&mut app, 3, PLAIN);
+        assert!(!app.selection.any_active());
+        let pressed = entries(&app)[0];
+        send(&mut app, Message::Pressed(pressed, PLAIN));
+        assert_eq!(app.queue.current_index(), Some(0));
+
+        // So it is where every tap was taken back before.
+        send(&mut app, Message::SelectPressed(pressed));
+        send(&mut app, Message::Pressed(pressed, PLAIN));
+        assert!(app.selection.picking(Place::Queue));
+        press(&mut app, 2, PLAIN);
+        assert!(!app.selection.picking(Place::Queue));
+    }
+
+    #[test]
+    fn the_keys_are_left_to_what_is_told_over_the_window() {
+        let mut app = app(2);
+        press(&mut app, 1, Press::Toggle);
+        assert_eq!(bound(&app, false), (true, true));
+        // The update prompt.
+        assert_eq!(bound(&app, true), (false, false));
+
+        let failed = playlists::Message::Exported(Err("the disk is full".to_owned()));
+        app_send(&mut app, AppMessage::Playlists(failed));
+        assert!(app.playlists.notice().is_some());
+        assert_eq!(bound(&app, false), (false, false));
+        app_send(&mut app, AppMessage::Playlists(playlists::Message::NoticeClosed));
+        assert_eq!(bound(&app, false), (true, true));
     }
 
     #[test]
