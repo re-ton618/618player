@@ -15,6 +15,7 @@ mod interruption;
 mod keybinds;
 mod layout;
 mod leveling;
+mod links;
 mod listening;
 mod listing;
 mod lists;
@@ -78,6 +79,16 @@ pub(crate) use store::Store;
 pub(crate) fn root() -> impl nsh_core::prelude::IntoElement {
     use nsh_core::prelude::IntoElement as _;
     crate::diagnostics::watch_window();
+    // The app was opened once more, from its launcher or by a link: it runs
+    // once, so the window it has is what was asked for.
+    let window = nsh_core::element::desktop::current_window();
+    let store = store::store();
+    window.on_focus_change(move |focused| {
+        if focused {
+            store.dispatch(Message::Links(links::Message::Focused));
+        }
+    });
+    nsh_core::element::desktop::on_reopen(move || window.focus());
     match Layout::current() {
         Layout::Desktop => view::root().into_element(),
         Layout::Mobile => mobile::root().into_element(),
@@ -188,6 +199,8 @@ pub(crate) struct Model {
     /// The room friends are let into, or the one of a friend's this player
     /// is in (the Listen Together tab).
     room: room::State,
+    /// The links the system opens the app with.
+    links: links::State,
     /// Tracks in a row the player failed on.
     playback_failures: u8,
     /// Where in the current track the last run was, until the library has
@@ -285,6 +298,7 @@ impl Default for Model {
             deleting: HashSet::new(),
             selection: selection::State::default(),
             room: room::State::default(),
+            links: links::State::default(),
             playback_failures: 0,
             resume_at: None,
             saved: Saved::default(),
@@ -676,6 +690,8 @@ enum Message {
     /// asked for came back.
     MusicBrainz(musicbrainz::Message),
     TagSaves(tag_saves::Message),
+    /// The system opened the app with a link.
+    Links(links::Message),
     /// The window is about to close.
     Closing,
 }
@@ -777,6 +793,9 @@ enum Effect {
     /// Waits, a moment at most, until the link has left the room and those
     /// in it were told: for when the app is about to go.
     AwaitRoomLeft,
+    /// What a link asks takes a yes once this much time went by
+    /// ([`links::Message::Ready`]).
+    ReadyLink { turn: u64, after: std::time::Duration },
     /// Keeps what this player calls itself in a room for the next launch.
     SaveRoomName(String),
     /// Keeps what played in the rooms this player was in for the next
@@ -792,10 +811,10 @@ enum Effect {
     /// Keeps how late this device's output is taken to be, in
     /// milliseconds, for the next launch.
     SaveRoomDelay(i32),
-    /// Asks the user whether to leave a room with this many tracks of it
-    /// not kept, which go with it; when they are sure it comes back as
-    /// [`room::Message::LeaveConfirmed`].
-    ConfirmRoomLeave { unkept: usize },
+    /// Asks the user whether to leave the room of this session with this
+    /// many tracks of it not kept, which go with it; when they are sure it
+    /// comes back as [`room::Message::LeaveConfirmed`].
+    ConfirmRoomLeave { session: u64, unkept: usize },
     /// Removes the files a room sent, which are in this folder.
     ClearRoomFiles(PathBuf),
     /// Reads what the file of a room's track says of itself: its tags, its
@@ -952,6 +971,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
         model.playback.vote_away();
         effects.extend(model.handle(Message::NextPressed));
     }
+    effects.extend(links::settle(model));
     model.share_engine(held, tuned, &mut effects);
     effects.extend(interruption::settle(model, had_guests));
     // A room left as the app goes: its link is told first, and waited for
@@ -1777,6 +1797,7 @@ impl Model {
             Message::TagEditor(message) => return tag_editor::update(self, message),
             Message::MusicBrainz(message) => return musicbrainz::update(self, message),
             Message::TagSaves(message) => return tag_saves::update(self, message),
+            Message::Links(message) => return links::update(self, message),
             // The session is given out by `update`, which also waits for
             // the room to be left.
             Message::Closing => return self.room.close(),

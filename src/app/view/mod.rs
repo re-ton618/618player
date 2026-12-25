@@ -20,6 +20,7 @@ mod quality;
 mod queue_list;
 mod room;
 mod room_pick;
+mod join_prompt;
 mod search_offers;
 mod selected;
 mod settings;
@@ -52,6 +53,7 @@ pub(super) use playback::progress;
 pub(super) use playlist_notice::playlist_notice;
 pub(super) use playlist_prompt::playlist_prompt;
 pub(super) use update_prompt::update_prompt;
+pub(super) use join_prompt::join_prompt;
 pub(super) use playlists::{add_menu, confirm_delete, track_count, year_span, EXPORT};
 pub(super) use room_pick::{pick_playlist, pick_song};
 pub(super) use search_offers::{search_offers, Look as OffersLook};
@@ -119,5 +121,6 @@ pub(crate) fn root() -> impl IntoElement {
         .child(musicbrainz::musicbrainz())
         .child(playlist_prompt::playlist_prompt())
         .child(playlist_notice::playlist_notice())
+        .child(join_prompt::join_prompt())
         .child(update_prompt::update_prompt())
 }

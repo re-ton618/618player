@@ -48,11 +48,13 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::view::{
-    album_view, artist_view, genre_view, mix_view, musicbrainz, pick_playlist, pick_song,
+    album_view, artist_view, genre_view, join_prompt, mix_view, musicbrainz, pick_playlist, pick_song,
     playlist_notice, playlist_prompt, tag_editor, tag_saves, update_prompt,
 };
 use pages::Pages;
 use split::Split;
+use super::store::store;
+use super::tabs::Half;
 
 /// The top bar, border included; its cells are squares inside its lines.
 const TOP_BAR_HEIGHT: f32 = 52.0;
@@ -74,6 +76,14 @@ pub(crate) fn root() -> impl IntoElement {
     // The tabs have the room at first; the Now Playing sheet is its bar.
     let split = signal(Split::Upper);
     let pages = Pages::new(split);
+    // A link that is to a room of this player's shows it, over the Now
+    // Playing sheet too.
+    let shown = store().select(|model| model.links.shown());
+    effect(move || {
+        if shown.get() > 0 {
+            split.update(|split| *split = split.revealing(Half::Upper));
+        }
+    });
     view()
         .flex_1()
         .bg(move || theme().background)
@@ -100,5 +110,6 @@ pub(crate) fn root() -> impl IntoElement {
         .child(musicbrainz())
         .child(playlist_prompt())
         .child(playlist_notice())
+        .child(join_prompt())
         .child(update_prompt())
 }
