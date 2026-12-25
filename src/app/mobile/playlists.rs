@@ -13,7 +13,8 @@ use crate::app::playlists::{Message as PlaylistsMessage, Summary};
 use crate::app::store::{store, Store};
 use crate::app::tabs::Kind;
 use crate::app::view::{
-    add_menu, confirm_delete, total_duration, track_count, track_list, year_span, EXPORT,
+    add_menu, confirm_delete, kind_tag, no_songs, smart_rows, total_duration, track_count,
+    track_list, year_span, EXPORT,
 };
 use crate::app::Message;
 use crate::theme as tokens;
@@ -49,6 +50,8 @@ struct Entry {
     id: i64,
     name: SharedString,
     count: usize,
+    /// It fills itself.
+    smart: bool,
 }
 
 /// The Playlists tab: its page while it shows one and there is one to
@@ -83,6 +86,7 @@ fn index(store: Store, pages: Pages) -> View {
                 id: playlist.id,
                 name: playlist.name.clone().into(),
                 count: playlist.tracks.len(),
+                smart: playlist.smart.is_some(),
             })
             .collect::<Vec<_>>()
     });
@@ -154,11 +158,12 @@ fn index(store: Store, pages: Pages) -> View {
 /// A playlist of the index: a press opens it; held, its menu renames,
 /// exports or deletes it.
 fn row(store: Store, pages: Pages, entry: Entry) -> impl IntoElement {
-    let Entry { id, name, count } = entry;
+    let Entry { id, name, count, smart } = entry;
     let held = match count {
         1 => "1 track".to_owned(),
         count => format!("{count} tracks"),
     };
+    let held = if smart { format!("Smart playlist \u{b7} {held}") } else { held };
     let open = index_row(name.clone(), held.into(), move || {
         store.dispatch(Message::PlaylistChosen(id));
         pages.open(KIND);
@@ -166,7 +171,7 @@ fn row(store: Store, pages: Pages, entry: Entry) -> impl IntoElement {
 
     subject_menu(open, move |menu| {
         let name = name.clone();
-        menu
+        menu.child(smart_rows(store, move || Some(id), MENU_ROW_HEIGHT))
             .child(
                 menu_row("Rename\u{2026}", move || {
                     store.dispatch(Message::RenamePlaylistPressed(id));
@@ -198,11 +203,10 @@ fn playlist(store: Store, pages: Pages) -> View {
             .chosen()
             .map(|playlist| (playlist.id, SharedString::from(playlist.name.clone())))
     });
+    // Which one it is, too: each says why it is empty.
     let empty = store.select(|model| {
-        model
-            .playlists
-            .chosen()
-            .is_some_and(|playlist| playlist.tracks.is_empty())
+        let empty = model.playlists.chosen().filter(|playlist| playlist.tracks.is_empty());
+        empty.map(|playlist| (playlist.id, playlist.smart.clone()))
     });
 
     let menu = bar_menu(
@@ -212,6 +216,11 @@ fn playlist(store: Store, pages: Pages) -> View {
             .border_l_1()
             .border_color(border),
     )
+    .child(smart_rows(
+        store,
+        move || chosen.get().map(|(id, _)| id),
+        MENU_ROW_HEIGHT,
+    ))
     .child(
         menu_row("Rename\u{2026}", move || {
             if let Some((id, _)) = chosen.get_untracked() {
@@ -245,8 +254,9 @@ fn playlist(store: Store, pages: Pages) -> View {
         .child(back_bar(pages, KIND, "Playlists").child(menu))
         .child(header(store))
         .child(dynamic(move || {
-            if empty.get() {
-                line(strip(
+            if empty.with(Option::is_some) {
+                line(no_songs(
+                    store,
                     "This playlist is empty. Hold a track and choose Add to Playlist to put it here.",
                 ))
                 .into_element()
@@ -301,7 +311,7 @@ fn header(store: Store) -> View {
         .gap(px(HEADER_GAP))
         .justify_center()
         .selectable(true)
-        .child(tag("PLAYLIST"))
+        .child(tag(kind_tag(store)))
         .child(
             text(read(|summary| summary.name.clone()))
                 .text_size(px(NAME_TEXT_SIZE))
@@ -351,7 +361,7 @@ fn header(store: Store) -> View {
 }
 
 /// A spaced, semibold tag, muted.
-fn tag(label: &'static str) -> Text {
+fn tag(label: impl IntoReactive<SharedString>) -> Text {
     caption(label, TAG_TEXT_SIZE)
         .letter_spacing(AbsoluteLength::from(px(TAG_LETTER_SPACING)))
         .text_color(move || theme().muted_foreground)

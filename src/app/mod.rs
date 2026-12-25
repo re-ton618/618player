@@ -44,6 +44,7 @@ mod selection;
 mod session;
 mod settings_tab;
 mod sleep_timer;
+mod smart;
 mod stats_tab;
 mod store;
 mod tab_store;
@@ -207,6 +208,8 @@ pub(crate) struct Model {
     resume_at: Option<u64>,
     /// What of the session was last given out to be saved.
     saved: Saved,
+    /// The day it is here, as it was last looked at ([`smart::sync`]).
+    day: Option<chrono::NaiveDate>,
     /// The user's playlists, and what the Playlists tab shows of them.
     playlists: playlists::State,
     /// The tag editor, while it is open.
@@ -299,6 +302,7 @@ impl Default for Model {
             playback_failures: 0,
             resume_at: None,
             saved: Saved::default(),
+            day: None,
             playlists: playlists::State::default(),
             tag_editor: tag_editor::State::default(),
             tag_saves: tag_saves::State::default(),
@@ -541,6 +545,8 @@ enum Message {
     CheckForUpdatesPressed,
     /// A playlist file was asked for, or what was asked of one came back.
     Playlists(playlists::Message),
+    /// The editor of a playlist that fills itself was used, or its menu.
+    Smart(smart::Message),
     /// The Playlists tab is to show the playlist of this id.
     PlaylistChosen(i64),
     /// The naming prompt is to ask for a new playlist's name; the
@@ -922,7 +928,11 @@ enum Effect {
     /// Shows the system's save dialog and writes a backup of every setting
     /// and these folders where the user chose; what came of it comes back
     /// as [`Message::BackedUp`].
-    BackUp { folders: Vec<PathBuf>, at: Moment },
+    BackUp {
+        folders: Vec<PathBuf>,
+        playlists: Vec<backup::SmartPlaylist>,
+        at: Moment,
+    },
     /// Shows the system's open dialog for a backup and takes it up; it
     /// comes back as [`Message::SettingsImported`].
     PickBackup,
@@ -982,6 +992,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     model.sync_albums();
     model.sync_artists();
     genres::sync(model);
+    smart::sync(model);
     model.sync_listings();
     selection::sync(model);
     effects.extend(model.sync_stats());
@@ -1521,6 +1532,7 @@ impl Model {
             Message::BackUpPressed => {
                 return vec![Effect::BackUp {
                     folders: self.folder_paths(),
+                    playlists: self.smart_playlists().collect(),
                     at: (self.clock)(),
                 }];
             }
@@ -1554,6 +1566,7 @@ impl Model {
             },
             Message::CheckForUpdatesPressed => return vec![Effect::CheckForUpdates],
             Message::Playlists(message) => return playlists::update(self, message),
+            Message::Smart(message) => return smart::update(self, message),
             Message::PlaylistChosen(id) => {
                 if self.playlists.choose(id) {
                     self.mark_stale(Listing::Playlist);
@@ -1579,7 +1592,7 @@ impl Model {
             }
             Message::AddToPlaylistPressed { playlist, tracks } => {
                 let tracks = self.known(tracks);
-                if !tracks.is_empty() {
+                if !tracks.is_empty() && !self.playlists.refuses(playlist) {
                     return vec![Effect::Library(LibraryCommand::AddToPlaylist {
                         playlist,
                         tracks,
@@ -1589,6 +1602,9 @@ impl Model {
             Message::RemoveFromPlaylistPressed(tracks) => {
                 if let Some(playlist) = self.playlists.chosen() {
                     let playlist = playlist.id;
+                    if self.playlists.refuses(playlist) {
+                        return Vec::new();
+                    }
                     self.selection.left(Listing::Playlist, &tracks);
                     return vec![Effect::Library(LibraryCommand::RemoveFromPlaylist {
                         playlist,
@@ -1898,6 +1914,7 @@ impl Model {
             keybinds,
             tabs,
             folders,
+            playlists,
         } = restored;
         let mut effects = Vec::new();
         // Its file is written already; the store draws the app in it.
@@ -1939,7 +1956,24 @@ impl Model {
                 effects.push(Effect::Library(LibraryCommand::AddFolder(folder)));
             }
         }
+        // One that is here already is not made twice, and none takes the
+        // place of another of its name.
+        let here: Vec<_> = self.smart_playlists().collect();
+        for playlist in playlists.into_iter().filter(|playlist| !here.contains(playlist)) {
+            let backup::SmartPlaylist { name, smart } = playlist;
+            effects.push(Effect::Library(LibraryCommand::CreateSmartPlaylist { name, smart }));
+        }
         effects
+    }
+
+    /// The playlists that fill themselves, as a backup holds them.
+    fn smart_playlists(&self) -> impl Iterator<Item = backup::SmartPlaylist> {
+        self.playlists.list().iter().filter_map(|playlist| {
+            Some(backup::SmartPlaylist {
+                name: playlist.name.clone(),
+                smart: playlist.smart.clone()?,
+            })
+        })
     }
 
     /// `listed` plays, in its order, up next (`next`) or after everything
@@ -2582,6 +2616,7 @@ impl Model {
         self.artists.tracks_changed();
         self.folder_tab.library_changed();
         self.genres.tracks_changed();
+        self.playlists.tracks_changed();
         self.retagged = false;
     }
 
@@ -2621,15 +2656,24 @@ impl Model {
     /// that is searched when the search asks for it.
     fn plays_changed(&mut self) {
         self.mark_stale(Listing::MostPlayed);
-        self.search_follows(&[Field::Plays, Field::LastPlayed]);
+        self.fields_changed(&[Field::Plays, Field::LastPlayed]);
     }
 
     /// Something of `fields` changed: all that is searched is behind when
-    /// the search asks for it.
-    fn search_follows(&mut self, fields: &[Field]) {
+    /// the search asks for it, and the playlists that fill themselves by
+    /// it.
+    fn fields_changed(&mut self, fields: &[Field]) {
         if crate::library::Search::of(&self.search_query).follows(fields) {
             self.mark_searched_stale();
         }
+        self.playlists.fields_changed(fields);
+    }
+
+    /// Whether a search finds others as the days go by.
+    fn search_follows_the_day(&self) -> bool {
+        [self.search_query.as_str(), self.room.pick_query()]
+            .into_iter()
+            .any(|typed| crate::library::Search::of(typed).follows_the_day())
     }
 
     /// The rows of `listing` are behind. They go, so that none of them
@@ -6240,10 +6284,22 @@ mod tests {
             ..Model::default()
         };
 
+        // Playlists filled by hand are this library's.
+        let smart = |name: &str| backup::SmartPlaylist {
+            name: name.to_owned(),
+            smart: crate::library::smart::Kept::read("{}".to_owned()),
+        };
+        let here = crate::library::Playlist {
+            smart: Some(smart("Here").smart),
+            ..playlist(1, "Here", &[])
+        };
+        app.playlists.set(vec![here, playlist(2, "By hand", &[])]);
+
         let effects = update(&mut app, Message::BackUpPressed);
         assert!(effects.iter().any(|effect| matches!(
             effect,
-            Effect::BackUp { folders, .. } if folders == &[PathBuf::from("/music")]
+            Effect::BackUp { folders, playlists, .. }
+                if folders == &[PathBuf::from("/music")] && playlists == &[smart("Here")]
         )));
 
         let theme = crate::theme::Choice {
@@ -6268,6 +6324,7 @@ mod tests {
             keybinds: keybinds::Keybinds::default(),
             tabs: None,
             folders: vec![PathBuf::from("/music"), PathBuf::from("/more music")],
+            playlists: vec![smart("Here"), smart("Other")],
         };
         let effects = update(
             &mut app,
@@ -6285,6 +6342,14 @@ mod tests {
             })
             .collect();
         assert_eq!(added, [PathBuf::from("/more music")]);
+        let backup::SmartPlaylist { name, smart } = smart("Other");
+        let made = |effect: &&Effect| {
+            matches!(effect, Effect::Library(LibraryCommand::CreateSmartPlaylist { .. }))
+        };
+        assert_eq!(
+            effects.iter().filter(made).collect::<Vec<_>>(),
+            [&Effect::Library(LibraryCommand::CreateSmartPlaylist { name, smart })]
+        );
         assert_eq!(app.playback.leveling.chosen(), crate::library::Leveling::Album);
         assert_eq!(app.crossfade, 6);
         assert!(effects.contains(&Effect::Library(LibraryCommand::ScanLoudness(true))));
@@ -6571,6 +6636,7 @@ mod tests {
             id,
             name: name.to_owned(),
             tracks: tracks.to_vec(),
+            smart: None,
         }
     }
 

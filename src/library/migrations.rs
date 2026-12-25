@@ -22,6 +22,7 @@ const MIGRATIONS: &[Migration] = &[
     several_values,
     track_loudness,
     opinions,
+    smart_playlists,
 ];
 
 /// Brings `connection`'s schema up to this build's. A database a newer
@@ -292,6 +293,12 @@ fn opinions(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
          ALTER TABLE tracks ADD COLUMN rating INTEGER;
          ALTER TABLE tracks ADD COLUMN rating_changed_ms INTEGER;",
     )
+}
+
+/// What a playlist that fills itself does so by (`super::smart`), as text;
+/// NULL of one filled by hand. Such a one has no rows in `playlist_tracks`.
+fn smart_playlists(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch("ALTER TABLE playlists ADD COLUMN smart TEXT;")
 }
 
 #[cfg(test)]
@@ -729,6 +736,20 @@ pub(super) mod tests {
         migrate(&mut connection).unwrap();
         migrate(&mut connection).unwrap();
         assert_eq!(version(&connection), MIGRATIONS.len());
+    }
+
+    #[test]
+    fn the_playlists_of_a_build_before_smart_ones_are_filled_by_hand() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        before(&mut connection, smart_playlists);
+        connection.execute("INSERT INTO playlists (id, name) VALUES (3, 'Mix')", []).unwrap();
+        migrate(&mut connection).unwrap();
+        let playlist: (String, Option<String>) = connection
+            .query_row("SELECT name, smart FROM playlists WHERE id = 3", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(playlist, ("Mix".to_owned(), None));
     }
 
     #[test]
