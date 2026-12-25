@@ -21,7 +21,8 @@
 //!
 //! Friends look about once a minute while their app is open. A friend whose
 //! room is closed costs one question to the lookup, and one not seen for
-//! long is asked after less often ([`looking`]). Nothing runs, and nothing
+//! long is asked after less often; while the rooms are on screen the doors
+//! already known are asked every few seconds ([`looking`]). Nothing runs, and nothing
 //! reaches for the network, while there is no friend, or neither a room to
 //! show nor anybody looking.
 
@@ -63,6 +64,9 @@ pub(crate) enum Command {
     /// The app is open in front of its user, who is told of friends' rooms;
     /// or it is not, and nobody is looked for.
     Look(bool),
+    /// Friends' open rooms are on screen, or no more: one that is closed is
+    /// to be gone from there within seconds.
+    Near(bool),
     /// The friend's room that was seen turned out not to be there: it is
     /// told of once it is seen again.
     Gone(FriendId),
@@ -147,7 +151,7 @@ impl Friends {
             }
             Command::Call { friend, name } => return self.book.call(friend, &name),
             Command::Show(Some(_)) => self.showing.set(true),
-            Command::Show(None) | Command::Look(_) | Command::Gone(_) => {}
+            Command::Show(None) | Command::Look(_) | Command::Near(_) | Command::Gone(_) => {}
         }
         // The thread only goes away with the app.
         let _ = self.commands.send(command);
@@ -171,6 +175,7 @@ impl Friends {
 struct Wanted {
     room: Option<Invite>,
     looks: bool,
+    near: bool,
     /// Whose rooms were not there, for who looks for them.
     gone: Vec<FriendId>,
 }
@@ -180,6 +185,7 @@ impl Wanted {
         match command {
             Command::Show(room) => self.room = room,
             Command::Look(looks) => self.looks = looks,
+            Command::Near(near) => self.near = near,
             // The list's own, which the thread hears of from it.
             Command::Remove(_) | Command::Call { .. } => {}
             Command::Gone(friend) => self.gone.push(friend),
@@ -309,6 +315,7 @@ async fn work(
     let mut open: Option<(Invite, Vec<FriendId>, door::Open)> = None;
     let mut looker: Option<tokio::task::JoinHandle<()>> = None;
     let (unseen, _) = broadcast::channel(MOST_FRIENDS);
+    let (near, _) = watch::channel(wanted.near);
     let goes_on = loop {
         let (room, looks) = wanted.for_friends(book);
         let friends: Vec<FriendId> = book.friends().iter().map(|friend| friend.id).collect();
@@ -331,9 +338,12 @@ async fn work(
         } else if let Some((_, those, _)) = &mut open {
             *those = friends;
         }
+        near.send_replace(wanted.near);
         match (looker.take(), looks) {
             (None, true) => {
-                let looking = looking::look(book.clone(), board.clone(), tell.clone(), unseen.subscribe());
+                let (tell, unseen) = (tell.clone(), unseen.subscribe());
+                let looking =
+                    looking::look(book.clone(), board.clone(), tell, unseen, near.subscribe());
                 looker = Some(tokio::spawn(looking));
             }
             (Some(looking), false) => {

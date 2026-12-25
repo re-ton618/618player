@@ -921,7 +921,7 @@ enum Effect {
     FocusPane(tabs::Kind),
     /// Makes the line of the pane that shows the tab bright, for a moment.
     LightPane(tabs::Kind),
-    /// Gives the search field the keyboard.
+    /// Gives the search field the keyboard, what it holds selected.
     FocusSearch,
     /// The dock area's group of this id fills the workspace; with none, no
     /// group does.

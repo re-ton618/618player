@@ -6,16 +6,22 @@
 //! stands there is knocked at. No more than [`MOST_A_MINUTE`] friends are
 //! asked after in a minute, however many there are, and one not seen for a
 //! week, or a month, is asked after less often still.
+//!
+//! While friends' rooms are on screen the doors of those that are open are
+//! knocked at again every few seconds, without the lookup, so that a room
+//! that was closed is offered for no more than ten. One that did not answer
+//! is knocked at on until the next look, and offered again once it does: it
+//! may only have been slow.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::{Endpoint, EndpointId};
+use iroh::{Endpoint, EndpointAddr, EndpointId};
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::{broadcast, Mutex, Semaphore};
+use tokio::sync::{broadcast, watch, Mutex, Semaphore};
 use tokio::task::JoinSet;
-use tokio::time::Instant;
+use tokio::time::{timeout, Instant};
 
 use super::super::{note, Invite};
 use super::book::{seconds, Book, FriendId, Kept};
@@ -44,6 +50,12 @@ const MOST_LEFT_ALONE: Duration = Duration::from_secs(15 * 60);
 /// a room that was open is taken to be closed.
 const MOST_MISSED: u32 = 2;
 
+/// How long after the last time the door of an open room is knocked at again
+/// while it is on screen, and how long it has to answer then: together less
+/// than ten seconds, for which one that is gone is offered at most.
+const KNOCK_AGAIN: Duration = Duration::from_secs(5);
+const ANSWER_TIME: Duration = Duration::from_secs(4);
+
 /// What one look at a friend came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Seen {
@@ -71,27 +83,35 @@ struct Watched {
     /// room open.
     stale: bool,
     open: Option<Invite>,
+    /// The door that handed out the invite, also when it did not answer since
+    /// the last look, and when it is knocked at next while rooms are on
+    /// screen; none while it is being knocked at.
+    door: Option<EndpointAddr>,
+    knock: Option<Instant>,
     missed: u32,
     dead: Option<Dead>,
 }
 
 /// Looks for the rooms of the friends in `book` until it is stopped, and
 /// tells what it sees. A friend heard of by `unseen` has no room open after
-/// all, whatever was seen.
+/// all, whatever was seen. `near` is whether the open rooms are on screen.
 pub(super) async fn look(
     book: Book,
     board: Board,
     tell: UnboundedSender<Event>,
     mut unseen: broadcast::Receiver<FriendId>,
+    mut near: watch::Receiver<bool>,
 ) {
     let mut changes = book.changes();
     let mut watched: HashMap<FriendId, Watched> = HashMap::new();
-    let mut looks: JoinSet<(FriendId, Option<EndpointId>, Seen)> = JoinSet::new();
+    let mut looks: JoinSet<(FriendId, Option<EndpointAddr>, Seen)> = JoinSet::new();
+    let mut knocks: JoinSet<(FriendId, EndpointId, Option<Invite>)> = JoinSet::new();
     let at_once = Arc::new(Semaphore::new(MOST_AT_ONCE));
     let knocker = Arc::new(Knocker::default());
     loop {
         let friends = book.kept();
         let now = Instant::now();
+        let is_near = *near.borrow_and_update();
         let mut told = true;
         watched.retain(|&id, was| {
             let still = friends.iter().any(|kept| kept.id() == id);
@@ -109,9 +129,27 @@ pub(super) async fn look(
                 looking: false,
                 stale: false,
                 open: None,
+                door: None,
+                knock: None,
                 missed: 0,
                 dead: None,
             });
+            if is_near
+                && watched.knock.is_some_and(|at| at <= now)
+                && let Some(door) = watched.door.clone()
+            {
+                watched.knock = None;
+                let (friend, book, board) = (friend.clone(), book.clone(), board.clone());
+                let knocker = Arc::clone(&knocker);
+                knocks.spawn(async move {
+                    let id = door.id;
+                    let answer = async {
+                        let endpoint = knocker.endpoint(&board).await?;
+                        knock(&endpoint, door, &friend, &book).await
+                    };
+                    (friend.id(), id, timeout(ANSWER_TIME, answer).await.ok().flatten())
+                });
+            }
             if !watched.looking && watched.due <= now {
                 watched.looking = true;
                 let leave = watched.left_alone(now);
@@ -125,17 +163,29 @@ pub(super) async fn look(
             }
         }
         // The endpoint to knock with goes once no door is there.
-        if looks.is_empty() && watched.values().all(|watched| watched.open.is_none()) {
+        if looks.is_empty() && knocks.is_empty() && watched.values().all(Watched::is_shut) {
             knocker.put_away().await;
         }
         let next = watched
             .values()
-            .filter(|watched| !watched.looking)
-            .map(|watched| watched.due)
+            .flat_map(|watched| {
+                let look = (!watched.looking).then_some(watched.due);
+                look.into_iter().chain(watched.knock.filter(|_| is_near))
+            })
             .min();
         tokio::select! {
             changed = changes.changed() => {
                 if changed.is_err() {
+                    return;
+                }
+            }
+            Ok(()) = near.changed() => {}
+            Some(knocked) = knocks.join_next() => {
+                let Ok((id, door, invite)) = knocked else { continue };
+                if let Some(watched) = watched.get_mut(&id)
+                    && let Some(event) = watched.answered(id, door, invite, Instant::now())
+                    && tell.send(event).is_err()
+                {
                     return;
                 }
             }
@@ -154,8 +204,14 @@ pub(super) async fn look(
                 let Some(watched) = watched.get_mut(&id) else { continue };
                 watched.looking = false;
                 let stale = std::mem::take(&mut watched.stale);
-                if let Some(door) = door {
-                    watched.knocked(door, &seen, Instant::now());
+                if let Some(door) = &door {
+                    watched.knocked(door.id, &seen, Instant::now());
+                }
+                if !stale && matches!(seen, Seen::Open(_)) {
+                    watched.door = door;
+                    watched.knock = Some(Instant::now() + KNOCK_AGAIN);
+                } else if !stale && watched.open.is_none() {
+                    (watched.door, watched.knock) = (None, None);
                 }
                 watched.due = Instant::now() + wait(&friends, id, seconds());
                 if !stale
@@ -173,7 +229,36 @@ impl Watched {
     /// Its room is not there: seen from now on, it is news again.
     fn gone(&mut self) {
         (self.open, self.missed) = (None, 0);
+        (self.door, self.knock) = (None, None);
         self.stale = self.looking;
+    }
+
+    /// The door of the open room was knocked at again, and handed out
+    /// `invite` or did not answer: what is news of it.
+    fn answered(
+        &mut self,
+        id: FriendId,
+        door: EndpointId,
+        invite: Option<Invite>,
+        now: Instant,
+    ) -> Option<Event> {
+        // Another was found meanwhile, or the room is known to be closed.
+        if self.door.as_ref().map(|known| known.id) != Some(door) {
+            return None;
+        }
+        self.knock = Some(now + KNOCK_AGAIN);
+        if let Some(invite) = invite {
+            return self.take(id, Seen::Open(invite));
+        }
+        self.missed = 0;
+        self.open.take()?;
+        self.stale = self.looking;
+        Some(Event::Shut(id))
+    }
+
+    /// Whether its room is closed, and no door left to knock at.
+    fn is_shut(&self) -> bool {
+        self.open.is_none() && self.door.is_none()
     }
 
     /// The door that is not knocked at, if it is still the one there is.
@@ -266,7 +351,7 @@ async fn look_at(
     board: &Board,
     knocker: &Knocker,
     leave: Option<EndpointId>,
-) -> (Option<EndpointId>, Seen) {
+) -> (Option<EndpointAddr>, Seen) {
     let sign = friend.sign_of(friend.id()).public();
     let door = match board.ask(sign).await {
         Told::Door(door) if Some(door.id) == leave => return (None, Seen::Missed),
@@ -277,11 +362,11 @@ async fn look_at(
     let Some(endpoint) = knocker.endpoint(board).await else {
         return (None, Seen::Missed);
     };
-    let id = door.id;
-    match knock(&endpoint, door, friend, book).await {
-        Some(invite) => (Some(id), Seen::Open(invite)),
-        None => (Some(id), Seen::Missed),
-    }
+    let seen = match knock(&endpoint, door.clone(), friend, book).await {
+        Some(invite) => Seen::Open(invite),
+        None => Seen::Missed,
+    };
+    (Some(door), seen)
 }
 
 /// The endpoint doors are knocked at with, made when one is there: under a
@@ -366,6 +451,8 @@ mod tests {
             looking: false,
             stale: false,
             open: None,
+            door: None,
+            knock: None,
             missed: 0,
             dead: None,
         };
@@ -397,6 +484,8 @@ mod tests {
             looking: true,
             stale: false,
             open: Some(test_invite()),
+            door: None,
+            knock: None,
             missed: 1,
             dead: None,
         };
@@ -415,6 +504,37 @@ mod tests {
     }
 
     #[test]
+    fn a_door_on_screen_is_knocked_at_on_unless_the_room_is_known_to_be_gone() {
+        let id = FriendId([1; 32]);
+        let door = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let now = Instant::now();
+        let mut watched = Watched {
+            due: now,
+            looking: false,
+            stale: false,
+            open: Some(test_invite()),
+            door: Some(EndpointAddr::new(door)),
+            knock: None,
+            missed: 0,
+            dead: None,
+        };
+        let news = Event::Open {
+            friend: id,
+            invite: test_invite(),
+        };
+        assert_eq!(watched.answered(id, door, None, now), Some(Event::Shut(id)));
+        // It is told once, and it is knocked at on.
+        assert_eq!(watched.answered(id, door, None, now), None);
+        assert_eq!(watched.knock, Some(now + KNOCK_AGAIN));
+        assert_eq!(watched.answered(id, door, Some(test_invite()), now), Some(news));
+        // An answer on its way as the room turned out to be gone is none.
+        watched.gone();
+        assert_eq!(watched.answered(id, door, Some(test_invite()), now), None);
+        assert_eq!(watched.knock, None);
+        assert!(watched.is_shut());
+    }
+
+    #[test]
     fn a_door_that_does_not_answer_is_left_alone_ever_longer_until_there_is_another() {
         let door = |n: u8| iroh::SecretKey::from_bytes(&[n; 32]).public();
         let mut now = Instant::now();
@@ -423,6 +543,8 @@ mod tests {
             looking: false,
             stale: false,
             open: None,
+            door: None,
+            knock: None,
             missed: 0,
             dead: None,
         };

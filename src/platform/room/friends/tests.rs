@@ -2,6 +2,7 @@
 //! where what is said is all that matters, and over endpoints of this
 //! computer alone where the connection does.
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 use iroh::endpoint::presets;
@@ -747,6 +748,67 @@ async fn a_friend_sees_a_room_that_is_open_and_shown_and_that_it_is_closed() {
     sam.friends.send(Command::Look(false));
     sam.friends.send(Command::Look(true));
     assert!(sam.is_silent(Duration::from_secs(14)).await);
+}
+
+/// The door of `host`'s room, which takes `slow` milliseconds to answer
+/// whoever knocks: it is told of in no lookup.
+async fn slow_door(host: &Player, slow: Arc<AtomicU64>) -> Endpoint {
+    let door = Board::Folder(PathBuf::new()).endpoint(true).await.unwrap();
+    let (listens, book) = (door.clone(), host.book.clone());
+    tokio::spawn(async move {
+        while let Some(incoming) = listens.accept().await {
+            let (me, book, slow) = (listens.id(), book.clone(), Arc::clone(&slow));
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(slow.load(Relaxed))).await;
+                let connection = incoming.await.ok()?;
+                door::hand(&connection, me, &test_invite(), &book).await?;
+                connection.closed().await;
+                Some(())
+            });
+        }
+    });
+    door
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_on_screen_is_gone_within_ten_seconds_and_there_again_once_its_door_answers() {
+    let (ada, sam) = (Player::new(), Player::new());
+    befriend(&ada, &sam);
+    let ada_id = ada.id();
+    let sign = sam.book.get(ada_id).unwrap().sign_of(ada_id).public().to_z32();
+    let slow = Arc::new(AtomicU64::new(2500));
+    let door = slow_door(&ada, Arc::clone(&slow)).await;
+    let seen = tempfile::tempdir().unwrap();
+    let board = seen.path().join(&sign);
+    let address = door.bound_sockets()[0];
+    let said = format!("addr={address}\nuser-data=door1 {}", door.id().to_z32());
+    std::fs::write(&board, said).unwrap();
+
+    let mut sam = Side::new(sam, seen.path());
+    let _ = sam.heard().await;
+    sam.friends.send(Command::Look(true));
+    let open = Event::Open {
+        friend: ada_id,
+        invite: test_invite(),
+    };
+    assert_eq!(sam.heard().await, open);
+    // Nothing more is read of where the door is: it says there is none.
+    std::fs::remove_file(&board).unwrap();
+    sam.friends.send(Command::Near(true));
+    assert!(sam.is_silent(Duration::from_secs(14)).await);
+
+    // Too slow once, it is offered again with its next answer.
+    slow.store(5500, Relaxed);
+    assert_eq!(sam.heard().await, Event::Shut(ada_id));
+    slow.store(0, Relaxed);
+    let shut = Instant::now();
+    assert_eq!(sam.heard().await, open);
+    assert!(shut.elapsed() < Duration::from_secs(10), "{:?}", shut.elapsed());
+
+    let closed = Instant::now();
+    door.close().await;
+    assert_eq!(sam.heard().await, Event::Shut(ada_id));
+    assert!(closed.elapsed() < Duration::from_secs(10), "{:?}", closed.elapsed());
 }
 
 #[tokio::test(flavor = "multi_thread")]
