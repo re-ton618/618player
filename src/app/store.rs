@@ -10,7 +10,7 @@ use nsh_core::desktop::QuitMode;
 use nsh_core::element::desktop;
 use nsh_core::file_dialog::{FileDialog, FileFilter};
 use nsh_core::prelude::*;
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use super::keybinds::Action;
 use super::room::Message as RoomMessage;
@@ -78,8 +78,10 @@ pub(crate) struct Store {
     room: Stored<Link>,
     /// What shows the room to trusted friends, and looks for theirs.
     friends: Stored<Friends>,
-    /// What carries a sync with another device, until the app closes.
+    /// What carries a sync with another device, from when it is first asked
+    /// for anything until the app closes, and what it tells comes by.
     sync: Stored<Option<crate::platform::sync::Link>>,
+    sync_events: Stored<UnboundedSender<crate::platform::sync::Event>>,
     /// The covers the lists show beside their tracks.
     thumbnails: Thumbnails,
     /// The covers of the Albums tab's tiles.
@@ -142,9 +144,8 @@ impl Store {
             session: stored(session::Writer::spawn()),
             room: stored(link),
             friends: stored(friends),
-            sync: stored(Some(super::sync::spawn_link(move |event| {
-                sync_events.send(event).is_ok()
-            }))),
+            sync: stored(None),
+            sync_events: stored(sync_events),
             thumbnails: Thumbnails::new(Limits::ROWS),
             album_covers: Thumbnails::new(Limits::TILES),
             waveforms: Waveforms::new(),
@@ -1045,11 +1046,11 @@ impl Store {
 
         let store = *self;
         match work {
-            Work::Link(command) => self.sync.with(|link| {
-                if let Some(link) = link {
-                    link.send(command);
-                }
-            }),
+            Work::Link(command) => {
+                let events = self.sync_events.with(|events| events.clone());
+                let link = || super::sync::spawn_link(move |event| events.send(event).is_ok());
+                self.sync.with(|there| there.get_or_insert_with(link).send(command));
+            }
             Work::Wait { turn, after } => {
                 set_timeout(after, move || store.dispatch(Message::Sync(SyncMessage::Waited(turn))));
             }

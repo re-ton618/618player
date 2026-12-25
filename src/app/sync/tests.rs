@@ -666,12 +666,27 @@ fn what_cannot_be_read_ends_the_sync() {
 }
 
 #[test]
-fn an_app_that_closes_tells_the_other_device_and_opens_nothing_again() {
+fn an_app_that_closes_ends_the_link_once_and_has_it_again_should_it_come_back() {
+    use crate::app::leaving::Message as Leaving;
+
     let mut pair = Pair::new(&["One"], &[]);
+    pair.compare(COMPUTER);
     let model = &mut pair.apps[COMPUTER].model;
-    assert!(crate::app::update(model, AppMessage::Closing).contains(&Effect::Sync(Work::Finish)));
-    let after = crate::app::update(model, AppMessage::Sync(Message::LookPressed));
-    assert!(!after.iter().any(|effect| matches!(effect, Effect::Sync(_))));
+    let asks = |model: &mut Model, message: AppMessage| -> Vec<Work> {
+        let effects = crate::app::update(model, message).into_iter();
+        effects.filter_map(|effect| match effect {
+            Effect::Sync(work) => Some(work),
+            _ => None,
+        }).collect()
+    };
+    // The window's end alone may leave the app running, where it goes on.
+    assert_eq!(asks(model, AppMessage::Closing), []);
+    assert_eq!(asks(model, AppMessage::Leaving(Leaving::Ending)), [Work::Finish]);
+    assert_eq!(asks(model, AppMessage::Closing), []);
+    assert_eq!(asks(model, AppMessage::Sync(Message::LookPressed)), []);
+    assert_eq!(model.sync.shows(), Shown::Devices);
+    let again = asks(model, AppMessage::Leaving(Leaving::Launched));
+    assert!(matches!(&again[..], [Work::Link(Command::Open { .. }), Work::Wait { .. }]), "{again:?}");
 }
 
 /// A device without a screen, with its own library and its own link, for the

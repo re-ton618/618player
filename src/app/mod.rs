@@ -1052,9 +1052,6 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     musicbrainz::sync(model);
     effects.extend(model.sync_stats());
     effects.extend(model.sync_duplicates());
-    if closing {
-        effects.extend(sync::close(model));
-    }
     effects.extend(sync::sync(model));
     effects.extend(mixes_tab::sync(model));
     effects.extend(model.sync_queued());

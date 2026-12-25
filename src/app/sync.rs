@@ -111,7 +111,7 @@ pub(super) enum Work {
     Wait { turn: u64, after: Duration },
     SaveFolder(PathBuf),
     /// Closes the link and waits until the other device was told: the app
-    /// is closing.
+    /// is closing. The next word to the link makes another.
     Finish,
 }
 
@@ -237,8 +237,6 @@ pub(super) struct State {
     is_behind: bool,
     /// How many scans of the library ended.
     scans: u32,
-    /// The app is closing.
-    is_finished: bool,
 }
 
 impl State {
@@ -1253,8 +1251,8 @@ fn leave(model: &mut Model, ended: Ended) -> Vec<Effect> {
 /// Opens the link while there is anything for it and closes it once there is
 /// not, and looks again at what waits for the library. After every update.
 pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
-    if model.sync.is_finished {
-        return Vec::new();
+    if model.leaving.is_closed() {
+        return close(model).into_iter().collect();
     }
     let mut effects = Vec::new();
     if std::mem::take(&mut model.sync.is_behind) && model.sync.run.is_some() {
@@ -1332,10 +1330,17 @@ pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
     effects
 }
 
-/// The app is closing: the other device is told, if there is one.
-pub(super) fn close(model: &mut Model) -> Option<Effect> {
-    model.sync.is_finished = true;
-    (model.sync.linked != Linked::Closed).then_some(Effect::Sync(Work::Finish))
+/// The app is closing: the other device is told, if there is one, and what is
+/// left of a sync is for the next. Should the app come back after all, the
+/// link is opened again as the tab shows.
+fn close(model: &mut Model) -> Option<Effect> {
+    let state = &mut model.sync;
+    if state.linked == Linked::Closed {
+        return None;
+    }
+    (state.linked, state.run, state.shown) = (Linked::Closed, None, false);
+    state.closed();
+    Some(Effect::Sync(Work::Finish))
 }
 
 /// Carries out what is not the link's: writes the library out or compares
