@@ -49,7 +49,7 @@ use tokio::time::{interval, timeout, MissedTickBehavior};
 
 use super::files::{self, Brought, Offer, Shelf, Taken, Talk, Trouble, Word, FLOODED};
 use super::find::{is_near, own_addresses, Found, Networks, Search, Seen};
-use super::pair::{self, Between, Shown};
+use super::pair::{self, Between, Moment, Shown};
 use super::paired::Paired;
 use super::place::Spot;
 use super::wire::{Frame, Head, HEAD, MOST_FIRST, MOST_FRAME};
@@ -576,11 +576,12 @@ impl<'a> Syncing<'a> {
                     self.dials.remove(&id);
                 }
             }
-            Command::ShowCode => match Shown::new(now) {
+            Command::ShowCode => match Shown::new(Moment::now()) {
                 Ok(shown) => {
                     let digits = shown.digits().to_owned();
-                    let lasts = shown.left(now).unwrap_or_default();
+                    let lasts = shown.left(Moment::now()).unwrap_or_default();
                     self.shown = Some(shown);
+                    self.end_proofs();
                     self.dials.clear();
                     self.tell(Event::Code { digits, lasts });
                 }
@@ -651,7 +652,7 @@ impl<'a> Syncing<'a> {
 
     /// What is due.
     fn tick(&mut self, now: Instant) {
-        if self.shown.as_ref().is_some_and(|shown| shown.left(now).is_none()) {
+        if self.shown.as_ref().is_some_and(|shown| shown.left(Moment::now()).is_none()) {
             self.end_code(CodeOver::Expired);
         }
         if let Some(picked) = self.picked.take_if(|picked| picked.until <= now) {
@@ -1110,10 +1111,15 @@ impl<'a> Syncing<'a> {
 
     fn end_code(&mut self, why: CodeOver) {
         if self.shown.take().is_some() {
-            for line in self.lines.values_mut() {
-                line.proving = None;
-            }
+            self.end_proofs();
             self.tell(Event::CodeOver(why));
+        }
+    }
+
+    /// What was begun over a code that is shown no more proves nothing.
+    fn end_proofs(&mut self) {
+        for line in self.lines.values_mut() {
+            line.proving = None;
         }
     }
 
@@ -1152,7 +1158,7 @@ impl<'a> Syncing<'a> {
     /// The code this device shows was typed into `device`, or another was.
     fn answer(&mut self, device: DeviceId, message: &str) {
         let between = self.between(device, false);
-        let is_good = |shown: &&Shown| shown.left(Instant::now()).is_some();
+        let is_good = |shown: &&Shown| shown.left(Moment::now()).is_some();
         let answered = self
             .shown
             .as_ref()
@@ -1207,7 +1213,7 @@ impl<'a> Syncing<'a> {
         let Some(proving) = line.proving.take() else {
             return line.say(&Frame::Unpaired(Unpaired::Closed));
         };
-        let Some(shown) = self.shown.as_mut().filter(|shown| shown.left(Instant::now()).is_some())
+        let Some(shown) = self.shown.as_mut().filter(|shown| shown.left(Moment::now()).is_some())
         else {
             return line.say(&Frame::Unpaired(Unpaired::Closed));
         };

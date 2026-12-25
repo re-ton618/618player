@@ -8,7 +8,7 @@
 //! guesses has three in a million.
 
 use std::io;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::DeviceId;
 use crate::hex;
@@ -26,13 +26,36 @@ const TRIES: u32 = 3;
 /// The code this device shows.
 pub(super) struct Shown {
     digits: String,
-    until: Instant,
+    since: Moment,
     tries: u32,
+}
+
+/// Now, by both of a device's clocks: the one that is never set stands
+/// still while many a device sleeps, and the other may be set.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Moment {
+    steady: Instant,
+    clock: SystemTime,
+}
+
+impl Moment {
+    pub(super) fn now() -> Self {
+        Self {
+            steady: Instant::now(),
+            clock: SystemTime::now(),
+        }
+    }
+
+    /// How long it is since `earlier`, by whichever says longer.
+    fn since(self, earlier: Self) -> Duration {
+        let steady = self.steady.saturating_duration_since(earlier.steady);
+        steady.max(self.clock.duration_since(earlier.clock).unwrap_or_default())
+    }
 }
 
 impl Shown {
     /// A new one, shown from `now` on.
-    pub(super) fn new(now: Instant) -> io::Result<Self> {
+    pub(super) fn new(now: Moment) -> io::Result<Self> {
         const CODES: u32 = 10u32.pow(DIGITS as u32);
         // Below this every code comes up as often as any other.
         const EVEN: u32 = u32::MAX - u32::MAX % CODES;
@@ -46,7 +69,7 @@ impl Shown {
         };
         Ok(Self {
             digits: format!("{number:0DIGITS$}"),
-            until: now + LASTS,
+            since: now,
             tries: TRIES,
         })
     }
@@ -55,9 +78,10 @@ impl Shown {
         &self.digits
     }
 
-    /// How much longer it is good for: not at all once that is over.
-    pub(super) fn left(&self, now: Instant) -> Option<Duration> {
-        self.until.checked_duration_since(now).filter(|left| !left.is_zero())
+    /// How much longer it is good for, a device's sleep counted: not at all
+    /// once that is over.
+    pub(super) fn left(&self, now: Moment) -> Option<Duration> {
+        LASTS.checked_sub(now.since(self.since)).filter(|left| !left.is_zero())
     }
 
     /// Takes a wrong try: how many are left.
@@ -121,13 +145,23 @@ mod tests {
 
     #[test]
     fn a_code_is_six_digits_and_is_over_after_its_time_or_its_tries() {
-        let now = Instant::now();
+        let now = Moment::now();
+        let later = |steady: Duration, clock: Duration| Moment {
+            steady: now.steady + steady,
+            clock: now.clock + clock,
+        };
         let mut shown = Shown::new(now).unwrap();
         assert_eq!(shown.digits().len(), 6);
         assert_eq!(code(shown.digits()).as_deref(), Some(shown.digits()));
         assert_eq!(shown.left(now), Some(LASTS));
-        assert_eq!(shown.left(now + LASTS), None);
-        assert_eq!(shown.left(now + LASTS * 2), None);
+        assert_eq!(shown.left(later(LASTS, LASTS)), None);
+        assert_eq!(shown.left(later(LASTS * 2, LASTS * 2)), None);
+        // The device slept, or its clock was set back meanwhile.
+        let second = Duration::from_secs(1);
+        assert_eq!(shown.left(later(second, LASTS)), None);
+        assert_eq!(shown.left(later(second, second * 2)), Some(LASTS - second * 2));
+        let set_back = Moment { steady: now.steady + LASTS, clock: now.clock - LASTS };
+        assert_eq!(shown.left(set_back), None);
         assert_eq!([shown.wrong(), shown.wrong(), shown.wrong(), shown.wrong()], [2, 1, 0, 0]);
 
         // No two are likely the same: forty that are would be a fault.
@@ -149,7 +183,7 @@ mod tests {
     #[test]
     fn a_pairing_is_between_two_keys_over_one_line() {
         let [one, two, three] = [1, 2, 3].map(|n| DeviceId([n; 32]));
-        let shown = Shown::new(Instant::now()).unwrap();
+        let shown = Shown::new(Moment::now()).unwrap();
         let shows = Between::new(one, two, &[7; 32]);
         let proves = |types: Between| {
             let (exchange, message) = types.typed(shown.digits());

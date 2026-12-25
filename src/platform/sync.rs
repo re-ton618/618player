@@ -206,8 +206,8 @@ pub(crate) enum Command {
     Search(bool),
     /// Takes this for where a device is, as if it had been found there.
     Dial(Address),
-    /// Shows a new code here for another device to be typed: once, for a
-    /// few minutes and a few tries.
+    /// Shows a new code here for another device to be typed, in place of the
+    /// one before: once, for a few minutes and a few tries.
     ShowCode,
     HideCode,
     /// Pairs with the device that shows `code`.
@@ -321,7 +321,9 @@ pub(crate) enum CodeOver {
     /// A device was paired with it.
     Used,
     Expired,
-    /// Too many wrong ones were typed.
+    /// Too many wrong ones were typed, or guessed: anyone on the network may
+    /// have. Another is shown only when the user asks for it, never by
+    /// itself, as each gives whoever guesses as many tries again.
     Tried,
     Hidden,
 }

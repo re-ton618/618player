@@ -462,11 +462,11 @@ fn an_exchange_is_good_for_one_proof_and_a_code_for_one_device() {
     let (peer, other) = (Peer::new(1), Peer::new(2));
     let mut talks = peer.greets(shows.at);
     let mut others = other.greets(shows.at);
-    let exchange = |peer: &Peer, talks: &mut Talks| {
+    let exchange = |peer: &Peer, talks: &mut Talks, code: &str| {
         let mut line = [0; 32];
         talks.connection.export_keying_material(&mut line, pair::LINE, b"").unwrap();
         let between = Between::new(peer.id(), shows.at.id, &line);
-        let (exchange, message) = between.typed(&code);
+        let (exchange, message) = between.typed(code);
         peer.says(talks, &Frame::Pair { message });
         let Some(Frame::Answer { message }) = peer.hears(talks) else {
             panic!("no answer");
@@ -474,16 +474,22 @@ fn an_exchange_is_good_for_one_proof_and_a_code_for_one_device() {
         exchange.finish(&message).unwrap()
     };
     // A second proof on one exchange is not looked at, right or wrong.
-    let proving = exchange(&peer, &mut talks);
+    let proving = exchange(&peer, &mut talks, &code);
     let closed = Some(Frame::Unpaired(Unpaired::Closed));
     peer.says(&mut talks, &Frame::Proof { proof: "AAAA".to_owned() });
     assert_eq!(peer.hears(&mut talks), Some(Frame::Unpaired(Unpaired::Wrong { left: 2 })));
     peer.says(&mut talks, &Frame::Proof { proof: proving.device() });
     assert_eq!(peer.hears(&mut talks), closed);
 
+    // Nor one that was begun over the code before this one.
+    let proving = exchange(&peer, &mut talks, &code);
+    let code = shows.shows();
+    peer.says(&mut talks, &Frame::Proof { proof: proving.device() });
+    assert_eq!(peer.hears(&mut talks), closed);
+
     // A second device that has the code as well is late by one.
-    let proving = exchange(&peer, &mut talks);
-    let late = exchange(&other, &mut others);
+    let proving = exchange(&peer, &mut talks, &code);
+    let late = exchange(&other, &mut others, &code);
     peer.says(&mut talks, &Frame::Proof { proof: proving.device() });
     let Some(Frame::Proved { proof }) = peer.hears(&mut talks) else {
         panic!("not paired");
@@ -535,7 +541,7 @@ fn a_pairing_that_is_cut_off_or_not_proven_pairs_nobody() {
     answers(&|talks, _| hang_up(talks));
     assert_eq!(types.until_unpaired(), Unpaired::Interrupted);
 
-    let shown = pair::Shown::new(std::time::Instant::now()).unwrap();
+    let shown = pair::Shown::new(pair::Moment::now()).unwrap();
     let id = types.id();
     let answered = |talks: &mut Talks, message: &str| {
         let mut line = [0; 32];
@@ -589,7 +595,7 @@ fn a_code_that_was_typed_is_good_for_one_exchange_however_often_the_other_comes_
         if takes_a_proof {
             let mut line = [0; 32];
             talks.connection.export_keying_material(&mut line, pair::LINE, b"").unwrap();
-            let guess = pair::Shown::new(std::time::Instant::now()).unwrap();
+            let guess = pair::Shown::new(pair::Moment::now()).unwrap();
             let between = Between::new(types.id(), peer.id(), &line);
             let (_, answer) = between.shown(&guess, &message).unwrap();
             peer.says(&mut talks, &Frame::Answer { message: answer });
