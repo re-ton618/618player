@@ -2531,7 +2531,7 @@ mod tests {
         effects
             .iter()
             .find_map(|effect| match effect {
-                Effect::Player(audio::Command::Load { ticket, path }) => {
+                Effect::Player(audio::Command::Load { ticket, path, .. }) => {
                     Some((*ticket, path.clone()))
                 }
                 _ => None,
@@ -3106,7 +3106,7 @@ mod tests {
     /// The ticket and the path of the file queued among `effects`.
     fn queued(effects: &[Effect]) -> Option<(u64, PathBuf)> {
         effects.iter().find_map(|effect| match effect {
-            Effect::Player(audio::Command::Queue { ticket, path }) => Some((*ticket, path.clone())),
+            Effect::Player(audio::Command::Queue { ticket, path, .. }) => Some((*ticket, path.clone())),
             _ => None,
         })
     }
@@ -5006,7 +5006,7 @@ mod tests {
                     continue;
                 };
                 match command {
-                    audio::Command::Load { ticket, path }
+                    audio::Command::Load { ticket, path, .. }
                     | audio::Command::Cue { ticket, path, .. } => {
                         self.queued = None;
                         if self.broken.contains(path) {
@@ -5019,7 +5019,7 @@ mod tests {
                             self.loaded = Some((*ticket, path.clone()));
                         }
                     }
-                    audio::Command::Queue { ticket, path } => {
+                    audio::Command::Queue { ticket, path, .. } => {
                         self.go_on_if_racing();
                         if self.loaded.is_some() {
                             self.queued = Some((*ticket, path.clone()));
@@ -5043,6 +5043,7 @@ mod tests {
                     | audio::Command::Stream { .. }
                     | audio::Command::QueueStream { .. }
                     | audio::Command::Follow { .. }
+                    | audio::Command::Level { .. }
                     | audio::Command::Volume(_)
                     | audio::Command::Equalizer(_) => {}
                 }

@@ -310,6 +310,7 @@ impl State {
         Command::Load {
             ticket: self.ticket,
             path: track.path.clone(),
+            level: 0,
         }
     }
 
@@ -329,6 +330,7 @@ impl State {
             ticket: self.ticket,
             path: track.path.clone(),
             position: Duration::from_millis(self.position_ms),
+            level: 0,
         }
     }
 
@@ -351,6 +353,7 @@ impl State {
         Some(Command::Queue {
             ticket,
             path: track.path.clone(),
+            level: 0,
         })
     }
 
@@ -736,7 +739,7 @@ mod tests {
         assert_eq!(playback.seek(1_000), None);
 
         let _ = playback.select(&track);
-        let Command::Load { ticket, path } = playback.play(&track) else {
+        let Command::Load { ticket, path, .. } = playback.play(&track) else {
             panic!("playing loads the track");
         };
         assert_eq!(path, track.path);
@@ -829,6 +832,7 @@ mod tests {
         let Some(Command::Queue {
             ticket: second,
             path,
+            ..
         }) = playback.queue(&two, 9)
         else {
             panic!("a playing track takes one behind it");
@@ -1200,6 +1204,7 @@ mod tests {
             ticket,
             path,
             position,
+            ..
         } = playback.cue(&track, 90_000)
         else {
             panic!("cueing loads the track paused");

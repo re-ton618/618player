@@ -153,7 +153,12 @@ pub(super) struct Source {
 impl Source {
     /// Takes what is queued, as the callback would, into `out`.
     pub(super) fn take(&mut self, out: &mut Vec<f32>, channels: usize) {
-        let ready = self.samples.slots() / channels * channels;
+        self.take_frames(out, channels, usize::MAX);
+    }
+
+    /// As [`Source::take`], `most` frames at the most.
+    pub(super) fn take_frames(&mut self, out: &mut Vec<f32>, channels: usize, most: usize) {
+        let ready = (self.samples.slots() / channels).min(most) * channels;
         let start = out.len();
         out.resize(start + ready, 0.0);
         self.samples

@@ -752,6 +752,7 @@ mod tests {
         host_player.send(audio::Command::Load {
             ticket: 1,
             path: hosts.clone(),
+            level: 0,
         });
         let started = |event: audio::Event| matches!(event, audio::Event::Started { .. });
         assert!(started(host_plays.recv_timeout(Duration::from_secs(10)).unwrap()));
