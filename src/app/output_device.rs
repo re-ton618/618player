@@ -13,6 +13,7 @@ use crate::audio::{self, Device, Opened};
 type StoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const HEADER: &str = "618player-output-device-v1";
+const UNTOLD: &str = "The outputs of this computer could not be read, so some may be missing here.";
 /// What the system's default is called.
 pub(super) const SYSTEM_DEFAULT: &str = "System default";
 
@@ -20,6 +21,8 @@ pub(super) const SYSTEM_DEFAULT: &str = "System default";
 pub(super) struct State {
     /// The devices there were when they were last looked for: none before.
     devices: Option<Vec<Device>>,
+    /// They could not be told when they were last looked for.
+    untold: bool,
     /// The one the user chose: none for the system's default.
     chosen: Option<Device>,
     /// The output that plays, once the player told of one.
@@ -30,7 +33,8 @@ pub(super) struct State {
 pub(super) enum Message {
     /// The devices are about to be shown.
     Look,
-    Listed(Vec<Device>),
+    /// The devices there are, or none when they could not be told.
+    Listed(Option<Vec<Device>>),
     /// The device of this id was chosen, or the system's default.
     Chosen(Option<String>),
 }
@@ -84,8 +88,12 @@ impl State {
         self.devices.iter().flatten().find(|device| device.id == id)
     }
 
-    /// What is to be said of the chosen device while it is not what plays.
+    /// What is to be said of the list when it does not have the devices, or
+    /// of the chosen device while it is not what plays.
     pub(super) fn note(&self) -> Option<&'static str> {
+        if self.untold {
+            return Some(UNTOLD);
+        }
         let chosen = self.chosen.as_ref()?;
         let elsewhere = self
             .opened
@@ -106,7 +114,11 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     match message {
         Message::Look => vec![Effect::ListOutputDevices],
         Message::Listed(devices) => {
-            state.devices = Some(devices);
+            state.untold = devices.is_none();
+            if state.untold {
+                return Vec::new();
+            }
+            state.devices = devices;
             // The device may have been given another name since.
             let renamed = state.chosen.as_ref().and_then(|chosen| {
                 let device = state.device(&chosen.id)?;
@@ -266,7 +278,7 @@ mod tests {
         let headphones = device("pulseaudio:usb", "Headphones");
         assert_eq!(send(&mut app, Message::Look), [Effect::ListOutputDevices]);
         assert_eq!(
-            send(&mut app, Message::Listed(vec![headphones.clone()])),
+            send(&mut app, Message::Listed(Some(vec![headphones.clone()]))),
             []
         );
 
@@ -298,7 +310,7 @@ mod tests {
         let mut app = Model::default();
         let (speakers, headphones) = (device("a", "Speakers"), device("b", "Headphones"));
         let both = vec![speakers.clone(), headphones.clone()];
-        let _ = send(&mut app, Message::Listed(both.clone()));
+        let _ = send(&mut app, Message::Listed(Some(both.clone())));
         let _ = app_update(&mut app, told(None));
         assert_eq!(app.output_device.note(), None);
         let _ = send(&mut app, Message::Chosen(Some("b".to_owned())));
@@ -309,7 +321,7 @@ mod tests {
         assert_eq!(app.output_device.called(), "Headphones");
 
         // Gone in a pause, of which the player tells nothing.
-        assert_eq!(send(&mut app, Message::Listed(vec![speakers])), []);
+        assert_eq!(send(&mut app, Message::Listed(Some(vec![speakers]))), []);
         assert_eq!(app.output_device.note(), missing);
         assert_eq!(app.output_device.chosen(), Some(&headphones));
         assert_eq!(app.output_device.offered(), both);
@@ -321,7 +333,7 @@ mod tests {
         assert_eq!(app.output_device.called(), SYSTEM_DEFAULT);
 
         // Back, it plays from the next track or Play on.
-        let _ = send(&mut app, Message::Listed(both.clone()));
+        let _ = send(&mut app, Message::Listed(Some(both.clone())));
         assert_eq!(
             app.output_device.note(),
             Some("The system default is used until the next track or Play.")
@@ -338,7 +350,7 @@ mod tests {
         // As at a launch, before anything was listed or opened.
         assert_eq!(app.output_device.note(), None);
         assert_eq!(app.output_device.offered().first(), Some(&headphones));
-        let _ = send(&mut app, Message::Listed(Vec::new()));
+        let _ = send(&mut app, Message::Listed(Some(Vec::new())));
         assert!(app.output_device.note().is_some());
         let _ = app_update(&mut app, told(Some("b")));
         assert_eq!(app.output_device.note(), None);
@@ -346,13 +358,30 @@ mod tests {
     }
 
     #[test]
+    fn devices_that_could_not_be_read_are_not_shown_as_none() {
+        let mut app = Model::default();
+        // A computer with no other output says nothing.
+        let _ = send(&mut app, Message::Listed(Some(Vec::new())));
+        assert_eq!(app.output_device.note(), None);
+        let speakers = device("a", "Speakers");
+        let _ = send(&mut app, Message::Listed(Some(vec![speakers.clone()])));
+
+        assert_eq!(send(&mut app, Message::Listed(None)), []);
+        assert_eq!(app.output_device.note(), Some(UNTOLD));
+        // The ones that were there can still be chosen.
+        assert_eq!(app.output_device.offered(), [speakers]);
+        let _ = send(&mut app, Message::Listed(Some(Vec::new())));
+        assert_eq!(app.output_device.note(), None);
+    }
+
+    #[test]
     fn a_chosen_device_with_another_name_is_shown_and_kept_by_that() {
         let mut app = Model::default();
-        let _ = send(&mut app, Message::Listed(vec![device("a", "USB Audio")]));
+        let _ = send(&mut app, Message::Listed(Some(vec![device("a", "USB Audio")])));
         let _ = send(&mut app, Message::Chosen(Some("a".to_owned())));
         let renamed = device("a", "Desk speakers");
         assert_eq!(
-            send(&mut app, Message::Listed(vec![renamed.clone()])),
+            send(&mut app, Message::Listed(Some(vec![renamed.clone()]))),
             [Effect::SaveOutputDevice(Some(renamed.clone()))]
         );
         assert_eq!(app.output_device.chosen(), Some(&renamed));

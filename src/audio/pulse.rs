@@ -37,9 +37,12 @@ const ID: &str = "pulseaudio:";
 const PATIENCE: Duration = Duration::from_secs(1);
 /// The parts of a second the server asks for at a time. It would else hold
 /// two seconds of sound, and a pause or a new volume would be heard that
-/// much later; it holds two to three of these, about what the system's
-/// default does.
+/// much later.
 const PERIODS_PER_SECOND: u32 = 40;
+/// How many of them it is to hold, the sink's part among them. PulseAudio
+/// gives the sink half of what is beyond two: with no more than those the
+/// sink would run as short as it can, and dry sooner. PipeWire holds three.
+const PERIODS_HELD: usize = 4;
 /// How often the server is asked how late it plays, while it does.
 const TIMING_INTERVAL: Duration = Duration::from_millis(100);
 /// The sink a server makes up while it has none.
@@ -56,8 +59,14 @@ pub(super) fn sink_of(id: &str) -> Option<&str> {
     id.strip_prefix(ID)
 }
 
-/// The outputs the server has.
+/// The outputs the server has: none where there is no server. An error is a
+/// server that hangs, or an answer that is not understood, as that of one
+/// with an HDMI output set to pass on a sound this crate does not know
+/// (TrueHD, DTS-HD): one such output keeps them all from being read.
 pub(super) fn list() -> Result<Vec<Device>, String> {
+    if pulseaudio::socket_path_from_env().is_none() {
+        return Ok(Vec::new());
+    }
     let sinks = ask(|client| async move { client.list_sinks().await })
         .map_err(|error| error.to_string())?;
     Ok(sinks
@@ -141,6 +150,16 @@ pub(super) struct Stream {
 
 type Answer = Pin<Box<dyn Future<Output = Result<PlaybackLatency, ClientError>>>>;
 
+/// How long from now what is given to a stream is heard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Delay {
+    /// By the server's word.
+    Told(Duration),
+    /// It has not said since the stream started: what it holds, without
+    /// what the sink takes after that.
+    Guessed(Duration),
+}
+
 /// What the server is asked of how late it plays.
 #[derive(Default)]
 struct Timing {
@@ -156,7 +175,7 @@ impl Stream {
     /// is heard.
     pub(super) fn open(
         sink: Sink,
-        mut fill: impl FnMut(&mut [f32], Duration) + Send + 'static,
+        mut fill: impl FnMut(&mut [f32], Delay) + Send + 'static,
     ) -> Result<Self, String> {
         let Sink {
             place,
@@ -166,7 +185,7 @@ impl Stream {
         } = sink;
         let frame = format.channels * SAMPLE;
         let period = (format.rate / PERIODS_PER_SECOND).max(1) as usize * frame;
-        let clock = Arc::new(Clock::new(format, 2 * period));
+        let clock = Arc::new(Clock::new(format, PERIODS_HELD * period));
 
         let told = clock.clone();
         let mut written = 0_u64;
@@ -204,7 +223,7 @@ impl Stream {
             channel_map: channels,
             sink_index: Some(place.index),
             buffer_attr: BufferAttr {
-                target_length: length(2 * period),
+                target_length: length(PERIODS_HELD * period),
                 minimum_request_length: length(period),
                 ..BufferAttr::default()
             },
@@ -271,10 +290,11 @@ impl Stream {
         };
         match answer.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(Ok(told)) => {
-                self.clock.tell(&told, now, SystemTime::now());
+                // One that tells nothing is asked again at the next call.
+                let tells = self.clock.tell(&told, now, SystemTime::now());
                 *timing = Timing {
                     asked: None,
-                    told: Some(now),
+                    told: tells.then_some(now),
                 };
                 Ok(())
             }
@@ -343,27 +363,32 @@ impl Clock {
     }
 
     /// The server told `told`, which is read at `now`, `clock` on the clock
-    /// on the wall: a moment after it was so.
-    fn tell(&self, told: &PlaybackLatency, now: Instant, clock: SystemTime) {
+    /// on the wall: a moment after it was so. False when that is nothing to
+    /// go by: the stream does not play yet, and what is told is of before
+    /// it was stopped, or the answer has lain about.
+    fn tell(&self, told: &PlaybackLatency, now: Instant, clock: SystemTime) -> bool {
         let ago = clock.duration_since(told.remote_time).unwrap_or_default();
-        let ago = i64::try_from(ago.min(PATIENCE).as_nanos()).unwrap_or(0);
+        if !told.playing || ago > PATIENCE {
+            return false;
+        }
+        let ago = i64::try_from(ago.as_nanos()).unwrap_or(0);
         let sink = i64::try_from(told.sink_usec.saturating_mul(1_000)).unwrap_or(0);
         // It passes on the byte at `read_offset` then, which the sink has
         // heard that much later.
         let first = self.after(now) - ago + sink - self.nanoseconds(told.read_offset);
         self.first.store(first, Ordering::Relaxed);
+        true
     }
 
     /// How long from `now` the byte given after `written` others is heard.
-    fn delay(&self, written: u64, now: Instant) -> Duration {
+    fn delay(&self, written: u64, now: Instant) -> Delay {
+        let duration = |nanoseconds| Duration::from_nanos(u64::try_from(nanoseconds).unwrap_or(0));
         let first = self.first.load(Ordering::Relaxed);
-        let delay = if first == Self::UNKNOWN {
-            self.held.load(Ordering::Relaxed)
-        } else {
-            let written = i64::try_from(written).unwrap_or(i64::MAX);
-            first + self.nanoseconds(written) - self.after(now)
-        };
-        Duration::from_nanos(u64::try_from(delay).unwrap_or(0))
+        if first == Self::UNKNOWN {
+            return Delay::Guessed(duration(self.held.load(Ordering::Relaxed)));
+        }
+        let written = i64::try_from(written).unwrap_or(i64::MAX);
+        Delay::Told(duration(first + self.nanoseconds(written) - self.after(now)))
     }
 }
 
@@ -397,7 +422,7 @@ where
     let mut kept = CLIENT.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(client) = &*kept {
         match wait_for(question(client.clone())) {
-            Some(Err(error)) if !matches!(error, ClientError::ServerError(_)) => *kept = None,
+            Some(Err(error)) if is_dead(&error) => *kept = None,
             Some(answer) => return answer,
             None => {
                 // It hangs: so would a new connection.
@@ -410,6 +435,13 @@ where
     let answer = wait_for(question(client.clone())).ok_or(ClientError::ServerUnavailable)?;
     *kept = Some(client);
     answer
+}
+
+/// The connection is over. One whose answer was refused, or not understood,
+/// is not: let go of, it would stay open unused, as the server says nothing
+/// more on it.
+fn is_dead(error: &ClientError) -> bool {
+    !matches!(error, ClientError::ServerError(_) | ClientError::Protocol(_))
 }
 
 /// Connects on a thread of its own: the server's greeting is waited for
@@ -482,6 +514,17 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_is_kept_when_its_answer_is_refused_or_not_understood() {
+        use pulseaudio::protocol::ProtocolError;
+
+        assert!(!is_dead(&ClientError::ServerError(PulseError::NoEntity)));
+        let unknown = ProtocolError::Invalid("invalid format encoding: 0x7".to_owned());
+        assert!(!is_dead(&ClientError::Protocol(unknown)));
+        assert!(is_dead(&ClientError::Disconnected));
+        assert!(is_dead(&ClientError::Io(std::io::ErrorKind::BrokenPipe.into())));
+    }
+
+    #[test]
     fn an_answer_is_waited_for_and_one_that_never_comes_is_not_for_long() {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let asked = std::thread::spawn(move || {
@@ -507,7 +550,8 @@ mod tests {
         let clock = Clock::new(format, 50 * millisecond);
         let start = clock.since;
         let at = |milliseconds| start + Duration::from_millis(milliseconds);
-        assert_eq!(clock.delay(0, start), Duration::from_millis(50));
+        let told_in = |ms| Delay::Told(Duration::from_millis(ms));
+        assert_eq!(clock.delay(0, start), Delay::Guessed(Duration::from_millis(50)));
 
         // Read 5 ms after it was so: it played the byte at 200 ms, 30 ms
         // before the sink has it heard.
@@ -523,20 +567,28 @@ mod tests {
             underrun_for: 0,
             playing_for: 0,
         };
-        clock.tell(&told, at(1_005), wall);
+        // Not yet playing, it tells of before; and an old answer is as bad.
+        let still = PlaybackLatency {
+            playing: false,
+            ..told
+        };
+        assert!(!clock.tell(&still, at(1_005), wall));
+        assert!(!clock.tell(&told, at(3_000), wall + Duration::from_secs(2)));
+        assert!(matches!(clock.delay(0, at(1_005)), Delay::Guessed(_)));
+        assert!(clock.tell(&told, at(1_005), wall));
         // The byte at 250 ms is heard 80 ms after that moment.
         let written = 250 * millisecond as u64;
-        assert_eq!(clock.delay(written, at(1_000)), Duration::from_millis(80));
+        assert_eq!(clock.delay(written, at(1_000)), told_in(80));
         // It comes nearer as time passes, and is as far once more is given.
-        assert_eq!(clock.delay(written, at(1_020)), Duration::from_millis(60));
+        assert_eq!(clock.delay(written, at(1_020)), told_in(60));
         let more = written + 20 * millisecond as u64;
-        assert_eq!(clock.delay(more, at(1_020)), Duration::from_millis(80));
+        assert_eq!(clock.delay(more, at(1_020)), told_in(80));
         // Late already: now.
-        assert_eq!(clock.delay(written, at(1_200)), Duration::ZERO);
+        assert_eq!(clock.delay(written, at(1_200)), told_in(0));
 
         // Stopped and started, it is as much as the server holds again.
         clock.forget();
-        assert_eq!(clock.delay(more, at(9_000)), Duration::from_millis(50));
+        assert_eq!(clock.delay(more, at(9_000)), Delay::Guessed(Duration::from_millis(50)));
     }
 
     #[test]
@@ -702,6 +754,7 @@ mod tests {
                     if frames % (format.rate as usize / 2) == 0 && frames > 0 {
                         frame.fill(1.0);
                         let after = Duration::from_secs_f64(at as f64 / f64::from(format.rate));
+                        let (Delay::Told(delay) | Delay::Guessed(delay)) = delay;
                         let _ = said.send(now + delay + after);
                     }
                     frames += 1;

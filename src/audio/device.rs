@@ -83,9 +83,9 @@ fn host(id: HostId) -> Result<cpal::Host, String> {
     cpal::host_from_id(id).map_err(|error| format!("audio output: {error}"))
 }
 
-/// The devices there are now. This asks the system, which may take a
-/// moment: not on the UI's thread.
-pub(crate) fn list() -> Vec<Device> {
+/// The devices there are now; none when they cannot be told. This asks the
+/// system, which may take a moment: not on the UI's thread.
+pub(crate) fn list() -> Option<Vec<Device>> {
     #[cfg(target_os = "linux")]
     let listed = super::pulse::list();
     #[cfg(not(target_os = "linux"))]
@@ -103,10 +103,10 @@ pub(crate) fn list() -> Vec<Device> {
             .collect())
     });
     match listed {
-        Ok(devices) => told_apart(devices),
+        Ok(devices) => Some(told_apart(devices)),
         Err(error) => {
-            eprintln!("Output devices not listed: {error}");
-            Vec::new()
+            crate::platform::report_error(&format!("Output devices not listed: {error}"));
+            None
         }
     }
 }

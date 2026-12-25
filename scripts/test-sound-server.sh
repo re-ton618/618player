@@ -38,6 +38,14 @@ if [ "${PLAYER_TEST_SERVER_RUN:-}" ] && [ "$XDG_RUNTIME_DIR" = "$PLAYER_TEST_SER
     exit
 fi
 
+# An older one passes over the setting that keeps this server off the real
+# sound cards.
+wireplumber=$(wireplumber --version | sed -n 's/.*Linked with libwireplumber //p')
+if [ "$(printf '0.5\n%s\n' "${wireplumber:-0}" | sort -V | head -n1)" != 0.5 ]; then
+    echo "this needs WirePlumber 0.5 or newer, not ${wireplumber:-none}" >&2
+    exit 1
+fi
+
 script=$(readlink -f "$0")
 run=$(mktemp -d /tmp/618sound.XXXXXX)
 chmod 700 "$run"

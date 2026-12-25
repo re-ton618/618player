@@ -141,9 +141,13 @@ impl Meter {
     }
 
     /// The callback's: it took `taken` frames, the first of them heard at
-    /// `heard`.
-    fn take(&self, taken: u64, heard: Instant) {
+    /// `heard`; none while the output has not said how late it plays.
+    fn take(&self, taken: u64, heard: Option<Instant>) {
         let before = self.played.load(Ordering::Relaxed);
+        let Some(heard) = heard else {
+            self.played.store(before + taken, Ordering::Relaxed);
+            return;
+        };
         let heard = heard.saturating_duration_since(self.since).as_nanos();
         self.turn.fetch_add(1, Ordering::AcqRel);
         self.before.store(before, Ordering::Relaxed);
@@ -203,7 +207,7 @@ impl Source {
         self.samples
             .pop_entire_slice(&mut out[start..])
             .expect("what is ready can be taken");
-        self.meter.take((ready / channels) as u64, Instant::now());
+        self.meter.take((ready / channels) as u64, Some(Instant::now()));
     }
 }
 
@@ -333,7 +337,10 @@ impl Output {
         let shared = Arc::new(Shared::new());
         let mut renderer = Renderer::new(shared.clone(), format);
         let stream = pulse::Stream::open(sink, move |samples, delay| {
-            renderer.stamp(delay);
+            match delay {
+                pulse::Delay::Told(delay) => renderer.stamp(delay),
+                pulse::Delay::Guessed(delay) => renderer.stamp_untold(delay),
+            }
             renderer.render(samples);
         })?;
         let stream = Stream::Server(stream);
@@ -553,8 +560,11 @@ struct Renderer {
     /// When the callback was called, where the output told how long what
     /// it is given then takes to be heard.
     called: Option<Instant>,
-    /// That time, in seconds, evened out over the callbacks.
+    /// That time, in seconds, evened out over the callbacks; and whether it
+    /// was told last, not guessed, or ever was.
     delay: Option<f64>,
+    told: bool,
+    measured: bool,
     /// When the callback before this one was called, and the seconds of
     /// sound it was asked for: when this one is due.
     last: Option<(Instant, f64)>,
@@ -574,6 +584,8 @@ impl Renderer {
             rate: f64::from(format.rate),
             called: None,
             delay: None,
+            told: false,
+            measured: false,
             last: None,
         }
     }
@@ -596,9 +608,26 @@ impl Renderer {
         }
         self.called = Some(now);
         self.delay = Some(match self.delay {
-            Some(delay) => delay + (told - delay) * DELAY_SHARE,
-            None => told,
+            Some(delay) if self.told => delay + (told - delay) * DELAY_SHARE,
+            // The first that is told is taken as it is: a room's track is
+            // put where the room is by it, long before an average is there.
+            _ => told,
         });
+        self.told = true;
+        self.measured = true;
+    }
+
+    /// The callback is called before the output has told how late it plays,
+    /// which `guess` stands in for: as it starts, and starts again. What
+    /// it told before is the better guess.
+    #[cfg(target_os = "linux")]
+    fn stamp_untold(&mut self, guess: Duration) {
+        let before = self.delay;
+        let measured = self.measured;
+        self.stamp(guess);
+        self.delay = before.or(self.delay);
+        self.measured = measured;
+        self.told = false;
     }
 
     fn render<T>(&mut self, data: &mut [T])
@@ -670,6 +699,7 @@ impl Renderer {
                 block[taken..].fill(0.0);
                 if taken > 0 {
                     let heard = first + Duration::from_secs_f64(done as f64 / self.rate);
+                    let heard = self.measured.then_some(heard);
                     source.meter.take((taken / self.channels) as u64, heard);
                 }
                 // Before the tap: what is drawn is what is heard.
@@ -803,6 +833,37 @@ mod tests {
 
         assert!(out.iter().all(|&sample| sample == 0.0));
         assert_eq!(feed.played_frames(), 3 * 2_400);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_guess_tells_no_time_and_gives_way_whole_to_the_first_delay_that_is_told() {
+        let (mut renderer, shared) = renderer();
+        let feed = feed(&shared, 0.5);
+        let mut out = vec![0.0_f32; 480 * FORMAT.channels];
+        let ms = Duration::from_millis;
+
+        renderer.stamp_untold(ms(50));
+        renderer.render(&mut out);
+        // Played, and not said when it is heard: nothing is put by it.
+        assert_eq!(feed.played_frames(), 480);
+        assert_eq!(feed.taken(), None);
+
+        // A headset 200 ms late: at once, not a tenth of the way.
+        renderer.stamp(ms(200));
+        assert_eq!(renderer.delay, Some(0.2));
+        renderer.render(&mut out);
+        assert!(feed.taken().is_some());
+        // From then on it is evened out.
+        renderer.stamp(ms(210));
+        assert!((renderer.delay.unwrap() - 0.201).abs() < 1e-9);
+
+        // Started again, what was told before stands until it is told anew,
+        // and that is taken whole again.
+        renderer.stamp_untold(ms(50));
+        assert!((renderer.delay.unwrap() - 0.201).abs() < 1e-9);
+        renderer.stamp(ms(120));
+        assert_eq!(renderer.delay, Some(0.12));
     }
 
     #[test]
