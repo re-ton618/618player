@@ -610,17 +610,25 @@ pub(super) fn friends_unwritten(unwritten: &[Friend]) -> Option<String> {
 /// and the menu of what the user may say to them; one line that says so
 /// while there is nobody.
 fn participants(store: Store) -> View {
-    let people = store.select(|model| (model.room.asking().to_vec(), model.room.guests().to_vec()));
+    let people = store.select(|model| {
+        let asking = model.room.asking().iter();
+        let asking = asking.map(|person| (person.clone(), model.room.asks_again(person)));
+        (asking.collect::<Vec<_>>(), model.room.guests().to_vec())
+    });
     let rows = dynamic(move || {
         let (asking, guests) = people.get();
         if asking.is_empty() && guests.is_empty() {
             return nothing("Nobody is in the room yet.").into_element();
         }
-        let list = asking.into_iter().fold(view().w_full(), |list, person| {
+        let list = asking.into_iter().fold(view().w_full(), |list, (person, again)| {
             let id = person.id;
             let name = person.called();
+            let asks = match again {
+                true => format!("{name} is already in the room and asks again"),
+                false => format!("{name} asks to be let in"),
+            };
             list.child(
-                somebody(format!("{name} asks to be let in"), person.trust.is_friend())
+                somebody(asks, person.trust.is_friend())
                     .child(yes_cell(store, id, "Accept", move || {
                         store.dispatch(Message::Room(RoomMessage::AcceptPressed(id)));
                     }))

@@ -69,7 +69,7 @@ use tokio::sync::mpsc::{channel, unbounded_channel, Sender, UnboundedReceiver, U
 use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout, MissedTickBehavior};
 
-use super::friends::{Book, Meeting, News, Role, Standing, Word, RECOGNISE_TIME};
+use super::friends::{Book, Meeting, News, Role, Standing, Together, Word, RECOGNISE_TIME};
 use super::wire::{self, Frame, Sealed, Stand};
 use super::{
     note, Carrying, Command, Entered, Event, Heard, Invite, Member, Mine, Programme, Reactions, Reply, Requested, Timing,
@@ -1137,6 +1137,7 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
         meeting = Some(met);
     }
 
+    let mut standing = meeting.as_ref().map(Meeting::standing).unwrap_or_default();
     let (decide, mut decided) = oneshot::channel();
     let (order, orders) = unbounded_channel();
     let asked = Met::Asked {
@@ -1145,7 +1146,7 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
         sound,
         // Without sound, nothing it says is heard.
         votes: votes && sound,
-        standing: meeting.as_ref().map(Meeting::standing).unwrap_or_default(),
+        standing,
         connection: connection.clone(),
         decide,
         orders: order,
@@ -1168,7 +1169,7 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
                 (Some(letter), Some(meeting)) => {
                     let said = tokio::task::block_in_place(|| meeting.hear(&letter));
                     if said.news.is_some() {
-                        let standing = meeting.standing();
+                        standing = meeting.standing();
                         let _ = door.met.send(Met::Trust { peer, standing, news: said.news });
                     }
                 }
@@ -1215,7 +1216,7 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
             let together = tokio::task::block_in_place(|| meeting.map(|meeting| meeting.let_in(&name)));
             let room = (door.opened, keeping, own, reacts);
             let host = (orders, door.met.clone());
-            let trusting = Trusting::new(together);
+            let trusting = Trusting::new(together, standing);
             serve(peer, &mut send, (says, sound), door.said, &connection, room, (host, trusting)).await;
         }
         Err(error) => note(format_args!("connection {peer} could not be let in: {error}")),
@@ -2855,14 +2856,15 @@ async fn enter(
             }) => {
                 let meeting = meeting.filter(|_| friends);
                 let together = meeting.map(|meeting| tokio::task::block_in_place(|| meeting.let_in(&host)));
-                let trusting = Trusting::new(together);
+                let standing = together.as_ref().map(Together::standing).unwrap_or_default();
+                let trusting = Trusting::new(together, standing);
                 let entered = Entered {
                     host,
                     sound,
                     keeping,
                     me,
                     reacts,
-                    standing: trusting.standing(),
+                    standing,
                 };
                 return Ok((connection, send, recv, entered, trusting));
             }
@@ -4328,7 +4330,6 @@ mod tests {
             assert_eq!(ada.heard().await, Heard::Reactions { play, by: by(play) });
         }
 
-        host.send(Command::Tell(programme("End")));
         let mut kinds = Vec::new();
         loop {
             let frame = read(&mut recv, wire::MOST_FRAME).await.unwrap();
@@ -4336,9 +4337,12 @@ mod tests {
             if said["playing"]["title"] == "End" {
                 break;
             }
+            // It is in by now, and was told of the play that was reacted to.
+            if said["is"] == "told" && !kinds.contains(&"told".to_owned()) {
+                host.send(Command::Tell(programme("End")));
+            }
             kinds.push(said["is"].as_str().unwrap().to_owned());
         }
-        assert!(kinds.contains(&"told".to_owned()), "{kinds:?}");
         assert!(!kinds.contains(&"reactions".to_owned()), "{kinds:?}");
     }
 
@@ -4633,6 +4637,47 @@ mod tests {
         let (at_guest, news) = stands(&mut guest, Member::HOST).await;
         assert_eq!((at_guest.friend, sam.friends().len()), (None, 0));
         assert!(matches!(news, Some(News::Ended(_))), "{news:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_friend_let_go_of_as_it_is_let_in_is_told_to_be_none() {
+        let folder = tempfile::tempdir().unwrap();
+        let (sam, ada) = (test_book(folder.path().join("sam")), test_book(folder.path().join("ada")));
+        let line = local(true).await;
+        let guest = local(false).await;
+        let (at_host, at_guest) = tokio::join!(
+            async { line.accept().await.unwrap().await.unwrap() },
+            async { guest.connect(line.addr(), ALPN).await.unwrap() },
+        );
+        let meet = || {
+            let host = trust::meeting(&sam, &at_host, line.id(), Role::Host, &SECRET, "Ada");
+            let guest = trust::meeting(&ada, &at_guest, guest.id(), Role::Guest, &SECRET, "");
+            (host.unwrap(), guest.unwrap())
+        };
+        let (host, guest) = meet();
+        let (mut host, mut guest) = (host.let_in("Ada"), guest.let_in("Studio"));
+        let wish = host.say(Word::Trust).letters;
+        let _ = guest.hear(&wish[0]);
+        for letter in guest.say(Word::Trust).letters {
+            for answer in host.hear(&letter).letters {
+                let _ = guest.hear(&answer);
+            }
+        }
+        let friend = sam.friends()[0].id;
+
+        // Told to be a friend as it asked, and none by when it is in.
+        let (mut host, mut guest) = meet();
+        let known = host.greeted(&guest.greeting()).unwrap();
+        for proof in guest.hear(&known).letters {
+            let _ = host.hear(&proof);
+        }
+        let told = host.standing();
+        assert_eq!(told.friend.map(|proven| proven.id()), Some(friend));
+        sam.forget(friend);
+        let mut trusting = Trusting::new(Some(host.let_in("Ada")), told);
+        let came = trusting.say(Word::End).unwrap();
+        assert_eq!(came.letters, ["gone"]);
+        assert_eq!(came.told.map(|(standing, _)| standing.friend), Some(None));
     }
 
     /// Asks a host to be let in as a player does, and then says what it

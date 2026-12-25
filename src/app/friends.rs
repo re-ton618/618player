@@ -739,19 +739,23 @@ mod tests {
         for peer in [1, 2] {
             assert_eq!(answers(&tell(&mut app, 1, asks(peer, "Ada", Some(&ada)))), [(peer, true)]);
         }
-        // A third is turned away, and one that proves later to be too.
+        let out = |peer| Effect::Room(room::Command::Remove(peer));
+        let inside = |app: &Model| app.room.guests().iter().map(|guest| guest.id).collect::<Vec<_>>();
+        // A third takes the place of the first, which it lost, and so does one
+        // that proves later who it is.
         let effects = tell(&mut app, 1, asks(3, "Ada", Some(&ada)));
-        assert_eq!(answers(&effects), [(3, false)]);
+        assert_eq!((answers(&effects), effects.contains(&out(1))), (vec![(3, true)], true));
         assert!(!effects.contains(&CALLED));
+        assert_eq!(inside(&app), [2, 3]);
         let _ = tell(&mut app, 1, asks(4, "Zoe", None));
         let proved = Heard::Trust { peer: 4, standing: standing(Some(&ada)), news: None };
-        assert_eq!(answers(&tell(&mut app, 1, proved)), [(4, false)]);
-        assert!(app.room.asking().is_empty());
+        let effects = tell(&mut app, 1, proved);
+        assert_eq!((answers(&effects), effects.contains(&out(2))), (vec![(4, true)], true));
+        assert_eq!(inside(&app), [3, 4]);
 
         let _ = tell(&mut app, 1, asks(5, "Bo", None));
-        let effects = press(&mut app, Room::RemovePressed(2));
-        let out = |peer| Effect::Room(room::Command::Remove(peer));
-        assert!(effects.contains(&out(1)) && effects.contains(&out(2)));
+        let effects = press(&mut app, Room::RemovePressed(4));
+        assert!(effects.contains(&out(3)) && effects.contains(&out(4)));
         assert!(app.room.guests().is_empty());
         assert_eq!(app.room.asking().len(), 1, "who waits is somebody else");
         assert!(answers(&tell(&mut app, 1, asks(6, "Ada", Some(&ada)))).is_empty());
@@ -802,13 +806,34 @@ mod tests {
         // A no is taken at any time.
         assert_eq!(answers(&press(&mut app, Room::DeclinePressed(2))), [(2, false)]);
 
+        // Trust in the menu of a row that moved slides under no finger.
+        let says = |word| Effect::Room(room::Command::Trust { peer: 1, word });
+        assert!(!app.room.is_settled(1));
+        assert!(press(&mut app, Room::TrustPressed(1, Word::Trust)).contains(&says(Word::Trust)));
+
         super::super::settle_rows(&mut app);
         let mut wishes = standing(None);
         wishes.wished = true;
         let _ = tell(&mut app, 1, Heard::Trust { peer: 1, standing: wishes, news: None });
-        let says = |word| Effect::Room(room::Command::Trust { peer: 1, word });
         assert!(!press(&mut app, Room::TrustPressed(1, Word::Trust)).contains(&says(Word::Trust)));
         super::super::settle_rows(&mut app);
         assert!(press(&mut app, Room::TrustPressed(1, Word::Trust)).contains(&says(Word::Trust)));
+    }
+
+    #[test]
+    fn a_friend_that_asks_while_it_is_in_the_room_is_said_to_be() {
+        use super::super::room::Message as Room;
+
+        let ada = test_friend(1, "Ada");
+        let mut app = app_hosting(vec![ada.clone()]);
+        let _ = send(&mut app, Message::JoiningChosen(Joining::Ask));
+        let _ = tell(&mut app, 1, asks(1, "Ada", Some(&ada)));
+        assert!(!app.room.asks_again(&app.room.asking()[0]));
+        super::super::settle_rows(&mut app);
+        let _ = press(&mut app, Room::AcceptPressed(1));
+        let _ = tell(&mut app, 1, asks(2, "Ada", Some(&ada)));
+        let _ = tell(&mut app, 1, asks(3, "Ada", None));
+        let again = |app: &Model| app.room.asking().iter().map(|person| app.room.asks_again(person)).collect::<Vec<_>>();
+        assert_eq!(again(&app), [true, false]);
     }
 }

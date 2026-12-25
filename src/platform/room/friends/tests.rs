@@ -852,7 +852,9 @@ async fn a_stranger_at_the_door_is_told_the_same_whatever_it_says() {
         let mut letter = u16::try_from(said.len()).unwrap().to_be_bytes().to_vec();
         letter.extend(said.bytes());
         send.write_all(&letter).await.unwrap();
-        assert!(recv.read_to_end(64).await.is_err(), "it answers nothing");
+        // The door goes with its stream, or a moment after it.
+        let answer = recv.read_to_end(64).await.unwrap_or_default();
+        assert!(answer.is_empty(), "it answers nothing");
         ends.push(connection.closed().await.to_string());
     }
     assert!(ends.windows(2).all(|two| two[0] == two[1]), "{ends:?}");
