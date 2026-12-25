@@ -754,6 +754,12 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
     /// Fills the ring, reports the position and the end, and looks after
     /// the output.
     fn advance(&mut self) {
+        // While songs overlap as well: a server that hangs is to be noticed.
+        if self.playing
+            && let Some(output) = &self.output
+        {
+            output.tend();
+        }
         if self.output.as_ref().is_some_and(Output::failed)
             || (!self.overlaps() && self.device_left())
         {

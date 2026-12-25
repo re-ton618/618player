@@ -4,16 +4,14 @@
 //! The system's default is CPAL's: ALSA's `default` on Linux, which the
 //! desktop's sound server stands behind, and follows the system's choice by
 //! itself. The devices to choose from are the sound server's on Linux
-//! (PulseAudio, or PipeWire in its place), as ALSA knows cards and not what
-//! the desktop plays on; elsewhere they are the same host's.
-
-use std::time::Duration;
+//! ([`super::pulse`]), as ALSA knows cards and not what the desktop plays
+//! on; elsewhere they are the same host's.
 
 use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::HostId;
 
-/// The host of the system's default output, named: `cpal::default_host` is
-/// another one on Linux, as the devices to choose from are PulseAudio's.
+/// The host of the system's default output, named: which one CPAL takes for
+/// the default is up to what it is built with.
 #[cfg(target_os = "linux")]
 const SYSTEM: HostId = HostId::Alsa;
 #[cfg(target_os = "windows")]
@@ -32,7 +30,7 @@ pub(crate) struct Device {
     pub(crate) name: String,
 }
 
-/// A device that is there, and what it is best opened with.
+/// A device of CPAL's that is there, and what it is best opened with.
 pub(super) struct Found {
     pub(super) device: cpal::Device,
     /// What it calls itself, when it could be asked. The system's default is
@@ -40,10 +38,6 @@ pub(super) struct Found {
     pub(super) name: Option<String>,
     pub(super) config: cpal::StreamConfig,
     pub(super) sample_format: cpal::SampleFormat,
-    /// How long opening it may take, where that has to be bounded.
-    pub(super) patience: Option<Duration>,
-    /// Where it is, when a stream on it is not told that it goes.
-    pub(super) place: Option<Place>,
 }
 
 impl Found {
@@ -56,8 +50,6 @@ impl Found {
             sample_format: supported.sample_format(),
             config: supported.into(),
             device,
-            patience: None,
-            place: None,
         })
     }
 }
@@ -80,16 +72,8 @@ pub(super) fn find(chosen: Option<&str>) -> Result<Found, String> {
         return Found::of(device, None);
     };
     let id: cpal::DeviceId = id.parse().map_err(|error| format!("audio output: {error}"))?;
-    #[cfg(target_os = "linux")]
-    if id.host() == HostId::PulseAudio {
-        return server::find(&id);
-    }
-    by_id(&id)
-}
-
-fn by_id(id: &cpal::DeviceId) -> Result<Found, String> {
     let device = host(id.host())?
-        .device_by_id(id)
+        .device_by_id(&id)
         .ok_or_else(|| "the audio output device is not connected".to_owned())?;
     let name = name_of(|| device.description());
     Found::of(device, name)
@@ -99,11 +83,11 @@ fn host(id: HostId) -> Result<cpal::Host, String> {
     cpal::host_from_id(id).map_err(|error| format!("audio output: {error}"))
 }
 
-/// The devices there are now. This asks the system, which may take a
-/// moment: not on the UI's thread.
-pub(crate) fn list() -> Vec<Device> {
+/// The devices there are now; none when they cannot be told. This asks the
+/// system, which may take a moment: not on the UI's thread.
+pub(crate) fn list() -> Option<Vec<Device>> {
     #[cfg(target_os = "linux")]
-    let listed = server::list();
+    let listed = super::pulse::list();
     #[cfg(not(target_os = "linux"))]
     let listed = host(SYSTEM).and_then(|host| {
         let devices = host
@@ -119,10 +103,10 @@ pub(crate) fn list() -> Vec<Device> {
             .collect())
     });
     match listed {
-        Ok(devices) => told_apart(devices),
+        Ok(devices) => Some(told_apart(devices)),
         Err(error) => {
-            eprintln!("Output devices not listed: {error}");
-            Vec::new()
+            crate::platform::report_error(&format!("Output devices not listed: {error}"));
+            None
         }
     }
 }
@@ -153,7 +137,12 @@ pub(super) fn or_default<T>(
     }
 }
 
-/// What one look for a chosen device finds.
+/// What one look for a chosen device finds. Only Linux's sound servers move
+/// a stream without a word: elsewhere it breaks, and none is looked for.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "a stream is told that its device goes")
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Look {
     There,
@@ -163,213 +152,6 @@ pub(super) enum Look {
     /// Not there now. A headset that changes its profile is gone for a
     /// moment too.
     Gone,
-}
-
-/// Only Linux's sound servers move a stream without a word.
-#[cfg(not(target_os = "linux"))]
-pub(super) enum Place {}
-
-#[cfg(not(target_os = "linux"))]
-impl Place {
-    pub(super) fn look(&self) -> Look {
-        match *self {}
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub(super) use server::Place;
-
-/// The desktop's sound server, asked over a connection of the app's own,
-/// which is made with the first question: one who plays on the system's
-/// default and never opens the list has none.
-#[cfg(target_os = "linux")]
-mod server {
-    use std::ffi::CString;
-    use std::pin::pin;
-    use std::sync::{Arc, Mutex, PoisonError, mpsc};
-    use std::task::{Context, Poll, Wake, Waker};
-    use std::thread::Thread;
-    use std::time::{Duration, Instant};
-
-    use pulseaudio::{Client, ClientError, protocol::PulseError};
-
-    use super::{Device, Found, Look};
-
-    /// How long the server may take to answer, and to take a stream.
-    const PATIENCE: Duration = Duration::from_secs(2);
-    /// The parts of a second the server asks for at a time. It would else
-    /// hold two seconds of sound, and a pause or a new volume would be heard
-    /// that much later; it holds two to three of these, about what the
-    /// system's default does.
-    const PERIODS_PER_SECOND: u32 = 40;
-    /// The sink a server makes up while it has none.
-    const NO_SINK: &str = "auto_null";
-
-    static CLIENT: Mutex<Option<Client>> = Mutex::new(None);
-
-    /// A sink as it was found: one that goes and comes back has the same
-    /// name and another index.
-    pub(in crate::audio) struct Place {
-        name: CString,
-        index: u32,
-    }
-
-    impl Place {
-        /// The server moves the streams of a sink that goes to another one,
-        /// and CPAL passes over its word on that. A server that does not
-        /// answer tells nothing: the stream itself breaks then.
-        pub(in crate::audio) fn look(&self) -> Look {
-            self.found(&index_of(&self.name))
-        }
-
-        fn found(&self, index: &Result<u32, ClientError>) -> Look {
-            match index {
-                Ok(index) if *index != self.index => Look::Back,
-                Err(error) if is_missing(error) => Look::Gone,
-                _ => Look::There,
-            }
-        }
-    }
-
-    fn is_missing(error: &ClientError) -> bool {
-        matches!(error, ClientError::ServerError(PulseError::NoEntity))
-    }
-
-    fn index_of(name: &CString) -> Result<u32, ClientError> {
-        ask(|client| {
-            let name = name.clone();
-            async move { client.lookup_sink_by_name(name).await }
-        })
-    }
-
-    pub(super) fn list() -> Result<Vec<Device>, String> {
-        let sinks = ask(|client| async move { client.list_sinks().await })
-            .map_err(|error| error.to_string())?;
-        Ok(sinks
-            .into_iter()
-            .filter(|sink| sink.name.as_bytes() != NO_SINK.as_bytes())
-            .map(|sink| {
-                let called = sink.description.as_ref().unwrap_or(&sink.name);
-                let id = cpal::DeviceId::new(
-                    cpal::HostId::PulseAudio,
-                    sink.name.to_string_lossy(),
-                );
-                Device {
-                    id: id.to_string(),
-                    name: called.to_string_lossy().into_owned(),
-                }
-            })
-            .collect())
-    }
-
-    pub(super) fn find(id: &cpal::DeviceId) -> Result<Found, String> {
-        let name = CString::new(id.id()).map_err(|error| error.to_string())?;
-        // Before CPAL is asked, which connects anew each time.
-        let index = index_of(&name).map_err(|error| {
-            if is_missing(&error) {
-                "the audio output device is not connected".to_owned()
-            } else {
-                format!("audio output: {error}")
-            }
-        })?;
-        let mut found = super::by_id(id)?;
-        let period = (found.config.sample_rate / PERIODS_PER_SECOND).max(1);
-        found.config.buffer_size = cpal::BufferSize::Fixed(period);
-        found.patience = Some(PATIENCE);
-        found.place = Some(Place { name, index });
-        Ok(found)
-    }
-
-    /// The server's answer to `question`; asked again over a new connection
-    /// when the kept one is dead, as after the server started anew.
-    fn ask<T, F>(question: impl Fn(Client) -> F) -> Result<T, ClientError>
-    where
-        F: Future<Output = Result<T, ClientError>>,
-    {
-        let mut kept = CLIENT.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(client) = &*kept {
-            match wait_for(question(client.clone())) {
-                Err(error) if !matches!(error, ClientError::ServerError(_)) => *kept = None,
-                answer => return answer,
-            }
-        }
-        let client = connect()?;
-        let answer = wait_for(question(client.clone()));
-        *kept = Some(client);
-        answer
-    }
-
-    /// Connects on a thread of its own: the server's greeting is waited for
-    /// with no bound.
-    fn connect() -> Result<Client, ClientError> {
-        let (sender, connected) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("sound-server".to_owned())
-            .spawn(move || {
-                let _ = sender.send(Client::from_env(c"618 Player"));
-            })?;
-        connected
-            .recv_timeout(PATIENCE)
-            .unwrap_or(Err(ClientError::ServerUnavailable))
-    }
-
-    struct Unpark(Thread);
-
-    impl Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-
-    /// Waits for `answer` on this thread, at most [`PATIENCE`].
-    fn wait_for<T>(
-        answer: impl Future<Output = Result<T, ClientError>>,
-    ) -> Result<T, ClientError> {
-        let deadline = Instant::now() + PATIENCE;
-        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
-        let mut context = Context::from_waker(&waker);
-        let mut answer = pin!(answer);
-        loop {
-            if let Poll::Ready(answer) = answer.as_mut().poll(&mut context) {
-                return answer;
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(ClientError::ServerUnavailable);
-            }
-            std::thread::park_timeout(left);
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn a_look_tells_a_sink_that_is_gone_from_one_that_is_back_and_no_answer_from_both() {
-            let place = Place {
-                name: c"headset".to_owned(),
-                index: 7,
-            };
-            assert_eq!(place.found(&Ok(7)), Look::There);
-            assert_eq!(place.found(&Ok(9)), Look::Back);
-            let missing = ClientError::ServerError(PulseError::NoEntity);
-            assert_eq!(place.found(&Err(missing)), Look::Gone);
-            assert_eq!(place.found(&Err(ClientError::Disconnected)), Look::There);
-        }
-
-        #[test]
-        fn an_answer_from_another_thread_is_waited_for() {
-            let (sender, receiver) = tokio::sync::oneshot::channel();
-            let asked = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(20));
-                let _ = sender.send(7);
-            });
-            let answer = wait_for(async { receiver.await.map_err(|_| ClientError::Disconnected) });
-            assert_eq!(answer.unwrap(), 7);
-            asked.join().unwrap();
-        }
-    }
 }
 
 #[cfg(test)]
