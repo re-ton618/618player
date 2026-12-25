@@ -127,7 +127,7 @@ impl Standing {
         }
     }
 
-    /// The play of this number begins.
+    /// The play of this number is on, and heard.
     pub(super) fn plays(&mut self, play: u64) {
         self.news.take_if(|(_, until)| until.is_some_and(|until| play >= until));
     }
@@ -178,6 +178,7 @@ impl State {
         };
         let not_taken = match news {
             Hands::NotTaken(peer) => Some(format!("{} does not take the room. You are still the host.", name(peer))),
+            Hands::Vanished(peer) => Some(format!("{} is not there any more. You are still the host.", name(peer))),
             Hands::NotGiven(peer) => Some(format!(
                 "The room could not go to {}: too many of the others are out of reach or use an older version.",
                 name(peer)
@@ -222,7 +223,12 @@ impl State {
                         asked.take_if(|asked| *asked != Question::Lost);
                         false
                     }
-                    Hands::NotTaken(_) | Hands::NotGiven(_) | Hands::Gave(_) | Hands::Paused | Hands::GoesOn => false,
+                    Hands::NotTaken(_)
+                    | Hands::Vanished(_)
+                    | Hands::NotGiven(_)
+                    | Hands::Gave(_)
+                    | Hands::Paused
+                    | Hands::GoesOn => false,
                 };
                 // As who asks to join is heard: the user may be looking
                 // elsewhere, and has a minute.
@@ -230,7 +236,7 @@ impl State {
             }
             Place::Hosting { standing, play, .. } => {
                 match news {
-                    Hands::NotTaken(_) | Hands::NotGiven(_) => {
+                    Hands::NotTaken(_) | Hands::Vanished(_) | Hands::NotGiven(_) => {
                         let play = play.map_or(0, |(_, play)| play);
                         standing.offered = None;
                         standing.news = not_taken.map(|said| for_a_while(said, play));
@@ -742,14 +748,19 @@ impl State {
         }
     }
 
+    /// Whether this player's user gave the room it hosts to another.
+    pub(in crate::app) fn is_given_away(&self) -> bool {
+        matches!(&self.place, Place::Hosting { standing, .. } if standing.gave)
+    }
+
     /// The user's own song is to play to its end before the room is heard, when
-    /// it was `playing` as the room, which was theirs, became another's; else
-    /// they hear the room at once.
-    pub(in crate::app) fn tune_in_after(&mut self, playing: bool) {
+    /// it was `playing` as the room, which was theirs, became another's. When
+    /// it was not, they hear the room at once if that is what they asked for,
+    /// `at_once`, and else once they say so.
+    pub(in crate::app) fn tune_in_after(&mut self, playing: bool, at_once: bool) {
         if let Place::Guest { hearing, .. } = &mut self.place {
             hearing.tunes_in = playing && hearing.sound && !hearing.tuned;
-            // Paused, there is nothing it waits for.
-            hearing.tuned |= !playing && hearing.sound;
+            hearing.tuned |= at_once && !playing && hearing.sound;
         }
     }
 

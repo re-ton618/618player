@@ -1359,6 +1359,11 @@ async fn host(
                             listening = emit(Heard::Hands(Hands::NotTaken(peer)));
                         }
                     }
+                    Turns::Vanished(member) => {
+                        if let Some(peer) = peer_of(member) {
+                            listening = emit(Heard::Hands(Hands::Vanished(peer)));
+                        }
+                    }
                     Turns::NotGiven(member) => {
                         if let Some(peer) = peer_of(member) {
                             listening = emit(Heard::Hands(Hands::NotGiven(peer)));
@@ -1948,6 +1953,8 @@ async fn serve(
     // plays, and the streams it is being sent files on: one a track,
     // cut short when its end here is dropped.
     let mut offered: Vec<Arc<Sent>> = Vec::new();
+    // Which of them it was last told follows what plays.
+    let mut follows: Option<u32> = None;
     let mut keeping = kept;
     let mut sending: HashMap<u32, oneshot::Sender<()>> = HashMap::new();
     // Whether it may ask for tracks of its own to be queued, what it asked
@@ -2050,6 +2057,7 @@ async fn serve(
             offered.retain(|sent| {
                 let still = carried.iter().any(|(carried, _)| carried.track == sent.track);
                 if !still {
+                    follows.take_if(|follows| *follows == sent.track);
                     sending.remove(&sent.track);
                     frames.push(Frame::Gone { track: sent.track }.written().into());
                 }
@@ -2066,11 +2074,19 @@ async fn serve(
                 {
                     frames.push(Frame::Gains { track, gains }.written().into());
                 }
+                let size = sent.size;
                 if offered.iter().any(|had| had.track == track) {
+                    // It played, or followed before another did.
+                    if next && follows != Some(track) {
+                        follows = Some(track);
+                        frames.push(Frame::Offer { track, size, next }.written().into());
+                    }
                     continue;
                 }
+                if next {
+                    follows = Some(track);
+                }
                 offered.push(Arc::clone(sent));
-                let size = sent.size;
                 // A guest that may have the song itself is told what it
                 // is, and sent nothing of the file before it wants it.
                 let named = sent.song.as_ref().filter(|_| own && sent.is_sent());
@@ -2817,6 +2833,7 @@ async fn guest(
                     }
                     // A host's to know.
                     Turns::NotTaken(_)
+                    | Turns::Vanished(_)
                     | Turns::NotGiven(_)
                     | Turns::Gave(_)
                     | Turns::Paused
@@ -3052,6 +3069,7 @@ impl Teller {
             | Heard::Received { track, .. }
             | Heard::Owned { track, .. }
             | Heard::Withdrawn(track)
+            | Heard::Follows(Some(track))
             | Heard::Timed(Some(Timing { track, .. })) => *track = self.number_of(*track),
             _ => {}
         }
@@ -3454,7 +3472,7 @@ async fn listen(
                             following = Some(track);
                         }
                         if tracks.contains_key(&track) {
-                            None
+                            next.then_some(Heard::Follows(Some(track)))
                         } else if !(1..=MOST_TRACK).contains(&size) {
                             note(format_args!("track {track} is not taken: {size} bytes"));
                             Some(Heard::Refused { track, size })
@@ -3547,6 +3565,12 @@ async fn listen(
                         None
                     }
                     Some(Frame::Gone { track }) => {
+                        if following == Some(track) {
+                            following = None;
+                            if !heard.heard(Heard::Follows(None)) {
+                                break;
+                            }
+                        }
                         // What is whole stays: it played, and may be kept.
                         // So does what this player played of its own.
                         let partial = tracks.get(&track).is_some_and(|taking| {
@@ -5054,9 +5078,39 @@ mod tests {
             match ada.heard().await {
                 Heard::Timed(None) => break,
                 Heard::Timed(Some(_)) => {}
+                Heard::Follows(None) => {}
                 other => panic!("not what a guest is told: {other:?}"),
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_is_told_each_time_what_follows_is_another_also_one_it_has() {
+        let folder = tempfile::tempdir().unwrap();
+        let [one, two, three] = ["one", "two", "three"].map(|name| file(folder.path(), name, 50_000).0);
+        let clock = Clock::default();
+        hears(&clock, &one, true);
+        let (host, mut ada) = room_with_ada(clock.clone(), folder.path().join("arrived")).await;
+        let carry = |playing: &PathBuf, next: Option<&PathBuf>| Command::Carry {
+            playing: Some(playing.clone()),
+            next: next.cloned(),
+        };
+        let follows = |heard: &Heard| match heard {
+            Heard::Offered { track, next: true, .. } => Some(Some(*track)),
+            Heard::Follows(track) => Some(*track),
+            _ => None,
+        };
+        host.send(carry(&one, Some(&two)));
+        assert_eq!(until(&mut ada, follows).await, Some(2));
+        host.send(carry(&two, Some(&three)));
+        assert_eq!(until(&mut ada, follows).await, Some(3));
+        // Back to the first: the third is taken back, and the second is next.
+        host.send(carry(&one, Some(&two)));
+        assert_eq!(until(&mut ada, follows).await, None);
+        assert_eq!(until(&mut ada, follows).await, Some(2));
+        // And nothing, as when the second was taken out of the queue.
+        host.send(carry(&one, None));
+        assert_eq!(until(&mut ada, follows).await, None);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5099,6 +5153,8 @@ mod tests {
             playing: None,
             next: Some(two.clone()),
         });
+        // Nothing follows for a moment, then this does.
+        assert_eq!(ada.heard().await, Heard::Follows(None));
         let Heard::Offered { track: 2, source: second, next: true } = ada.heard().await else {
             panic!("not offered");
         };
@@ -5106,6 +5162,7 @@ mod tests {
             playing: None,
             next: None,
         });
+        assert_eq!(ada.heard().await, Heard::Follows(None));
         assert_eq!(ada.heard().await, Heard::Withdrawn(2));
         assert!(second.is_gone() && !second.path().exists());
         assert!(source.path().exists());

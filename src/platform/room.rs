@@ -304,8 +304,10 @@ pub(crate) enum Hands {
     AskedNoMore,
     OfferedNoMore,
     /// To the host: the guest it offered the room to does not take it; or
-    /// would, and too many others could not follow it.
+    /// is not heard of any more; or would, and too many others could not
+    /// follow it.
     NotTaken(u64),
+    Vanished(u64),
     NotGiven(u64),
     /// To the host: the guest has the room from here on, once it is there.
     Gave(u64),
@@ -600,6 +602,9 @@ pub(crate) enum Heard {
         source: Arriving,
         next: bool,
     },
+    /// To a guest: what follows what plays is this track now, which was
+    /// offered before, or nothing any more.
+    Follows(Option<u32>),
     /// To a guest: how loud a track is, by the host's word: before it is
     /// offered, and again when its host knows more.
     Gains { track: u32, gains: Gains },

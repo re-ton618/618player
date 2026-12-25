@@ -311,6 +311,8 @@ pub(crate) enum News {
     OfferedNoMore,
     /// The guest does not take the room, or did not answer.
     NotTaken(MemberId),
+    /// Nothing is heard any more of the guest that was offered the room.
+    Vanished(MemberId),
     /// The guest would take the room, and it is not given away: too many
     /// others are out of reach, or from before this, to follow it.
     NotGiven(MemberId),
@@ -1433,8 +1435,9 @@ impl Room {
         // One of whom nothing is heard any more answers nothing either.
         let quiet = |offer: &Offer| now >= offer.since + SILENT && !lead.is_kept(offer.to, me, awake, SILENT);
         if let Some(offer) = lead.offer.filter(|offer| now >= offer.since + ANSWER || quiet(offer)) {
+            let news = if quiet(&offer) { News::Vanished } else { News::NotTaken };
             lead.offer = None;
-            step.news.push(News::NotTaken(offer.to));
+            step.news.push(news(offer.to));
         }
         lead.settle(&self.roster, books, me);
         while books.before.is_none()

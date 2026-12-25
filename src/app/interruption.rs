@@ -46,12 +46,22 @@ pub(super) struct State {
     /// The sound is another's for a while.
     away: bool,
     held: Option<Held>,
+    /// Sound was last ended by something other than the app's own button, and
+    /// none was started since.
+    quiet: bool,
 }
 
 impl State {
     /// Whether playback is paused only until an interruption is over.
     pub(super) const fn waiting(&self) -> bool {
         self.held.is_some()
+    }
+
+    /// Whether the app may begin to sound without another word of its user:
+    /// not after their headphones went, a sleep timer ran out or the system's
+    /// controls paused it, nor while a call has the sound.
+    pub(super) const fn lets_sound(&self) -> bool {
+        !self.quiet && !self.away && self.held.is_none()
     }
 
     /// The pause button was pressed: what waits, if anything does, waits
@@ -72,6 +82,7 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     match message {
         Message::StayPaused => {
             model.interruption.held = None;
+            model.interruption.quiet = true;
             pause(model)
         }
         Message::Play => {
@@ -122,6 +133,7 @@ pub(super) fn settle(model: &mut Model, had_guests: bool) -> Vec<Effect> {
     if !as_left {
         model.interruption.held = None;
     }
+    model.interruption.quiet &= !room::sounding(model);
     if model.interruption.away && had_guests && !has_guests(model) {
         return hold(model);
     }

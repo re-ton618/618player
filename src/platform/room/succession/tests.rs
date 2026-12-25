@@ -748,10 +748,10 @@ fn an_offer_goes_with_the_guest_it_was_made_to() {
     world.player(1).says = None;
     world.tell(0, Input::Offers(Some(1)));
     world.run(20);
-    assert_eq!(world.heard(0, News::NotTaken(1)), 0, "it is there, and may take a minute");
+    assert_eq!(world.heard(0, News::Vanished(1)), 0, "it is there, and may take a minute");
     world.dies(1);
     world.run(10);
-    assert_eq!(world.heard(0, News::NotTaken(1)), 1);
+    assert_eq!((world.heard(0, News::Vanished(1)), world.heard(0, News::NotTaken(1))), (1, 0));
     // Another can have it at once.
     world.tell(0, Input::Offers(Some(2)));
     world.until(20, |world| world.host() == Some(2));

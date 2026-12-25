@@ -10,6 +10,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.graphics.drawable.Icon;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -374,6 +375,9 @@ public final class Room {
         PendingIntent pressed = PendingIntent.getService(app, yes ? 1 : 2,
                 new Intent(app, RoomService.class)
                         .setAction(ACTION_ANSWER)
+                        // Its own for each: the button of one that is still seen would
+                        // otherwise answer for the next.
+                        .setData(Uri.fromParts("room", question.session + "/" + question.who, null))
                         .putExtra(SESSION, question.session)
                         .putExtra(WHO, question.who)
                         .putExtra(YES, yes),
