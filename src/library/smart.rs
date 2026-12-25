@@ -90,7 +90,8 @@ pub(crate) enum Limit {
     /// After so many songs.
     Songs(NonZeroU32),
     /// When it plays so many minutes: a song that would make it longer is
-    /// passed over, and so is one of which nothing tells how long it is.
+    /// passed over, but for the first, and so is one of which nothing tells
+    /// how long it is.
     Minutes(NonZeroU32),
 }
 
@@ -119,35 +120,59 @@ impl Smart {
     /// The ids of those of `tracks` that are in it at `now`, in its order:
     /// of songs whose files are there.
     pub(crate) fn fill(&self, tracks: &[Track], now: Moment) -> Vec<i64> {
+        self.songs(tracks, now, true).into_iter().map(|track| track.id).collect()
+    }
+
+    /// How many songs [`Self::fill`] gives, and how long they play.
+    pub(crate) fn count(&self, tracks: &[Track], now: Moment) -> (usize, u64) {
+        let songs = self.songs(tracks, now, false);
+        (songs.len(), songs.iter().filter_map(|track| track.duration_ms).sum())
+    }
+
+    /// Those of `tracks` that are in it: in its order where that is
+    /// `ordered`, else in it only as far as the limit asks for it.
+    fn songs<'t>(&self, tracks: &'t [Track], now: Moment, ordered: bool) -> Vec<&'t Track> {
         let sieve = Sieve::of(&self.rules, now);
         let present = tracks.iter().filter(|track| track.present && sieve.lets(track));
         let limit = self.limit;
+        let present: Vec<&Track> = present.collect();
+        let whole = match limit {
+            None => true,
+            Some(Limit::Songs(most)) => present.len() <= most.get() as usize,
+            Some(Limit::Minutes(_)) => false,
+        };
+        if whole && !ordered {
+            return present;
+        }
         let mut order = match self.by {
             By::Random(number) => {
                 let day = u64::from(now.local().date().to_epoch_days().unsigned_abs());
                 let of = mixed(day << 32 | u64::from(number));
                 let mut drawn: Vec<(u64, &Track)> =
-                    present.map(|track| (mixed(of ^ track.id.cast_unsigned()), track)).collect();
+                    present.into_iter().map(|track| (mixed(of ^ track.id.cast_unsigned()), track)).collect();
                 sort_first(&mut drawn, limit, |left, right| {
                     left.0.cmp(&right.0).then_with(|| left.1.id.cmp(&right.1.id))
                 });
                 drawn.into_iter().map(|(_, track)| track).collect()
             }
             _ => {
-                let mut order: Vec<&Track> = present.collect();
+                let mut order = present;
                 sort_first(&mut order, limit, |left, right| self.compare(left, right));
                 order
             }
         };
         if let Some(Limit::Minutes(minutes)) = limit {
             let mut left_ms = u64::from(minutes.get()) * 60_000;
+            // A limit shorter than every song still leaves one.
+            let mut first = true;
             order.retain(|track| {
-                let fits = track.duration_ms.filter(|&ms| ms <= left_ms);
-                left_ms -= fits.unwrap_or(0);
+                let fits = track.duration_ms.filter(|&ms| first || ms <= left_ms);
+                left_ms = left_ms.saturating_sub(fits.unwrap_or(0));
+                first &= fits.is_none();
                 fits.is_some()
             });
         }
-        order.into_iter().map(|track| track.id).collect()
+        order
     }
 
     fn compare(&self, left: &Track, right: &Track) -> Ordering {
@@ -236,6 +261,8 @@ impl Smart {
 /// Sorts `order` as `compare` has it: under a limit of so many, no further
 /// than those, and the rest go.
 fn sort_first<T>(order: &mut Vec<T>, limit: Option<Limit>, compare: impl Fn(&T, &T) -> Ordering) {
+    #[cfg(test)]
+    tests::SORTS.set(tests::SORTS.get() + 1);
     if let Some(Limit::Songs(most)) = limit {
         let most = most.get() as usize;
         if most < order.len() {
@@ -302,6 +329,11 @@ mod tests {
     use crate::library::rules::{Condition, Test};
     use crate::library::track::Metadata;
     use crate::library::track::tests::track_at;
+
+    thread_local! {
+        /// How many playlists were sorted.
+        pub(super) static SORTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
 
     const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
     /// 14 November 2023, 12:00 UTC.
@@ -386,6 +418,35 @@ mod tests {
         assert_eq!(smart.fill(&tracks, NOW), [1, 4]);
         smart.limit = Some(Limit::Minutes(some(12)));
         assert_eq!(smart.fill(&tracks, NOW), [1, 2, 5]);
+        // The first that tells its length is in it however long it is.
+        smart.limit = Some(Limit::Minutes(some(3)));
+        assert_eq!(smart.fill(&tracks, NOW), [1]);
+        assert_eq!(smart.fill(&tracks[2..], NOW), [4]);
+        smart.descending = true;
+        assert_eq!(smart.fill(&tracks, NOW), [5]);
+    }
+
+    #[test]
+    fn what_it_holds_is_counted_as_it_is_filled_and_sorted_only_for_its_limit() {
+        let tracks: Vec<Track> =
+            (1..=9).map(|id| song(id, "A", (id != 4).then_some(id as u64))).collect();
+        let limits = [
+            (None, 0),
+            (Some(Limit::Songs(some(9))), 0),
+            (Some(Limit::Songs(some(3))), 1),
+            (Some(Limit::Minutes(some(12))), 1),
+        ];
+        for by_what in [By::Length, By::Random(3)] {
+            for (limit, sorts) in limits {
+                let smart = Smart { limit, ..by(by_what, true) };
+                let before = SORTS.get();
+                let counted = smart.count(&tracks, NOW);
+                assert_eq!(SORTS.get() - before, sorts, "{limit:?}");
+                let songs = smart.fill(&tracks, NOW);
+                let ms = songs.iter().filter_map(|&id| tracks[id as usize - 1].duration_ms).sum();
+                assert_eq!(counted, (songs.len(), ms), "{limit:?}");
+            }
+        }
     }
 
     #[test]

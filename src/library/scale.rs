@@ -79,7 +79,7 @@ fn metadata(index: usize) -> Metadata {
 }
 
 /// The `index`th track of the made-up library, as the model holds it.
-pub(super) fn generated_track(index: usize) -> Track {
+pub(crate) fn generated_track(index: usize) -> Track {
     let relative_path = relative_path(index);
     Track::new(
         FileRecord {

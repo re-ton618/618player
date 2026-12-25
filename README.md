@@ -112,7 +112,8 @@ artist:bjork year:1990-1999 genre:"post rock" rating:>=4 fav -live
 
 **+** in the Playlists tab makes a smart playlist: one that fills itself by
 such rules, in an order and up to a length you choose. Any search can be
-kept as one, there or with `>save search`.
+kept as one, there or with `>save search`. Sorted at random, it is in a new
+order each day.
 
 A `>` runs commands instead: `>stats`, `>theme nord`, or anything the keys do.
 

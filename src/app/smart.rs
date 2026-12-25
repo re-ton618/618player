@@ -14,7 +14,7 @@ use super::view::total_duration;
 use super::{Effect, Listing, Message as AppMessage, Model, room};
 use crate::library::rules::{Condition, Field, Kind as Asks, Rules, Test};
 use crate::library::smart::{By, Kept, Limit, Smart};
-use crate::library::{LibraryCommand, Moment, SortColumn, SortDirection, asked, search_rules, typed};
+use crate::library::{LibraryCommand, Moment, SortColumn, SortDirection, asked, search_rules, typed, unread_filters};
 
 /// How often the clock is looked at for a new day, while something shown
 /// is another one then.
@@ -48,6 +48,8 @@ pub(super) enum Message {
     Closed,
     /// It may be another day.
     ClockLookedAt,
+    /// The next of the playlists that are behind may be filled.
+    FillNext,
 }
 
 /// What a rule asks of its field, beside the value it is typed.
@@ -294,7 +296,7 @@ pub(super) const fn by_label(by: By) -> (&'static str, [&'static str; 2]) {
         By::LastPlayed => ("Last played", ["Longest ago first", "Latest first"]),
         By::FileChanged => ("File changed", ["Oldest first", "Newest first"]),
         By::Length => ("Length", ["Shortest first", "Longest first"]),
-        By::Random(_) => ("Random", ["", ""]),
+        By::Random(_) => ("Random, new each day", ["", ""]),
     }
 }
 
@@ -358,6 +360,8 @@ pub(super) struct Editor {
     pub(super) limits: Limits,
     /// How many of them, as it is typed.
     pub(super) limit: String,
+    /// What of the search it is made of could not be read.
+    left_out: Option<String>,
     /// What the playlist would hold: how many songs, and how long they play.
     holds: (usize, u64),
 }
@@ -391,6 +395,7 @@ impl Editor {
             descending: smart.descending,
             limits,
             limit,
+            left_out: None,
             holds: (0, 0),
         }
     }
@@ -404,6 +409,19 @@ impl Editor {
 
     pub(super) fn is_new(&self) -> bool {
         self.of.is_none()
+    }
+
+    /// Says what of the search `typed` is not among its rules.
+    fn leave_out(&mut self, typed: &str) {
+        let unread: Vec<String> =
+            unread_filters(typed).map(|(filter, _)| format!("\u{201c}{filter}\u{201d}")).collect();
+        self.left_out = (!unread.is_empty()).then(|| {
+            format!("Left out of the rules, as it could not be read: {}", unread.join(", "))
+        });
+    }
+
+    pub(super) fn left_out(&self) -> Option<&str> {
+        self.left_out.as_deref()
     }
 
     pub(super) fn rules(&self) -> &[Rule] {
@@ -503,7 +521,9 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
         Message::FromSearchPressed => {
             let typed = model.search_query.trim().to_owned();
             let smart = plain(model, search_rules(&typed).conditions);
-            model.playlists.editor = Some(Editor::open(None, typed, &smart));
+            let mut editor = Editor::open(None, typed.clone(), &smart);
+            editor.leave_out(&typed);
+            model.playlists.editor = Some(editor);
         }
         Message::EditPressed(id) => {
             let playlist = model.playlists.find(id);
@@ -531,8 +551,15 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
         }
         Message::SavePressed => return save(model),
         Message::Closed => model.playlists.editor = None,
-        // The day is asked for after every message ([`sync`]).
-        Message::ClockLookedAt => return Vec::new(),
+        // It holds the same songs whatever it is called.
+        Message::NameChanged(name) => {
+            if let Some(editor) = &mut model.playlists.editor {
+                editor.name = name;
+            }
+            return Vec::new();
+        }
+        // Both are done after every message ([`sync`]).
+        Message::ClockLookedAt | Message::FillNext => return Vec::new(),
         change => {
             if let Some(editor) = &mut model.playlists.editor {
                 edit(editor, change, now);
@@ -576,16 +603,18 @@ fn plain(model: &Model, conditions: Vec<Condition>) -> Smart {
 /// Has the open editor say what `change` has it say.
 fn edit(editor: &mut Editor, change: Message, now: Moment) {
     match change {
-        Message::NameChanged(name) => editor.name = name,
         Message::AllChosen(all) => editor.all = all,
         Message::RuleAdded => editor.add(),
         Message::RuleRemoved(key) => editor.rules.retain(|rule| rule.key != key),
         Message::FieldChosen(key, field) => {
             if let Some(rule) = editor.rule_mut(key) {
                 rule.field = field;
-                // What was asked stays where it can be asked of this, too.
-                if !Ask::of(field).contains(&rule.ask) || rule.condition().is_none() {
+                // What was asked stays where it can be asked of this, too,
+                // and the value where it is one of this.
+                if !Ask::of(field).contains(&rule.ask) {
                     rule.ask = Ask::of(field)[0];
+                }
+                if !rule.ask.takes_value() || rule.wrong() {
                     rule.value = String::new();
                 }
             }
@@ -629,9 +658,11 @@ fn edit(editor: &mut Editor, change: Message, now: Moment) {
         | Message::FromSearchPressed
         | Message::EditPressed(_)
         | Message::ShufflePressed(_)
+        | Message::NameChanged(_)
         | Message::SavePressed
         | Message::Closed
-        | Message::ClockLookedAt => {}
+        | Message::ClockLookedAt
+        | Message::FillNext => {}
     }
 }
 
@@ -641,10 +672,7 @@ fn count(model: &mut Model, now: Moment) {
         return;
     };
     if let Ok(smart) = editor.smart() {
-        let songs = smart.fill(&model.tracks, now);
-        let track = |id: &i64| model.track_positions.get(id).map(|&at| &model.tracks[at]);
-        let plays_ms = songs.iter().filter_map(track).filter_map(|track| track.duration_ms).sum();
-        editor.holds = (songs.len(), plays_ms);
+        editor.holds = smart.count(&model.tracks, now);
     }
 }
 
@@ -694,15 +722,41 @@ pub(super) fn sync(model: &mut Model) {
             model.mark_searched_stale();
         }
     }
-    let shown = model.tabs.shows(Kind::Playlists)
-        || model.room.picking() == Some(room::Picking::Playlist);
-    if shown && model.playlists.fill(&model.tracks, now) {
+    // One an update: the one that is seen, then the others, whose rows say
+    // how many songs they hold ([`bind`] has them go on).
+    if shows(model)
+        && let Some(id) = model.playlists.next_behind()
+    {
+        fill(model, id);
+    }
+}
+
+/// Fills the playlist of `id` where it is behind: before what it holds is
+/// used.
+pub(super) fn fill(model: &mut Model, id: i64) {
+    let now = (model.clock)();
+    let changed = model.playlists.fill(id, &model.tracks, now);
+    if changed && model.playlists.chosen().is_some_and(|chosen| chosen.id == id) {
         model.mark_stale(Listing::Playlist);
     }
 }
 
-/// Has the clock looked at while something is another one the next day.
+/// Whether the playlists are seen, and how many songs each holds.
+fn shows(model: &Model) -> bool {
+    model.tabs.shows(Kind::Playlists) || model.room.picking() == Some(room::Picking::Playlist)
+}
+
+/// Has the clock looked at while something is another one the next day,
+/// and the playlists that show filled, one a frame.
 pub(super) fn bind(store: Store) {
+    let filling = store.select(|model| shows(model).then(|| model.playlists.filling()).flatten());
+    effect(move || {
+        if filling.get().is_some() {
+            request_animation_frame(move |_| {
+                store.dispatch(AppMessage::Smart(Message::FillNext));
+            });
+        }
+    });
     let waits = store.select(|model| {
         model.search_follows_the_day()
             || (model.tabs.shows(Kind::Playlists) && model.playlists.follow_the_day())
@@ -768,8 +822,12 @@ mod tests {
     }
 
     fn keep(app: &mut Model, list: &[Smart]) {
-        let list = (1..).zip(list).map(|(id, smart)| playlist(id, Some(smart.clone().into())));
-        told(app, LibraryEvent::Playlists(list.collect()));
+        let kept = (1..).zip(list).map(|(id, smart)| playlist(id, Some(smart.clone().into())));
+        told(app, LibraryEvent::Playlists(kept.collect()));
+        // Each is filled in an update, where they show.
+        for _ in list {
+            let _ = update_app(app, AppMessage::Smart(Message::FillNext));
+        }
     }
 
     fn holds(app: &Model, id: i64) -> &[i64] {
@@ -995,5 +1053,153 @@ mod tests {
         assert!(holds(&app, 1).is_empty());
         let _ = update_app(&mut app, AppMessage::Tabs(tabs::Message::Open(Kind::Playlists)));
         assert_eq!(holds(&app, 1), [1, 3]);
+    }
+
+    #[test]
+    fn the_one_that_is_seen_is_filled_at_once_and_the_others_one_an_update() {
+        let mut app = app();
+        let list: Vec<Smart> = (0..4).map(|_| smart("genre:rock", By::Title)).collect();
+        keep(&mut app, &list);
+        let _ = update_app(&mut app, AppMessage::PlaylistChosen(3));
+        told(&mut app, LibraryEvent::Changed(vec![song(4, "Rock", 1980)]));
+        let filled = |app: &Model| -> Vec<i64> {
+            (1..=4).filter(|&id| holds(app, id) == [1, 3, 4]).collect()
+        };
+        assert_eq!(filled(&app), [3]);
+        assert_eq!(app.rows(Listing::Playlist).len(), 3);
+        let first = app.playlists.filling();
+        let _ = update_app(&mut app, AppMessage::Smart(Message::FillNext));
+        assert_eq!(filled(&app), [1, 3]);
+        // Told apart, so that the next is asked for.
+        assert!(app.playlists.filling().is_some() && app.playlists.filling() != first);
+        // The one that is chosen goes before the rest.
+        let _ = update_app(&mut app, AppMessage::PlaylistChosen(4));
+        assert_eq!(filled(&app), [1, 3, 4]);
+        let _ = update_app(&mut app, AppMessage::Smart(Message::FillNext));
+        assert_eq!((filled(&app), app.playlists.filling()), (vec![1, 2, 3, 4], None));
+    }
+
+    #[test]
+    fn one_that_is_asked_for_is_filled_before_it_is_used() {
+        let hidden = || {
+            let mut app = app();
+            keep(&mut app, &[smart("", By::Title), smart("genre:rock", By::Title)]);
+            let close = tabs::Message::Close(Kind::Playlists);
+            let _ = update_app(&mut app, AppMessage::Tabs(close));
+            told(&mut app, LibraryEvent::Changed(vec![song(4, "Rock", 1980)]));
+            assert_eq!(holds(&app, 2), [1, 3]);
+            app
+        };
+        let mut app = hidden();
+        let export = crate::app::playlists::Message::ExportPressed(2);
+        let _ = update_app(&mut app, AppMessage::Playlists(export));
+        assert_eq!(crate::app::playlists::exported(&app, 2).unwrap().1.len(), 3);
+
+        let mut app = hidden();
+        let edit = crate::app::tag_editor::Message::PlaylistPressed(2);
+        let _ = update_app(&mut app, AppMessage::TagEditor(edit));
+        assert_eq!(holds(&app, 2), [1, 3, 4]);
+
+        let mut app = hidden();
+        let _ = room::request_playlist(&mut app, 2);
+        assert_eq!(holds(&app, 2), [1, 3, 4]);
+
+        // Played as it is shown again.
+        let mut app = hidden();
+        let _ = update_app(&mut app, AppMessage::PlaylistChosen(2));
+        let _ = update_app(&mut app, AppMessage::Tabs(tabs::Message::Open(Kind::Playlists)));
+        let _ = update_app(&mut app, AppMessage::TrackPressed(Listing::Playlist, 1));
+        assert_eq!(app.queue.entries().len(), 3);
+    }
+
+    #[test]
+    fn a_name_that_is_typed_counts_nothing_again() {
+        let mut app = app();
+        let _ = send(&mut app, Message::NewPressed);
+        let key = editor(&app).rules()[0].key;
+        let _ = send(&mut app, Message::ValueChanged(key, "rock".into()));
+        assert_eq!(editor(&app).holds.0, 2);
+        app.playlists.editor.as_mut().unwrap().holds = (99, 0);
+        let _ = send(&mut app, Message::NameChanged("Rock".into()));
+        assert_eq!((editor(&app).holds.0, editor(&app).name.as_str()), (99, "Rock"));
+        let _ = send(&mut app, Message::AllChosen(false));
+        assert_eq!(editor(&app).holds.0, 2);
+    }
+
+    #[test]
+    fn another_field_keeps_the_question_it_has_too_and_a_value_that_is_one_of_it() {
+        let mut app = app();
+        let _ = send(&mut app, Message::NewPressed);
+        let key = editor(&app).rules()[0].key;
+        let mut then = |change| {
+            let _ = send(&mut app, change);
+            let rule = editor(&app).rule(key).unwrap();
+            (rule.ask.label(), rule.value.clone())
+        };
+        let not = Ask::not(Asking::Has);
+        assert_eq!(then(Message::AskChosen(key, not)).0, "does not contain");
+        assert_eq!(then(Message::FieldChosen(key, Field::Artist)).0, "does not contain");
+        let _ = then(Message::ValueChanged(key, "10".into()));
+        let _ = then(Message::AskChosen(key, Ask::not(Asking::Is)));
+        assert_eq!(then(Message::FieldChosen(key, Field::Plays)), ("is not", "10".into()));
+        // No song has ten stars.
+        assert_eq!(then(Message::FieldChosen(key, Field::Rating)), ("is not", String::new()));
+        assert_eq!(then(Message::ValueChanged(key, "6".into())).1, "6");
+        assert!(!editor(&app).savable() && editor(&app).rules()[0].wrong());
+        let _ = send(&mut app, Message::FieldChosen(key, Field::Favourite));
+        assert_eq!(editor(&app).rules()[0].ask.label(), "yes");
+    }
+
+    #[test]
+    fn a_search_that_is_kept_says_which_filters_it_left_out() {
+        let mut app = app();
+        let typed = "genre:rock year:90s -plays:x year:";
+        let _ = update_app(&mut app, AppMessage::SearchChanged(typed.into()));
+        let _ = send(&mut app, Message::FromSearchPressed);
+        assert_eq!(editor(&app).rules().len(), 1);
+        let left_out = editor(&app).left_out().unwrap();
+        assert!(left_out.ends_with("\u{201c}year:90s\u{201d}, \u{201c}-plays:x\u{201d}"), "{left_out}");
+        let _ = update_app(&mut app, AppMessage::SearchChanged("genre:rock".into()));
+        let _ = send(&mut app, Message::FromSearchPressed);
+        assert_eq!(editor(&app).left_out(), None);
+    }
+
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn scale_of_50_playlists_over_50_000_tracks() {
+        let mut app = app();
+        let tracks: Vec<Track> = (0..50_000).map(crate::library::scale::generated_track).collect();
+        let last = tracks[49_999].clone();
+        told(&mut app, LibraryEvent::Loaded(tracks));
+        let orders = By::ALL.into_iter().cycle();
+        let rules = ["", "genre:genre", "year:1990-1999", "plays:0", "-artist:\"artist 7\""];
+        let list: Vec<Smart> =
+            orders.take(50).enumerate().map(|(at, by)| smart(rules[at % 5], by)).collect();
+        keep(&mut app, &list);
+        for what in ["with the tab hidden", "with the tab shown"] {
+            let shown = what.ends_with("shown");
+            let show = if shown { tabs::Message::Open } else { tabs::Message::Close };
+            let _ = update_app(&mut app, AppMessage::Tabs(show(Kind::Playlists)));
+            for _ in 0..60 {
+                let _ = update_app(&mut app, AppMessage::Smart(Message::ClockLookedAt));
+            }
+            let mut took = Vec::new();
+            let mut time = |app: &mut Model, message| {
+                let start = std::time::Instant::now();
+                let _ = update_app(app, message);
+                took.push(start.elapsed());
+            };
+            let changed = LibraryEvent::Changed(vec![last.clone()]);
+            time(&mut app, AppMessage::LibraryEvent(changed));
+            for _ in 0..60 {
+                time(&mut app, AppMessage::Smart(Message::ClockLookedAt));
+            }
+            println!(
+                "one song changed, {what}: that update {:?}, the longest after it {:?}, all {:?}",
+                took[0],
+                took[1..].iter().max().unwrap(),
+                took.iter().sum::<std::time::Duration>()
+            );
+        }
     }
 }

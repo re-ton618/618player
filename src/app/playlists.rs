@@ -177,6 +177,7 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
             }
         },
         Message::ExportPressed(id) => {
+            smart::fill(model, id);
             if model.playlists.find(id).is_some() {
                 return vec![Effect::PlaylistFile(FileRequest::Export(id))];
             }
@@ -303,6 +304,8 @@ pub(super) struct State {
     /// Those that fill themselves and may hold other songs by now than
     /// they were last filled with.
     behind: HashSet<i64>,
+    /// How many times one was filled.
+    fills: u64,
     /// What there is to tell of the playlist files read and written, the
     /// first first: each until it is closed.
     notices: VecDeque<Notice>,
@@ -421,24 +424,35 @@ impl State {
         smart.any(Smart::follows_the_day)
     }
 
-    /// Fills those that are behind with what they hold of `tracks` at
-    /// `now`; whether the one shown holds others than before.
-    pub(super) fn fill(&mut self, tracks: &[Track], now: Moment) -> bool {
-        if self.behind.is_empty() {
+    /// The one to be filled next: the one shown, then the others as they
+    /// are listed. None when none is behind.
+    pub(super) fn next_behind(&self) -> Option<i64> {
+        let chosen = self.chosen().into_iter();
+        let mut ids = chosen.chain(&self.list).map(|playlist| playlist.id);
+        ids.find(|id| self.behind.contains(id))
+    }
+
+    /// Another number after each fill, while one is behind.
+    pub(super) fn filling(&self) -> Option<u64> {
+        self.next_behind().map(|_| self.fills)
+    }
+
+    /// Fills the playlist of `id`, where it is behind, with what it holds
+    /// of `tracks` at `now`; whether it holds others than before.
+    pub(super) fn fill(&mut self, id: i64, tracks: &[Track], now: Moment) -> bool {
+        if !self.behind.remove(&id) {
             return false;
         }
-        let chosen = self.chosen().map(|playlist| playlist.id);
-        let mut changed = false;
-        for id in std::mem::take(&mut self.behind) {
-            let Some(playlist) = self.list.iter_mut().find(|playlist| playlist.id == id) else {
-                continue;
-            };
-            if let Some(smart) = playlist.smart.as_ref().and_then(Kept::smart) {
-                let holds = smart.fill(tracks, now);
-                changed |= chosen == Some(id) && holds != playlist.tracks;
-                playlist.tracks = holds;
-            }
-        }
+        self.fills += 1;
+        let Some(playlist) = self.list.iter_mut().find(|playlist| playlist.id == id) else {
+            return false;
+        };
+        let Some(smart) = playlist.smart.as_ref().and_then(Kept::smart) else {
+            return false;
+        };
+        let holds = smart.fill(tracks, now);
+        let changed = holds != playlist.tracks;
+        playlist.tracks = holds;
         changed
     }
 

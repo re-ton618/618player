@@ -30,7 +30,7 @@ mod query;
 pub(crate) mod received;
 pub(crate) mod rules;
 #[cfg(test)]
-mod scale;
+pub(crate) mod scale;
 mod scanner;
 mod search;
 mod service;
@@ -67,6 +67,7 @@ pub(crate) use opinion::{Opinion, Rating};
 pub(crate) use opinion::Said;
 pub(crate) use query::{
     FILTERS, Search, Typing, asked, quoted, rules as search_rules, typed, unfinished, unread,
+    unread_filters,
 };
 pub(crate) use search::Words;
 pub(crate) use service::Library;

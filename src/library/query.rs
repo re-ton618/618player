@@ -23,6 +23,9 @@ use super::rules::{Condition, Field, Kind, Rules, Sieve, Test};
 use super::search::Words;
 use super::track::Track;
 
+/// No song has more.
+const MOST_STARS: u32 = 5;
+
 /// A filter as it is typed, before its colon.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Filter {
@@ -44,7 +47,7 @@ pub(crate) const FILTERS: [Filter; 13] = [
     filter("title", &[], Field::Title, "By its title", ""),
     filter("genre", &[], Field::Genre, "Of a genre", ""),
     filter("year", &[], Field::Year, "From a year or some years", "a year, as 1990 or 1990-1999"),
-    filter("rating", &["stars"], Field::Rating, "With so many stars", "stars, as 4 or >=3"),
+    filter("rating", &["stars"], Field::Rating, "With so many stars", "0 to 5 stars, as 4 or >=3"),
     filter("fav", &["favourite", "favorite"], Field::Favourite, "A favourite", "yes or no"),
     filter("plays", &[], Field::Plays, "Listened to so often", "a number, as 5 or >10"),
     filter(
@@ -210,13 +213,18 @@ pub(crate) fn unfinished(typed: &str) -> Option<Unfinished<'_>> {
 /// What is wrong with the first filter of `typed` whose value cannot be
 /// read, and so asks nothing: what it takes.
 pub(crate) fn unread(typed: &str) -> Option<String> {
-    let tokens = tokens(typed);
-    let unread = tokens.iter().find_map(|token| {
+    let (_, filter) = unread_filters(typed).next()?;
+    Some(format!("{}: takes {}", filter.name, filter.takes))
+}
+
+/// The filters of `typed` whose values cannot be read, as they are typed.
+pub(crate) fn unread_filters(typed: &str) -> impl Iterator<Item = (&str, &'static Filter)> {
+    tokens(typed).into_iter().filter_map(move |token| {
         let filter = token.filter?;
         let says = !token.text.trim().is_empty() && !filter.takes.is_empty();
-        (says && condition(filter, token).is_none()).then_some(filter)
-    })?;
-    Some(format!("{}: takes {}", unread.name, unread.takes))
+        (says && condition(filter, &token).is_none())
+            .then(|| (&typed[token.start..token.end], filter))
+    })
 }
 
 /// `value` as it is typed after a filter's colon: in quotes when it would
@@ -420,9 +428,16 @@ pub(crate) fn asked(field: Field, text: &str) -> Option<Test> {
             let one = match field {
                 Field::Year => years,
                 Field::Length => seconds,
+                Field::Rating => |text: &str| {
+                    digits(text).filter(|stars| *stars <= MOST_STARS).map(|stars| (stars, stars))
+                },
                 _ => |text: &str| digits(text).map(|number| (number, number)),
             };
-            let (least, most) = between(text, one, |most| most.checked_add(1), |least| least.checked_sub(1))?;
+            let after = |most: u32| {
+                let more = most.checked_add(1)?;
+                (field != Field::Rating || more <= MOST_STARS).then_some(more)
+            };
+            let (least, most) = between(text, one, after, |least| least.checked_sub(1))?;
             Some(Test::Between { least, most })
         }
         // Every file was changed once.
@@ -767,7 +782,7 @@ mod tests {
             unread("hunter year:90s live").as_deref(),
             Some("year: takes a year, as 1990 or 1990-1999")
         );
-        for typed in ["stars:4+", "changed:never", "played:soon", "length:x", "fav:maybe", "-plays:x"] {
+        for typed in ["stars:4+", "rating:6", "rating:>5", "changed:never", "played:soon", "length:x", "fav:maybe", "-plays:x"] {
             assert!(unread(typed).is_some(), "{typed}");
             assert_eq!(found(typed).len(), 5, "{typed}");
         }

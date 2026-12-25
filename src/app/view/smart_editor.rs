@@ -18,7 +18,8 @@ use crate::library::smart::By;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
     Icon, PanelFit, Tone, bar_menu, caption, choice, chrome_accent_button, chrome_button,
-    chrome_glyph, dropdown, label_column_row, menu_row, selection, window_panel,
+    chrome_glyph, dropdown, label_column_row, menu_row, selection, warning_strip,
+    window_panel,
 };
 
 const LABEL: &str = "Smart playlist";
@@ -169,8 +170,16 @@ fn form(store: Store, new: bool, narrow: Memo<bool>) -> View {
         editor.rules().iter().map(|rule| rule.key).collect::<Vec<_>>()
     });
 
+    let left_out = of(store, None, |editor| {
+        editor.left_out().map(|left_out| SharedString::from(left_out.to_owned()))
+    });
     view()
         .w_full()
+        .child(dynamic(move || {
+            left_out.get().map(|left_out| {
+                warning_strip(left_out).border_b_1().border_color(border).into_element()
+            })
+        }))
         .child(
             label_column_row("Name").child(
                 text_cell(
