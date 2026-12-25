@@ -50,7 +50,7 @@ pub(crate) use progress::{progress_fill, progress_line};
 pub(crate) use rows::{
     accent_button, asked_row, button, choice, choices_row, field, label_column_row, section_title,
     select_once_open, select_text, wrap, Field,
-    LABEL_COLUMN_WIDTH, ROW_HEIGHT,
+    LABEL_COLUMN_WIDTH, named_page, ROW_HEIGHT,
 };
 pub(crate) use scrollbar::use_app_scrollbars;
 pub(crate) use scrolling::{list, put_keyboard_away, scroll};

@@ -14,6 +14,8 @@ pub(crate) const ROW_HEIGHT: f32 = 36.0;
 pub(crate) const LABEL_COLUMN_WIDTH: f32 = 78.0;
 /// A cell's inset, and its text.
 const CELL_PADDING: f32 = 10.0;
+/// What a name of several lines keeps off its row's edges.
+const NAME_PADDING_Y: f32 = 4.0;
 const CELL_TEXT_SIZE: f32 = 11.0;
 /// A section title: 28 and its bottom line, as column titles are.
 const SECTION_TITLE_HEIGHT: f32 = 29.0;
@@ -109,32 +111,100 @@ pub(crate) fn choice(
         )
 }
 
-/// A form row, 36 and its bottom line: its name in a column at least
-/// [`LABEL_COLUMN_WIDTH`] wide, wider when the name needs it, muted; then
-/// the cells the caller adds, each with its left edge, filling the rest.
-/// Rows of a scrolling page each own the line under them.
-pub(crate) fn label_column_row(name: &'static str) -> View {
-    view()
-        .w_full()
-        .h(px(ROW_HEIGHT + CHROME_BORDER_WIDTH))
+/// The one column the names of a page's rows share, so that what they
+/// choose begins at one line all the way down ([`named_page`]).
+#[derive(Clone, Copy)]
+struct Names {
+    /// What the longest of them takes, its "?" with it.
+    widest: Signal<f32>,
+    page: Signal<f32>,
+}
+
+impl Names {
+    /// The column's width, and whether that is all it gets: a name longer
+    /// than its share of a narrow page is cut, or takes a second line on a
+    /// phone.
+    fn column(self) -> (f32, bool) {
+        let share = match Layout::current() {
+            Layout::Desktop => 0.5,
+            Layout::Mobile => 0.46,
+        };
+        let (widest, most) = (self.widest.get(), (self.page.get() * share).round());
+        (widest.min(most), most < widest)
+    }
+}
+
+/// A page of rows whose names are all in one column, as wide as the
+/// longest of them needs. The owner it is called in holds nothing else.
+pub(crate) fn named_page(page: impl FnOnce() -> View) -> View {
+    let names = Names {
+        widest: signal(LABEL_COLUMN_WIDTH),
+        page: signal(f32::INFINITY),
+    };
+    provide_context(names);
+    page().on_layout(move |frame: &Bounds<Points>| names.page.set(frame.size.width.0))
+}
+
+/// A row's name, muted, and the "?" that says `help` behind it, in a
+/// column at least [`LABEL_COLUMN_WIDTH`] wide: a [`named_page`]'s, else as
+/// wide as this name needs.
+fn name_cell(name: &'static str, help: Option<&'static str>) -> View {
+    let said = text(name)
+        .text_size(px(CELL_TEXT_SIZE))
+        .text_color(move || theme().muted_foreground);
+    let said = match Layout::current() {
+        Layout::Desktop => said.number_of_lines(1),
+        Layout::Mobile => said,
+    };
+    let cell = view()
+        .min_w(px(LABEL_COLUMN_WIDTH))
+        .max_w_full()
         .flex_shrink_0()
+        .flex_row()
+        .child(
+            view()
+                .flex_auto()
+                .min_w(px(0.0))
+                .px(px(CELL_PADDING))
+                .py(px(NAME_PADDING_Y))
+                .justify_center()
+                .child(said),
+        )
+        .children(help.map(|says| help_cell(says, Edge::Left)));
+    let Some(names) = use_context::<Names>() else {
+        return cell;
+    };
+    let said = measure_text(&format!("{CELL_TEXT_SIZE}px system-ui"), name).0;
+    let square = help.map_or(0.0, |_| ROW_HEIGHT + CHROME_BORDER_WIDTH);
+    let wide = (said * untracked(font_scale)).ceil() + 2.0 * CELL_PADDING + square;
+    if wide > names.widest.get_untracked() {
+        names.widest.set(wide);
+    }
+    cell.style_with(move |s| match names.column() {
+        (column, true) => s.w(px(column)),
+        (column, false) => s.min_w(px(column)),
+    })
+}
+
+/// A form row, 36 and its bottom line: its name ([`name_cell`]); then the
+/// cells the caller adds, each with its left edge, filling the rest. On a
+/// phone it is taller when its name needs a second line. Rows of a
+/// scrolling page each own the line under them.
+pub(crate) fn label_column_row(name: &'static str) -> View {
+    named_row(name, None)
+}
+
+fn named_row(name: &'static str, help: Option<&'static str>) -> View {
+    let row = view().w_full();
+    let row = match Layout::current() {
+        Layout::Desktop => row.h(px(ROW_HEIGHT + CHROME_BORDER_WIDTH)),
+        Layout::Mobile => row.min_h(px(ROW_HEIGHT + CHROME_BORDER_WIDTH)),
+    };
+    row.flex_shrink_0()
         .flex_row()
         .border_b_1()
         .border_color(move || theme().border)
-        .child(
-            view()
-                .min_w(px(LABEL_COLUMN_WIDTH))
-                .h_full()
-                .flex_shrink_0()
-                .px(px(CELL_PADDING))
-                .justify_center()
-                .child(
-                    text(name)
-                        .text_size(px(CELL_TEXT_SIZE))
-                        .number_of_lines(1)
-                        .text_color(move || theme().muted_foreground),
-                ),
-        )
+        .child(name_cell(name, help))
 }
 
 /// A [`label_column_row`] of cells that choose one of a few, each with its
@@ -163,9 +233,7 @@ fn explained_row(
     cells: impl IntoIterator<Item = ButtonElement>,
 ) -> View {
     match Layout::current() {
-        Layout::Desktop => label_column_row(name)
-            .children(help.map(|says| help_cell(says, Edge::Left)))
-            .children(cells.into_iter().collect::<Vec<_>>()),
+        Layout::Desktop => named_row(name, help).children(cells.into_iter().collect::<Vec<_>>()),
         // The first line's edge is the line of what is over the row.
         Layout::Mobile => wrapped(name, help, cells)
             .mt(px(-CHROME_BORDER_WIDTH))
@@ -175,7 +243,7 @@ fn explained_row(
 }
 
 /// A name and the `cells` that choose for it, on as many lines as they
-/// need: a phone is narrow, and its text as large as its user has it. Each
+/// need, under the name too unless it is in a [`named_page`]'s column: a phone is narrow, and its text as large as its user has it. Each
 /// cell is as wide as what it says, they share what a line has left, and
 /// each owns the line over it. The left edge of one that starts a line is
 /// off the row's side.
@@ -183,7 +251,7 @@ pub(crate) fn wrap(name: &'static str, cells: impl IntoIterator<Item = ButtonEle
     wrapped(name, None, cells)
 }
 
-/// [`wrap`], with the "?" that says `help` right behind the name.
+/// [`wrap`], with the "?" that says `help` behind the name.
 fn wrapped(
     name: &'static str,
     help: Option<&'static str>,
@@ -199,37 +267,17 @@ fn wrapped(
             .border_t_1()
             .border_color(border)
     });
-    view()
-        .ml(px(-CHROME_BORDER_WIDTH))
-        .flex_shrink_0()
-        .flex_row()
-        .flex_wrap()
-        .child(
-            view()
-                .min_w(px(LABEL_COLUMN_WIDTH))
-                .max_w_full()
-                .min_h(px(ROW_HEIGHT + CHROME_BORDER_WIDTH))
-                .flex_shrink_0()
-                .px(px(CELL_PADDING))
-                .justify_center()
-                .border_t_1()
-                .border_color(border)
-                .child(
-                    text(name)
-                        .text_size(px(CELL_TEXT_SIZE))
-                        .text_color(move || theme().muted_foreground),
-                ),
-        )
-        .children(help.map(|says| {
-            view()
-                .min_h(px(ROW_HEIGHT + CHROME_BORDER_WIDTH))
-                .flex_shrink_0()
-                .flex_row()
-                .border_t_1()
-                .border_color(border)
-                .child(help_cell(says, Edge::Left))
-        }))
-        .children(cells.collect::<Vec<_>>())
+    let cells = cells.collect::<Vec<_>>();
+    let named = name_cell(name, help)
+        .min_h(px(ROW_HEIGHT + CHROME_BORDER_WIDTH))
+        .border_t_1()
+        .border_color(border);
+    let row = view().flex_shrink_0().flex_row();
+    if use_context::<Names>().is_some() {
+        let cells = view().flex_1().min_w(px(0.0)).flex_row().flex_wrap().content_stretch().children(cells);
+        return row.child(named).child(cells);
+    }
+    row.ml(px(-CHROME_BORDER_WIDTH)).flex_wrap().child(named).children(cells)
 }
 
 /// What tells the text field of one row from another's.

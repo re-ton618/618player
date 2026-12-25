@@ -1,4 +1,4 @@
-//! The trusted friends' section of the Playback page: whether they see when
+//! The trusted friends' section of the Listen Together page: whether they see when
 //! this player has a room open, what becomes of one who joins it, and who
 //! they are, each beside the cell that ends it. One that calls itself
 //! otherwise than it did has a row of its own under it, which asks what it

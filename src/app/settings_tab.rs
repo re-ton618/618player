@@ -12,6 +12,9 @@ pub(super) enum Category {
     /// What the queue does at its end, the volume, and (a computer's) the
     /// output device.
     Playback,
+    /// What the rooms this player opens or joins are like, and its trusted
+    /// friends.
+    ListenTogether,
     /// How the lists of tracks are laid out, and how dates are written.
     Lists,
     /// How the Albums tab and the album it opens are shown.
@@ -33,9 +36,10 @@ pub(super) enum Category {
 
 impl Category {
     /// Every category, in the order the list shows them.
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 10] = [
         Self::Library,
         Self::Playback,
+        Self::ListenTogether,
         Self::Lists,
         Self::Albums,
         Self::Artists,
@@ -56,6 +60,7 @@ impl Category {
         match self {
             Self::Library => "Library",
             Self::Playback => "Playback",
+            Self::ListenTogether => "Listen Together",
             Self::Lists => "Lists",
             Self::Albums => "Albums",
             Self::Artists => "Artists",
@@ -76,6 +81,9 @@ impl Category {
             }
             Self::Playback => {
                 "Shuffle, repeat, the output, ReplayGain, crossfade, and when a track counts as played."
+            }
+            Self::ListenTogether => {
+                "What your guests keep, votes to skip, your own copies, and your trusted friends."
             }
             Self::Lists => "How rows and dates read, and the columns of each list.",
             Self::Albums => "Cover size and order of the albums, and the open album's cover.",

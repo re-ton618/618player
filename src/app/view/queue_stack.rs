@@ -37,7 +37,7 @@ impl Look {
     const TOUCHED: Self = Self {
         title: 48.0,
         title_padding: 16.0,
-        cover: 56.0,
+        cover: 48.0,
         name: 14.0,
         byline: 12.0,
     };
@@ -57,10 +57,10 @@ impl Look {
     }
 
     /// Whether a pane `room` wide has the cells that move a row beside its
-    /// name: while that keeps half of the row. The cell that takes a row
+    /// name: while that keeps two fifths of the row. The cell that takes a row
     /// out is always there.
     fn moves(self, room: f32) -> bool {
-        self.name_width(room, 3.0) >= room / 2.0
+        self.name_width(room, 3.0) >= room * 0.4
     }
 
     /// What a row's name has beside `actions` cells.
@@ -400,7 +400,7 @@ mod tests {
 
     #[test]
     fn a_songs_name_is_readable_however_narrow_the_pane() {
-        // A phone's has half its row beside every cell.
+        // A phone's has two fifths of its row beside every cell.
         assert!(Look::TOUCHED.moves(398.0));
         // A computer's gives up the cells that move a row for it.
         let look = Look::POINTED;

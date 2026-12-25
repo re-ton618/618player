@@ -10,7 +10,6 @@ use crate::app::{crossfade, leveling};
 use crate::app::queue::Repeat;
 use crate::app::store::Store;
 use crate::app::view::mixes::analyse_now;
-use crate::app::view::room::{guests_keep, votes_to_skip, GUESTS_KEEP, VOTES_TO_SKIP};
 use crate::app::Message;
 use crate::library::Leveling;
 use crate::theme::CHROME_BORDER_WIDTH;
@@ -213,42 +212,6 @@ pub(super) fn page(store: Store) -> View {
                     percent.saturating_add(LISTEN_STEP).min(MAX_LISTEN_PERCENT)
                 })),
         );
-    // In another player's room, a track this library has is played from
-    // here, or the host's file of it is taken all the same.
-    let plays_own = store.select(|model| model.room.plays_own());
-    let own = move |label, on: bool| {
-        ui::choice(
-            label,
-            move || plays_own.get() == on,
-            move || {
-                let chosen = crate::app::room::Message::OwnChosen(on);
-                store.dispatch(Message::Room(chosen));
-            },
-        )
-        .border_l_1()
-        .border_color(border)
-    };
-    let page = page
-        .child(section_title("Listen Together"))
-        .child(
-            choices_row(
-                GUESTS_KEEP,
-                guests_keep(store).map(|cell| cell.border_l_1().border_color(border)),
-            ),
-        )
-        .child(
-            choices_row(
-                VOTES_TO_SKIP,
-                votes_to_skip(store).map(|cell| cell.border_l_1().border_color(border)),
-            ),
-        )
-        .child(
-            choices_row("Play my own copy of a room's track", [
-                own("Off", false),
-                own("On", true),
-            ]),
-        )
-        .child(super::friends::friends(store));
     #[cfg(not(target_os = "android"))]
     let page = page.child(section_title("Discord")).child(
         choices_row("Show what plays", [presence("Off", false), presence("On", true)]),

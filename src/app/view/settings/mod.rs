@@ -10,6 +10,7 @@ mod debug;
 mod friends;
 mod keybinds;
 mod library;
+mod listen_together;
 mod lists;
 #[cfg(not(target_os = "android"))]
 mod mornye;
@@ -24,7 +25,7 @@ use crate::app::settings_tab::Category;
 use crate::app::store::{store, Store};
 use crate::app::Message;
 use crate::theme::CHROME_BORDER_WIDTH;
-use crate::ui::scroll;
+use crate::ui::{named_page, scroll};
 
 /// The category list, its right edge included: as wide as a tab, so its
 /// edge runs on from the first tab's.
@@ -69,11 +70,12 @@ pub(super) fn settings() -> impl IntoElement {
 }
 
 /// The sections of `category`'s page, each block owning the line under it;
-/// whoever shows them scrolls them.
+/// whoever shows them scrolls them. The names of its rows share a column.
 pub(in crate::app) fn category_page(store: Store, category: Category) -> View {
-    match category {
+    named_page(move || match category {
         Category::Library => library::page(store),
         Category::Playback => playback::page(store),
+        Category::ListenTogether => listen_together::page(store),
         Category::Lists => lists::page(store),
         Category::Albums => albums::page(store),
         Category::Artists => artists::page(store),
@@ -81,7 +83,7 @@ pub(in crate::app) fn category_page(store: Store, category: Category) -> View {
         Category::Keybinds => keybinds::page(store),
         Category::About => about::page(store),
         Category::Debug => debug::page(),
-    }
+    })
 }
 
 /// The column of categories on `card`, with its right edge where it meets
