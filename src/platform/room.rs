@@ -198,6 +198,16 @@ pub(crate) struct Programme {
     pub(crate) by: Option<Member>,
     /// The guests, the first let in first.
     pub(crate) people: Vec<Member>,
+    /// How many of them want what plays skipped; none while nobody can
+    /// vote on it, and by a host from before votes.
+    pub(crate) votes: Option<Tally>,
+}
+
+/// The votes to skip what plays: how many there are, and how many it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Tally {
+    pub(crate) has: u32,
+    pub(crate) needs: u32,
 }
 
 /// A track of its own a guest asks its host to queue: what it is called,
@@ -330,6 +340,9 @@ pub(crate) enum Command {
     /// What this player's user makes of the play of this number in the room
     /// it is in, all of it.
     React { play: u64, reactions: Reactions },
+    /// As a guest: whether this player wants the play of this number
+    /// skipped.
+    Vote { play: u64, skip: bool },
     /// Whether this player's guests may keep what plays, from now on.
     Keeping(bool),
     /// Whether the guest `peer` of this player's room may ask for tracks of
@@ -377,8 +390,14 @@ pub(crate) enum Heard {
     /// The host let this player in. Or why this player is not in.
     Joined(Result<Entered, String>),
     /// To the host: `peer` showed the room's invite and asks to be let in;
-    /// whether its player plays a room's sound.
-    Asked { peer: u64, name: String, sound: bool },
+    /// whether its player plays a room's sound, and has its user vote on
+    /// what plays.
+    Asked {
+        peer: u64,
+        name: String,
+        sound: bool,
+        votes: bool,
+    },
     /// To the host: the file of what plays now is this long, and whether
     /// its guests are sent it (one longer than [`MOST_TRACK`] is not).
     Carrying { size: u64, sent: bool },
@@ -391,6 +410,9 @@ pub(crate) enum Heard {
         play: u64,
         reactions: Reactions,
     },
+    /// To the host: whether its guest `peer` wants the play of this number
+    /// skipped.
+    Voted { peer: u64, play: u64, skip: bool },
     /// To a guest: what everybody in the room made of the play of this
     /// number, all of it.
     Reactions { play: u64, by: Vec<Reacted> },
@@ -689,6 +711,7 @@ mod tests {
                 id: Some(1),
                 name: "Ada".to_owned(),
             }],
+            votes: Some(Tally { has: 0, needs: 1 }),
         };
         host.send(Command::Tell(programme.clone()));
         host.send(Command::Carry {
@@ -714,6 +737,7 @@ mod tests {
                 peer,
                 name,
                 sound: true,
+                votes: true,
             } if name == "Ada" => peer,
             other => panic!("Ada did not ask: {other:?}"),
         };
