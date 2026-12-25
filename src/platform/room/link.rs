@@ -2998,10 +2998,15 @@ mod tests {
                 Heard::Received { track, whole } => {
                     assert!(whole);
                     received.push(track);
+                    // Nothing of the second came before the first was
+                    // here; which of the two is checked against its hash
+                    // first, and so said to be, is not told.
+                    assert!(sources[&1].is_whole());
                 }
                 other => panic!("not what a guest is told: {other:?}"),
             }
         }
+        received.sort_unstable();
         assert_eq!(received, [1, 2]);
         assert_eq!(std::fs::read(sources[&1].path()).unwrap(), one_bytes);
         assert_eq!(std::fs::read(sources[&2].path()).unwrap(), two_bytes);
