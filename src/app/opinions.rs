@@ -4,6 +4,7 @@
 //! only when it is the later word ([`take`]).
 
 use super::{Effect, Listing, Model};
+use crate::library::rules::Field;
 use crate::library::{LibraryCommand, Opinion, Rating, SortColumn};
 
 #[derive(Debug, Clone)]
@@ -68,6 +69,12 @@ pub(super) fn take(model: &mut Model, told: &[(i64, Opinion)]) {
             favourites |= latest.favourite.value != shown.favourite.value;
             ratings |= latest.rating.value != shown.rating.value;
         }
+    }
+    if favourites {
+        model.search_follows(&[Field::Favourite]);
+    }
+    if ratings {
+        model.search_follows(&[Field::Rating]);
     }
     // The lists in the order the user chose are in another one now, where
     // that is the order of what changed.

@@ -2,11 +2,12 @@
 //! outputs it has, and the stream on the one the user chose. ALSA, which
 //! the system's default goes through, knows cards and not these.
 //!
-//! The server is spoken to over one connection of the app's own, which is
-//! made with the first question and kept: one who plays on the system's
-//! default and never opens the list has none. A dead one is made anew. The
-//! connection's thread calls back for the sound as the server asks for it,
-//! and sleeps while a stream is stopped.
+//! The sound goes over one connection of the app's own, which is made for
+//! the first stream and kept: one who plays on the system's default has
+//! none. A dead one is made anew. The connection's thread calls back for
+//! the sound as the server asks for it, and sleeps while a stream is
+//! stopped. Which sinks there are is asked on another, for that question
+//! alone ([`ask_of_sinks`]).
 //!
 //! Nothing here waits on the server without a bound, as it may hang: what
 //! has an answer that is needed is waited for [`PATIENCE`] long, and the
@@ -14,6 +15,8 @@
 
 use std::cell::RefCell;
 use std::ffi::CString;
+use std::io::BufReader;
+use std::os::unix::net::UnixStream;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
@@ -23,8 +26,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use pulseaudio::protocol::stream::{BufferAttr, StreamFlags};
 use pulseaudio::protocol::{
-    ChannelMap, PlaybackLatency, PlaybackStreamParams, Prop, Props, PulseError, SampleFormat,
-    SampleSpec,
+    self, AuthParams, AuthReply, ChannelMap, Command, CommandReply, GetSinkInfo, PlaybackLatency,
+    PlaybackStreamParams, Prop, Props, ProtocolError, PulseError, SampleFormat, SampleSpec,
+    SetClientNameReply, SinkInfo,
 };
 use pulseaudio::{AsPlaybackSource, Client, ClientError, PlaybackStream};
 
@@ -43,6 +47,9 @@ const PERIODS_PER_SECOND: u32 = 40;
 /// gives the sink half of what is beyond two: with no more than those the
 /// sink would run as short as it can, and dry sooner. PipeWire holds three.
 const PERIODS_HELD: usize = 4;
+/// The last version of the server's language in which a sink is told
+/// without its state, ports and formats ([`ask_of_sinks`]).
+const PLAIN: u16 = 14;
 /// How often the server is asked how late it plays, while it does.
 const TIMING_INTERVAL: Duration = Duration::from_millis(100);
 /// The sink a server makes up while it has none.
@@ -60,15 +67,13 @@ pub(super) fn sink_of(id: &str) -> Option<&str> {
 }
 
 /// The outputs the server has: none where there is no server. An error is a
-/// server that hangs, or an answer that is not understood, as that of one
-/// with an HDMI output set to pass on a sound this crate does not know
-/// (TrueHD, DTS-HD): one such output keeps them all from being read.
+/// server that hangs, or an answer that is not understood.
 pub(super) fn list() -> Result<Vec<Device>, String> {
     if pulseaudio::socket_path_from_env().is_none() {
         return Ok(Vec::new());
     }
-    let sinks = ask(|client| async move { client.list_sinks().await })
-        .map_err(|error| error.to_string())?;
+    let sinks: Vec<SinkInfo> =
+        ask_of_sinks(Command::GetSinkInfoList).map_err(|error| format!("{error:?}"))?;
     Ok(sinks
         .into_iter()
         .filter(|sink| sink.name.as_bytes() != NO_SINK)
@@ -112,10 +117,10 @@ impl Place {
 /// The sink called `name`.
 pub(super) fn find(name: &str) -> Result<Sink, String> {
     let name = CString::new(name).map_err(|error| error.to_string())?;
-    let sink = ask(|client| {
-        let name = name.clone();
-        async move { client.sink_info_by_name(name).await }
-    })
+    let sink: SinkInfo = ask_of_sinks(Command::GetSinkInfo(GetSinkInfo {
+        index: None,
+        name: Some(name),
+    }))
     .map_err(|error| match error {
         ClientError::ServerError(PulseError::NoEntity) => {
             "the audio output device is not connected".to_owned()
@@ -235,8 +240,13 @@ impl Stream {
             },
             ..PlaybackStreamParams::default()
         };
-        // On the connection the sink was just found over.
-        let client = kept().ok_or_else(|| "audio output: no sound server".to_owned())?;
+        // A stream is asked for once, with what fills it: the connection
+        // must have answered before, which has a dead one made anew.
+        let client = ask(|client| {
+            let name = place.name.clone();
+            async move { client.lookup_sink_by_name(name).await.map(|_| client) }
+        })
+        .map_err(|error| format!("audio output: {error}"))?;
         let stream = wait_for(client.create_playback_stream(params, source.as_playback_source()))
             .unwrap_or_else(|| {
                 // Made after all once the server answers, it goes with the
@@ -400,13 +410,6 @@ fn send(answer: impl Future<Output = Result<(), ClientError>>) -> Result<(), Str
     }
 }
 
-fn kept() -> Option<Client> {
-    CLIENT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-}
-
 /// Lets go of the connection: it is closed once nothing uses it and the
 /// server says another word.
 fn forget() {
@@ -444,29 +447,94 @@ fn is_dead(error: &ClientError) -> bool {
     !matches!(error, ClientError::ServerError(_) | ClientError::Protocol(_))
 }
 
-/// Connects on a thread of its own: the server's greeting is waited for
-/// with no bound there. While one waits, no other is started.
 fn connect() -> Result<Client, ClientError> {
+    // What mixers show, and keep this app's volume by.
+    apart(|| Client::from_env(our_name()?))
+}
+
+fn our_name() -> Result<CString, ClientError> {
+    CString::new(crate::settings::TITLE).map_err(|_| ClientError::ServerUnavailable)
+}
+
+/// Asks about sinks, on a connection for this alone that speaks an old
+/// language. In a newer one a sink is told with more, none of it needed
+/// here, and the crate reads no answer, of one sink or of all, that has a
+/// value it does not know: a format an HDMI output passes on as it is
+/// (TrueHD, DTS-HD), or the state of an output that failed. The crate's own
+/// client speaks the newest language only.
+fn ask_of_sinks<T>(question: Command) -> Result<T, ClientError>
+where
+    T: CommandReply + Send + 'static,
+{
+    apart(move || {
+        let path = pulseaudio::socket_path_from_env().ok_or(ClientError::ServerUnavailable)?;
+        let cookie = pulseaudio::cookie_path_from_env().and_then(|path| std::fs::read(path).ok());
+        let socket = UnixStream::connect(path)?;
+        ask_plainly(socket, cookie.unwrap_or_default(), &question)
+    })
+}
+
+fn ask_plainly<T: CommandReply>(
+    socket: UnixStream,
+    cookie: Vec<u8>,
+    question: &Command,
+) -> Result<T, ClientError> {
+    let mut socket = BufReader::new(socket);
+    let greeting = Command::Auth(AuthParams {
+        version: PLAIN,
+        supports_shm: false,
+        supports_memfd: false,
+        cookie,
+    });
+    let greeted: AuthReply = exchange(&mut socket, 0, &greeting, PLAIN)?;
+    let version = greeted.version.min(PLAIN);
+    let mut props = Props::new();
+    props.set(Prop::ApplicationName, our_name()?);
+    let _: SetClientNameReply =
+        exchange(&mut socket, 1, &Command::SetClientName(props), version)?;
+    exchange(&mut socket, 2, question, version)
+}
+
+fn exchange<T: CommandReply>(
+    socket: &mut BufReader<UnixStream>,
+    turn: u32,
+    command: &Command,
+    version: u16,
+) -> Result<T, ClientError> {
+    let answer = protocol::write_command_message(socket.get_mut(), turn, command, version)
+        .and_then(|()| protocol::read_reply_message(socket, version));
+    match answer {
+        Ok((_, answer)) => Ok(answer),
+        Err(ProtocolError::ServerError(error)) => Err(ClientError::ServerError(error)),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Connects with `work` on a thread of its own, as a server that hangs may
+/// take a connection or greet it with no bound, and waits for it at most
+/// [`PATIENCE`]. One at a time, and while one that was given up still
+/// waits, no other is started.
+fn apart<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ClientError> + Send + 'static,
+) -> Result<T, ClientError> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     if CONNECTING.swap(true, Ordering::AcqRel) {
         return Err(ClientError::ServerUnavailable);
     }
-    let (sender, connected) = mpsc::channel();
-    let waits = std::thread::Builder::new()
+    let (sender, done) = mpsc::channel();
+    let works = std::thread::Builder::new()
         .name("sound-server".to_owned())
         .spawn(move || {
-            // What mixers show, and keep this app's volume by.
-            let client = CString::new(crate::settings::TITLE)
-                .map_err(|_| ClientError::ServerUnavailable)
-                .and_then(Client::from_env);
+            let done = work();
             CONNECTING.store(false, Ordering::Release);
-            let _ = sender.send(client);
+            let _ = sender.send(done);
         });
-    if let Err(error) = waits {
+    if let Err(error) = works {
         CONNECTING.store(false, Ordering::Release);
         return Err(error.into());
     }
-    connected
-        .recv_timeout(PATIENCE)
+    done.recv_timeout(PATIENCE)
         .unwrap_or(Err(ClientError::ServerUnavailable))
 }
 
@@ -498,6 +566,8 @@ fn wait_for<T>(answer: impl Future<Output = T>) -> Option<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
 
     #[test]
@@ -515,13 +585,63 @@ mod tests {
 
     #[test]
     fn a_connection_is_kept_when_its_answer_is_refused_or_not_understood() {
-        use pulseaudio::protocol::ProtocolError;
-
         assert!(!is_dead(&ClientError::ServerError(PulseError::NoEntity)));
         let unknown = ProtocolError::Invalid("invalid format encoding: 0x7".to_owned());
         assert!(!is_dead(&ClientError::Protocol(unknown)));
         assert!(is_dead(&ClientError::Disconnected));
         assert!(is_dead(&ClientError::Io(std::io::ErrorKind::BrokenPipe.into())));
+    }
+
+    #[test]
+    fn sinks_are_read_that_have_a_format_or_a_state_the_crate_does_not_know() {
+        /// Reads a command, and which language it is asked in.
+        fn told(socket: &mut BufReader<UnixStream>, version: u16) -> (u32, Command) {
+            let _ = protocol::read_descriptor(socket).unwrap();
+            Command::read_tag_prefixed(socket, version).unwrap()
+        }
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        // A server of today, with one plain sink and one with TrueHD.
+        let server = std::thread::spawn(move || {
+            let mut socket = BufReader::new(theirs);
+            let (turn, greeting) = told(&mut socket, protocol::MAX_VERSION);
+            let Command::Auth(AuthParams { version, .. }) = greeting else {
+                panic!("{greeting:?}");
+            };
+            let greeted = AuthReply {
+                version: protocol::MAX_VERSION,
+                ..AuthReply::default()
+            };
+            protocol::write_reply_message(socket.get_mut(), turn, &greeted, version).unwrap();
+            let (turn, _) = told(&mut socket, version);
+            let named = SetClientNameReply { client_id: 3 };
+            protocol::write_reply_message(socket.get_mut(), turn, &named, version).unwrap();
+            let (turn, question) = told(&mut socket, version);
+            assert_eq!(question, Command::GetSinkInfoList);
+            let mut hdmi = SinkInfo::new_dummy(4);
+            hdmi.name = c"hdmi".to_owned();
+            let mut reply = Vec::new();
+            let sinks = vec![hdmi, SinkInfo::new_dummy(5)];
+            protocol::write_reply_message(&mut reply, turn, &sinks, version).unwrap();
+            // Told with formats, the first's is TrueHD, which the crate has
+            // no way to write either.
+            if version >= 21 {
+                let pcm = reply.windows(3).position(|bytes| bytes == b"fB\x01").unwrap();
+                reply[pcm + 2] = 7;
+            }
+            // Told with its state, it is one that failed: idle is the only
+            // number between its base volume and its volume's steps.
+            if version >= 15 {
+                let idle = [b'L', 0, 0, 0, 1, b'L', 0, 0, 0, 0, b'L'];
+                let state = reply.windows(idle.len()).position(|bytes| bytes == idle).unwrap();
+                reply[state + 1..state + 5].copy_from_slice(&(-3_i32).to_be_bytes());
+            }
+            socket.get_mut().write_all(&reply).unwrap();
+        });
+        let sinks: Vec<SinkInfo> =
+            ask_plainly(ours, Vec::new(), &Command::GetSinkInfoList).unwrap();
+        server.join().unwrap();
+        let names: Vec<_> = sinks.iter().map(|sink| (sink.index, sink.name.as_c_str())).collect();
+        assert_eq!(names, [(4, c"hdmi"), (5, c"Dummy Sink")]);
     }
 
     #[test]
@@ -731,6 +851,50 @@ mod tests {
             let moved = playing.position().saturating_sub(start);
             let took = since.elapsed();
             assert!(moved.abs_diff(took) < took / 5, "{moved:?} in {took:?}");
+        }
+
+        /// One output with a format the crate has no name for, TrueHD or
+        /// DTS-HD, kept all of them from being read.
+        #[test]
+        #[ignore = "needs a sound server of its own: scripts/test-sound-server.sh"]
+        fn an_hdmi_output_that_passes_on_any_sound_is_listed_with_the_rest_and_played_on() {
+            const HDMI: &str = "pulseaudio:test_hdmi";
+            const LATER: &str = "pulseaudio:test_hdmi_later";
+            let listed = || {
+                let mut ids: Vec<_> = list().unwrap().into_iter().map(|device| device.id).collect();
+                ids.sort();
+                ids
+            };
+            assert!(server("formats").trim().parse::<u32>().unwrap() >= 5);
+            assert_eq!(listed(), [SINKS[0], SINKS[1], HDMI]);
+
+            let playing = playing();
+            playing.player.send(Command::Output(Some(HDMI.to_owned())));
+            assert_eq!(playing.output().as_deref(), Some(HDMI));
+            playing.position();
+            assert_eq!(server("played-on").trim(), "test_hdmi");
+
+            // One that comes while it plays is found, and played on once it
+            // is chosen; and left for the default when it goes.
+            server("hdmi");
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(listed(), [SINKS[0], SINKS[1], HDMI, LATER]);
+            playing.player.send(Command::Output(Some(LATER.to_owned())));
+            assert_eq!(playing.output().as_deref(), Some(LATER));
+            playing.position();
+            assert_eq!(server("played-on").trim(), "test_hdmi_later");
+            server("no-hdmi");
+            assert_eq!(playing.output(), None);
+            assert_eq!(listed(), [SINKS[0], SINKS[1], HDMI]);
+
+            // Back, it is played on again from the next Play.
+            server("hdmi");
+            std::thread::sleep(Duration::from_millis(500));
+            playing.player.send(Command::Pause);
+            playing.player.send(Command::Play);
+            assert_eq!(playing.output().as_deref(), Some(LATER));
+            playing.position();
+            server("no-hdmi");
         }
 
         /// What a room's guests are kept in step by: clicks are given to the

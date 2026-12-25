@@ -206,7 +206,7 @@ impl Model {
     /// Rearranges the workspace and gives the focused pane the keyboard: it
     /// may be in the search, or in a pane that is no longer the focused one.
     /// The pane shows that it is, unless it only went on to its next tab.
-    fn arranged_by_key(&mut self, message: TabMessage) -> Vec<Effect> {
+    pub(super) fn arranged_by_key(&mut self, message: TabMessage) -> Vec<Effect> {
         let within = matches!(message, TabMessage::Cycle(_));
         let mut effects = self.arrange(message);
         if let Some(kind) = self.tabs.focus() {

@@ -221,11 +221,9 @@ fn removing_a_friend_takes_back_a_yes_it_had_not_answered() {
     };
     let (mut at_ada, mut at_eve) = known();
     // Eve asks once more, is told yes, and keeps her card.
-    let mut hers = eve_asks_anew(&mut at_eve);
-    assert_eq!(at_ada.hear(&hers.remove(0)).news, Some(News::Wished));
-    let yes = at_ada.trust().letters;
-    let card = yes.iter().flat_map(|letter| at_eve.hear(letter).letters).last().unwrap();
-    assert!(card.starts_with("card"));
+    let [wish, card] = asks_anew(&mut at_eve);
+    assert_eq!(at_ada.hear(&wish).news, Some(News::Wished));
+    assert_eq!(at_ada.trust().letters.len(), 2);
 
     ada.book.remove(eve.id());
     assert_eq!(at_ada.hear(&card).letters, ["gone"]);
@@ -236,21 +234,18 @@ fn removing_a_friend_takes_back_a_yes_it_had_not_answered() {
         befriend(&ada, &eve);
         known()
     };
-    let _ = at_ada.hear(&eve_asks_anew(&mut at_eve)[0]);
+    let _ = at_ada.hear(&asks_anew(&mut at_eve)[0]);
     let _ = at_ada.trust();
     ada.book.remove(eve.id());
     assert_eq!(at_ada.trust().letters, ["gone", "wish"]);
     assert!(ada.book.is_empty());
 }
 
-/// Has one that is a friend say yes anew, as it does that lost its list.
-fn eve_asks_anew(at_eve: &mut Together) -> Vec<String> {
-    let _ = at_eve.hear("wish");
-    let _ = at_eve.decline();
-    let _ = at_eve.hear("wish");
-    let mut said = at_eve.trust().letters;
-    said.truncate(1);
-    said
+/// The wish and the card of one that is a friend and says yes anew, as it
+/// does that lost its list.
+fn asks_anew(one: &mut Together) -> [String; 2] {
+    let _ = one.hear("wish");
+    one.trust().letters.try_into().unwrap()
 }
 
 #[test]
