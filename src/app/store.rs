@@ -93,8 +93,9 @@ impl Store {
         let player = audio::Player::spawn(move |event| events.send(event).is_ok());
         // A room this player hosts tells its guests where what is heard is.
         let heard = player.clock();
-        // The volume and the equalizer of the last run, before anything
-        // sounds.
+        // The output device, the volume and the equalizer of the last run,
+        // before anything sounds.
+        player.send(audio::Command::Output(model.output_device.chosen_id()));
         player.send(audio::Command::Volume(model.playback.volume()));
         player.send(audio::Command::Equalizer(model.equalizer.curve()));
         let player_for_media = player.sender();
@@ -489,8 +490,10 @@ impl Store {
                 }
                 Effect::Player(command) => self.player.with(|player| player.send(command)),
                 Effect::Chime(chime) => {
-                    let volume = self.model.with_untracked(|model| model.playback.volume());
-                    audio::play_chime(chime, volume);
+                    let (volume, output) = self.model.with_untracked(|model| {
+                        (model.playback.volume(), model.output_device.chosen_id())
+                    });
+                    audio::play_chime(chime, volume, output);
                 }
                 Effect::PickFolder => self.pick_folder(),
                 Effect::Library(command) => self.library.with(|library| library.send(command)),
@@ -663,6 +666,8 @@ impl Store {
                 Effect::SaveDates(format) => super::dates::save(format),
                 Effect::SaveDeletion(mode) => super::deletion::save(mode),
                 Effect::SaveVolumeStyle(style) => super::volume_style::save(style),
+                Effect::ListOutputDevices => self.list_output_devices(),
+                Effect::SaveOutputDevice(device) => super::output_device::save(device.as_ref()),
                 Effect::SaveWaveform(shown) => super::waveform::save(shown),
                 Effect::SaveKeybinds(keybinds) => super::keybinds::save(&keybinds),
                 Effect::FocusPane(kind) => self.focus_pane(kind),
@@ -1019,6 +1024,17 @@ impl Store {
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()));
             store.dispatch(Message::BackedUp(done.map(|()| at)));
+        });
+    }
+
+    /// Asks the system for its output devices, off the UI thread.
+    fn list_output_devices(&self) {
+        let store = *self;
+        spawn(async move {
+            let devices = blocking(audio::output_devices).await.unwrap_or_default();
+            store.dispatch(Message::OutputDevice(
+                super::output_device::Message::Listed(devices),
+            ));
         });
     }
 

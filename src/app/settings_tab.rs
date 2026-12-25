@@ -9,7 +9,8 @@ pub(super) enum Category {
     /// lyrics it lacks are looked up online.
     #[default]
     Library,
-    /// What the queue does at its end, and the volume.
+    /// What the queue does at its end, the volume, and (a computer's) the
+    /// output device.
     Playback,
     /// How the lists of tracks are laid out, and how dates are written.
     Lists,
@@ -70,7 +71,12 @@ impl Category {
     pub(super) const fn summary(self) -> &'static str {
         match self {
             Self::Library => "The folders your music is in, what they hold, and missing lyrics.",
-            Self::Playback => "Shuffle, repeat, the volume, and when a track counts as played.",
+            Self::Playback if cfg!(target_os = "android") => {
+                "Shuffle, repeat, the volume, and when a track counts as played."
+            }
+            Self::Playback => {
+                "Shuffle, repeat, the output and its volume, and when a track counts as played."
+            }
             Self::Lists => "How rows and dates read, and the columns of each list.",
             Self::Albums => "Cover size and order of the albums, and the open album's cover.",
             Self::Artists => {

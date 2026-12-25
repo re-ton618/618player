@@ -480,7 +480,8 @@ impl State {
             | Event::Position { .. }
             | Event::Finished { .. }
             | Event::Failed { .. }
-            | Event::Waiting { .. } => Report::Handled,
+            | Event::Waiting { .. }
+            | Event::Output(_) => Report::Handled,
         }
     }
 
