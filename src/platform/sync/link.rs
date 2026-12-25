@@ -927,6 +927,8 @@ impl<'a> Syncing<'a> {
     /// keys, and none of those leaves anything behind.
     fn dial_later(&mut self, device: DeviceId) {
         if !self.seen.contains_key(&device) {
+            // Found again, it is dialed as if for the first time.
+            self.dials.remove(&device);
             return;
         }
         let again = self.dials.get(&device).map_or(FIRST_AGAIN, |dial| dial.again);
@@ -1799,5 +1801,35 @@ mod tests {
         assert_eq!(told.get(), 1);
         syncing.dial_later(device(1));
         assert_eq!(syncing.dials.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_that_was_not_reached_as_a_search_ended_is_dialed_once_it_is_found_again() {
+        let home = tempfile::tempdir().unwrap();
+        let setting = setting(&home);
+        let mut emit = |_| true;
+        let (met, _meets) = channel(1);
+        let mut syncing = Syncing::open("Here".into(), None, &setting, met, &mut emit).await.unwrap();
+        syncing.paired.keep(device(1), "Phone").unwrap();
+        let near = Found {
+            at: vec!["127.0.0.1:9".parse().unwrap()],
+            ..found(device(1), "Phone")
+        };
+        let later = Instant::now() + SECOND_DIAL;
+        let is_dialing = |syncing: &Syncing<'_>| {
+            syncing.dials.get(&device(1)).is_some_and(|dial| dial.dialing.is_some())
+        };
+        syncing.searching = true;
+        syncing.met(Met::Seen(Seen::Here(near.clone())));
+        syncing.dial(later);
+        syncing.dial(later);
+        assert!(is_dialing(&syncing));
+        // The search ends, and only then nobody answers.
+        syncing.seen.clear();
+        syncing.met(Met::Unreached(device(1)));
+        syncing.met(Met::Seen(Seen::Here(near)));
+        syncing.dial(later);
+        syncing.dial(later);
+        assert!(is_dialing(&syncing), "it is not dialed any more");
     }
 }
