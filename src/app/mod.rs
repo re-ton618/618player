@@ -9,6 +9,7 @@ mod equalizer;
 mod input;
 mod keybinds;
 mod layout;
+mod leveling;
 mod listening;
 mod listing;
 mod lists;
@@ -565,6 +566,8 @@ enum Message {
     },
     /// The sleep timer was set or called off, or is to look at the clock.
     SleepTimer(sleep_timer::Message),
+    /// Songs are to play as loud as each other (the Settings tab).
+    Leveling(leveling::Message),
     /// The tag editor was asked for or used, or what it asked for came
     /// back.
     TagEditor(tag_editor::Message),
@@ -716,6 +719,8 @@ enum Effect {
     SaveDeletion(deletion::Mode),
     /// Keeps how the volume is shown for the next launch.
     SaveVolumeStyle(volume_style::Style),
+    /// Keeps how songs are evened out for the next launch.
+    SaveLeveling(crate::library::Leveling),
     /// Keeps whether the seek bar is a waveform for the next launch.
     SaveWaveform(bool),
     /// Keeps the user's keys for the next launch.
@@ -825,6 +830,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     effects.extend(model.sync_duplicates());
     effects.extend(mixes_tab::sync(model));
     effects.extend(model.sync_queued());
+    effects.extend(leveling::sync(model));
     effects.extend(model.sync_playlist_artwork());
     effects.extend(model.sync_lyrics());
     effects.extend(model.sync_mornye());
@@ -888,7 +894,10 @@ impl Model {
                     // The open mix may be another than it was, or gone.
                     self.mark_stale(Listing::Mix);
                 }
-                LibraryEvent::Loudness { .. } | LibraryEvent::Scan(_) => {}
+                LibraryEvent::Loudness { whole, gains } => {
+                    self.playback.leveling.take(whole, gains);
+                }
+                LibraryEvent::Scan(scan) => self.playback.leveling.scanned(scan),
                 LibraryEvent::Exported(done) => {
                     if let Err(error) = &done {
                         eprintln!("Listening history export failed: {error}");
@@ -1571,6 +1580,7 @@ impl Model {
             // the room to be left.
             Message::Closing => return self.room.close(),
             Message::SleepTimer(message) => return sleep_timer::update(self, message),
+            Message::Leveling(message) => return leveling::update(self, message),
         }
 
         Vec::new()
@@ -1669,6 +1679,7 @@ impl Model {
             volume_style,
             waveform,
             equalizer,
+            leveling,
             listen_percent,
             albums,
             artists,
@@ -1691,6 +1702,7 @@ impl Model {
         self.waveform = waveform;
         self.keybinds = keybinds;
         self.playback.set_listen_percent(listen_percent);
+        effects.extend(leveling::choose(self, leveling));
         self.albums.preferences = albums;
         self.albums.mark_stale();
         self.artists.preferences = artists;
@@ -1763,6 +1775,7 @@ impl Model {
             ..Self::default()
         };
         model.playback.set_listen_percent(listening::saved());
+        model.playback.leveling.restore(leveling::saved());
         model.albums.preferences = albums::saved();
         model.artists.preferences = artists::saved();
         match tab_store::load() {
@@ -5284,6 +5297,7 @@ mod tests {
             volume_style: volume_style::Style::default(),
             waveform: true,
             equalizer: equalizer::State::default(),
+            leveling: crate::library::Leveling::Album,
             listen_percent: app.playback.listen_percent(),
             albums: albums::Preferences::default(),
             artists: artists::Preferences::default(),
@@ -5307,6 +5321,8 @@ mod tests {
             })
             .collect();
         assert_eq!(added, [PathBuf::from("/more music")]);
+        assert_eq!(app.playback.leveling.chosen(), crate::library::Leveling::Album);
+        assert!(effects.contains(&Effect::Library(LibraryCommand::ScanLoudness(true))));
         assert_eq!(
             app.backup.said,
             Some(backup::Said::Imported(backup::Kind::Share))

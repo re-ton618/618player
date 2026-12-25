@@ -1,15 +1,19 @@
-//! Playback: what the queue does (shuffle, repeat), the volume, when a
-//! track counts as listened to, and whether it shows on Discord.
+//! Playback: what the queue does (shuffle, repeat), the volume, whether
+//! songs play as loud as each other, when a track counts as listened to,
+//! and whether it shows on Discord.
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::CELL_PADDING;
+use crate::app::leveling;
 use crate::app::queue::Repeat;
 use crate::app::store::Store;
+use crate::app::view::mixes::analyse_now;
 use crate::app::Message;
+use crate::library::Leveling;
 use crate::theme::CHROME_BORDER_WIDTH;
-use crate::ui::{self, label_column_row, section_title};
+use crate::ui::{self, label_column_row, progress_fill, section_title};
 
 const VOLUME_TEXT_SIZE: f32 = 11.0;
 /// A − or + cell of the volume: square to its row.
@@ -21,6 +25,58 @@ const MAX_VOLUME: u8 = 100;
 const LISTEN_STEP: u8 = 5;
 const MIN_LISTEN_PERCENT: u8 = 5;
 const MAX_LISTEN_PERCENT: u8 = 100;
+
+/// What songs are played as loud as.
+fn replay_gain(store: Store) -> View {
+    let chosen = store.select(|model| model.playback.leveling.chosen());
+    Leveling::ALL.into_iter().fold(label_column_row("ReplayGain"), |row, leveling| {
+        row.child(
+            ui::choice(
+                leveling.label(),
+                move || chosen.get() == leveling,
+                move || {
+                    let chosen = leveling::Message::Chosen(leveling);
+                    store.dispatch(Message::Leveling(chosen));
+                },
+            )
+            .border_l_1()
+            .border_color(move || theme().border),
+        )
+    })
+}
+
+/// How far the scan for the songs' loudness is, or what it waits for: a
+/// strip under the choice while songs are evened out. A phone that is not
+/// charging has the cell of the Mixes tab that has it go on anyway.
+fn loudness_scan(store: Store) -> impl IntoElement {
+    let said = store.select(|model| model.playback.leveling.said().map(SharedString::from));
+    let share = store.select(|model| model.playback.leveling.share());
+    let waits = store.select(|model| model.playback.leveling.waits());
+    let shown = computed(move || said.get().is_some());
+    let border = move || theme().border;
+
+    when(shown, move || {
+        view()
+            .w_full()
+            .min_h(px(ui::ROW_HEIGHT + CHROME_BORDER_WIDTH))
+            .flex_shrink_0()
+            .flex_row()
+            .border_b_1()
+            .border_color(border)
+            .child(
+                view()
+                    .relative()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .justify_center()
+                    .child(progress_fill(move || share.get()))
+                    .child(ui::strip(move || said.get().unwrap_or_default())),
+            )
+            .child(when(waits, move || {
+                analyse_now(store).border_l_1().border_color(border)
+            }))
+    })
+}
 
 /// Playback: what the queue does (shuffle, repeat), the volume, and when
 /// a track counts as listened to.
@@ -123,6 +179,8 @@ pub(super) fn page(store: Store) -> View {
                     volume.saturating_add(VOLUME_STEP).min(MAX_VOLUME)
                 })),
         )
+        .child(replay_gain(store))
+        .child(loudness_scan(store))
         .child(section_title("Play count"))
         .child(
             label_column_row("Counts as played")

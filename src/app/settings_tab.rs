@@ -69,7 +69,7 @@ impl Category {
     pub(super) const fn summary(self) -> &'static str {
         match self {
             Self::Library => "The folders your music is in, and what they hold.",
-            Self::Playback => "Shuffle, repeat, the volume, and when a track counts as played.",
+            Self::Playback => "Shuffle, repeat, the volume, ReplayGain, and when a track counts as played.",
             Self::Lists => "How rows and dates read, and the columns of each list.",
             Self::Albums => "Cover size and order of the albums, and the open album's cover.",
             Self::Artists => {
