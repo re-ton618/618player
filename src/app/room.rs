@@ -106,6 +106,10 @@ const MOST_PLACES: usize = 2;
 /// How long a cell that says yes to somebody is where it is before it takes a
 /// press.
 const SETTLES_AFTER: std::time::Duration = std::time::Duration::from_millis(700);
+/// How long that is at most where others keep moving it, and how long after it
+/// began it may be again.
+const MOST_HELD: std::time::Duration = std::time::Duration::from_millis(1_400);
+const HELD_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long a guest's row of what it asked for shows the host's last word
 /// on it, before the row goes.
 const ANSWER_SHOWN: std::time::Duration = std::time::Duration::from_secs(5);
@@ -994,6 +998,20 @@ impl Own {
     }
 }
 
+/// Where a person's rows are in the list of the room's people, as far as
+/// tells whether they moved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Placed {
+    peer: u64,
+    /// The rows themselves, and all that is over them with them.
+    own: u64,
+    at: u64,
+    /// Their yes takes no press until this turn is over; and since when it
+    /// took none, or did last.
+    held: Option<u64>,
+    since: Instant,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct State {
     place: Place,
@@ -1001,11 +1019,11 @@ pub(super) struct State {
     joined: Option<Invite>,
     /// The friend that had it open, when it was joined as that one's.
     through: Option<FriendId>,
-    /// Where the rows of the people in the room were last, those that moved
-    /// just now and the time each did, and how many times any have.
-    places: Vec<(u64, u64)>,
-    moved: Vec<(u64, u64)>,
+    /// Where the rows of the people in the room were last, how many times any
+    /// were held for it, and whether the user pressed what moves them since.
+    placed: Vec<Placed>,
     turn: u64,
+    pressed: bool,
     /// Why this player is outside: what kept the last room from being
     /// opened or joined, or ended it.
     said: Option<String>,
@@ -1055,9 +1073,9 @@ impl Default for State {
             place: Place::Outside,
             joined: None,
             through: None,
-            places: Vec::new(),
-            moved: Vec::new(),
+            placed: Vec::new(),
             turn: 0,
+            pressed: false,
             said: None,
             session: 0,
             name: String::new(),
@@ -1270,16 +1288,29 @@ impl State {
         self.put_out(|person| person.id == peer || friend.is_some() && person.proven() == friend)
     }
 
-    /// Whether as many others in the room as one friend may take places
-    /// proved to be the friend `peer` is, who is the one too many.
-    fn is_crowding(&self, peer: u64) -> bool {
+    /// Has the friend `peer` proved to be take no more places than one may:
+    /// its oldest connections go, which are the ones it lost.
+    fn thin_out(&mut self, peer: u64) -> Vec<Effect> {
         let Place::Hosting { asking, guests, .. } = &self.place else {
-            return false;
+            return Vec::new();
         };
         let people = || asking.iter().chain(guests);
         let friend = people().find(|person| person.id == peer).and_then(Person::proven);
-        let same = |person: &&Person| person.id != peer && person.proven() == friend;
-        friend.is_some() && people().filter(same).count() >= MOST_PLACES
+        let Some(friend) = friend else {
+            return Vec::new();
+        };
+        let same = people().filter(|person| person.proven() == Some(friend));
+        let mut same: Vec<u64> = same.map(|person| person.id).collect();
+        same.sort_unstable();
+        same.truncate(same.len().saturating_sub(MOST_PLACES));
+        self.put_out(|person| same.contains(&person.id))
+    }
+
+    /// Whether who asks proved to be a friend that is in the room already, on
+    /// another connection.
+    pub(super) fn asks_again(&self, person: &Person) -> bool {
+        let friend = person.proven();
+        friend.is_some() && self.guests().iter().any(|guest| guest.proven() == friend)
     }
 
     /// Lets in who asks on this connection.
@@ -1297,21 +1328,56 @@ impl State {
     /// Whether the cells of `peer`'s rows that say yes take a press: they
     /// were where they are for a moment.
     pub(super) fn is_settled(&self, peer: u64) -> bool {
-        !self.moved.iter().any(|(moved, _)| *moved == peer)
+        !self.placed.iter().any(|row| row.peer == peer && row.held.is_some())
     }
 
     /// Has the yes of whoever's rows are elsewhere than they were take no
     /// press for a moment: one that was on its way to another is not theirs.
-    /// `above` is what stands over the people and moves them all.
-    fn watch_rows(&mut self, above: impl Hash) -> Option<Effect> {
+    /// `above` is what stands over the people and moves them all. Rows that
+    /// others keep moving are not held for longer than [`MOST_HELD`], and then
+    /// not again for as long as [`HELD_AGAIN`]: nobody keeps the user from
+    /// answering anybody else.
+    fn watch_rows(&mut self, above: impl Hash, now: Instant) -> Option<Effect> {
+        let by_user = std::mem::take(&mut self.pressed);
+        let turn = self.turn + 1;
+        let mut held = false;
         let mut places = DefaultHasher::new();
         above.hash(&mut places);
-        let mut now: Vec<(u64, u64)> = Vec::new();
+        let mut rows: Vec<Placed> = Vec::new();
         let mut place = |peer: u64, asks: bool, trust: &Trust, name: &str| {
             // What a row is as tall as.
-            (peer, asks, trust.called(name), trust.is_friend()).hash(&mut places);
-            (trust.remarks(name).len(), trust.standing.wished).hash(&mut places);
-            now.push((peer, places.finish()));
+            let mut own = DefaultHasher::new();
+            (peer, asks, trust.called(name), trust.is_friend()).hash(&mut own);
+            (trust.remarks(name).len(), trust.standing.wished).hash(&mut own);
+            let own = own.finish();
+            own.hash(&mut places);
+            let at = places.finish();
+            let had = self.placed.iter().find(|row| row.peer == peer);
+            let mut row = had.cloned().unwrap_or(Placed {
+                peer,
+                own,
+                at,
+                held: None,
+                since: now,
+            });
+            let others = had.is_some_and(|had| had.own == own) && !by_user;
+            let moved = had.is_none_or(|had| had.at != at);
+            let ago = now.saturating_duration_since(row.since);
+            let holds = match (moved, others, row.held) {
+                (false, ..) => false,
+                (true, false, _) => true,
+                (true, true, Some(_)) => ago + SETTLES_AFTER <= MOST_HELD,
+                (true, true, None) => ago >= HELD_AGAIN,
+            };
+            if holds {
+                if !others || row.held.is_none() {
+                    row.since = now;
+                }
+                row.held = Some(turn);
+                held = true;
+            }
+            (row.own, row.at) = (own, at);
+            rows.push(row);
         };
         match &self.place {
             Place::Hosting { asking, guests, .. } => {
@@ -1325,18 +1391,13 @@ impl State {
             Place::Guest { trust, host, .. } => place(Member::HOST, false, trust, host),
             _ => {}
         }
-        let moved: Vec<u64> =
-            now.iter().filter(|at| !self.places.contains(at)).map(|(peer, _)| *peer).collect();
-        self.moved.retain(|(peer, _)| now.iter().any(|(there, _)| there == peer));
-        self.places = now;
-        if moved.is_empty() {
+        self.placed = rows;
+        if !held {
             return None;
         }
-        self.turn += 1;
-        self.moved.retain(|(peer, _)| !moved.contains(peer));
-        self.moved.extend(moved.into_iter().map(|peer| (peer, self.turn)));
+        self.turn = turn;
         Some(Effect::SettleRoom {
-            turn: self.turn,
+            turn,
             after: SETTLES_AFTER,
         })
     }
@@ -1742,12 +1803,30 @@ impl State {
     }
 
     fn handle(&mut self, message: Message) -> Vec<Effect> {
-        // A yes is one to whoever's row it was meant for.
-        if let Message::AcceptPressed(peer) | Message::TrustPressed(peer, Word::Trust) = &message
-            && !self.is_settled(*peer)
-        {
+        // A yes is one to whoever's row it was meant for. That of a menu is:
+        // it slides under no finger.
+        let asked = |peer: u64| match &self.place {
+            Place::Hosting { guests, .. } => {
+                guests.iter().any(|guest| guest.id == peer && guest.trust.standing.wished)
+            }
+            Place::Guest { trust, .. } => trust.standing.wished,
+            _ => false,
+        };
+        let slides = match &message {
+            Message::AcceptPressed(peer) => Some(*peer),
+            Message::TrustPressed(peer, Word::Trust) => Some(*peer).filter(|&peer| asked(peer)),
+            _ => None,
+        };
+        if slides.is_some_and(|peer| !self.is_settled(peer)) {
             return Vec::new();
         }
+        self.pressed |= matches!(
+            message,
+            Message::AcceptPressed(_)
+                | Message::DeclinePressed(_)
+                | Message::RemovePressed(_)
+                | Message::TrustPressed(..)
+        );
         let unkept = self.unkept();
         match (message, &mut self.place) {
             (Message::Named(typed), _) => self.name = kept(&typed, MOST_NAME),
@@ -1797,7 +1876,11 @@ impl State {
             {
                 return self.turn_out(peer);
             }
-            (Message::Settled(turn), _) => self.moved.retain(|(_, of)| *of != turn),
+            (Message::Settled(turn), _) => {
+                for row in &mut self.placed {
+                    row.held.take_if(|held| *held == turn);
+                }
+            }
             (Message::TrustPressed(peer, word), place) => {
                 let trust = match place {
                     Place::Hosting { guests, .. } => {
@@ -2163,11 +2246,10 @@ impl State {
                         votes,
                         queueing: Queueing::No,
                     });
-                    if self.is_crowding(peer) {
-                        return self.put_out(|person| person.id == peer);
-                    }
+                    let mut effects = self.thin_out(peer);
                     // The host may be looking elsewhere: it is to answer.
-                    return vec![Effect::Chime(audio::Chime::JoinRequest)];
+                    effects.push(Effect::Chime(audio::Chime::JoinRequest));
+                    return effects;
                 }
             }
             (Heard::Trust { peer, standing, news }, place) => {
@@ -2182,9 +2264,7 @@ impl State {
                 if let Some(trust) = trust {
                     (trust.standing, trust.news) = (standing, news);
                 }
-                if self.is_crowding(peer) {
-                    return self.put_out(|person| person.id == peer);
-                }
+                return self.thin_out(peer);
             }
             (Heard::Left(peer), Place::Hosting { asking, guests, .. }) => {
                 asking.retain(|person| person.id != peer);
@@ -3931,7 +4011,7 @@ pub(super) fn watch_rows(model: &mut Model) -> Option<Effect> {
         model.room.host_note().is_some(),
         matches!(&model.room.place, Place::Hosting { told: Some(told), .. } if told.playing.is_some()),
     );
-    model.room.watch_rows(above)
+    model.room.watch_rows(above, Instant::now())
 }
 
 /// What played in the rooms this player was a guest of, the last first: a
@@ -5656,6 +5736,38 @@ pub(super) mod tests {
         };
         hear(&mut room, silent);
         assert!(!room.asking()[0].sound);
+    }
+
+    #[test]
+    fn rows_that_others_keep_moving_are_soon_answered_all_the_same() {
+        let mut room = hosting();
+        let _ = room.hear(asked(1, "Ada"));
+        let start = Instant::now();
+        let at = |millis| start + std::time::Duration::from_millis(millis);
+        // What is over her comes and goes twice a second, and each hold ends
+        // as its time is up.
+        let mut ends: Vec<(u64, u64)> = Vec::new();
+        let (mut since, mut longest, mut held) = (0, 0, 0);
+        for now in (0..20_000).step_by(100) {
+            for (_, turn) in ends.extract_if(.., |(end, _)| *end <= now) {
+                let _ = room.update(Message::Settled(turn));
+            }
+            if let Some(Effect::SettleRoom { turn, after }) = room.watch_rows(now / 500, at(now)) {
+                ends.push((now + millis(after), turn));
+            }
+            if room.is_settled(1) {
+                since = now + 100;
+            } else {
+                held += 100;
+                longest = longest.max(now + 100 - since);
+            }
+        }
+        assert!((700..=1_500).contains(&longest), "{longest}");
+        assert!(held <= 20_000 / 3, "{held}");
+        // What the user does moves her for another moment, always.
+        let _ = room.update(Message::DeclinePressed(9));
+        assert!(room.watch_rows(99, at(20_000)).is_some());
+        assert!(!room.is_settled(1));
     }
 
     #[test]

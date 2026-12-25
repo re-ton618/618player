@@ -124,17 +124,15 @@ pub(super) struct Came {
 }
 
 impl Trusting {
-    pub(super) fn new(together: Option<Together>) -> Self {
+    /// `told` is how the two stand as the app was told last: a friend may have
+    /// been let go of since.
+    pub(super) fn new(together: Option<Together>, told: Standing) -> Self {
         Self {
-            told: together.as_ref().map(Together::standing).unwrap_or_default(),
+            told,
             together,
             letters: VecDeque::new(),
             pace: Pace::new(LETTERS_AT_ONCE, LETTERS_EVERY, Instant::now()),
         }
-    }
-
-    pub(super) fn standing(&self) -> Standing {
-        self.told
     }
 
     /// The other end wrote `letter`, which is read in its turn.
