@@ -196,6 +196,7 @@ mod tests {
             name: "Ada".to_owned(),
             sound: true,
             votes: true,
+            hands: true,
             standing: crate::platform::room::friends::Standing::default(),
         };
         let _ = update_app(app, linked(asked));

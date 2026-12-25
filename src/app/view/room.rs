@@ -23,7 +23,10 @@
 //!
 //! Over all of it are the friends with a room open, each beside the cell
 //! that joins it. Who in the room is a trusted friend is said under their
-//! name, and the menu of their row is where the user says whom they trust.
+//! name, and the menu of their row is where the user says whom they trust,
+//! and a host who is to host the room in its place. While nobody hosts it,
+//! its guests see whom it waits for, and the one who is asked to host
+//! answers there.
 //!
 //! Two pieces are side by side, one under the other where the tab is
 //! narrow, and no taller than the tab leaves them room for: a list that is
@@ -35,7 +38,7 @@ use nsh_core::prelude::*;
 use super::mornye::{action, names, row};
 use crate::app::room::{
     hosted, rows, Answer, Badge, Cell, Message as RoomMessage, Offer, Own, Person, Picking, Queueing, Remark,
-    Request, Row, Stage, Standing, Threshold, Trust,
+    Request, Row, Stage, Standing, State, Threshold, Trust,
 };
 use crate::app::friends::Message as FriendsMessage;
 use crate::app::links::Message as LinksMessage;
@@ -43,7 +46,7 @@ use crate::app::room::getting::{Got, Message as GetMessage};
 use crate::app::store::{store, Store};
 use crate::app::{Layout, Message};
 use crate::platform::room::friends::{Friend, FriendId, Word};
-use crate::platform::room::{Member, Reaction, Song, Tally};
+use crate::platform::room::{Reaction, Song, Tally, HOST_PEER};
 use crate::ui::{self, hint, scroll, Icon, Tone};
 
 /// A piece: at most this wide and, beside another, at least this wide;
@@ -538,12 +541,33 @@ fn hosting(store: Store) -> View {
     let failed = computed(move || unqueued.with(Option::is_some));
     let why = move || SharedString::from(unqueued.get().unwrap_or_default());
 
+    // Who hosts it next, and whether it goes on.
+    let standing = store.select(|model| model.room.standing_note());
+    let stood = computed(move || standing.with(Option::is_some));
+    let stands = move || SharedString::from(standing.get().unwrap_or_default());
+    let may_go_on = store.select(|model| model.room.may_go_on());
+    let go_on = move || {
+        row(ui::ROW_HEIGHT).child(
+            action("Go on without them", true, move || {
+                store.dispatch(Message::Room(RoomMessage::GoOnPressed));
+            })
+            .flex_1()
+            .h_full(),
+        )
+    };
+
     view()
         .w_full()
         .child(title("Room open for other listeners"))
         .child(playing)
         .child(code)
         .child(close)
+        .child(when(stood, move || {
+            ui::strip(stands)
+                .border_t_1()
+                .border_color(move || theme().border)
+        }))
+        .child(when(may_go_on, go_on))
         .child(when(noted, move || {
             ui::warning_strip(said)
                 .border_t_1()
@@ -629,7 +653,9 @@ fn participants(store: Store) -> View {
     let people = store.select(|model| {
         let asking = model.room.asking().iter();
         let asking = asking.map(|person| (person.clone(), model.room.asks_again(person)));
-        (asking.collect::<Vec<_>>(), model.room.guests().to_vec())
+        let guests = model.room.guests().iter();
+        let guests = guests.map(|person| (person.clone(), hosting_offer(&model.room, person)));
+        (asking.collect::<Vec<_>>(), guests.collect::<Vec<_>>())
     });
     let rows = dynamic(move || {
         let (asking, guests) = people.get();
@@ -654,7 +680,7 @@ fn participants(store: Store) -> View {
             )
             .children(remarks(&person.trust, name))
         });
-        let list = guests.into_iter().fold(list, |list, person| {
+        let list = guests.into_iter().fold(list, |list, (person, offer)| {
             let Person { id, sound, queueing, .. } = person;
             let name = person.called().to_owned();
             let shown = somebody(name.clone(), person.trust.is_friend());
@@ -669,7 +695,7 @@ fn participants(store: Store) -> View {
                 .child(cell("Remove", false, move || {
                     store.dispatch(Message::Room(RoomMessage::RemovePressed(id)));
                 }))
-                .children(trust_menu(store, id, &person.trust));
+                .children(person_menu(store, id, &person.trust, offer));
             list.child(shown)
                 .children(remarks(&person.trust, &name))
                 .children(wish(store, id, &person.trust, &name))
@@ -761,18 +787,33 @@ fn wish(store: Store, peer: u64, trust: &Trust, name: &str) -> Option<View> {
     )
 }
 
-/// The menu at the end of a person's row of what the user may say to them
-/// about trust; none where there is nothing.
-fn trust_menu(store: Store, peer: u64, trust: &Trust) -> Option<View> {
+/// What the host may do about `person` hosting the room, as the menu of
+/// their row says it, and whom the room is offered to then.
+type HostingOffer = (&'static str, Option<u64>);
+
+fn hosting_offer(room: &State, person: &Person) -> Option<HostingOffer> {
+    if room.is_offered(person) {
+        Some(("Take back the offer to host", None))
+    } else {
+        room.may_host(person).then_some(("Make host", Some(person.id)))
+    }
+}
+
+/// The menu at the end of a person's row: that they host the room, and what
+/// the user may say to them about trust; none where there is nothing.
+fn person_menu(store: Store, peer: u64, trust: &Trust, offer: Option<HostingOffer>) -> Option<View> {
     let offers = trust.offers();
-    if offers.is_empty() {
+    if offers.is_empty() && offer.is_none() {
         return None;
     }
-    let trigger = ui::chrome_glyph(Icon::SortDescending, REQUEST_ICON_SIZE, "Trust menu", Tone::Quiet)
+    let trigger = ui::chrome_glyph(Icon::SortDescending, REQUEST_ICON_SIZE, "More about this person", Tone::Quiet)
         .w(px(MENU_CELL_WIDTH))
         .border_l_1()
         .border_color(move || theme().border);
-    let menu = offers.into_iter().fold(ui::bar_menu(trigger), |menu, offer| {
+    let menu = ui::bar_menu(trigger).children(offer.map(|(says, to)| {
+        ui::menu_row(says, move || store.dispatch(Message::Room(RoomMessage::OfferPressed(to))))
+    }));
+    let menu = offers.into_iter().fold(menu, |menu, offer| {
         menu.child(ui::menu_row(offer.label(), move || {
             store.dispatch(match offer {
                 Offer::Say(word) => Message::Room(RoomMessage::TrustPressed(peer, word)),
@@ -987,10 +1028,10 @@ fn guest(store: Store, joining: Signal<bool>, beside: bool) -> View {
             .child(
                 somebody(host.clone(), trust.is_friend())
                     .child(label_cell("Host"))
-                    .children(trust_menu(store, Member::HOST, &trust)),
+                    .children(person_menu(store, HOST_PEER, &trust, None)),
             )
             .children(remarks(&trust, &host))
-            .children(wish(store, Member::HOST, &trust, &host));
+            .children(wish(store, HOST_PEER, &trust, &host));
         listeners
             .into_iter()
             .fold(list, |list, name| list.child(person_row(name)))
@@ -1010,7 +1051,7 @@ fn guest(store: Store, joining: Signal<bool>, beside: bool) -> View {
     let note = store.select(|model| model.room.note());
     let noted = computed(move || note.with(Option::is_some));
     let said = move || SharedString::from(note.get().unwrap_or_default());
-    let away = store.select(|model| model.room.can_listen());
+    let elsewhere = store.select(|model| model.room.can_listen());
     let listen = move || {
         row(ui::ROW_HEIGHT).child(
             action("Listen to the room", true, move || {
@@ -1077,8 +1118,28 @@ fn guest(store: Store, joining: Signal<bool>, beside: bool) -> View {
             .child(nudge("+", step))
     };
 
+    // That there is no host, and what the user is asked then: over the
+    // others, where no row of theirs moves it.
+    let away = store.select(|model| model.room.host_away());
+    let is_away = computed(move || away.with(Option::is_some));
+    let waits = move || SharedString::from(away.get().unwrap_or_default());
+    let question = store.select(|model| model.room.asked_to_host());
+    let asks = dynamic(move || {
+        let answer = move |yes| move || store.dispatch(Message::Room(RoomMessage::HostAnswered(yes)));
+        let asked = question.get().map(|asked| {
+            somebody(asked, false)
+                .child(cell("No", false, answer(false)))
+                .child(yes_cell(store, HOST_PEER, "Host", answer(true)))
+        });
+        view().w_full().flex_shrink_0().children(asked).into_element()
+    });
+
     listing()
         .child(title("Room participants"))
+        .child(when(is_away, move || {
+            ui::warning_strip(waits).border_t_1().border_color(move || theme().border)
+        }))
+        .child(asks)
         .child(when(is_not, move || {
             ui::warning_strip(whose).border_t_1().border_color(move || theme().border)
         }))
@@ -1089,7 +1150,7 @@ fn guest(store: Store, joining: Signal<bool>, beside: bool) -> View {
                 .border_t_1()
                 .border_color(move || theme().border)
         }))
-        .child(when(away, listen))
+        .child(when(elsewhere, listen))
         .child(leave)
 }
 

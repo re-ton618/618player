@@ -82,6 +82,10 @@ impl Votes {
         }
     }
 
+    pub(super) fn has(&self, guest: u64) -> bool {
+        self.by.contains(&guest)
+    }
+
     /// What the room is told of them, `guests` of it being able to vote:
     /// never more than it takes.
     pub(super) fn tally(&self, threshold: Threshold, guests: usize) -> Option<Tally> {

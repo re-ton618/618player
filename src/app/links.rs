@@ -461,6 +461,7 @@ mod tests {
             name: "Ada".to_owned(),
             sound: true,
             votes: true,
+            hands: true,
             standing: crate::platform::room::friends::Standing::default(),
         };
         heard(&mut app, 1, ada);
