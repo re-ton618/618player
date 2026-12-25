@@ -28,8 +28,8 @@ use lofty::error::LoftyError;
 use lofty::file::{AudioFile, FileType};
 use lofty::flac::FlacFile;
 use lofty::id3::v2::{
-    AttachedPictureFrame, BinaryFrame, Frame, FrameId, Id3v2Tag, Id3v2Version, TextInformationFrame,
-    TimestampFrame,
+    AttachedPictureFrame, BinaryFrame, ExtendedTextFrame, Frame, FrameFlags, FrameId, Id3v2Tag,
+    Id3v2Version, TextInformationFrame, TimestampFrame, UniqueFileIdentifierFrame,
 };
 use lofty::iff::aiff::AiffFile;
 use lofty::iff::wav::WavFile;
@@ -44,6 +44,7 @@ use lofty::TextEncoding;
 use sha2::{Digest, Sha256};
 
 use super::replace::Rewrite;
+use super::undo::{Shelf, Shelved};
 use super::{Change, Cover, CoverKind, Edit, Tags};
 use crate::library::values::{self, BETWEEN};
 
@@ -52,6 +53,14 @@ use crate::library::values::{self, BETWEEN};
 const LISTED_ARTISTS: &str = "ARTISTS";
 /// Whose that free-form atom is: another program's own is not read.
 const ITUNES: &str = "com.apple.iTunes";
+/// Whose the frame is that holds a recording's MusicBrainz id in ID3v2:
+/// what its other ids are (another frame each) is left alone.
+const MUSICBRAINZ: &str = "http://musicbrainz.org";
+/// What a release's goes by there, in a user text frame, and in an M4A
+/// file.
+const RELEASE_ID: &str = "MusicBrainz Album Id";
+/// What a recording's goes by in an M4A file.
+const RECORDING_ID: &str = "MusicBrainz Track Id";
 /// The frames Lofty does not write into an ID3v2.3 tag as they are, and
 /// what each goes by while it does. The genres it puts in a form with no
 /// place for the nulls some programs part them by; the others are of
@@ -108,7 +117,12 @@ pub(super) fn kind(path: &Path) -> Result<Kind, String> {
 /// A file's tags, as [`load`] read them.
 pub(super) enum Loaded {
     /// An ID3v2 tag, and what the older tags beside it say.
-    Id3 { tag: Id3v2Tag, beside: String },
+    Id3 {
+        tag: Id3v2Tag,
+        beside: String,
+        /// The file has none yet: this is what one starts with.
+        made: bool,
+    },
     Flac(Box<FlacFile>),
     Ogg(VorbisComments),
     Mp4(Ilst),
@@ -196,8 +210,9 @@ fn read(path: &Path, kind: Kind, mode: ParsingMode) -> Result<Loaded, LoftyError
 /// The ID3v2 tag of a file: the one it has, else a new one that starts
 /// with what its older tag says, which stays in the file as it is.
 fn id3(tag: Option<Id3v2Tag>, older: Option<Tag>, beside: String) -> Loaded {
+    let made = tag.is_none();
     let tag = tag.unwrap_or_else(|| older.map(upgraded).unwrap_or_default());
-    Loaded::Id3 { tag, beside }
+    Loaded::Id3 { tag, beside, made }
 }
 
 /// An older tag as an ID3v2.4 one. Its year is that tag's date, which is
@@ -281,7 +296,7 @@ impl Loaded {
     pub(super) fn snapshot(&self) -> Vec<Said> {
         let mut all = Snapshot::default();
         match self {
-            Self::Id3 { tag, beside } => {
+            Self::Id3 { tag, beside, .. } => {
                 all.say("flags".to_owned(), format!("{:?}", tag.flags()));
                 all.say("beside".to_owned(), beside.clone());
                 for frame in tag {
@@ -484,6 +499,181 @@ impl Loaded {
         }
     }
 
+    /// What takes back what `edit` is about to change, its pictures put on
+    /// `shelf`.
+    pub(super) fn before(&self, edit: &Edit, shelf: &mut Shelf) -> io::Result<Before> {
+        let mut items = Vec::new();
+        let mut pictures = Vec::new();
+        match self {
+            // All of a tag the file does not have yet goes again.
+            Self::Id3 { made: true, .. } => {}
+            Self::Id3 { tag, .. } => {
+                for (place, frame) in tag.into_iter().enumerate() {
+                    if !touches(edit, &frame_name(frame)) {
+                        continue;
+                    }
+                    let item = match frame {
+                        Frame::Picture(frame) => Item::FramePicture {
+                            encoding: frame.encoding,
+                            flags: frame.flags(),
+                            picture: KeptPicture::of(
+                                &frame.picture,
+                                PictureInformation::default(),
+                                shelf,
+                            )?,
+                        },
+                        frame => Item::Frame(frame.clone()),
+                    };
+                    items.push((place, item));
+                }
+            }
+            Self::Flac(file) => {
+                let comments = file.vorbis_comments();
+                items = comments.map(|comments| kept_comments(comments, edit)).unwrap_or_default();
+                if edit.changes_cover() {
+                    let among = comments.map(VorbisComments::pictures).unwrap_or_default();
+                    pictures = kept_pictures(among.iter().chain(file.pictures()), shelf)?;
+                }
+            }
+            Self::Ogg(comments) => {
+                items = kept_comments(comments, edit);
+                if edit.changes_cover() {
+                    pictures = kept_pictures(comments.pictures(), shelf)?;
+                }
+            }
+            Self::Mp4(ilst) => {
+                for (place, atom) in ilst.into_iter().enumerate() {
+                    if !touches(edit, &atom_name(atom.ident())) {
+                        continue;
+                    }
+                    let covers = atom.data().map(|data| match data {
+                        AtomData::Picture(picture) => Some(picture),
+                        _ => None,
+                    });
+                    let item = match covers.collect::<Option<Vec<_>>>() {
+                        Some(covers) => Item::Covers(
+                            covers
+                                .into_iter()
+                                .map(|cover| {
+                                    KeptPicture::of(cover, PictureInformation::default(), shelf)
+                                })
+                                .collect::<io::Result<_>>()?,
+                        ),
+                        None => Item::Atom(atom.clone()),
+                    };
+                    items.push((place, item));
+                }
+            }
+        }
+        // The names of the fields are what is kept of the edit, not the
+        // cover it brings.
+        let edit = Edit {
+            cover: match edit.cover {
+                Change::Keep => Change::Keep,
+                Change::Set(_) | Change::Clear => Change::Clear,
+            },
+            ..edit.clone()
+        };
+        Ok(Before {
+            edit,
+            made: matches!(self, Self::Id3 { made: true, .. }),
+            items,
+            pictures,
+        })
+    }
+
+    /// Puts back what `before` kept, each thing in the place it had, and
+    /// leaves the rest as it is.
+    pub(super) fn put_back(&mut self, before: &Before, shelf: &mut Shelf) -> io::Result<()> {
+        let edit = &before.edit;
+        match self {
+            Self::Id3 { tag, .. } => {
+                let mut frames: Vec<Frame<'static>> = if before.made {
+                    Vec::new()
+                } else {
+                    (&*tag)
+                        .into_iter()
+                        .filter(|frame| !touches(edit, &frame_name(frame)))
+                        .cloned()
+                        .collect()
+                };
+                for (place, item) in &before.items {
+                    let frame = match item {
+                        Item::Frame(frame) => frame.clone(),
+                        Item::FramePicture {
+                            encoding,
+                            flags,
+                            picture,
+                        } => {
+                            let (picture, _) = picture.back(shelf)?;
+                            let mut frame = AttachedPictureFrame::new(*encoding, picture);
+                            frame.set_flags(*flags);
+                            Frame::Picture(frame)
+                        }
+                        _ => continue,
+                    };
+                    frames.insert((*place).min(frames.len()), frame);
+                }
+                // Emptied, not made anew: the tag keeps its version.
+                tag.retain(|_| false);
+                for frame in frames {
+                    tag.insert(frame);
+                }
+            }
+            Self::Flac(file) => {
+                if let Some(comments) = file.vorbis_comments_mut() {
+                    put_back_comments(comments, before);
+                    if edit.changes_cover() {
+                        comments.remove_pictures();
+                    }
+                }
+                if edit.changes_cover() {
+                    file.remove_pictures();
+                    for picture in &before.pictures {
+                        let (picture, information) = picture.back(shelf)?;
+                        file.set_picture(usize::MAX, picture, information);
+                    }
+                }
+            }
+            Self::Ogg(comments) => {
+                put_back_comments(comments, before);
+                if edit.changes_cover() {
+                    comments.remove_pictures();
+                    for picture in &before.pictures {
+                        let (picture, information) = picture.back(shelf)?;
+                        comments.set_picture(usize::MAX, picture, information);
+                    }
+                }
+            }
+            Self::Mp4(ilst) => {
+                let mut atoms: Vec<Atom<'static>> = std::mem::take(ilst)
+                    .into_iter()
+                    .filter(|atom| !touches(edit, &atom_name(atom.ident())))
+                    .collect();
+                for (place, item) in &before.items {
+                    let atom = match item {
+                        Item::Atom(atom) => Some(atom.clone()),
+                        Item::Covers(covers) => {
+                            let mut data = Vec::with_capacity(covers.len());
+                            for cover in covers {
+                                data.push(AtomData::Picture(cover.back(shelf)?.0));
+                            }
+                            Atom::from_collection(AtomIdent::Fourcc(*b"covr"), data)
+                        }
+                        _ => None,
+                    };
+                    if let Some(atom) = atom {
+                        atoms.insert((*place).min(atoms.len()), atom);
+                    }
+                }
+                for atom in atoms {
+                    ilst.insert(atom);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Writes the tags into `file`, a copy of the file they were read
     /// from. They are not to be asked for anything after.
     pub(super) fn save(&mut self, file: &mut Rewrite<'_>) -> Result<(), LoftyError> {
@@ -523,6 +713,111 @@ impl Loaded {
             Self::Ogg(comments) => comments.save_to(file, options),
             Self::Mp4(ilst) => ilst.save_to(file, options),
         }
+    }
+}
+
+/// What the tags of a file said in the fields an edit names, in the form
+/// the file has them: what takes the edit back.
+#[derive(Debug)]
+pub(super) struct Before {
+    /// The edit: what it names is what goes back.
+    edit: Edit,
+    /// The file had no tag of this form. The one the edit made goes.
+    made: bool,
+    /// The frames, comments or atoms, each with the place it had among all
+    /// of the tag's, in that order.
+    items: Vec<(usize, Item)>,
+    /// All the pictures of a FLAC or Ogg file, where the edit names them.
+    pictures: Vec<KeptPicture>,
+}
+
+impl Before {
+    pub(super) fn changes_cover(&self) -> bool {
+        self.edit.changes_cover()
+    }
+}
+
+#[derive(Debug)]
+enum Item {
+    Frame(Frame<'static>),
+    FramePicture {
+        encoding: TextEncoding,
+        flags: FrameFlags,
+        picture: KeptPicture,
+    },
+    Comment(String, String),
+    Atom(Atom<'static>),
+    /// Those of the atom that holds an M4A file's.
+    Covers(Vec<KeptPicture>),
+}
+
+/// A picture, but for its bytes, which are on a [`Shelf`].
+#[derive(Debug)]
+struct KeptPicture {
+    kind: PictureType,
+    mime: Option<MimeType>,
+    description: Option<String>,
+    information: PictureInformation,
+    data: Shelved,
+}
+
+impl KeptPicture {
+    fn of(
+        picture: &Picture,
+        information: PictureInformation,
+        shelf: &mut Shelf,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            kind: picture.pic_type(),
+            mime: picture.mime_type().cloned(),
+            description: picture.description().map(str::to_owned),
+            information,
+            data: shelf.keep(picture.data())?,
+        })
+    }
+
+    fn back(&self, shelf: &mut Shelf) -> io::Result<(Picture, PictureInformation)> {
+        let picture = Picture::new_unchecked(
+            self.kind,
+            self.mime.clone(),
+            self.description.clone(),
+            shelf.read(self.data)?,
+        );
+        Ok((picture, self.information))
+    }
+}
+
+fn kept_pictures<'a>(
+    pictures: impl IntoIterator<Item = &'a (Picture, PictureInformation)>,
+    shelf: &mut Shelf,
+) -> io::Result<Vec<KeptPicture>> {
+    pictures
+        .into_iter()
+        .map(|(picture, information)| KeptPicture::of(picture, *information, shelf))
+        .collect()
+}
+
+fn kept_comments(comments: &VorbisComments, edit: &Edit) -> Vec<(usize, Item)> {
+    comments
+        .items()
+        .enumerate()
+        .filter(|(_, (key, _))| touches(edit, key))
+        .map(|(place, (key, value))| (place, Item::Comment(key.to_owned(), value.to_owned())))
+        .collect()
+}
+
+fn put_back_comments(comments: &mut VorbisComments, before: &Before) {
+    let mut items: Vec<(String, String)> = comments
+        .take_items()
+        .filter(|(key, _)| !touches(&before.edit, key))
+        .collect();
+    for (place, item) in &before.items {
+        if let Item::Comment(key, value) = item {
+            items.insert((*place).min(items.len()), (key.clone(), value.clone()));
+        }
+    }
+    for (key, value) in items {
+        comments.push(key, value);
     }
 }
 
@@ -615,10 +910,12 @@ impl Snapshot {
 /// What the pictures of a FLAC or Ogg file go by.
 const PICTURE: &str = "picture";
 
-/// What a frame goes by: those the user names, by that name as well.
+/// What a frame goes by: those there are several of by a name, or an
+/// owner, by that as well.
 fn frame_name(frame: &Frame<'_>) -> String {
     match frame {
         Frame::UserText(text) => format!("TXXX {}", text.description),
+        Frame::UniqueFileIdentifier(id) => format!("UFID {}", id.owner),
         frame => frame.id_str().to_owned(),
     }
 }
@@ -635,7 +932,7 @@ fn atom_name(ident: &AtomIdent<'_>) -> String {
 /// Whatever else they hold is to be there after it as it was before.
 pub(super) fn touches(edit: &Edit, name: &str) -> bool {
     let cover = edit.changes_cover();
-    let fields: [(bool, &[&str]); 11] = [
+    let fields: [(bool, &[&str]); 13] = [
         (!edit.title.is_keep(), &["TIT2", "TITLE", "\u{a9}nam"]),
         (
             !edit.artist.is_keep(),
@@ -663,6 +960,22 @@ pub(super) fn touches(edit: &Edit, name: &str) -> bool {
         (
             !edit.disc_number.is_keep() || !edit.disc_total.is_keep(),
             &["TPOS", "DISCNUMBER", "DISCTOTAL", "TOTALDISCS", "disk"],
+        ),
+        (
+            !edit.recording_id.is_keep(),
+            &[
+                "UFID http://musicbrainz.org",
+                "MUSICBRAINZ_TRACKID",
+                "----:com.apple.iTunes:MusicBrainz Track Id",
+            ],
+        ),
+        (
+            !edit.release_id.is_keep(),
+            &[
+                "TXXX MusicBrainz Album Id",
+                "MUSICBRAINZ_ALBUMID",
+                "----:com.apple.iTunes:MusicBrainz Album Id",
+            ],
         ),
         (cover, &["APIC", PICTURE, "covr"]),
         // The name of what made the comments goes with the last of them.
@@ -919,6 +1232,32 @@ fn apply_id3(tag: &mut Id3v2Tag, edit: &Edit) -> Result<(), String> {
         };
         set_text(tag, id, value);
     }
+    if !edit.recording_id.is_keep() {
+        tag.retain(
+            |frame| !matches!(frame, Frame::UniqueFileIdentifier(id) if id.owner == MUSICBRAINZ),
+        );
+        if let Change::Set(id) = &edit.recording_id {
+            tag.insert(Frame::UniqueFileIdentifier(UniqueFileIdentifierFrame::new(
+                MUSICBRAINZ.to_owned(),
+                id.clone().into_bytes(),
+            )));
+        }
+    }
+    if !edit.release_id.is_keep() {
+        tag.retain(|frame| {
+            !matches!(
+                frame,
+                Frame::UserText(text) if text.description.eq_ignore_ascii_case(RELEASE_ID)
+            )
+        });
+        if let Change::Set(id) = &edit.release_id {
+            tag.insert(Frame::UserText(ExtendedTextFrame::new(
+                encoding(tag),
+                RELEASE_ID.to_owned(),
+                id.clone(),
+            )));
+        }
+    }
     match &edit.cover {
         Change::Keep => {}
         Change::Clear => tag.retain(|frame| !matches!(frame, Frame::Picture(_))),
@@ -1026,13 +1365,15 @@ fn set_comment(
 }
 
 fn apply_comments(comments: &mut VorbisComments, edit: &Edit) {
-    let texts: [(&[&str], &Change<String>, bool); 6] = [
+    let texts: [(&[&str], &Change<String>, bool); 8] = [
         (&["TITLE"], &edit.title, false),
         (&["ARTIST"], &edit.artist, true),
         (&["ALBUM"], &edit.album, false),
         (&["ALBUMARTIST"], &edit.album_artist, true),
         (&["GENRE"], &edit.genre, true),
         (&["COMPOSER"], &edit.composer, true),
+        (&["MUSICBRAINZ_TRACKID"], &edit.recording_id, false),
+        (&["MUSICBRAINZ_ALBUMID"], &edit.release_id, false),
     ];
     for (keys, change, several) in texts {
         match change {
@@ -1097,25 +1438,28 @@ fn set_atom(ilst: &mut Ilst, ident: &AtomIdent<'_>, atom: Option<Atom<'static>>)
 }
 
 fn apply_mp4(ilst: &mut Ilst, edit: &Edit) -> Result<(), String> {
-    let texts: [(&[u8; 4], Change<String>, bool); 7] = [
-        (b"\xa9nam", edit.title.clone(), false),
-        (b"\xa9ART", edit.artist.clone(), true),
-        (b"\xa9alb", edit.album.clone(), false),
-        (b"aART", edit.album_artist.clone(), true),
-        (b"\xa9gen", edit.genre.clone(), true),
-        (b"\xa9wrt", edit.composer.clone(), true),
-        (
-            b"\xa9day",
-            match edit.date {
-                Change::Keep => Change::Keep,
-                Change::Set(date) => Change::Set(date.to_string()),
-                Change::Clear => Change::Clear,
-            },
-            false,
-        ),
+    let field = |code: &[u8; 4]| AtomIdent::Fourcc(*code);
+    let named = |name: &'static str| AtomIdent::Freeform {
+        mean: ITUNES.into(),
+        name: name.into(),
+    };
+    let date = match edit.date {
+        Change::Keep => Change::Keep,
+        Change::Set(date) => Change::Set(date.to_string()),
+        Change::Clear => Change::Clear,
+    };
+    let texts: [(AtomIdent<'static>, Change<String>, bool); 9] = [
+        (field(b"\xa9nam"), edit.title.clone(), false),
+        (field(b"\xa9ART"), edit.artist.clone(), true),
+        (field(b"\xa9alb"), edit.album.clone(), false),
+        (field(b"aART"), edit.album_artist.clone(), true),
+        (field(b"\xa9gen"), edit.genre.clone(), true),
+        (field(b"\xa9wrt"), edit.composer.clone(), true),
+        (field(b"\xa9day"), date, false),
+        (named(RECORDING_ID), edit.recording_id.clone(), false),
+        (named(RELEASE_ID), edit.release_id.clone(), false),
     ];
     for (ident, change, several) in texts {
-        let ident = AtomIdent::Fourcc(*ident);
         match change {
             Change::Keep => {}
             Change::Set(value) if several => {

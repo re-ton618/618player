@@ -551,6 +551,14 @@ mod tests {
         assert_eq!(failed.as_deref(), Some(UNREADABLE));
     }
 
+    /// Writes tags into the file at `path`, as a save of them does.
+    fn write(
+        path: &Path,
+        edit: &crate::library::tag_writer::Edit,
+    ) -> Result<crate::library::tag_writer::Outcome, crate::library::tag_writer::WriteError> {
+        crate::library::tag_writer::Undo::new(std::env::temp_dir()).write(1, path, edit)
+    }
+
     /// What the tag editor does to a file that plays: where a file is
     /// replaced by a rename (not on Windows, where the editor refuses),
     /// who has the old one open reads it to its end.
@@ -582,7 +590,7 @@ mod tests {
             title: Change::Set("New Song".to_owned()),
             ..Edit::default()
         };
-        assert_eq!(tag_writer::write(&path, &edit), Ok(Outcome::Written));
+        assert_eq!(write(&path, &edit), Ok(Outcome::Written));
 
         assert_eq!(heard + rest(&mut playing), whole);
         // Opened again, it is the file with its tags, and sounds the same.
@@ -595,7 +603,7 @@ mod tests {
     /// writes: one sample of what the file decodes to.
     #[test]
     fn a_file_whose_tags_are_written_decodes_to_the_samples_it_did() {
-        use crate::library::tag_writer::{self, Change, Cover, Edit, Outcome};
+        use crate::library::tag_writer::{Change, Cover, Edit, Outcome};
 
         /// Every sample the file at `path` decodes to, to the bit.
         fn samples(path: &Path) -> Vec<u32> {
@@ -631,7 +639,7 @@ mod tests {
             let before = samples(&path);
             assert!(!before.is_empty(), "{name}");
 
-            assert_eq!(tag_writer::write(&path, &edit), Ok(Outcome::Written), "{name}");
+            assert_eq!(write(&path, &edit), Ok(Outcome::Written), "{name}");
 
             assert!(samples(&path) == before, "{name}");
         }

@@ -46,6 +46,14 @@ const KEPT: [&str; 5] = [
     "kept custom value",
 ];
 
+fn write(path: &Path, edit: &Edit) -> Result<Outcome, WriteError> {
+    write_with(path, edit, &Hooks::default())
+}
+
+fn write_with(path: &Path, edit: &Edit, hooks: &Hooks) -> Result<Outcome, WriteError> {
+    super::write(path, edit, None, hooks).map(|(outcome, _)| outcome)
+}
+
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src/library/tag_writer/fixtures")
@@ -147,6 +155,9 @@ fn some(value: &str) -> Option<String> {
     Some(value.to_owned())
 }
 
+const RECORDING: &str = "b1a9c0e9-d987-4042-ae91-78d6a3267d69";
+const RELEASE: &str = "5f1d3b7c-1111-4222-8333-444455556666";
+
 /// An edit that names every field.
 fn whole() -> Edit {
     Edit {
@@ -161,6 +172,8 @@ fn whole() -> Edit {
         track_total: Change::Set(15),
         disc_number: Change::Set(2),
         disc_total: Change::Set(3),
+        recording_id: text(RECORDING),
+        release_id: text(RELEASE),
         cover: Change::Set(cover("cover.png")),
     }
 }
@@ -228,6 +241,8 @@ fn the_player_reads_what_was_written() {
         assert_eq!(read.genre.as_deref(), Some("Drone"), "{name}");
         assert_eq!(read.composer.as_deref(), Some("New Composer"), "{name}");
         assert_eq!(read.year, Some(2019), "{name}");
+        assert_eq!(read.recording_id.as_deref(), Some(RECORDING), "{name}");
+        assert_eq!(read.release_id.as_deref(), Some(RELEASE), "{name}");
         assert_eq!((read.track_number, read.track_total), (Some(7), Some(15)), "{name}");
         assert_eq!((read.disc_number, read.disc_total), (Some(2), Some(3)), "{name}");
         let shown = crate::library::artwork::load_embedded_picture(&path).unwrap();
@@ -1894,3 +1909,218 @@ fn dates_are_a_year_a_month_of_one_or_a_day_of_one() {
     assert_eq!(Change::text(" a "), Change::Set("a".to_owned()));
 }
 
+
+/// What the file at `path` holds, sound aside, each in its place.
+fn all_of(path: &Path) -> (Vec<String>, Vec<(String, String)>) {
+    // A file with no tag of its form has nothing to be in order.
+    let none = everything(path).iter().all(|line| !line.contains('='))
+        && fs::read(path).is_ok_and(|bytes| !bytes.starts_with(b"ID3"));
+    (everything(path), if none { Vec::new() } else { in_order(path) })
+}
+
+#[test]
+fn what_an_edit_changed_is_taken_back_to_exactly_what_was_there() {
+    let edits = [
+        whole(),
+        Edit {
+            title: Change::Clear,
+            artist: text("Cy; Di"),
+            genre: Change::Clear,
+            date: Change::Clear,
+            recording_id: Change::Clear,
+            cover: Change::Clear,
+            ..Edit::default()
+        },
+        Edit {
+            artist: Change::Clear,
+            album_artist: text("Fay"),
+            composer: text("Eve"),
+            date: Change::Set(Date::parse("2011-01-02").unwrap()),
+            track_number: Change::Set(9),
+            disc_total: Change::Clear,
+            release_id: text(RELEASE),
+            cover: Change::Set(cover("cover.jpg")),
+            ..Edit::default()
+        },
+    ];
+    let filled = TAGGED.iter().map(|name| (name, true));
+    for (name, filled) in PLAIN.iter().chain(&TAGGED).map(|name| (name, false)).chain(filled) {
+        let (folder, path) = copy(name);
+        if filled {
+            fill(&path);
+        }
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        let (sound, before) = (fs::read(&path).unwrap(), all_of(&path));
+        let read = read_by_the_player(&path);
+
+        // All in one batch, taken back one after another.
+        let kept = tempdir().unwrap();
+        let mut undo = Undo::new(kept.path().to_owned());
+        for edit in &edits {
+            assert_eq!(undo.write(1, &path, edit), Ok(Outcome::Written), "{name}");
+        }
+        assert!(undo.is_offered(), "{name}");
+        assert_ne!(everything(&path), before.0, "{name}");
+        while let Some((track, kept)) = undo.next() {
+            assert!(kept.changes_cover());
+            assert_eq!(undo.take_back(track, &path, &kept), Ok(()), "{name}, {filled}");
+        }
+
+        assert_eq!(all_of(&path), before, "{name}, {filled}");
+        assert_eq!(read_by_the_player(&path), read, "{name}, {filled}");
+        assert!(sounds_as(&sound, &path), "{name}");
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), old, "{name}");
+        assert_eq!(names(&folder), [name.to_string()], "{name}");
+    }
+}
+
+#[test]
+fn a_file_that_had_no_tag_has_none_again() {
+    let mut tried = Vec::new();
+    for (name, tag) in [
+        ("tone.mp3", &b"ID3"[..]),
+        ("tone.aac", b"ID3"),
+        ("tone.aiff", b"ID3 "),
+        ("tone.m4a", b"ilst"),
+    ] {
+        let (_folder, path) = copy(name);
+        let has = |path: &Path| {
+            let bytes = fs::read(path).unwrap();
+            bytes.windows(tag.len()).any(|bytes| bytes == tag)
+        };
+        if has(&path) {
+            // This one has a tag of its encoder's.
+            continue;
+        }
+        let kept = tempdir().unwrap();
+        let mut undo = Undo::new(kept.path().to_owned());
+        assert_eq!(undo.write(1, &path, &whole()), Ok(Outcome::Written), "{name}");
+        assert!(has(&path), "{name}");
+        let (track, kept) = undo.next().unwrap();
+        assert_eq!(undo.take_back(track, &path, &kept), Ok(()), "{name}");
+        assert!(!has(&path), "{name}");
+        tried.push(name);
+    }
+    assert!(tried.len() >= 2, "{tried:?}");
+}
+
+#[test]
+fn an_id3v23_tag_is_taken_back_byte_for_byte() {
+    let (_folder, path) = copy("tone.mp3");
+    give_id3v23(
+        &path,
+        &[
+            ("TCON", latin1("17\x0018")),
+            ("TPE1", latin1("Björk feat. Thom".replace('ö', "o").as_str())),
+            ("TXXX", latin1("ARTISTS\0Bjork/Thom")),
+            ("TDRC", latin1("2001-02")),
+            ("IPLS", latin1("producer\0Someone\0")),
+            ("TIT2", latin1("Old Title")),
+        ],
+    );
+    let before = raw_frames(&path);
+    assert_eq!(before.len(), 6);
+    let kept = tempdir().unwrap();
+    let mut undo = Undo::new(kept.path().to_owned());
+    assert_eq!(undo.write(1, &path, &whole()), Ok(Outcome::Written));
+    assert!(!raw_frames(&path).iter().any(|(id, _)| id == "TDRC"));
+    let (track, kept) = undo.next().unwrap();
+    assert_eq!(undo.take_back(track, &path, &kept), Ok(()));
+    assert_eq!(raw_frames(&path), before);
+}
+
+#[test]
+fn a_file_that_changed_since_its_save_is_left_as_it_is() {
+    let (_folder, path) = copy("tagged.flac");
+    let kept = tempdir().unwrap();
+    let edit = |title: &str| Edit {
+        title: text(title),
+        ..Edit::default()
+    };
+    let refused = || Err(WriteError::Failed(CHANGED_SINCE.to_owned()));
+
+    // Its tags are others.
+    let mut undo = Undo::new(kept.path().to_owned());
+    undo.write(1, &path, &edit("New Title")).unwrap();
+    write(&path, &edit("Newer Title")).unwrap();
+    let now = fs::read(&path).unwrap();
+    let (track, taken) = undo.next().unwrap();
+    assert_eq!(undo.take_back(track, &path, &taken), refused());
+    assert_eq!(fs::read(&path).unwrap(), now);
+
+    // It says the same, and is another file all the same.
+    let mut undo = Undo::new(kept.path().to_owned());
+    undo.write(1, &path, &edit("Newest Title")).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+    let now = fs::read(&path).unwrap();
+    let (track, taken) = undo.next().unwrap();
+    assert_eq!(undo.take_back(track, &path, &taken), refused());
+    assert_eq!(fs::read(&path).unwrap(), now);
+}
+
+#[test]
+fn an_edit_whose_covers_cannot_be_kept_is_written_and_not_offered_to_be_taken_back() {
+    let (_folder, path) = copy("tagged.flac");
+    let covered = Edit {
+        cover: Change::Set(cover("cover.jpg")),
+        ..Edit::default()
+    };
+    write(&path, &covered).unwrap();
+    let mut undo = Undo::new(PathBuf::from("/nowhere/at/all"));
+    assert_eq!(undo.write(1, &path, &whole()), Ok(Outcome::Written));
+    assert_eq!(tags(&path), whole_tags());
+    assert!(!undo.is_offered());
+}
+
+#[test]
+fn a_musicbrainz_id_takes_the_place_of_its_own_and_of_no_other() {
+    use lofty::id3::v2::{Frame, UniqueFileIdentifierFrame};
+    use lofty::mpeg::MpegFile;
+
+    let release_track = "MUSICBRAINZ_RELEASETRACKID";
+    let ids = Edit {
+        recording_id: text(RECORDING),
+        release_id: text(RELEASE),
+        ..Edit::default()
+    };
+    let (_folder, path) = copy("tagged.flac");
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    let mut read = lofty::flac::FlacFile::read_from(&mut file, Default::default()).unwrap();
+    let comments = read.vorbis_comments_mut().unwrap();
+    comments.push(release_track.to_owned(), "another id".to_owned());
+    comments.push("musicbrainz_trackid".to_owned(), "one".to_owned());
+    comments.push("MUSICBRAINZ_TRACKID".to_owned(), "two".to_owned());
+    std::io::Seek::rewind(&mut file).unwrap();
+    read.save_to(&mut file, WriteOptions::default()).unwrap();
+    drop(file);
+    assert_eq!(write(&path, &ids), Ok(Outcome::Written));
+    let said = in_order(&path);
+    let named = |name: &str| said.iter().filter(|(key, _)| key.eq_ignore_ascii_case(name)).count();
+    assert_eq!((named("MUSICBRAINZ_TRACKID"), named(release_track)), (1, 1));
+    assert_eq!(read_by_the_player(&path).recording_id.as_deref(), Some(RECORDING));
+
+    for name in ["tagged-v23.mp3", "tagged-v24.mp3"] {
+        let (_folder, path) = copy(name);
+        let mut file = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let mut tag = MpegFile::read_from(&mut file, Default::default()).unwrap().id3v2().unwrap().clone();
+        for owner in ["http://example.org", "http://musicbrainz.org"] {
+            tag.insert(Frame::UniqueFileIdentifier(UniqueFileIdentifierFrame::new(
+                owner.to_owned(),
+                b"an id".to_vec(),
+            )));
+        }
+        std::io::Seek::rewind(&mut file).unwrap();
+        let older = tag.original_version() == lofty::id3::v2::Id3v2Version::V3;
+        tag.save_to(&mut file, WriteOptions::default().use_id3v23(older)).unwrap();
+        drop(file);
+        assert_eq!(write(&path, &ids), Ok(Outcome::Written), "{name}");
+        let said = everything(&path);
+        assert!(said.iter().any(|line| line.starts_with("UFID http://example.org#1")), "{name}");
+        assert_eq!(said.iter().filter(|line| line.starts_with("UFID")).count(), 2, "{name}");
+        let read = read_by_the_player(&path);
+        assert_eq!(read.recording_id.as_deref(), Some(RECORDING), "{name}");
+        assert_eq!(read.release_id.as_deref(), Some(RELEASE), "{name}");
+    }
+}

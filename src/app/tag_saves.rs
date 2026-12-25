@@ -1,0 +1,637 @@
+//! Saving tags, whoever changed them, and taking the last save back. All
+//! that writes tags does it by [`save`]: which files are not to be written
+//! now is asked here, and what follows a save is done here ([`written`]).
+//!
+//! After a save a notice offers to undo it, for a few seconds, and that is
+//! all there is of it: the library keeps what the files said only as long
+//! ([`crate::library::tag_writer::Undo`]). The offer ends with the notice,
+//! and with the next save. The notice stays while the pointer is on it, as
+//! whoever is there is about to press it, and while the tag editor is open
+//! over it with what it could not write. One that names files that were
+//! left as they are stays until it is closed.
+
+use std::time::Duration;
+
+use nsh_core::prelude::*;
+
+use super::playback::Transport;
+use super::store::Store;
+use super::view::file_name;
+use super::{Effect, Model, room, thumbnails};
+use crate::library::tag_writer::{Outcome, WriteError};
+use crate::library::{LibraryCommand, TagEdit, TagsWritten, Track};
+
+/// Whether a file that is open cannot be replaced: Windows', which is how
+/// a save puts the new file in the old one's place.
+pub(super) const OPEN_FILES_ARE_HELD: bool = cfg!(target_os = "windows");
+
+pub(super) const HELD: &str = "It is loaded to play, and Windows replaces no file that is open. \
+                               Stop it or play something else, then save.";
+const HELD_FROM_UNDO: &str = "It is loaded to play, and Windows replaces no file that is open.";
+pub(super) const ROOM_FILE: &str = "It is a file of the room, which goes when the room does.";
+pub(super) const ABSENT: &str = "Its file is not there.";
+/// The files the notice names, at most; the rest are counted.
+const MOST_NAMED: usize = 4;
+
+/// How often the notice counts down, and from how much: ten seconds.
+const TICK: Duration = Duration::from_millis(500);
+const TICKS: u32 = 20;
+/// What it has left at least once the pointer goes from it.
+const TICKS_LEFT_BEHIND: u32 = 4;
+
+/// What became of a save the user made, or of taking it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Notice {
+    Saved {
+        /// What the library knows the write by.
+        ticket: u64,
+        /// The tracks whose files were written.
+        tracks: Vec<i64>,
+        ticks: u32,
+    },
+    Undoing {
+        ticket: u64,
+        done: usize,
+        total: usize,
+        /// The files that are not taken back, and why.
+        left: Vec<Left>,
+    },
+    Undone {
+        files: usize,
+        left: Vec<Left>,
+        ticks: u32,
+    },
+}
+
+/// A file that was left as it is, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Left {
+    name: String,
+    why: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct State {
+    tickets: u64,
+    /// The last save: the only one that is offered to be taken back.
+    latest: Option<u64>,
+    notice: Option<Notice>,
+    /// The pointer is on the notice.
+    hovered: bool,
+}
+
+impl State {
+    fn ticket(&mut self) -> u64 {
+        self.tickets += 1;
+        self.tickets
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Message {
+    UndoPressed,
+    /// The notice was read.
+    Closed,
+    Hovered(bool),
+    Tick,
+}
+
+/// What came of asking for a save.
+#[derive(Debug, Default)]
+pub(super) struct Save {
+    /// What the library's events of it carry; none when there was nothing
+    /// to write, or no file to write it to.
+    pub(super) ticket: Option<u64>,
+    /// The tracks whose files are not written now, and why.
+    pub(super) refused: Vec<(i64, &'static str)>,
+    pub(super) effects: Vec<Effect>,
+}
+
+/// Has the library write `edits`, each into the file of its track: how far
+/// it is comes as [`crate::library::LibraryEvent::TagsWriting`] of the
+/// ticket this gives, and what became of each as
+/// [`crate::library::LibraryEvent::TagsWritten`]. The save before it cannot
+/// be undone any more.
+pub(super) fn save(model: &mut Model, edits: Vec<TagEdit>) -> Save {
+    let mut save = Save::default();
+    let mut sent = Vec::with_capacity(edits.len());
+    for edit in edits {
+        match refused(model, edit.track) {
+            Some(why) => save.refused.push((edit.track, why)),
+            None if edit.edit.is_empty() => {}
+            None => sent.push(edit),
+        }
+    }
+    if sent.is_empty() {
+        return save;
+    }
+    let state = &mut model.tag_saves;
+    // The library forgets it by itself, as it is told of another.
+    if !matches!(state.notice, Some(Notice::Undoing { .. })) {
+        state.notice = None;
+        state.hovered = false;
+    }
+    let ticket = state.ticket();
+    state.latest = Some(ticket);
+    save.ticket = Some(ticket);
+    save.effects.push(Effect::Library(LibraryCommand::WriteTags {
+        ticket,
+        edits: sent,
+    }));
+    save
+}
+
+/// Why the file of the track `id` is not written now, when it is not.
+fn refused(model: &Model, id: i64) -> Option<&'static str> {
+    match model.track_positions.get(&id) {
+        Some(&position) => refusal(model, &model.tracks[position], OPEN_FILES_ARE_HELD),
+        None => Some(ABSENT),
+    }
+}
+
+/// Why the tags of `track` are not written at all, when they are not:
+/// what the library and the player know of it without reading its file.
+/// `held` is whether a file that is open cannot be replaced.
+pub(super) fn refusal(model: &Model, track: &Track, held: bool) -> Option<&'static str> {
+    if !track.present {
+        return Some(ABSENT);
+    }
+    if room::holds_file(&track.path) {
+        return Some(ROOM_FILE);
+    }
+    let loaded = model.playback.transport() != Transport::Stopped
+        && model.current_track().is_some_and(|current| current.id == track.id);
+    let queued = model
+        .playback
+        .queued()
+        .is_some_and(|(_, path)| path == track.path);
+    (held && (loaded || queued)).then_some(HELD)
+}
+
+pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
+    match message {
+        Message::UndoPressed => return undo(model),
+        Message::Closed => return end(model),
+        Message::Hovered(hovered) => {
+            let state = &mut model.tag_saves;
+            state.hovered = hovered && state.notice.is_some();
+            if let Some(Notice::Saved { ticks, .. } | Notice::Undone { ticks, .. }) =
+                &mut state.notice
+                && !hovered
+            {
+                *ticks = (*ticks).max(TICKS_LEFT_BEHIND);
+            }
+        }
+        Message::Tick => {
+            if !ticking(model) {
+                return Vec::new();
+            }
+            if let Some(Notice::Saved { ticks, .. } | Notice::Undone { ticks, .. }) =
+                &mut model.tag_saves.notice
+            {
+                *ticks = ticks.saturating_sub(1);
+                if *ticks == 0 {
+                    return end(model);
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Takes the last save back, all of it but the files that cannot be
+/// written now.
+fn undo(model: &mut Model) -> Vec<Effect> {
+    let Some(Notice::Saved { ticket: of, tracks, .. }) = &model.tag_saves.notice else {
+        return Vec::new();
+    };
+    let of = *of;
+    let mut leave = Vec::new();
+    let mut left = Vec::new();
+    for &track in tracks {
+        if let Some(why) = refused(model, track) {
+            let why = if why == HELD { HELD_FROM_UNDO } else { why };
+            leave.push(track);
+            left.push(Left {
+                name: name(model, track),
+                why: why.to_owned(),
+            });
+        }
+    }
+    let total = tracks.len() - leave.len();
+    let state = &mut model.tag_saves;
+    if total == 0 {
+        state.notice = Some(Notice::Undone {
+            files: 0,
+            left,
+            ticks: TICKS,
+        });
+        return vec![Effect::Library(LibraryCommand::ForgetTagUndo(of))];
+    }
+    let ticket = state.ticket();
+    state.notice = Some(Notice::Undoing {
+        ticket,
+        done: 0,
+        total,
+        left,
+    });
+    vec![Effect::Library(LibraryCommand::UndoTags { ticket, of, leave })]
+}
+
+/// The notice goes, and with it what it offered.
+fn end(model: &mut Model) -> Vec<Effect> {
+    let state = &mut model.tag_saves;
+    if matches!(state.notice, Some(Notice::Undoing { .. })) {
+        return Vec::new();
+    }
+    state.hovered = false;
+    match state.notice.take() {
+        Some(Notice::Saved { ticket, .. }) => {
+            vec![Effect::Library(LibraryCommand::ForgetTagUndo(ticket))]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn name(model: &Model, track: i64) -> String {
+    model.track_positions.get(&track).map_or_else(
+        || "A file the library has no more".to_owned(),
+        |&position| file_name(&model.tracks[position].path),
+    )
+}
+
+/// The library is `done` files into the write `ticket` of `total`.
+pub(super) fn writing(model: &mut Model, ticket: u64, done: usize, total: usize) {
+    if let Some(Notice::Undoing {
+        ticket: undoing,
+        done: so_far,
+        total: all,
+        ..
+    }) = &mut model.tag_saves.notice
+        && *undoing == ticket
+    {
+        (*so_far, *all) = (done, total);
+    }
+}
+
+/// The library wrote tags, or took them back: the covers that are kept of
+/// the files a cover was written into are read again, and the notice says
+/// what became of it. The tracks themselves come as every change of the
+/// library does.
+pub(super) fn written(
+    model: &mut Model,
+    ticket: u64,
+    written: &[TagsWritten],
+    undoable: bool,
+) -> Vec<Effect> {
+    let mut covers = thumbnails::Written::default();
+    for file in written {
+        if file.cover_changed && file.result == Ok(Outcome::Written) {
+            covers.note(file.track, &file.album);
+            // Its tags may have been read again already, and say another
+            // album: its cover is asked for under that one now.
+            if let Some(&position) = model.track_positions.get(&file.track) {
+                covers.note(file.track, model.tracks[position].album_identity());
+            }
+        }
+    }
+    let mut effects = Vec::new();
+    if !covers.is_empty() {
+        model.playlists.forget_art();
+        effects.push(Effect::ForgetCovers(covers));
+    }
+
+    let done = |file: &&TagsWritten| file.result == Ok(Outcome::Written);
+    if let Some(Notice::Undoing {
+        ticket: undoing,
+        left,
+        ..
+    }) = &mut model.tag_saves.notice
+        && *undoing == ticket
+    {
+        let mut left = std::mem::take(left);
+        left.extend(written.iter().filter_map(|file| {
+            Some(Left {
+                name: name(model, file.track),
+                why: why(file.result.as_ref().err()?).to_owned(),
+            })
+        }));
+        model.tag_saves.notice = Some(Notice::Undone {
+            files: written.iter().filter(done).count(),
+            left,
+            ticks: TICKS,
+        });
+    } else if undoable && model.tag_saves.latest == Some(ticket) {
+        let mut tracks: Vec<i64> = written.iter().filter(done).map(|file| file.track).collect();
+        tracks.sort_unstable();
+        tracks.dedup();
+        model.tag_saves.notice = Some(Notice::Saved {
+            ticket,
+            tracks,
+            ticks: TICKS,
+        });
+    }
+    effects
+}
+
+/// What a write says of why it did not happen, by itself.
+pub(super) fn why(error: &WriteError) -> &str {
+    match error {
+        WriteError::Unwritable(why) | WriteError::Invalid(why) | WriteError::Failed(why) => why,
+    }
+}
+
+/// Whether the notice counts down.
+fn ticking(model: &Model) -> bool {
+    let passes = match &model.tag_saves.notice {
+        Some(Notice::Saved { .. }) => true,
+        Some(Notice::Undone { left, .. }) => left.is_empty(),
+        Some(Notice::Undoing { .. }) | None => false,
+    };
+    passes && !model.tag_saves.hovered && model.tag_editor.editor().is_none()
+}
+
+/// What the notice says, while there is one.
+pub(super) fn said(model: &Model) -> Option<SharedString> {
+    let files = |count: usize| match count {
+        1 => "1 file".to_owned(),
+        count => format!("{count} files"),
+    };
+    let said = match model.tag_saves.notice.as_ref()? {
+        Notice::Saved { tracks, .. } if tracks.len() == 1 => "Tags saved".to_owned(),
+        Notice::Saved { tracks, .. } => format!("Tags saved in {}", files(tracks.len())),
+        Notice::Undoing { total: 1, .. } | Notice::Undoing { done: 0, .. } => {
+            "Undoing\u{2026}".to_owned()
+        }
+        Notice::Undoing { done, total, .. } => format!("Undoing {done} of {total}\u{2026}"),
+        Notice::Undone { files: count, left, .. } => {
+            let mut said = match (count, left.len()) {
+                (_, 0) => "Undone. The tags are as they were.".to_owned(),
+                (0, 1) => "Not undone. The file was left as it is.".to_owned(),
+                (0, _) => "Not undone. The files were left as they are.".to_owned(),
+                (_, 1) => format!("Undone in {}. This one was left as it is:", files(*count)),
+                (_, _) => format!("Undone in {}. These were left as they are:", files(*count)),
+            };
+            for Left { name, why } in left.iter().take(MOST_NAMED) {
+                said.push_str(&format!("\n{name}: {why}"));
+            }
+            if left.len() > MOST_NAMED {
+                said.push_str(&format!("\nAnd {} more.", left.len() - MOST_NAMED));
+            }
+            said
+        }
+    };
+    Some(said.into())
+}
+
+/// Whether the notice offers to undo the save.
+pub(super) fn undoable(model: &Model) -> bool {
+    matches!(model.tag_saves.notice, Some(Notice::Saved { .. }))
+}
+
+/// Whether the notice stays until it is closed.
+pub(super) fn stays(model: &Model) -> bool {
+    matches!(&model.tag_saves.notice, Some(Notice::Undone { left, .. }) if !left.is_empty())
+}
+
+/// Has the notice count down while it does.
+pub(super) fn bind(store: Store) {
+    let ticking = store.select(ticking);
+    effect(move || {
+        if ticking.get() {
+            set_interval(TICK, move || {
+                store.dispatch(super::Message::TagSaves(Message::Tick));
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::app::{Message as AppMessage, update as update_app};
+    use crate::library::tag_writer::{Change, Edit};
+    use crate::library::{LibraryEvent, test_track};
+
+    fn app(count: i64) -> Model {
+        let mut app = Model::default();
+        let tracks = (1..=count)
+            .map(|id| {
+                test_track(id, PathBuf::from(format!("/music/album/{id}.flac")), Some("album"))
+            })
+            .collect();
+        let _ = app.set_tracks(tracks);
+        app
+    }
+
+    fn edits(tracks: &[i64]) -> Vec<TagEdit> {
+        let edit = |&track: &i64| TagEdit {
+            track,
+            edit: Edit {
+                title: Change::Set(format!("Title {track}")),
+                ..Edit::default()
+            },
+        };
+        tracks.iter().map(edit).collect()
+    }
+
+    fn file(track: i64, result: Result<Outcome, WriteError>) -> TagsWritten {
+        TagsWritten {
+            track,
+            album: "an album".to_owned(),
+            result,
+            cover_changed: false,
+        }
+    }
+
+    fn told(app: &mut Model, ticket: u64, written: Vec<TagsWritten>, undoable: bool) {
+        let event = LibraryEvent::TagsWritten {
+            ticket,
+            written,
+            undoable,
+        };
+        let _ = update_app(app, AppMessage::LibraryEvent(event));
+    }
+
+    fn send(app: &mut Model, message: Message) -> Vec<Effect> {
+        update_app(app, AppMessage::TagSaves(message))
+    }
+
+    /// Saves the titles of `tracks`, whose files are all written.
+    fn saved(app: &mut Model, tracks: &[i64]) -> u64 {
+        let ticket = save(app, edits(tracks)).ticket.expect("there is something to write");
+        let files = tracks.iter().map(|&track| file(track, Ok(Outcome::Written)));
+        told(app, ticket, files.collect(), true);
+        ticket
+    }
+
+    fn says(app: &Model) -> Option<String> {
+        said(app).map(|said| said.to_string())
+    }
+
+    fn library(effects: &[Effect]) -> Vec<String> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Library(command) => Some(format!("{command:?}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_save_is_offered_to_be_undone_for_ten_seconds() {
+        let mut app = app(3);
+        let ticket = saved(&mut app, &[1, 2]);
+        assert_eq!(says(&app).as_deref(), Some("Tags saved in 2 files"));
+        assert!(undoable(&app));
+        assert_eq!(TICK * TICKS, Duration::from_secs(10));
+        for _ in 1..TICKS {
+            assert!(library(&send(&mut app, Message::Tick)).is_empty());
+        }
+        assert!(undoable(&app));
+        // With the notice goes what the library keeps for it.
+        let effects = send(&mut app, Message::Tick);
+        assert_eq!(library(&effects), [format!("ForgetTagUndo({ticket})")]);
+        assert_eq!(says(&app), None);
+        assert!(send(&mut app, Message::UndoPressed).is_empty());
+    }
+
+    #[test]
+    fn the_offer_waits_for_the_pointer_on_it() {
+        let mut app = app(3);
+        saved(&mut app, &[1]);
+        assert_eq!(says(&app).as_deref(), Some("Tags saved"));
+        for _ in 1..TICKS {
+            let _ = send(&mut app, Message::Tick);
+        }
+        let _ = send(&mut app, Message::Hovered(true));
+        assert!(!ticking(&app));
+        for _ in 0..100 {
+            let _ = send(&mut app, Message::Tick);
+        }
+        assert!(undoable(&app));
+        // It does not go from under a pointer that just slipped off it.
+        let _ = send(&mut app, Message::Hovered(false));
+        for _ in 1..TICKS_LEFT_BEHIND {
+            let _ = send(&mut app, Message::Tick);
+        }
+        assert!(undoable(&app));
+        let _ = send(&mut app, Message::Tick);
+        assert!(!undoable(&app));
+    }
+
+    #[test]
+    fn only_the_last_save_is_offered() {
+        let mut app = app(3);
+        let first = save(&mut app, edits(&[1])).ticket.unwrap();
+        let second = save(&mut app, edits(&[2])).ticket.unwrap();
+        // The library let go of the first as it was told of the second.
+        told(&mut app, first, vec![file(1, Ok(Outcome::Written))], true);
+        assert_eq!(says(&app), None);
+        told(&mut app, second, vec![file(2, Ok(Outcome::Written))], true);
+        assert!(undoable(&app));
+        // The next save ends the offer before it is written.
+        assert!(save(&mut app, edits(&[3])).ticket.is_some());
+        assert_eq!(says(&app), None);
+    }
+
+    #[test]
+    fn a_save_that_cannot_be_undone_whole_offers_nothing() {
+        let mut app = app(3);
+        let ticket = save(&mut app, edits(&[1])).ticket.unwrap();
+        told(&mut app, ticket, vec![file(1, Ok(Outcome::Written))], false);
+        assert_eq!(says(&app), None);
+    }
+
+    #[test]
+    fn an_edit_of_nothing_and_one_of_a_file_that_is_gone_are_not_sent() {
+        let mut app = app(3);
+        saved(&mut app, &[1]);
+        app.tracks[1].present = false;
+        let mut asked = edits(&[2, 99]);
+        asked.push(TagEdit {
+            track: 3,
+            edit: Edit::default(),
+        });
+        let save = save(&mut app, asked);
+        assert_eq!(save.ticket, None);
+        assert_eq!(save.refused, [(2, ABSENT), (99, ABSENT)]);
+        assert!(save.effects.is_empty());
+        // Nothing was saved: what was before can still be undone.
+        assert!(undoable(&app));
+    }
+
+    #[test]
+    fn an_undo_names_the_files_it_left_until_it_is_closed() {
+        let mut app = app(3);
+        let of = saved(&mut app, &[1, 2, 3]);
+        // One went since, and is not asked for.
+        let gone = app.track_positions[&3];
+        app.tracks[gone].present = false;
+        let effects = send(&mut app, Message::UndoPressed);
+        let ticket = of + 1;
+        assert_eq!(
+            library(&effects),
+            [format!("UndoTags {{ ticket: {ticket}, of: {of}, leave: [3] }}")]
+        );
+        assert!(!undoable(&app));
+        assert_eq!(says(&app).as_deref(), Some("Undoing\u{2026}"));
+        // Pressed again, it does nothing; nor does it go meanwhile.
+        assert!(send(&mut app, Message::UndoPressed).is_empty());
+        assert!(send(&mut app, Message::Closed).is_empty());
+        let event = LibraryEvent::TagsWriting {
+            ticket,
+            done: 1,
+            total: 2,
+        };
+        let _ = update_app(&mut app, AppMessage::LibraryEvent(event));
+        assert_eq!(says(&app).as_deref(), Some("Undoing 1 of 2\u{2026}"));
+
+        let changed = WriteError::Failed("The file changed.".to_owned());
+        let files = vec![file(2, Err(changed)), file(1, Ok(Outcome::Written))];
+        told(&mut app, ticket, files, false);
+        let expected = "Undone in 1 file. These were left as they are:\n\
+                        3.flac: Its file is not there.\n2.flac: The file changed.";
+        assert_eq!(says(&app).as_deref(), Some(expected));
+        assert!(stays(&app) && !ticking(&app));
+        let _ = send(&mut app, Message::Closed);
+        assert_eq!(says(&app), None);
+    }
+
+    #[test]
+    fn an_undo_that_left_nothing_says_so_and_goes_by_itself() {
+        let mut app = app(3);
+        saved(&mut app, &[1]);
+        let effects = send(&mut app, Message::UndoPressed);
+        assert_eq!(library(&effects).len(), 1);
+        told(&mut app, 2, vec![file(1, Ok(Outcome::Written))], false);
+        assert_eq!(says(&app).as_deref(), Some("Undone. The tags are as they were."));
+        assert!(!stays(&app) && !undoable(&app));
+        for _ in 0..TICKS {
+            assert!(library(&send(&mut app, Message::Tick)).is_empty());
+        }
+        assert_eq!(says(&app), None);
+    }
+
+    #[test]
+    fn covers_are_read_again_after_a_save_and_after_its_undo() {
+        let mut app = app(3);
+        let ticket = save(&mut app, edits(&[1])).ticket.unwrap();
+        for (ticket, undoable) in [(ticket, true), (ticket + 1, false)] {
+            let event = LibraryEvent::TagsWritten {
+                ticket,
+                written: vec![TagsWritten {
+                    cover_changed: true,
+                    ..file(1, Ok(Outcome::Written))
+                }],
+                undoable,
+            };
+            let effects = update_app(&mut app, AppMessage::LibraryEvent(event));
+            assert!(effects.iter().any(|effect| matches!(effect, Effect::ForgetCovers(_))));
+            let _ = send(&mut app, Message::UndoPressed);
+        }
+    }
+}
