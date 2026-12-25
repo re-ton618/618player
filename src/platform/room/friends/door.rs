@@ -8,7 +8,7 @@
 //! who it is ([`Meeting`]). Anyone else is told nothing, and cannot tell
 //! being no friend from having said something wrong.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -101,7 +101,11 @@ impl Board {
     }
 
     pub(super) fn n0() -> Result<Self, String> {
-        let url = N0_DNS_PKARR_RELAY_PROD
+        Self::lookup_at(N0_DNS_PKARR_RELAY_PROD)
+    }
+
+    pub(super) fn lookup_at(url: &str) -> Result<Self, String> {
+        let url = url
             .parse()
             .map_err(|_| "the lookup's address does not read".to_owned())?;
         let tls = CaTlsConfig::default()
@@ -128,7 +132,7 @@ impl Board {
 
     /// Has the board say under `sign` that the door is at `door`, or that
     /// there is none.
-    async fn tell(&self, sign: &SecretKey, door: Option<&EndpointAddr>) -> Result<(), String> {
+    pub(super) async fn tell(&self, sign: &SecretKey, door: Option<&EndpointAddr>) -> Result<(), String> {
         let said = match door {
             Some(door) => format!("{DOOR}{}", door.id.to_z32()),
             None => NO_DOOR.to_owned(),
@@ -156,7 +160,11 @@ impl Board {
                 let packet = info
                     .to_pkarr_signed_packet(sign, DEFAULT_PKARR_TTL)
                     .map_err(|error| error.to_string())?;
-                client.publish(&packet).await.map_err(|error| error.to_string())
+                // It has no limit of its own, and holds up the others.
+                match timeout(ASK_TIME, client.publish(&packet)).await {
+                    Ok(told) => told.map_err(|error| error.to_string()),
+                    Err(_) => Err(format!("the lookup did not answer within {ASK_TIME:?}")),
+                }
             }
         }
     }
@@ -192,11 +200,28 @@ impl Board {
         match door {
             Some(id) => Told::Door(EndpointAddr {
                 id,
-                addrs: info.addrs().cloned().collect(),
+                addrs: match self {
+                    Self::N0(_) => dialed(info.addrs()),
+                    Self::Folder(_) => info.addrs().cloned().collect(),
+                },
             }),
             None => Told::Nothing,
         }
     }
+}
+
+/// Of the addresses a friend wrote into the lookup, those that are dialed:
+/// the relays rooms use. A friend writes there what it likes, and this
+/// player is not to be sent to an address of its choosing, in this player's
+/// own network least of all.
+pub(super) fn dialed<'a>(
+    written: impl Iterator<Item = &'a TransportAddr>,
+) -> BTreeSet<TransportAddr> {
+    let known = RelayMode::Default.relay_map();
+    written
+        .filter(|at| matches!(at, TransportAddr::Relay(url) if known.contains(url)))
+        .cloned()
+        .collect()
 }
 
 /// What an end of a door takes of the other, from the first packet on: a
@@ -212,9 +237,20 @@ fn transport(opens: bool) -> QuicTransportConfig {
         .build()
 }
 
+/// What a door is closed for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shut {
+    /// The room is shown no longer.
+    ForGood,
+    /// Another door to the room takes its place: what stands under a
+    /// friend's name is written over by that one. Only who is a friend no
+    /// more is told that there is none.
+    Moved,
+}
+
 /// A door that is open, or being opened.
 pub(super) struct Open {
-    close: oneshot::Sender<()>,
+    close: oneshot::Sender<Shut>,
     task: JoinHandle<()>,
 }
 
@@ -230,14 +266,14 @@ impl Open {
 
     /// Closes it: nobody is let in from here on, and the lookup says so as
     /// far as it can be reached in a moment.
-    pub(super) async fn shut(self) {
-        let _ = self.close.send(());
+    pub(super) async fn shut(self, why: Shut) {
+        let _ = self.close.send(why);
         let _ = self.task.await;
     }
 }
 
 /// Keeps a door open until it is to be closed.
-async fn keep(invite: Invite, book: Book, board: Board, mut closed: oneshot::Receiver<()>) {
+async fn keep(invite: Invite, book: Book, board: Board, mut closed: oneshot::Receiver<Shut>) {
     let endpoint = loop {
         let opening = async {
             let endpoint = board.endpoint(true).await?;
@@ -266,11 +302,11 @@ async fn keep(invite: Invite, book: Book, board: Board, mut closed: oneshot::Rec
     let telling = Arc::new(tokio::sync::Mutex::new(Signs::new(board)));
     let told = tokio::spawn(tell_friends(Arc::clone(&telling), endpoint.clone(), book.clone()));
     let knocking = Arc::new(Semaphore::new(MOST_KNOCKING));
-    loop {
+    let why = loop {
         tokio::select! {
-            _ = &mut closed => break,
+            why = &mut closed => break why.unwrap_or(Shut::ForGood),
             incoming = endpoint.accept() => {
-                let Some(incoming) = incoming else { break };
+                let Some(incoming) = incoming else { break Shut::ForGood };
                 match Arc::clone(&knocking).try_acquire_owned() {
                     Ok(permit) => {
                         let me = endpoint.id();
@@ -280,14 +316,23 @@ async fn keep(invite: Invite, book: Book, board: Board, mut closed: oneshot::Rec
                 }
             }
         }
-    }
+    };
     told.abort();
     // What it was in the middle of telling is let go of by now.
     let _ = told.await;
-    endpoint.close().await;
     let mut signs = telling.lock().await;
-    let _ = timeout(HIDE_TIME, signs.take_down()).await;
-    note("friends are no longer shown the room");
+    let stay = match why {
+        Shut::ForGood => Vec::new(),
+        Shut::Moved => book.friends().iter().map(|friend| friend.id).collect(),
+    };
+    // Both at once: an endpoint takes its time to close on a bad network,
+    // longer than an app that goes waits.
+    let hiding = timeout(HIDE_TIME, signs.take_down(&stay));
+    let _ = tokio::join!(hiding, endpoint.close());
+    note(match why {
+        Shut::ForGood => "friends are no longer shown the room",
+        Shut::Moved => "friends are shown the room by another door",
+    });
 }
 
 /// What a door's host has the board say, a name for each friend.
@@ -343,11 +388,11 @@ impl Signs {
         said
     }
 
-    /// Has the board say everywhere that there is no door: all at once, as
-    /// there is only a moment for it.
-    async fn take_down(&mut self) {
+    /// Has the board say that there is no door to everyone but those who
+    /// `stay`: all at once, as there is only a moment for it.
+    async fn take_down(&mut self, stay: &[FriendId]) {
         let mut telling = tokio::task::JoinSet::new();
-        for (_, sign) in self.up.drain() {
+        for (_, sign) in self.up.drain().filter(|(id, _)| !stay.contains(id)) {
             let board = self.board.clone();
             telling.spawn(async move { board.tell(&sign, None).await });
         }
@@ -414,12 +459,12 @@ async fn answer(
 async fn hand(connection: &Connection, me: EndpointId, invite: &Invite, book: &Book) -> Option<()> {
     let (mut send, mut recv) = connection.accept_bi().await.ok()?;
     let line = Line::of(connection, me, Role::Host, Place::Door)?;
-    let mut meeting = Meeting::new(book.clone(), line);
+    let mut meeting = Meeting::new(book.clone(), line, "");
     let known = meeting.greeted(&read(&mut recv).await?)?;
     write(&mut send, &known).await?;
     meeting.hear(&read(&mut recv).await?);
-    // Whoever was let go of as it stood here is a friend no more.
-    book.get(meeting.friend()?)?;
+    // Not one who was let go of as it stood here.
+    meeting.friend()?;
     write(&mut send, &invite.to_string()).await?;
     send.finish().ok()
 }
@@ -437,10 +482,10 @@ pub(super) async fn knock(
         let handed = async {
             let (mut send, mut recv) = connection.open_bi().await.ok()?;
             let line = Line::of(&connection, endpoint.id(), Role::Guest, Place::Door)?;
-            let mut meeting = Meeting::new(book.clone(), line);
+            let mut meeting = Meeting::new(book.clone(), line, "");
             write(&mut send, &meeting.greeting_to(friend)).await?;
             let said = meeting.hear(&read(&mut recv).await?);
-            if said.news != Some(News::Recognised(friend.id())) {
+            if !matches!(said.news, Some(News::Recognised(host)) if host.id() == friend.id()) {
                 return None;
             }
             write(&mut send, said.letters.first()?).await?;

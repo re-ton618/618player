@@ -47,8 +47,12 @@ impl fmt::Debug for FriendId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Friend {
     pub(crate) id: FriendId,
-    /// What it called itself last: its word, which anyone may choose too.
+    /// What it called itself when it was trusted, or what this player's user
+    /// calls it since: it does not change by what the friend says later.
     pub(crate) name: String,
+    /// What it calls itself now, when that is another name than the one the
+    /// user knows of: its word, which may be somebody else's name.
+    pub(crate) claims: Option<String>,
     /// When it was trusted, in seconds since 1970 by this device's clock.
     pub(crate) since: u64,
 }
@@ -59,6 +63,8 @@ pub(super) struct Kept {
     pub(super) friend: Friend,
     /// The secret this player and the friend share.
     pub(super) pair: [u8; 32],
+    /// What it called itself when the user last settled what it is called.
+    settled: String,
     /// About when it was last seen or, at first, when it was trusted.
     pub(super) seen: u64,
 }
@@ -98,6 +104,9 @@ struct Pages {
     of: Option<FriendId>,
     /// The list is there and could not be read: it is not written over.
     unread: bool,
+    /// Who was let go of and is in the list that is written down still. They
+    /// are no friends all the same.
+    unwritten: Vec<Friend>,
 }
 
 /// The list, shared by all that need it.
@@ -131,6 +140,7 @@ impl Book {
                 friends,
                 of,
                 unread,
+                unwritten: Vec::new(),
             })),
             changed: Arc::new(watch::Sender::new(())),
         };
@@ -147,18 +157,27 @@ impl Book {
 
     /// This install's key, made if there is none yet; none while another
     /// player on this computer has it, or when it cannot be kept.
+    ///
+    /// The list is read again once the key is held: whoever had it before
+    /// may have written another since this player first read it.
     pub(super) fn me(&self) -> Option<Me> {
         let mut pages = self.pages();
         if pages.unread {
             return None;
         }
+        let mut other_list = false;
         if pages.me.is_none() {
             match keys::hold(&pages.folder, Purpose::Friends) {
                 Ok(held) => {
                     let me = FriendId(*held.key().public().as_bytes());
+                    other_list = pages.read_again();
+                    if pages.unread {
+                        return None;
+                    }
                     if pages.of.is_some_and(|of| of != me) {
                         note("this install's key is another one: its friends are strangers");
                         pages.friends.clear();
+                        pages.unwritten.clear();
                     }
                     pages.of = Some(me);
                     pages.me = Some(Arc::new(held));
@@ -169,7 +188,12 @@ impl Book {
                 }
             }
         }
-        pages.me.clone()
+        let me = pages.me.clone();
+        drop(pages);
+        if other_list {
+            self.changed.send_replace(());
+        }
+        me
     }
 
     /// Hears whenever who is trusted, or what one is called, changes.
@@ -193,60 +217,112 @@ impl Book {
         self.pages().friends.iter().find(|kept| kept.id() == id).cloned()
     }
 
-    /// Whether there is room for one more.
-    pub(super) fn has_room(&self) -> bool {
-        self.pages().friends.len() < MOST_FRIENDS
-    }
-
     /// Trusts `id`, which calls itself `name`, from now on. One that was
     /// trusted before is known by the new secret alone. It is trusted once
     /// it is written down, and not before.
     pub(super) fn add(&self, id: FriendId, pair: [u8; 32], name: &str) -> Result<(), Unkept> {
         let mut pages = self.pages();
         let mut friends = pages.friends.clone();
-        friends.retain(|kept| kept.id() != id);
-        if friends.len() >= MOST_FRIENDS {
-            return Err(Unkept::Full);
-        }
         let now = seconds();
-        friends.push(Kept {
+        let name = cleaned(name);
+        let kept = Kept {
             friend: Friend {
                 id,
-                name: cleaned(name),
+                name: name.clone(),
+                claims: None,
                 since: now,
             },
             pair,
+            settled: name,
             seen: now,
-        });
+        };
+        // One who is there keeps its place, and takes no other's.
+        match friends.iter().position(|had| had.id() == id) {
+            Some(at) => friends[at] = kept,
+            None if friends.len() >= MOST_FRIENDS => return Err(Unkept::Full),
+            None => friends.push(kept),
+        }
         pages.write(&friends).map_err(|error| {
             note(format_args!("a friend could not be written down: {error}"));
             Unkept::Failed
         })?;
         pages.friends = friends;
+        pages.unwritten.clear();
         drop(pages);
         self.changed.send_replace(());
         Ok(())
     }
 
-    /// Trusts the friend no more: whether it was one. It is none for this
-    /// run whatever comes of writing that down.
+    /// Trusts the friend no more: whether it was one. From here on it is
+    /// none, whatever comes of writing that down: what cannot be is told
+    /// ([`Self::unwritten`]) and tried again ([`Self::write_again`]).
     pub(super) fn remove(&self, id: FriendId) -> bool {
-        self.change(|friends| {
-            let before = friends.len();
-            friends.retain(|kept| kept.id() != id);
-            friends.len() != before
-        })
+        let mut pages = self.pages();
+        let Some(at) = pages.friends.iter().position(|kept| kept.id() == id) else {
+            return false;
+        };
+        let gone = pages.friends.remove(at).friend;
+        pages.unwritten.push(gone);
+        pages.write_down();
+        drop(pages);
+        self.changed.send_replace(());
+        true
     }
 
-    /// The friend was met, and calls itself `name` now.
+    /// Who was let go of, and would be a friend again if the app started
+    /// anew now.
+    pub(super) fn unwritten(&self) -> Vec<Friend> {
+        self.pages().unwritten.clone()
+    }
+
+    /// Tries once more to write down who was let go of.
+    pub(super) fn write_again(&self) {
+        // The key may be free by now.
+        let _ = self.me();
+        let mut pages = self.pages();
+        if pages.unwritten.is_empty() {
+            return;
+        }
+        pages.write_down();
+        let written = pages.unwritten.is_empty();
+        drop(pages);
+        if written {
+            self.changed.send_replace(());
+        }
+    }
+
+    /// The friend was met, and calls itself `name` now. What it is called
+    /// here stays: a name it took since is told beside it.
     pub(super) fn met(&self, id: FriendId, name: &str) {
         let name = cleaned(name);
         self.change(|friends| {
             let kept = friends.iter_mut().find(|kept| kept.id() == id);
-            let kept = kept.filter(|kept| !name.is_empty() && kept.friend.name != name);
-            kept.map(|kept| kept.friend.name = name).is_some()
+            let Some(kept) = kept.filter(|_| !name.is_empty()) else {
+                return false;
+            };
+            let claims = (name != kept.settled).then_some(name);
+            let changed = kept.friend.claims != claims;
+            kept.friend.claims = claims;
+            changed
         });
         self.seen(id);
+    }
+
+    /// The user calls the friend `name` from now on, knowing what it calls
+    /// itself.
+    pub(super) fn call(&self, id: FriendId, name: &str) {
+        let name = cleaned(name);
+        self.change(|friends| {
+            let kept = friends.iter_mut().find(|kept| kept.id() == id);
+            let Some(kept) = kept.filter(|_| !name.is_empty()) else {
+                return false;
+            };
+            if let Some(claims) = kept.friend.claims.take() {
+                kept.settled = claims;
+            }
+            kept.friend.name = name;
+            true
+        });
     }
 
     /// The friend was there just now.
@@ -259,10 +335,7 @@ impl Book {
         // A clock set back is put right as well.
         if kept.seen.abs_diff(now) >= SEEN_STEP {
             kept.seen = now;
-            let friends = pages.friends.clone();
-            if let Err(error) = pages.write(&friends) {
-                note(format_args!("the list of friends was not saved: {error}"));
-            }
+            pages.write_down();
         }
     }
 
@@ -270,10 +343,7 @@ impl Book {
         let mut pages = self.pages();
         let changed = change(&mut pages.friends);
         if changed {
-            let friends = pages.friends.clone();
-            if let Err(error) = pages.write(&friends) {
-                note(format_args!("the list of friends was not saved: {error}"));
-            }
+            pages.write_down();
             drop(pages);
             self.changed.send_replace(());
         }
@@ -282,6 +352,32 @@ impl Book {
 }
 
 impl Pages {
+    /// Reads the list as it is now, without those who were let go of
+    /// meanwhile: whether it has other friends than before.
+    fn read_again(&mut self) -> bool {
+        let (of, mut friends) = match read(&self.folder.join(FILE)) {
+            Ok(Some((of, friends))) => (Some(of), friends),
+            Ok(None) => (None, Vec::new()),
+            Err(error) => {
+                note(format_args!("the list of friends could not be read: {error}"));
+                self.unread = true;
+                (None, Vec::new())
+            }
+        };
+        friends.retain(|kept| self.unwritten.iter().all(|gone| gone.id != kept.id()));
+        let other = friends != self.friends;
+        (self.of, self.friends) = (of, friends);
+        other
+    }
+
+    /// Writes down the friends there are.
+    fn write_down(&mut self) {
+        match self.write(&self.friends) {
+            Ok(()) => self.unwritten.clear(),
+            Err(error) => note(format_args!("the list of friends was not saved: {error}")),
+        }
+    }
+
     /// Writes the list whole beside the one there is, then in its place.
     fn write(&self, friends: &[Kept]) -> io::Result<()> {
         // Without the key another player may have both, and write them too.
@@ -304,7 +400,7 @@ fn read(path: &Path) -> io::Result<Option<(FriendId, Vec<Kept>)>> {
 
 fn text(of: FriendId, friends: &[Kept]) -> String {
     let mut text = format!("{HEADER}\nme={}\n", hex(&of.0));
-    for Kept { friend, pair, seen } in friends {
+    for Kept { friend, pair, settled, seen } in friends {
         text.push_str(&format!(
             "friend={} {} {} {seen} {}\n",
             hex(&friend.id.0),
@@ -312,6 +408,12 @@ fn text(of: FriendId, friends: &[Kept]) -> String {
             friend.since,
             friend.name
         ));
+        if *settled != friend.name {
+            text.push_str(&format!("settled={settled}\n"));
+        }
+        if let Some(claims) = &friend.claims {
+            text.push_str(&format!("claims={claims}\n"));
+        }
     }
     text
 }
@@ -325,9 +427,21 @@ fn parse(contents: &str) -> Option<(FriendId, Vec<Kept>)> {
     }
     let of = FriendId(unhex(lines.next()?.strip_prefix("me=")?)?);
     let mut friends: Vec<Kept> = Vec::new();
-    for kept in lines.filter_map(friend) {
-        if friends.len() < MOST_FRIENDS && friends.iter().all(|had| had.id() != kept.id()) {
-            friends.push(kept);
+    // The friend the lines after its own are of, when that was read.
+    let mut reading = false;
+    for line in lines {
+        if line.starts_with("friend=") {
+            let kept = friend(line).filter(|kept| {
+                friends.len() < MOST_FRIENDS && friends.iter().all(|had| had.id() != kept.id())
+            });
+            reading = kept.is_some();
+            friends.extend(kept);
+        } else if let Some(kept) = friends.last_mut().filter(|_| reading) {
+            match line.split_once('=') {
+                Some(("settled", name)) => kept.settled = cleaned(name),
+                Some(("claims", name)) => kept.friend.claims = Some(cleaned(name)),
+                _ => {}
+            }
         }
     }
     Some((of, friends))
@@ -341,16 +455,23 @@ fn friend(line: &str) -> Option<Kept> {
     let seen = parts.next()?.parse().ok()?;
     let name = cleaned(parts.next().unwrap_or_default());
     Some(Kept {
-        friend: Friend { id, name, since },
+        settled: name.clone(),
+        friend: Friend {
+            id,
+            name,
+            claims: None,
+            since,
+        },
         pair,
         seen,
     })
 }
 
-/// A name on one line and no longer than one is. How it is shown is the
-/// app's to say.
+/// A name on one line, read the way it is written and no longer than one is.
 fn cleaned(name: &str) -> String {
-    let name: String = name.chars().filter(|c| !c.is_control()).take(MOST_NAME).collect();
+    let turns = |c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let name: String =
+        name.chars().filter(|&c| !c.is_control() && !turns(c)).take(MOST_NAME).collect();
     name.trim().to_owned()
 }
 
@@ -359,6 +480,16 @@ pub(super) fn seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
+}
+
+#[cfg(test)]
+pub(super) fn test_kept(n: u8, seen: u64) -> Kept {
+    Kept {
+        friend: super::test_friend(n, ""),
+        pair: [n; 32],
+        settled: String::new(),
+        seen,
+    }
 }
 
 #[cfg(test)]
@@ -381,7 +512,7 @@ mod tests {
         let book = held(folder.path());
         book.add(id(1), [1; 32], "Ada").unwrap();
         book.add(id(2), [2; 32], " Sam of\nthe = sign ").unwrap();
-        book.met(id(1), "Ada L.");
+        book.call(id(1), "Ada L.");
         let friends = book.friends();
         assert_eq!(friends[0].name, "Ada L.");
         assert_eq!(friends[1].name, "Sam ofthe = sign");
@@ -412,16 +543,98 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let book = held(folder.path());
         for n in 1..=u8::try_from(MOST_FRIENDS).unwrap() {
-            assert!(book.has_room());
             book.add(id(n), [n; 32], "Ada").unwrap();
         }
-        assert!(!book.has_room());
         assert_eq!(book.add(id(99), [9; 32], "Eve"), Err(Unkept::Full));
         // One who is there already takes no other's place, and has the
         // secret made last.
         book.add(id(1), [100; 32], "Ada").unwrap();
         assert_eq!(book.friends().len(), MOST_FRIENDS);
         assert_eq!(book.get(id(1)).unwrap().pair, [100; 32]);
+        assert_eq!(book.friends()[0].id, id(1));
+    }
+
+    #[test]
+    fn a_removal_that_cannot_be_written_is_told_and_written_once_it_can_be() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join(FILE);
+        let book = held(folder.path());
+        book.add(id(1), [1; 32], "Ada").unwrap();
+        book.add(id(2), [2; 32], "Eve").unwrap();
+        let before = fs::read(&path).unwrap();
+        // What is in its place cannot be written over.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir_all(path.join("in the way")).unwrap();
+        assert!(book.remove(id(2)));
+        assert_eq!(book.friends().len(), 1);
+        assert_eq!(book.unwritten()[0].id, id(2));
+        book.write_again();
+        assert_eq!(book.unwritten().len(), 1);
+
+        fs::remove_dir_all(&path).unwrap();
+        fs::write(&path, before).unwrap();
+        let mut changes = book.changes();
+        book.write_again();
+        assert_eq!(book.unwritten(), []);
+        assert!(changes.has_changed().unwrap_or(false));
+        changes.mark_unchanged();
+        drop(book);
+        assert_eq!(held(folder.path()).friends().len(), 1);
+    }
+
+    #[test]
+    fn a_player_that_gets_the_key_later_has_the_list_as_it_is_then() {
+        let folder = tempfile::tempdir().unwrap();
+        let first = held(folder.path());
+        for (n, name) in [(1, "Ada"), (2, "Eve"), (3, "Sam")] {
+            first.add(id(n), [n; 32], name).unwrap();
+        }
+        let second = Book::open(folder.path().to_owned());
+        assert!(first.remove(id(2)));
+        // One the second player lets go of, which it cannot write down yet.
+        assert!(second.remove(id(3)));
+        assert_eq!(second.unwritten().len(), 1);
+        assert_eq!(second.friends().len(), 2);
+        drop(first);
+
+        second.write_again();
+        assert_eq!(second.unwritten(), []);
+        let ids = |book: &Book| book.friends().iter().map(|friend| friend.id).collect::<Vec<_>>();
+        assert_eq!(ids(&second), [id(1)]);
+        drop(second);
+        assert_eq!(ids(&held(folder.path())), [id(1)]);
+    }
+
+    #[test]
+    fn a_friend_that_takes_another_name_keeps_the_one_it_was_trusted_by() {
+        let folder = tempfile::tempdir().unwrap();
+        let book = held(folder.path());
+        book.add(id(1), [1; 32], "Eve").unwrap();
+        let is = |book: &Book| {
+            let friend = book.friends().remove(0);
+            (friend.name, friend.claims)
+        };
+        book.met(id(1), "Al\u{202e}ex");
+        assert_eq!(is(&book), ("Eve".to_owned(), Some("Alex".to_owned())));
+        // As it was: there is nothing to tell.
+        book.met(id(1), "Eve");
+        assert_eq!(is(&book), ("Eve".to_owned(), None));
+
+        book.met(id(1), "Alex");
+        drop(book);
+        let book = held(folder.path());
+        assert_eq!(is(&book), ("Eve".to_owned(), Some("Alex".to_owned())));
+        // Called what the user likes, it is not told again of the name it
+        // had by then, also by the next run; but of another.
+        book.call(id(1), "Evelyn");
+        drop(book);
+        let book = held(folder.path());
+        book.met(id(1), "Alex");
+        assert_eq!(is(&book), ("Evelyn".to_owned(), None));
+        book.met(id(1), "Sam");
+        assert_eq!(is(&book), ("Evelyn".to_owned(), Some("Sam".to_owned())));
+        book.call(id(1), " ");
+        assert_eq!(is(&book).0, "Evelyn");
     }
 
     #[test]

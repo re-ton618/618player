@@ -43,16 +43,18 @@ use tokio::sync::watch;
 
 pub(crate) use book::{Book, Friend, FriendId};
 #[allow(unused_imports, reason = "a room shows its friends nothing yet")]
-pub(crate) use meeting::{Meeting, News, Said, RECOGNISE_TIME};
+pub(crate) use meeting::{Meeting, News, Proven, Said, Together, RECOGNISE_TIME};
 #[allow(unused_imports, reason = "a room shows its friends nothing yet")]
 pub(crate) use proof::{Line, Place, Role};
 
 use super::super::keys::Held;
 use super::{note, Carrying, Invite, LEAVE_PATIENCE};
-use door::Board;
+use door::{Board, Shut};
 
 /// How long the runtime has to wind down once nothing is left to do.
 const SHUTDOWN_TIME: Duration = Duration::from_secs(1);
+/// How often it is tried again to write down that a friend was let go of.
+const WRITE_AGAIN_TIME: Duration = Duration::from_secs(60);
 
 /// What the app asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,13 +67,22 @@ pub(crate) enum Command {
     Look(bool),
     /// The friend is trusted no more.
     Remove(FriendId),
+    /// The user calls the friend so from now on: a name it took and the user
+    /// took note of, or one of the user's own.
+    Call { friend: FriendId, name: String },
 }
 
 /// What the app is told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Event {
-    /// Everyone who is trusted: at first, and whenever that changes.
-    Friends(Vec<Friend>),
+    /// Everyone who is trusted: at first, and whenever that changes. And who
+    /// was let go of and could not be taken off the list on disk yet, which
+    /// is tried again: they are no friends now, and would be again if the
+    /// app started anew before.
+    Friends {
+        friends: Vec<Friend>,
+        unwritten: Vec<Friend>,
+    },
     /// The friend has a room open, which this is the invite to.
     Open { friend: FriendId, invite: Invite },
     /// The friend's room is closed, or can no longer be told to be open.
@@ -156,6 +167,7 @@ impl Wanted {
             Command::Remove(friend) => {
                 book.remove(friend);
             }
+            Command::Call { friend, name } => book.call(friend, &name),
         }
     }
 
@@ -168,6 +180,25 @@ impl Wanted {
     }
 }
 
+impl Event {
+    fn friends(book: &Book) -> Self {
+        Self::Friends {
+            friends: book.friends(),
+            unwritten: book.unwritten(),
+        }
+    }
+}
+
+/// Tries every so often to write down who was let go of, while somebody is
+/// not.
+async fn write_again(book: &Book) {
+    if book.unwritten().is_empty() {
+        return std::future::pending().await;
+    }
+    tokio::time::sleep(WRITE_AGAIN_TIME).await;
+    book.write_again();
+}
+
 /// The friends' thread: waits until there is something to do, does it on a
 /// runtime that lasts as long, and waits again.
 fn run(
@@ -177,8 +208,8 @@ fn run(
     mut emit: impl FnMut(Event) -> bool,
     showing: &Carrying,
 ) {
-    // It only waits, with neither a clock nor a socket.
-    let waiting = match Builder::new_current_thread().build() {
+    // It only waits, and has no socket.
+    let waiting = match Builder::new_current_thread().enable_time().build() {
         Ok(waiting) => waiting,
         Err(error) => {
             showing.set(false);
@@ -187,7 +218,7 @@ fn run(
     };
     let mut wanted = Wanted::default();
     let mut changes = book.changes();
-    if !emit(Event::Friends(book.friends())) {
+    if !emit(Event::friends(book)) {
         return;
     }
     loop {
@@ -203,7 +234,8 @@ fn run(
                         }
                         None => false,
                     },
-                    _ = changes.changed() => emit(Event::Friends(book.friends())),
+                    _ = changes.changed() => emit(Event::friends(book)),
+                    () = write_again(book) => true,
                 }
             });
             if !goes_on {
@@ -258,32 +290,43 @@ async fn work(
     showing: &Carrying,
 ) -> bool {
     let (tell, mut told) = unbounded_channel();
-    let mut open: Option<(Invite, door::Open)> = None;
+    // The door that is open, to which room, and whom it was made for.
+    let mut open: Option<(Invite, Vec<FriendId>, door::Open)> = None;
     let mut looker: Option<tokio::task::JoinHandle<()>> = None;
     let goes_on = loop {
         let (room, looks) = wanted.for_friends(book);
-        if open.as_ref().map(|(invite, _)| invite) != room.as_ref() {
-            if let Some((_, door)) = open.take() {
-                door.shut().await;
+        let friends: Vec<FriendId> = book.friends().iter().map(|friend| friend.id).collect();
+        // One who was let go of knows the door there is: the others get
+        // another. Who came since is told of the one there is.
+        let same = open.as_ref().is_some_and(|(_, those, _)| {
+            those.iter().all(|friend| friends.contains(friend))
+        });
+        if open.as_ref().map(|(invite, ..)| invite) != room.as_ref() || !(same || open.is_none()) {
+            if let Some((invite, _, door)) = open.take() {
+                let stays = room.as_ref() == Some(&invite);
+                door.shut(if stays { Shut::Moved } else { Shut::ForGood }).await;
             }
             showing.set(room.is_some());
             open = room.map(|invite| {
                 let door = door::Open::start(invite.clone(), book.clone(), board.clone());
-                (invite, door)
+                (invite, friends, door)
             });
+        } else if let Some((_, those, _)) = &mut open {
+            *those = friends;
         }
-        match (&looker, looks) {
+        match (looker.take(), looks) {
             (None, true) => {
                 let looking = looking::look(book.clone(), board.clone(), tell.clone());
                 looker = Some(tokio::spawn(looking));
             }
             (Some(looking), false) => {
                 looking.abort();
-                looker = None;
-                // What it told last is told no more once it is not kept up.
+                // Until it is over it may tell something, and what it told
+                // last is told no more once it is not kept up.
+                let _ = looking.await;
                 while told.try_recv().is_ok() {}
             }
-            _ => {}
+            (looking, _) => looker = looking,
         }
         if open.is_none() && looker.is_none() {
             break true;
@@ -297,7 +340,8 @@ async fn work(
                 None => false,
             },
             Some(event) = told.recv() => emit(event),
-            _ = changes.changed() => emit(Event::Friends(book.friends())),
+            _ = changes.changed() => emit(Event::friends(book)),
+            () = write_again(book) => true,
         };
         if !goes_on {
             break false;
@@ -306,8 +350,8 @@ async fn work(
     if let Some(looking) = looker {
         looking.abort();
     }
-    if let Some((_, door)) = open {
-        door.shut().await;
+    if let Some((_, _, door)) = open {
+        door.shut(Shut::ForGood).await;
     }
     goes_on
 }
@@ -321,6 +365,7 @@ pub(crate) fn test_friend(n: u8, name: &str) -> Friend {
     Friend {
         id: FriendId([n; 32]),
         name: name.to_owned(),
+        claims: None,
         since: 0,
     }
 }

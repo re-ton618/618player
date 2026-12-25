@@ -14,7 +14,7 @@ use nsh_core::platform::Lifecycle;
 use nsh_core::prelude::*;
 
 use super::{Effect, Model, Store};
-use crate::platform::room::friends::{Command, Event, Friend, FriendId};
+use crate::platform::room::friends::{Command, Event, Friend, FriendId, Proven};
 use crate::platform::room::Invite;
 
 type StoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -84,6 +84,10 @@ pub(super) enum Message {
     /// The friend is to be trusted no more.
     #[allow(dead_code, reason = "no screen lists friends yet")]
     RemovePressed(FriendId),
+    /// The user calls the friend so from now on; or, when it took another
+    /// name, takes note of that one ([`Friend::claims`]).
+    #[allow(dead_code, reason = "no screen lists friends yet")]
+    Called(FriendId, String),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -91,6 +95,8 @@ pub(super) struct State {
     choices: Choices,
     /// The friends, the one trusted first before the others.
     friends: Vec<Friend>,
+    /// Who was let go of and is in the list on disk still.
+    unwritten: Vec<Friend>,
     /// Those with a room open, the one that was seen first before the
     /// others, each with its invite.
     open: Vec<(FriendId, Invite)>,
@@ -122,12 +128,54 @@ impl State {
         self.open.iter().find(|(open, _)| *open == id).map(|(_, invite)| invite)
     }
 
-    /// Whether who asks to be let into this player's room is let in at once:
-    /// a friend that proved it is one (`friend`), when the user chose so.
-    pub(super) fn lets_in(&self, friend: Option<FriendId>) -> bool {
-        self.choices.joining == Joining::LetIn
-            && friend.is_some_and(|id| self.friends.iter().any(|friend| friend.id == id))
+    /// Who the user let go of and is not off the list on disk, as that could
+    /// not be written: they are no friends now, and it is tried again, but
+    /// they would be if the app started anew. The user is told.
+    pub(super) fn unwritten(&self) -> &[Friend] {
+        &self.unwritten
     }
+
+    /// Whether who asks to be let into this player's room is let in at once:
+    /// a friend that proved it is one, when the user chose so.
+    pub(super) fn lets_in(&self, friend: Option<Proven>) -> bool {
+        self.choices.joining == Joining::LetIn
+            && friend.is_some_and(|proven| {
+                self.friends.iter().any(|friend| friend.id == proven.id())
+            })
+    }
+
+    /// What the friend is called on every screen: by the name it had when it
+    /// was trusted, or the user gave it. One that calls itself otherwise now
+    /// is "Alex (was Eve)" until the user took note, and of two that are
+    /// called the same the one trusted later is "Alex (2)".
+    pub(super) fn called(&self, id: FriendId) -> Option<String> {
+        let mut taken: Vec<String> = Vec::new();
+        for friend in &self.friends {
+            let name = match friend.name.as_str() {
+                "" => "Someone",
+                name => name,
+            };
+            let name = match &friend.claims {
+                Some(claims) => format!("{claims} (was {name})"),
+                None => name.to_owned(),
+            };
+            let shown = std::iter::once(name.clone())
+                .chain((2..).map(|n| format!("{name} ({n})")))
+                .find(|shown| !taken.contains(&alike(shown)))?;
+            if friend.id == id {
+                return Some(shown);
+            }
+            taken.push(alike(&shown));
+        }
+        None
+    }
+}
+
+/// What two names that look the same to who reads them past have in common:
+/// neither case nor spaces nor marks that are not drawn tell them apart.
+fn alike(name: &str) -> String {
+    let name: String = name.chars().filter(|c| c.is_alphanumeric() || c.is_ascii_punctuation()).collect();
+    name.to_lowercase()
 }
 
 impl State {
@@ -140,9 +188,9 @@ impl State {
 
     pub(super) fn update(&mut self, message: Message) -> Vec<Effect> {
         match message {
-            Message::Told(Event::Friends(friends)) => {
+            Message::Told(Event::Friends { friends, unwritten }) => {
                 self.open.retain(|(id, _)| friends.iter().any(|friend| friend.id == *id));
-                self.friends = friends;
+                (self.friends, self.unwritten) = (friends, unwritten);
             }
             Message::Told(Event::Open { friend, invite }) => {
                 match self.open.iter_mut().find(|(id, _)| *id == friend) {
@@ -175,6 +223,9 @@ impl State {
                 self.friends.retain(|known| known.id != friend);
                 self.open.retain(|(id, _)| *id != friend);
                 return vec![Effect::Friends(Command::Remove(friend))];
+            }
+            Message::Called(friend, name) => {
+                return vec![Effect::Friends(Command::Call { friend, name })];
             }
         }
         Vec::new()
@@ -249,22 +300,25 @@ fn parse(contents: &str) -> StoreResult<Choices> {
     if lines.next() != Some(HEADER) {
         return Err("unknown friends' choices header".into());
     }
-    let mut choices = Choices::default();
+    let (mut shown, mut joining) = (None, None);
     for line in lines {
         match line.split_once('=') {
-            Some(("rooms", "shown")) => choices.shown = true,
-            Some(("rooms", "hidden")) => choices.shown = false,
-            Some(("joining", slug)) => {
-                choices.joining = [Joining::LetIn, Joining::Ask]
-                    .into_iter()
-                    .find(|joining| joining.slug() == slug)
-                    .ok_or("unknown choice for a friend who joins")?;
-            }
+            Some(("rooms", "shown")) => shown = Some(true),
+            Some(("rooms", "hidden")) => shown = Some(false),
             Some(("rooms", _)) => return Err("unknown choice for friends' view of rooms".into()),
+            Some(("joining", slug)) => {
+                let known = [Joining::LetIn, Joining::Ask];
+                let choice = known.into_iter().find(|joining| joining.slug() == slug);
+                joining = Some(choice.ok_or("unknown choice for a friend who joins")?);
+            }
             _ => {}
         }
     }
-    Ok(choices)
+    // One that was cut short says neither.
+    match (shown, joining) {
+        (Some(shown), Some(joining)) => Ok(Choices { shown, joining }),
+        _ => Err("missing choices of friends".into()),
+    }
 }
 
 fn save_to(path: &Path, choices: Choices) -> StoreResult<()> {
@@ -293,6 +347,13 @@ mod tests {
         Message::Told(Event::Open {
             friend: friend.id,
             invite: test_invite(),
+        })
+    }
+
+    fn known(friends: Vec<Friend>) -> Message {
+        Message::Told(Event::Friends {
+            friends,
+            unwritten: Vec::new(),
         })
     }
 
@@ -335,7 +396,7 @@ mod tests {
         let _ = send(&mut app, open(&ada));
         assert_eq!(app.friends.open().count(), 0, "of nobody who is known");
         let both = vec![ada.clone(), sam.clone()];
-        let _ = send(&mut app, Message::Told(Event::Friends(both)));
+        let _ = send(&mut app, known(both));
         for friend in [&ada, &sam, &ada] {
             assert_eq!(send(&mut app, open(friend)), []);
         }
@@ -357,7 +418,7 @@ mod tests {
         let looks = |looks| [Effect::Friends(Command::Look(looks))];
         assert_eq!(send(&mut app, Message::InFront(true)), looks(true));
         assert_eq!(send(&mut app, Message::InFront(true)), []);
-        let _ = send(&mut app, Message::Told(Event::Friends(vec![ada.clone()])));
+        let _ = send(&mut app, known(vec![ada.clone()]));
         let _ = send(&mut app, open(&ada));
         assert_eq!(send(&mut app, Message::InFront(false)), looks(false));
         assert_eq!(app.friends.open().count(), 0);
@@ -367,15 +428,65 @@ mod tests {
     fn only_a_friend_is_let_in_unasked_and_only_when_the_user_chose_so() {
         let mut app = Model::default();
         let ada = test_friend(1, "Ada");
-        let _ = send(&mut app, Message::Told(Event::Friends(vec![ada.clone()])));
-        assert!(app.friends.lets_in(Some(ada.id)));
+        let _ = send(&mut app, known(vec![ada.clone()]));
+        assert!(app.friends.lets_in(Some(Proven::test(ada.id))));
         assert!(!app.friends.lets_in(None));
-        assert!(!app.friends.lets_in(Some(test_friend(2, "Ada").id)));
+        assert!(!app.friends.lets_in(Some(Proven::test(test_friend(2, "Ada").id))));
         let _ = send(&mut app, Message::JoiningChosen(Joining::Ask));
-        assert!(!app.friends.lets_in(Some(ada.id)));
+        assert!(!app.friends.lets_in(Some(Proven::test(ada.id))));
         let _ = send(&mut app, Message::JoiningChosen(Joining::LetIn));
         let _ = send(&mut app, Message::RemovePressed(ada.id));
-        assert!(!app.friends.lets_in(Some(ada.id)));
+        assert!(!app.friends.lets_in(Some(Proven::test(ada.id))));
+    }
+
+    #[test]
+    fn a_friend_is_called_what_it_was_and_no_two_are_called_the_same() {
+        let mut app = Model::default();
+        let mut eve = test_friend(2, "Eve");
+        let friends = |eve: &Friend| {
+            known(vec![
+                test_friend(1, "Alex"),
+                eve.clone(),
+                test_friend(3, " a\u{200b}LEX"),
+                test_friend(4, "Alex (2)"),
+                test_friend(5, ""),
+            ])
+        };
+        let called = |app: &Model| {
+            let all = app.friends.friends().iter();
+            all.map(|friend| app.friends.called(friend.id).unwrap()).collect::<Vec<_>>()
+        };
+        let _ = send(&mut app, friends(&eve));
+        let third = " a\u{200b}LEX (2)";
+        assert_eq!(called(&app), ["Alex", "Eve", third, "Alex (2) (2)", "Someone"]);
+        // It took a friend's name: it is told apart until the user knows.
+        eve.claims = Some("Alex".to_owned());
+        let _ = send(&mut app, friends(&eve));
+        assert_eq!(called(&app)[1], "Alex (was Eve)");
+        let effects = send(&mut app, Message::Called(eve.id, "Alex".to_owned()));
+        let call = Command::Call {
+            friend: eve.id,
+            name: "Alex".to_owned(),
+        };
+        assert_eq!(effects, [Effect::Friends(call)]);
+        (eve.name, eve.claims) = ("Alex".to_owned(), None);
+        let _ = send(&mut app, friends(&eve));
+        assert_eq!(called(&app)[..2], ["Alex", "Alex (2)"]);
+        assert_eq!(app.friends.called(test_friend(9, "").id), None);
+    }
+
+    #[test]
+    fn a_removal_that_is_not_written_is_told_and_lets_nobody_in() {
+        let mut app = Model::default();
+        let ada = test_friend(1, "Ada");
+        let _ = send(&mut app, known(vec![ada.clone()]));
+        let told = Event::Friends {
+            friends: Vec::new(),
+            unwritten: vec![ada.clone()],
+        };
+        let _ = send(&mut app, Message::Told(told));
+        assert_eq!(app.friends.unwritten(), std::slice::from_ref(&ada));
+        assert!(!app.friends.lets_in(Some(Proven::test(ada.id))));
     }
 
     #[test]
@@ -396,10 +507,15 @@ mod tests {
             "618player-friends-choices-v9\nrooms=shown\n",
             &format!("{HEADER}\nrooms=everyone\n"),
             &format!("{HEADER}\nrooms=shown\njoining=all\n"),
+            &format!("{HEADER}\n"),
+            &format!("{HEADER}\nrooms=shown\n"),
+            &format!("{HEADER}\nrooms=shown\njoin"),
+            &format!("{HEADER}\njoining=let-in\n"),
         ] {
             fs::write(&path, broken).unwrap();
             assert_eq!(saved_at(&path), UNREAD, "{broken:?}");
         }
-        assert_eq!(parse(&format!("{HEADER}\nlater=thing\n")).unwrap(), Choices::default());
+        let later = format!("{HEADER}\nlater=thing\nrooms=hidden\njoining=let-in\n");
+        assert_eq!(parse(&later).unwrap(), Choices::default());
     }
 }

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::Endpoint;
+use iroh::{Endpoint, EndpointId};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
@@ -36,6 +36,10 @@ const QUIET: u64 = 7 * 24 * 3600;
 const QUIET_LOOKS: u32 = 5;
 const SILENT: u64 = 30 * 24 * 3600;
 const SILENT_LOOKS: u32 = 15;
+/// How long a door that is told of and does not answer is left alone, at
+/// most, unless another takes its place: a host that lost its power leaves
+/// one behind that nobody takes down.
+const MOST_LEFT_ALONE: Duration = Duration::from_secs(15 * 60);
 /// The looks in a row that may come to nothing, as the network does, before
 /// a room that was open is taken to be closed.
 const MOST_MISSED: u32 = 2;
@@ -49,6 +53,15 @@ enum Seen {
     Missed,
 }
 
+/// A door that did not answer.
+struct Dead {
+    door: EndpointId,
+    /// How often in a row.
+    knocked: u32,
+    /// It is not knocked at again before then.
+    until: Instant,
+}
+
 /// What is known of a friend from the last looks at it.
 struct Watched {
     due: Instant,
@@ -56,6 +69,7 @@ struct Watched {
     looking: bool,
     open: Option<Invite>,
     missed: u32,
+    dead: Option<Dead>,
 }
 
 /// Looks for the rooms of the friends in `book` until it is stopped, and
@@ -63,7 +77,7 @@ struct Watched {
 pub(super) async fn look(book: Book, board: Board, tell: UnboundedSender<Event>) {
     let mut changes = book.changes();
     let mut watched: HashMap<FriendId, Watched> = HashMap::new();
-    let mut looks: JoinSet<(FriendId, Seen)> = JoinSet::new();
+    let mut looks: JoinSet<(FriendId, Option<EndpointId>, Seen)> = JoinSet::new();
     let at_once = Arc::new(Semaphore::new(MOST_AT_ONCE));
     let knocker = Arc::new(Knocker::default());
     loop {
@@ -86,14 +100,17 @@ pub(super) async fn look(book: Book, board: Board, tell: UnboundedSender<Event>)
                 looking: false,
                 open: None,
                 missed: 0,
+                dead: None,
             });
             if !watched.looking && watched.due <= now {
                 watched.looking = true;
+                let leave = watched.left_alone(now);
                 let (book, board) = (book.clone(), board.clone());
                 let (at_once, knocker) = (Arc::clone(&at_once), Arc::clone(&knocker));
                 looks.spawn(async move {
                     let _turn = at_once.acquire().await;
-                    (friend.id(), look_at(&friend, &book, &board, &knocker).await)
+                    let (door, seen) = look_at(&friend, &book, &board, &knocker, leave).await;
+                    (friend.id(), door, seen)
                 });
             }
         }
@@ -114,13 +131,16 @@ pub(super) async fn look(book: Book, board: Board, tell: UnboundedSender<Event>)
             }
             () = tokio::time::sleep_until(next.unwrap_or(now)), if next.is_some() => {}
             Some(looked) = looks.join_next() => {
-                let Ok((id, seen)) = looked else { continue };
+                let Ok((id, door, seen)) = looked else { continue };
                 if matches!(seen, Seen::Open(_)) {
                     book.seen(id);
                 }
                 let friends = book.kept();
                 let Some(watched) = watched.get_mut(&id) else { continue };
                 watched.looking = false;
+                if let Some(door) = door {
+                    watched.knocked(door, &seen, Instant::now());
+                }
                 watched.due = Instant::now() + wait(&friends, id, seconds());
                 if let Some(event) = watched.take(id, seen)
                     && tell.send(event).is_err()
@@ -133,6 +153,31 @@ pub(super) async fn look(book: Book, board: Board, tell: UnboundedSender<Event>)
 }
 
 impl Watched {
+    /// The door that is not knocked at, if it is still the one there is.
+    fn left_alone(&self, now: Instant) -> Option<EndpointId> {
+        self.dead.as_ref().filter(|dead| now < dead.until).map(|dead| dead.door)
+    }
+
+    /// `door` was knocked at, and `seen` came of it: one that does not
+    /// answer is left alone twice as long every time from the second on.
+    fn knocked(&mut self, door: EndpointId, seen: &Seen, now: Instant) {
+        if *seen != Seen::Missed {
+            self.dead = None;
+            return;
+        }
+        let before = self.dead.as_ref().filter(|dead| dead.door == door);
+        let knocked = before.map_or(0, |dead| dead.knocked).saturating_add(1);
+        let alone = match knocked {
+            1 => Duration::ZERO,
+            _ => LOOK_EVERY.saturating_mul(2_u32.saturating_pow(knocked - 1)).min(MOST_LEFT_ALONE),
+        };
+        self.dead = Some(Dead {
+            door,
+            knocked,
+            until: now + alone,
+        });
+    }
+
     /// Takes in what was seen of the friend `id`: what is news of it.
     fn take(&mut self, id: FriendId, seen: Seen) -> Option<Event> {
         match seen {
@@ -190,19 +235,29 @@ fn part_of(whole: Duration) -> Duration {
     whole.mul_f64(part)
 }
 
-async fn look_at(friend: &Kept, book: &Book, board: &Board, knocker: &Knocker) -> Seen {
+/// Looks at a friend: the door it was knocked at, unless that is the one to
+/// `leave` alone, and what came of it.
+async fn look_at(
+    friend: &Kept,
+    book: &Book,
+    board: &Board,
+    knocker: &Knocker,
+    leave: Option<EndpointId>,
+) -> (Option<EndpointId>, Seen) {
     let sign = friend.sign_of(friend.id()).public();
     let door = match board.ask(sign).await {
+        Told::Door(door) if Some(door.id) == leave => return (None, Seen::Missed),
         Told::Door(door) => door,
-        Told::Nothing => return Seen::Shut,
-        Told::Unknown => return Seen::Missed,
+        Told::Nothing => return (None, Seen::Shut),
+        Told::Unknown => return (None, Seen::Missed),
     };
     let Some(endpoint) = knocker.endpoint(board).await else {
-        return Seen::Missed;
+        return (None, Seen::Missed);
     };
+    let id = door.id;
     match knock(&endpoint, door, friend, book).await {
-        Some(invite) => Seen::Open(invite),
-        None => Seen::Missed,
+        Some(invite) => (Some(id), Seen::Open(invite)),
+        None => (Some(id), Seen::Missed),
     }
 }
 
@@ -235,23 +290,15 @@ impl Knocker {
 
 #[cfg(test)]
 mod tests {
-    use super::super::book::Friend;
     use super::super::super::test_invite;
+    use super::super::book::test_kept;
     use super::*;
 
     const NOW: u64 = 2_000_000_000;
 
     fn friends(many: u8, quiet_for: u64) -> Vec<Kept> {
         (0..many)
-            .map(|n| Kept {
-                friend: Friend {
-                    id: FriendId([n; 32]),
-                    name: String::new(),
-                    since: 0,
-                },
-                pair: [n; 32],
-                seen: NOW - quiet_for,
-            })
+            .map(|n| test_kept(n, NOW - quiet_for))
             .collect()
     }
 
@@ -296,6 +343,7 @@ mod tests {
             looking: false,
             open: None,
             missed: 0,
+            dead: None,
         };
         let open = || Seen::Open(test_invite());
         let news = Event::Open {
@@ -315,5 +363,42 @@ mod tests {
         assert_eq!(watched.take(id, open()), Some(news));
         assert_eq!(watched.take(id, Seen::Shut), Some(Event::Shut(id)));
         assert_eq!(watched.take(id, Seen::Shut), None);
+    }
+
+    #[test]
+    fn a_door_that_does_not_answer_is_left_alone_ever_longer_until_there_is_another() {
+        let door = |n: u8| iroh::SecretKey::from_bytes(&[n; 32]).public();
+        let mut now = Instant::now();
+        let mut watched = Watched {
+            due: now,
+            looking: false,
+            open: None,
+            missed: 0,
+            dead: None,
+        };
+        // The network may have failed the first time.
+        watched.knocked(door(1), &Seen::Missed, now);
+        assert_eq!(watched.left_alone(now), None);
+        let mut knocks = 0;
+        let day = now + Duration::from_secs(24 * 3600);
+        while now < day {
+            now += LOOK_EVERY;
+            if watched.left_alone(now).is_none() {
+                watched.knocked(door(1), &Seen::Missed, now);
+                knocks += 1;
+            }
+        }
+        assert!((90..=105).contains(&knocks), "{knocks}");
+
+        // Another is knocked at, though the one before is left alone.
+        watched.knocked(door(1), &Seen::Missed, now);
+        assert_eq!(watched.left_alone(now), Some(door(1)));
+        watched.knocked(door(2), &Seen::Missed, now);
+        assert_eq!(watched.left_alone(now), None);
+        // And one that answered starts over.
+        watched.knocked(door(2), &Seen::Missed, now);
+        watched.knocked(door(2), &Seen::Open(test_invite()), now);
+        watched.knocked(door(2), &Seen::Missed, now);
+        assert_eq!(watched.left_alone(now), None);
     }
 }

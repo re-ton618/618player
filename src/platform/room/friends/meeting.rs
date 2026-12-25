@@ -8,6 +8,11 @@
 //! and only then does the guest sign: neither tells who it is before the
 //! other showed the secret they share.
 //!
+//! **Let in.** Until the host's user let the guest in, that is all there is to
+//! say: a [`Meeting`] knows nothing of trusting. Once they are in a room
+//! together it becomes a [`Together`], which does. Whoever has an invite and
+//! waits outside can ask to be let in and for nothing else.
+//!
 //! **Trusting.** Either user says yes, which the other is told and nothing
 //! more. Once both did, each gives its card: its key, its half of a new
 //! secret, and a signature over both. Whoever says yes alone has told
@@ -15,8 +20,8 @@
 //! the other's card; where the connection breaks just then, one may keep a
 //! friend that does not know it, which gives neither anything.
 //!
-//! **No longer.** Either lets go at any time, and tells the other when it is
-//! there to hear it.
+//! **No longer.** Either lets go at any time, also of a yes whose card was
+//! given, and tells the other when it is there to hear it.
 
 use std::fmt;
 use std::time::Duration;
@@ -33,15 +38,31 @@ use crate::hex;
 #[allow(dead_code, reason = "a room knows no friend yet")]
 pub(crate) const RECOGNISE_TIME: Duration = Duration::from_secs(3);
 
+/// Whom the other end of a connection proved to be: only a proof makes one,
+/// so that nobody is taken for a friend by a name or a key alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Proven(FriendId);
+
+impl Proven {
+    pub(crate) fn id(self) -> FriendId {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test(id: FriendId) -> Self {
+        Self(id)
+    }
+}
+
 /// What a letter or a greeting comes to, for the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum News {
     /// The other end is this friend, and proved it.
-    Recognised(FriendId),
+    Recognised(Proven),
     /// The other user would like the two to trust each other: said once.
     Wished,
     /// Both said yes: the other end is a friend from now on.
-    Trusted(FriendId),
+    Trusted(Proven),
     /// The other user said no.
     Declined,
     /// The other user trusts this one no longer, and is no friend any more.
@@ -54,10 +75,17 @@ pub(crate) enum News {
 }
 
 /// What is to be told to the other end, a letter each, and to the app.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq)]
 pub(crate) struct Said {
     pub(crate) letters: Vec<String>,
     pub(crate) news: Option<News>,
+}
+
+/// The letters stay out of what is logged: a card has half of a secret.
+impl fmt::Debug for Said {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Said({} letters, {:?})", self.letters.len(), self.news)
+    }
 }
 
 impl Said {
@@ -88,22 +116,19 @@ enum Known {
     Yes(FriendId),
 }
 
-/// One connection's end, and what was said over it.
+/// One connection's end before the guest is let in: whether the two know each
+/// other is all that is told over it.
 pub(crate) struct Meeting {
     book: Book,
     line: Line,
-    /// What the other end calls itself.
+    /// What the other end calls itself, once it said so.
     name: String,
     known: Known,
+    /// A guest's: what it greeted with. It is one and the same however often
+    /// it is asked for, as two would tell which tags are made up.
+    greeting: Option<String>,
     /// A host's: it was greeted, which is once.
     greeted: bool,
-    /// This user said yes, and the other.
-    ours: bool,
-    theirs: bool,
-    /// The other was asked about, and is not asked about again.
-    asked: bool,
-    /// This end's half of the secret, once its card was given.
-    half: Option<[u8; 32]>,
 }
 
 impl fmt::Debug for Meeting {
@@ -112,14 +137,52 @@ impl fmt::Debug for Meeting {
     }
 }
 
+/// One connection's end from when the guest was let in: the two may trust
+/// each other, and no longer.
+#[derive(Debug)]
+pub(crate) struct Together {
+    meeting: Meeting,
+    /// This user said yes, and the other.
+    ours: bool,
+    theirs: bool,
+    /// The user was told once that the other would like it, and is not again.
+    asked: bool,
+    /// This end's half of the secret, once its card was given.
+    half: Option<Half>,
+}
+
+struct Half([u8; 32]);
+
+impl fmt::Debug for Half {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Half(..)")
+    }
+}
+
 impl Meeting {
-    pub(crate) fn new(book: Book, line: Line) -> Self {
+    /// The end of `line` whose other end calls itself `name`. A guest is told
+    /// that only as it is let in, and says nothing here.
+    pub(crate) fn new(book: Book, line: Line, name: &str) -> Self {
         Self {
             book,
             line,
-            name: String::new(),
+            name: name.to_owned(),
             known: Known::No,
+            greeting: None,
             greeted: false,
+        }
+    }
+
+    /// The guest was let in: from here on the two can trust each other. The
+    /// other end calls itself `name`.
+    #[allow(dead_code, reason = "a room knows no friend yet")]
+    pub(crate) fn let_in(mut self, name: &str) -> Together {
+        name.clone_into(&mut self.name);
+        if let Some(friend) = self.friend() {
+            self.book.met(friend.id(), name);
+        }
+        Together {
+            meeting: self,
             ours: false,
             theirs: false,
             asked: false,
@@ -127,19 +190,10 @@ impl Meeting {
         }
     }
 
-    /// The other end calls itself `name`.
-    #[allow(dead_code, reason = "a room knows no friend yet")]
-    pub(crate) fn named(&mut self, name: &str) {
-        name.clone_into(&mut self.name);
-        if let Known::Yes(friend) = self.known {
-            self.book.met(friend, name);
-        }
-    }
-
-    /// The friend the other end proved to be.
-    pub(crate) fn friend(&self) -> Option<FriendId> {
+    /// The friend the other end proved to be, for as long as it is one.
+    pub(crate) fn friend(&self) -> Option<Proven> {
         match self.known {
-            Known::Yes(friend) => Some(friend),
+            Known::Yes(friend) if self.book.get(friend).is_some() => Some(Proven(friend)),
             _ => None,
         }
     }
@@ -160,6 +214,9 @@ impl Meeting {
     }
 
     fn greet(&mut self, friends: &[Kept], most: usize) -> String {
+        if let Some(greeting) = &self.greeting {
+            return greeting.clone();
+        }
         let mut bytes = vec![[0; TAG_LENGTH]; most];
         if self.line.ours() != Role::Guest
             || bytes.iter_mut().any(|tag| getrandom::fill(tag).is_err())
@@ -176,7 +233,9 @@ impl Meeting {
         }
         bytes.sort_unstable();
         self.known = Known::Greeted;
-        bytes.iter().map(|tag| hex(tag)).collect()
+        let greeting: String = bytes.iter().map(|tag| hex(tag)).collect();
+        self.greeting = Some(greeting.clone());
+        greeting
     }
 
     /// A host is greeted: what it answers a guest that says it is a friend.
@@ -208,19 +267,13 @@ impl Meeting {
         Some(format!("known {} {}", hex(&tag), hex(&signature)))
     }
 
-    /// Takes a letter of the other end's. One this version does not know, or
-    /// that comes when it says nothing, is passed over.
+    /// Takes a letter of the other end's: what tells who it is. Any other is
+    /// passed over here, one that asks for trust as well.
     pub(crate) fn hear(&mut self, letter: &str) -> Said {
         let mut words = letter.split(' ');
         let heard = match (words.next(), words.next(), words.next(), words.next()) {
             (Some("known"), Some(tag), Some(signature), None) => self.answered(tag, signature),
             (Some("proof"), Some(signature), None, _) => self.proved(signature),
-            (Some("wish"), None, ..) => Some(self.wished()),
-            (Some("no"), None, ..) => self.declined(),
-            (Some("card"), Some(key), Some(half), Some(signature)) => {
-                words.next().is_none().then(|| self.given(key, half, signature)).flatten()
-            }
-            (Some("gone"), None, ..) => self.ended(),
             _ => None,
         };
         heard.unwrap_or_default()
@@ -272,18 +325,45 @@ impl Meeting {
     fn recognised(&mut self, friend: FriendId) -> Said {
         self.known = Known::Yes(friend);
         self.book.met(friend, &self.name);
-        Said::news(News::Recognised(friend))
+        Said::news(News::Recognised(Proven(friend)))
+    }
+}
+
+#[allow(dead_code, reason = "a room trusts nobody yet")]
+impl Together {
+    /// The friend the other end proved to be or became, for as long as it is
+    /// one.
+    pub(crate) fn friend(&self) -> Option<Proven> {
+        self.meeting.friend()
+    }
+
+    /// The other user would like the two to trust each other and this one has
+    /// not answered: true also when nothing was told of it again.
+    pub(crate) fn is_wished(&self) -> bool {
+        self.theirs && !self.ours
+    }
+
+    /// Takes a letter of the other end's. One this version does not know, or
+    /// that comes when it says nothing, is passed over.
+    pub(crate) fn hear(&mut self, letter: &str) -> Said {
+        let mut words = letter.split(' ');
+        let heard = match (words.next(), words.next(), words.next(), words.next()) {
+            (Some("wish"), None, ..) => Some(self.wished()),
+            (Some("no"), None, ..) => self.declined(),
+            (Some("card"), Some(key), Some(half), Some(signature)) => {
+                words.next().is_none().then(|| self.given(key, half, signature)).flatten()
+            }
+            (Some("gone"), None, ..) => self.ended(),
+            _ => Some(self.meeting.hear(letter)),
+        };
+        heard.unwrap_or_default()
     }
 
     /// This user says yes to trusting the other: at once when the other did,
     /// and otherwise once it does.
-    #[allow(dead_code, reason = "a room trusts nobody yet")]
     pub(crate) fn trust(&mut self) -> Said {
-        if self.ours || self.friend().is_some() {
+        if self.ours || (self.friend().is_some() && !self.theirs) {
             return Said::default();
-        }
-        if !self.book.has_room() {
-            return Said::news(News::Full);
         }
         self.ours = true;
         let mut said = Said::letter("wish".to_owned());
@@ -293,58 +373,73 @@ impl Meeting {
         said
     }
 
-    /// This user says no, or takes back a yes the other has not answered.
-    #[allow(dead_code, reason = "a room trusts nobody yet")]
+    /// This user says no, or takes a yes back for as long as nothing came of
+    /// it. Once this player's card was given the other may be holding
+    /// on to its own, or have kept this one already: it is told that it is
+    /// over, and its card counts for nothing any more.
     pub(crate) fn decline(&mut self) -> Said {
-        if self.friend().is_some() || self.half.is_some() || !(self.ours || self.theirs) {
+        if !(self.ours || self.theirs) {
             return Said::default();
         }
-        (self.ours, self.theirs) = (false, false);
-        Said::letter("no".to_owned())
+        let given = self.half.is_some();
+        self.start_over();
+        Said::letter(if given { "gone" } else { "no" }.to_owned())
     }
 
     /// This user trusts the other no longer.
-    #[allow(dead_code, reason = "a room trusts nobody yet")]
     pub(crate) fn end(&mut self) -> Said {
-        let Known::Yes(friend) = self.known else {
+        let Some(friend) = self.friend() else {
             return Said::default();
         };
         self.forget();
-        self.book.remove(friend);
+        self.meeting.book.remove(friend.id());
         Said::letter("gone".to_owned())
     }
 
-    /// The two start over, as strangers. The other is not asked about again
-    /// by what it says, only by what this user does.
-    fn forget(&mut self) {
-        self.known = Known::No;
+    /// Neither said yes or no to anything. The user is not told of the
+    /// other's wish again by what the other says, only by what it does itself.
+    fn start_over(&mut self) {
         (self.ours, self.theirs, self.half) = (false, false, None);
     }
 
+    /// The two are strangers again.
+    fn forget(&mut self) {
+        self.meeting.known = Known::No;
+        self.start_over();
+    }
+
+    /// The other says yes. One that is a friend here and asks again let go of
+    /// this player and thought better of it: the two may trust each other
+    /// anew.
     fn wished(&mut self) -> Said {
-        if self.theirs || self.friend().is_some() {
+        if self.theirs {
             return Said::default();
         }
+        self.theirs = true;
         if self.ours {
-            self.theirs = true;
             let mut said = Said::default();
             self.give(&mut said);
             return said;
         }
-        // One who was told no does not ask over and over.
-        if self.asked {
-            return Said::default();
+        // One who was told no does not ask over and over: it is known, should
+        // this user think better of it, and not told.
+        match std::mem::replace(&mut self.asked, true) {
+            true => Said::default(),
+            false => Said::news(News::Wished),
         }
-        (self.theirs, self.asked) = (true, true);
-        Said::news(News::Wished)
     }
 
     fn declined(&mut self) -> Option<Said> {
-        if !(self.ours || self.theirs) || self.friend().is_some() {
+        if !(self.ours || self.theirs) {
             return None;
         }
-        self.forget();
-        Some(Said::news(News::Declined))
+        // A no that crossed this user's yes: the other has that one still.
+        let crossed = self.ours;
+        self.start_over();
+        Some(Said {
+            letters: if crossed { vec!["no".to_owned()] } else { Vec::new() },
+            news: Some(News::Declined),
+        })
     }
 
     /// Gives this player's card, once.
@@ -353,15 +448,15 @@ impl Meeting {
             return;
         }
         let mut half = [0; 32];
-        let held = self.book.me().filter(|_| getrandom::fill(&mut half).is_ok());
+        let held = self.meeting.book.me().filter(|_| getrandom::fill(&mut half).is_ok());
         let Some(held) = held else {
-            self.forget();
+            self.start_over();
             said.letters.push("gone".to_owned());
             said.news = Some(News::Unkept);
             return;
         };
-        self.half = Some(half);
-        let signature = self.line.sign(held.key(), Kind::Card(half), None);
+        self.half = Some(Half(half));
+        let signature = self.meeting.line.sign(held.key(), Kind::Card(half), None);
         let key = held.key().public();
         said.letters.push(format!(
             "card {} {} {}",
@@ -374,47 +469,47 @@ impl Meeting {
     /// The other gives its card. It counts for one whose user said yes here,
     /// and who was given this player's.
     fn given(&mut self, key: &str, half: &str, signature: &str) -> Option<Said> {
-        let ours = self.half.filter(|_| self.ours && self.theirs)?;
-        if self.friend().is_some() {
-            return None;
-        }
+        let ours = self.half.as_ref().filter(|_| self.ours && self.theirs)?.0;
         let (id, half) = (FriendId(unhex(key)?), unhex(half)?);
-        let me = self.book.me()?;
-        let sound = id.0 != *me.key().public().as_bytes()
-            && self.line.proves(id, Kind::Card(half), None, &unhex(signature)?);
+        let me = self.meeting.book.me()?;
+        let me = FriendId(*me.key().public().as_bytes());
+        let sound = id != me
+            && self.meeting.line.proves(id, Kind::Card(half), None, &unhex(signature)?);
         if !sound {
             note("a card that was given is not its giver's");
-            self.forget();
+            self.start_over();
             return Some(Said {
                 letters: vec!["gone".to_owned()],
                 news: Some(News::Unkept),
             });
         }
-        let (host, guest) = match self.line.ours() {
-            Role::Host => (ours, half),
-            Role::Guest => (half, ours),
+        // Both keys are part of it: whoever is a friend of two players cannot
+        // have them share one secret by passing on the halves.
+        let ((host, by_host), (guest, by_guest)) = match self.meeting.line.ours() {
+            Role::Host => ((ours, me), (half, id)),
+            Role::Guest => ((half, id), (ours, me)),
         };
         let pair = Sha256::new()
             .chain_update(b"618player/friends/pair/1\0")
             .chain_update(host)
             .chain_update(guest)
+            .chain_update(by_host.0)
+            .chain_update(by_guest.0)
             .finalize()
             .into();
-        Some(match self.book.add(id, pair, &self.name) {
+        self.start_over();
+        Some(match self.meeting.book.add(id, pair, &self.meeting.name) {
             Ok(()) => {
-                self.known = Known::Yes(id);
-                Said::news(News::Trusted(id))
+                self.meeting.known = Known::Yes(id);
+                Said::news(News::Trusted(Proven(id)))
             }
-            Err(why) => {
-                self.forget();
-                Said {
-                    letters: vec!["gone".to_owned()],
-                    news: Some(match why {
-                        Unkept::Full => News::Full,
-                        Unkept::Failed => News::Unkept,
-                    }),
-                }
-            }
+            Err(why) => Said {
+                letters: vec!["gone".to_owned()],
+                news: Some(match why {
+                    Unkept::Full => News::Full,
+                    Unkept::Failed => News::Unkept,
+                }),
+            },
         })
     }
 
@@ -424,8 +519,8 @@ impl Meeting {
         let was = friend.is_some() || self.half.is_some();
         self.forget();
         if let Some(friend) = friend {
-            self.book.remove(friend);
-            return Some(Said::news(News::Ended(friend)));
+            self.meeting.book.remove(friend.id());
+            return Some(Said::news(News::Ended(friend.id())));
         }
         was.then(|| Said::news(News::Unkept))
     }
