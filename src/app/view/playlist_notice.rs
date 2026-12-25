@@ -1,6 +1,6 @@
 //! What came of a playlist file, over the window: what was made of one
-//! that was imported, over the songs of it that were not found, each its
-//! name over its path; or where one was exported to. Escape, a press
+//! that was imported, over the songs of it that were not found or are
+//! guesses, each its name over its path; or where one was exported to. Escape, a press
 //! outside it and its close cell close it.
 
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use super::BAR_ICON_SIZE;
 use crate::app::playlists::{Message as PlaylistsMessage, Notice};
 use crate::app::store::{store, Store};
 use crate::app::Message;
-use crate::library::m3u::Lost;
+use crate::library::m3u::{Told, Why};
 use crate::theme::CHROME_BORDER_WIDTH;
 use crate::ui::{chrome_button, strip, warning_strip, window_panel, Icon, PanelFit, Tone};
 
@@ -29,7 +29,7 @@ const PATH_TEXT_SIZE: f32 = 10.0;
 /// The notice, while the model has one.
 pub(in crate::app) fn playlist_notice() -> impl IntoElement {
     let store = store();
-    let notice = store.select(|model| model.playlists.notice.clone());
+    let notice = store.select(|model| model.playlists.notice().cloned());
     dynamic(move || {
         notice
             .get()
@@ -44,7 +44,7 @@ fn panel(store: Store, notice: Notice) -> impl IntoElement {
         title,
         said,
         failed,
-        lost,
+        told,
     } = notice;
     let said = if failed {
         warning_strip(said)
@@ -65,16 +65,16 @@ fn panel(store: Store, notice: Notice) -> impl IntoElement {
             .border_color(border)
             .child(bar().child(titled(title)).child(closing))
             .child(said.selectable(true))
-            .when(!lost.is_empty(), |panel| panel.child(songs(lost)))
+            .when(!told.is_empty(), |panel| panel.child(songs(told)))
     };
     window_panel((title, "Close"), close, (MAX_WIDTH, MAX_HEIGHT), panel)
 }
 
-/// The songs that were not found, as tall as they are together where the
+/// The songs there is something to tell of, as tall as they are together where the
 /// panel has room for it: there may be thousands, and only those in sight
 /// are made.
-fn songs(lost: Arc<[Lost]>) -> impl IntoElement {
-    let count = lost.len();
+fn songs(told: Arc<[Told]>) -> impl IntoElement {
+    let count = told.len();
     view()
         .w_full()
         .h(px(ROW_HEIGHT * count as f32))
@@ -83,13 +83,13 @@ fn songs(lost: Arc<[Lost]>) -> impl IntoElement {
         .border_t_1()
         .border_color(move || theme().border)
         .role(AccessibilityRole::List)
-        .label("Songs not found")
+        .label("Songs of the file")
         .child(
             list(
                 move || count,
                 move |at: Position| {
-                    let lost = Arc::clone(&lost);
-                    dynamic(move || lost.get(at.index()).map(|song| row(song).into_element()))
+                    let told = Arc::clone(&told);
+                    dynamic(move || told.get(at.index()).map(|song| row(song).into_element()))
                 },
             )
             .estimated_item_size(px(ROW_HEIGHT))
@@ -97,11 +97,13 @@ fn songs(lost: Arc<[Lost]>) -> impl IntoElement {
         )
 }
 
-fn row(song: &Lost) -> View {
-    let place = if song.kept {
-        format!("In the playlist, not on the disk now \u{b7} {}", song.path)
-    } else {
-        song.path.clone()
+fn row(song: &Told) -> View {
+    let path = &song.path;
+    let place = match &song.why {
+        Why::Missing => format!("Not found \u{b7} {path}"),
+        Why::Several => format!("Not found: several songs may be it \u{b7} {path}"),
+        Why::Absent => format!("In the playlist, not on the disk now \u{b7} {path}"),
+        Why::Guess(taken) => format!("Taken for {taken} \u{b7} {path}"),
     };
     view()
         .w_full()

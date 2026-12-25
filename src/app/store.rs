@@ -989,17 +989,21 @@ impl Store {
             .filter(FileFilter::new("Playlist", m3u::EXTENSIONS))
             .title("Import playlist file")
             .button_label("Import");
-        let tracks = self.model.with_untracked(|model| model.tracks.clone());
         spawn(async move {
-            let read = move |path: &std::path::Path| {
-                m3u::import(path, &m3u::Origin::of(path), &tracks)
+            let Some(path) = pick(dialog, "Playlist file").await else {
+                return;
             };
-            if let Some((file, result)) = pick_and_read(dialog, "Playlist file", read).await {
-                store.dispatch(Message::Playlists(playlists::Message::Imported {
-                    file,
-                    result,
-                }));
-            }
+            let file = super::view::file_name(&path);
+            // The tracks as they are now: a scan may have gone on while the
+            // dialog was open.
+            let tracks = store.model.with_untracked(|model| model.tracks.clone());
+            let result = blocking(move || m3u::import(&path, &m3u::Origin::of(&path), &tracks))
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+            store.dispatch(Message::Playlists(playlists::Message::Imported {
+                file,
+                result,
+            }));
         });
     }
 
@@ -1221,22 +1225,26 @@ impl Store {
     }
 }
 
-/// Asks the user for one file, in the system's `dialog`, and reads it off
-/// the UI thread: the name it is shown by, and what `read` made of it.
-/// None when the user chose none, or the dialog failed (`what` names it
-/// then).
-async fn pick_and_read<T: Send + 'static>(
-    dialog: FileDialog,
-    what: &'static str,
-    read: impl FnOnce(&std::path::Path) -> Result<T, String> + Send + 'static,
-) -> Option<(String, Result<T, String>)> {
-    let path = match dialog.open_file().await {
+/// Asks the user for one file, in the system's `dialog`. None when the
+/// user chose none, or the dialog failed (`what` names it then).
+async fn pick(dialog: FileDialog, what: &'static str) -> Option<std::path::PathBuf> {
+    match dialog.open_file().await {
         Ok(picked) => picked,
         Err(error) => {
             crate::platform::report_error(&format!("{what} dialog failed: {error}"));
             None
         }
-    }?;
+    }
+}
+
+/// Asks the user for one file ([`pick`]) and reads it off the UI thread:
+/// the name it is shown by, and what `read` made of it.
+async fn pick_and_read<T: Send + 'static>(
+    dialog: FileDialog,
+    what: &'static str,
+    read: impl FnOnce(&std::path::Path) -> Result<T, String> + Send + 'static,
+) -> Option<(String, Result<T, String>)> {
+    let path = pick(dialog, what).await?;
     let name = super::view::file_name(&path);
     let read = blocking(move || read(&path))
         .await

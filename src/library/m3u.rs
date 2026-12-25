@@ -12,13 +12,14 @@
 //! Other programs write them with either separator, from the list's
 //! folder or from the root, in UTF-8 or in the letters of an old Windows,
 //! and on computers whose folders are not this one's. A line is one of the
-//! library's songs when it names its file, or when no file is where it
-//! says and the end of its path is that of one song's file only. What is
-//! read comes from anywhere: it is held to a size and a count, and nothing
-//! it names is opened.
+//! library's songs when it names its file. When no file is where it says,
+//! it is the song whose path ends as its does, if what the list calls it
+//! fits; without a name to tell by, that is a guess, and told as one. What
+//! is read comes from anywhere: it is held to a size and a count, and
+//! nothing it names is opened.
 
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -26,7 +27,8 @@ use std::path::{Component, Path, PathBuf};
 
 use icu_normalizer::DecomposingNormalizerBorrowed;
 
-use super::track::Track;
+use super::identity::words;
+use super::track::{Track, fallback_title};
 
 /// The kinds of a playlist file, the one the app writes first.
 pub(crate) const EXTENSIONS: [&str; 2] = ["m3u8", "m3u"];
@@ -36,8 +38,8 @@ pub(crate) const EXTENSIONS: [&str; 2] = ["m3u8", "m3u"];
 /// playlist.
 const MOST_BYTES: u64 = 16 << 20;
 const MOST_SONGS: usize = 200_000;
-/// The songs not found that are told of by name.
-const MOST_LOST: usize = 10_000;
+/// The songs with something to tell that are told of by name.
+const MOST_TOLD: usize = 10_000;
 /// The characters of a path or a title that are told, and of a name.
 const MOST_SAID: usize = 300;
 const MOST_NAME: usize = 120;
@@ -85,16 +87,29 @@ impl Origin {
     }
 }
 
-/// A song of a list whose file is not there.
+/// A song of a list that is not simply in the playlist.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Lost {
+pub(crate) struct Told {
     /// What the list calls it, else its file's name.
     pub(crate) name: String,
     /// Its path as the list has it.
     pub(crate) path: String,
+    pub(crate) why: Why,
+}
+
+/// What there is to tell of a song of a list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// No song of the library is it.
+    Missing,
+    /// Several may be, and nothing tells which: none was taken.
+    Several,
     /// The library knows it, and the playlist has it for when its file is
     /// back.
-    pub(crate) kept: bool,
+    Absent,
+    /// The song called this was taken for it by the names of its file and
+    /// folder, with nothing else to tell by.
+    Guess(String),
 }
 
 /// What a list holds of the library.
@@ -108,13 +123,17 @@ pub(crate) struct Imported {
     pub(crate) tracks: Vec<i64>,
     /// The songs that were named before.
     pub(crate) repeats: usize,
-    /// The songs the library does not have.
+    /// The songs that were not found.
     pub(crate) unmatched: usize,
     /// Those of `tracks` whose files are not there now.
     pub(crate) absent: usize,
-    /// The unmatched and the absent by name, in the list's order: the
-    /// first [`MOST_LOST`] of them.
-    pub(crate) lost: Vec<Lost>,
+    /// Those of `tracks` that are guesses.
+    pub(crate) guesses: usize,
+    /// All of these by name, in the list's order: the first [`MOST_TOLD`]
+    /// of them.
+    pub(crate) told: Vec<Told>,
+    /// There are more of them than that.
+    pub(crate) untold: bool,
 }
 
 /// Reads the list at `path` and finds its songs among `tracks`.
@@ -149,8 +168,9 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// The text of a list: what its mark says it is written in, else UTF-8,
-/// else, when it is not that, the Western letters old lists have.
+/// The text of a list: what its mark says it is written in, else UTF-8
+/// and, for a line that is not that, the Western letters old lists have. A
+/// line apart: one bad byte is no reason to misread the others.
 fn decoded(bytes: &[u8]) -> Cow<'_, str> {
     let wide = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
         let units: Vec<u16> = bytes
@@ -161,23 +181,26 @@ fn decoded(bytes: &[u8]) -> Cow<'_, str> {
             .collect();
         Cow::Owned(String::from_utf16_lossy(&units))
     };
-    match bytes {
-        [0xef, 0xbb, 0xbf, text @ ..] => String::from_utf8_lossy(text),
-        [0xff, 0xfe, text @ ..] => wide(text, u16::from_le_bytes),
-        [0xfe, 0xff, text @ ..] => wide(text, u16::from_be_bytes),
-        _ => match std::str::from_utf8(bytes) {
-            Ok(text) => Cow::Borrowed(text),
-            Err(_) => Cow::Owned(
-                bytes
-                    .iter()
-                    .map(|&byte| match byte {
-                        0x80..=0x9f => WINDOWS_LETTERS[usize::from(byte - 0x80)],
-                        byte => char::from(byte),
-                    })
-                    .collect(),
-            ),
-        },
+    let bytes = match bytes {
+        [0xff, 0xfe, text @ ..] => return wide(text, u16::from_le_bytes),
+        [0xfe, 0xff, text @ ..] => return wide(text, u16::from_be_bytes),
+        [0xef, 0xbb, 0xbf, text @ ..] => text,
+        text => text,
+    };
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Cow::Borrowed(text);
     }
+    let mut text = String::with_capacity(bytes.len());
+    for line in bytes.split_inclusive(|byte| matches!(byte, b'\n' | b'\r')) {
+        match std::str::from_utf8(line) {
+            Ok(line) => text.push_str(line),
+            Err(_) => text.extend(line.iter().map(|&byte| match byte {
+                0x80..=0x9f => WINDOWS_LETTERS[usize::from(byte - 0x80)],
+                byte => char::from(byte),
+            })),
+        }
+    }
+    Cow::Owned(text)
 }
 
 /// A song as a list names it.
@@ -186,6 +209,22 @@ struct Entry<'a> {
     path: &'a str,
     title: Option<&'a str>,
     seconds: Option<u64>,
+}
+
+impl<'a> Entry<'a> {
+    /// The name of its file.
+    fn file(&self) -> &'a str {
+        self.path.rsplit(['/', '\\']).next().unwrap_or_default()
+    }
+
+    /// What the list calls the song in words, folded; nothing when that is
+    /// only its file's name, as programs write that read no tags.
+    fn said(&self) -> Option<String> {
+        let said = words(self.title?);
+        let file = self.file();
+        let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+        (!said.is_empty() && said != words(stem)).then_some(said)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -241,27 +280,41 @@ fn matched(list: &List<'_>, origin: &Origin, tracks: &[Track]) -> Imported {
     let mut held = HashSet::new();
     for entry in &list.entries {
         let found = library.find(entry, origin);
-        if let Some(track) = found {
-            if !held.insert(track.id) {
-                imported.repeats += 1;
-                continue;
+        let why = match found {
+            Found::Song(track) | Found::Guess(track) => {
+                if !held.insert(track.id) {
+                    imported.repeats += 1;
+                    continue;
+                }
+                imported.tracks.push(track.id);
+                imported.absent += usize::from(!track.present);
+                match found {
+                    Found::Guess(_) => {
+                        imported.guesses += 1;
+                        Why::Guess(called(track))
+                    }
+                    _ if !track.present => Why::Absent,
+                    _ => continue,
+                }
             }
-            imported.tracks.push(track.id);
-            if track.present {
-                continue;
+            Found::Several => {
+                imported.unmatched += 1;
+                Why::Several
             }
-            imported.absent += 1;
-        } else {
-            imported.unmatched += 1;
+            Found::Nothing => {
+                imported.unmatched += 1;
+                Why::Missing
+            }
+        };
+        if imported.told.len() == MOST_TOLD {
+            imported.untold = true;
+            continue;
         }
-        if imported.lost.len() < MOST_LOST {
-            let file = || entry.path.rsplit(['/', '\\']).next().unwrap_or_default();
-            imported.lost.push(Lost {
-                name: one_line(entry.title.unwrap_or_else(file), MOST_SAID),
-                path: one_line(entry.path, MOST_SAID),
-                kept: found.is_some(),
-            });
-        }
+        imported.told.push(Told {
+            name: one_line(entry.title.unwrap_or_else(|| entry.file()), MOST_SAID),
+            path: one_line(entry.path, MOST_SAID),
+            why,
+        });
     }
     imported
 }
@@ -422,6 +475,17 @@ fn from_the_end(parts: &[&[u8]]) -> String {
     end
 }
 
+/// What a line was found to be.
+#[derive(Debug, Clone, Copy)]
+enum Found<'a> {
+    Song(&'a Track),
+    /// This one by the end of its path, with nothing else to tell by.
+    Guess(&'a Track),
+    /// Any of several.
+    Several,
+    Nothing,
+}
+
 /// The library's tracks, to be found by path. Those of a folder that was
 /// taken out of the library are not among them.
 struct Songs<'a> {
@@ -430,6 +494,9 @@ struct Songs<'a> {
     /// Every path [`from_the_end`], sorted: made for the first song that
     /// is not where its list says.
     by_end: OnceCell<Vec<(String, usize)>>,
+    /// Where the files of tracks really are, by way of any link, of those
+    /// that were asked.
+    really: RefCell<HashMap<i64, Option<PathBuf>>>,
 }
 
 impl<'a> Songs<'a> {
@@ -438,6 +505,7 @@ impl<'a> Songs<'a> {
             tracks,
             by_path: HashMap::with_capacity(tracks.len()),
             by_end: OnceCell::new(),
+            really: RefCell::default(),
         };
         for (at, parts) in songs.parts() {
             songs.by_path.insert(key(&parts), at);
@@ -455,99 +523,176 @@ impl<'a> Songs<'a> {
             })
     }
 
-    fn find(&self, entry: &Entry<'_>, origin: &Origin) -> Option<&'a Track> {
-        let address = Address::of(entry.path)?;
-        self.find_at(&address, entry, origin).or_else(|| {
-            // Some write the paths of a list as they would an address's.
-            let plain = unescaped(entry.path);
-            if plain == entry.path.as_bytes() {
-                return None;
-            }
-            self.find_at(&Address::plain(plain.into()), entry, origin)
-        })
+    fn find(&self, entry: &Entry<'_>, origin: &Origin) -> Found<'a> {
+        let Some(address) = Address::of(entry.path) else {
+            return Found::Nothing;
+        };
+        let found = self.find_at(&address, entry, origin);
+        if let Found::Song(_) | Found::Guess(_) = found {
+            return found;
+        }
+        // Some write the paths of a list as they would an address's.
+        let plain = unescaped(entry.path);
+        if plain == entry.path.as_bytes() {
+            return found;
+        }
+        match self.find_at(&Address::plain(plain.into()), entry, origin) {
+            Found::Nothing => found,
+            other => other,
+        }
     }
 
-    fn find_at(
-        &self,
-        address: &Address<'_>,
-        entry: &Entry<'_>,
-        origin: &Origin,
-    ) -> Option<&'a Track> {
-        let whole = key(&address.parts(origin.folder()));
-        if let Some(&at) = self.by_path.get(&whole) {
-            return Some(&self.tracks[at]);
+    fn find_at(&self, address: &Address<'_>, entry: &Entry<'_>, origin: &Origin) -> Found<'a> {
+        let parts = address.parts(origin.folder());
+        if let Some(&at) = self.by_path.get(&key(&parts)) {
+            return Found::Song(&self.tracks[at]);
         }
-        let track = self.ending_as(address, entry, origin)?;
+        let whole = from_the_end(&parts);
+        let (shared, near) = self.ending_as(&whole);
+        if shared == 0 {
+            return Found::Nothing;
+        }
         // A file that is where the list says is that song and no other:
         // the library's only when both are one file, by way of a link.
-        match address.on_disk(origin).map(fs::canonicalize) {
-            Some(Ok(named)) => fs::canonicalize(&track.path)
-                .is_ok_and(|path| path == named)
-                .then_some(track),
-            _ => Some(track),
+        if let Some(Ok(named)) = address.on_disk(origin).map(fs::canonicalize) {
+            let named_key = key(&settled(split(named.as_os_str().as_encoded_bytes())));
+            let linked = || near.iter().copied().find(|track| self.is_really(track, &named));
+            let track = self.by_path.get(&named_key).map(|&at| &self.tracks[at]);
+            return track.or_else(linked).map_or(Found::Nothing, Found::Song);
+        }
+        // The path all the same, in other letters: a list of a system that
+        // minds no case, or writes accents apart.
+        let same: Vec<_> = self.called_whole(&whole).collect();
+        match same[..] {
+            [] => {}
+            [track] => return Found::Song(track),
+            _ => return Found::Several,
+        }
+
+        // By what the list says alone: where it lies tells of its songs
+        // only while they are there.
+        let sought = from_the_end(&address.parts(None));
+        let (shared, near) = if sought == whole {
+            (shared, near)
+        } else {
+            self.ending_as(&sought)
+        };
+        let all = !address.rooted && matches!(origin, Origin::Lost(_)) && shared == sought.len();
+        if shared == 0 || (sought[..shared].matches('/').count() < 2 && !all) {
+            return Found::Nothing;
+        }
+        if near.len() > MOST_ALIKE {
+            return Found::Several;
+        }
+        // Not a song of another length, nor one that is called otherwise;
+        // of several, one that is there, then one that is surely it.
+        let said = entry.said();
+        let mut fitting: Vec<(&Track, bool)> = near
+            .into_iter()
+            .filter(|track| lasts(track, entry.seconds))
+            .filter_map(|track| Some((track, fits(track, said.as_deref())?)))
+            .collect();
+        narrow(&mut fitting, |(track, _)| track.present);
+        narrow(&mut fitting, |&(_, surely)| surely);
+        match fitting[..] {
+            [] => Found::Nothing,
+            [(track, true)] => Found::Song(track),
+            [(track, false)] => Found::Guess(track),
+            _ => Found::Several,
         }
     }
 
-    /// The one track whose path ends as the address does: in its file and
-    /// the folder that is in at least, or, when nobody knows where the
-    /// list was, in all the list says.
-    fn ending_as(
-        &self,
-        address: &Address<'_>,
-        entry: &Entry<'_>,
-        origin: &Origin,
-    ) -> Option<&'a Track> {
-        let ends = self.by_end.get_or_init(|| {
+    fn ends(&self) -> &[(String, usize)] {
+        self.by_end.get_or_init(|| {
             let mut ends: Vec<_> = self
                 .parts()
                 .map(|(at, parts)| (from_the_end(&parts), at))
                 .collect();
             ends.sort_unstable();
             ends
-        });
-        let sought = from_the_end(&address.parts(None));
+        })
+    }
+
+    /// The tracks whose paths share the most with `sought`, a path
+    /// [`from_the_end`], and how much of it that is: no more than one over
+    /// [`MOST_ALIKE`] of them.
+    fn ending_as(&self, sought: &str) -> (usize, Vec<&'a Track>) {
+        let ends = self.ends();
         // The path that shares the most with it is beside its place.
-        let place = ends.partition_point(|(end, _)| *end < sought);
-        let shared = ends[place.saturating_sub(1)..]
-            .iter()
-            .take(2)
-            .map(|(end, _)| shared_parts(end, &sought))
-            .max()?;
-        let alike = &sought[..shared];
-        let all = !address.rooted && matches!(origin, Origin::Lost(_)) && shared == sought.len();
-        if alike.is_empty() || (alike.matches('/').count() < 2 && !all) {
-            return None;
+        let place = ends.partition_point(|(end, _)| end.as_str() < sought);
+        let beside = ends[place.saturating_sub(1)..].iter().take(2);
+        let shared = beside
+            .map(|(end, _)| shared_parts(end, sought))
+            .max()
+            .unwrap_or(0);
+        if shared == 0 {
+            return (0, Vec::new());
         }
+        let alike = &sought[..shared];
         let first = ends.partition_point(|(end, _)| end.as_str() < alike);
-        let mut found: Vec<&Track> = ends[first..]
+        let near = ends[first..]
             .iter()
             .take_while(|(end, _)| end.starts_with(alike))
             .take(MOST_ALIKE + 1)
             .map(|&(_, at)| &self.tracks[at])
             .collect();
-        if found.len() > MOST_ALIKE {
-            return None;
-        }
-        // Not a song of another length; and of several, one that is there,
-        // then the one that is called what the list calls it.
-        found.retain(|track| lasts(track, entry.seconds));
-        narrow(&mut found, |track| track.present);
-        narrow(&mut found, |track| {
-            entry
-                .title
-                .is_some_and(|title| title == track.title || title == called(track))
-        });
-        match found[..] {
-            [track] => Some(track),
-            _ => None,
-        }
+        (shared, near)
+    }
+
+    /// The tracks whose whole path is `whole`, a path [`from_the_end`].
+    fn called_whole(&self, whole: &str) -> impl Iterator<Item = &'a Track> {
+        let ends = self.ends();
+        let first = ends.partition_point(|(end, _)| end.as_str() < whole);
+        ends[first..]
+            .iter()
+            .take_while(move |(end, _)| end == whole)
+            .map(|&(_, at)| &self.tracks[at])
+    }
+
+    /// Whether the file of `track` is the one at `named`, a path without
+    /// links.
+    fn is_really(&self, track: &Track, named: &Path) -> bool {
+        let mut really = self.really.borrow_mut();
+        let path = really
+            .entry(track.id)
+            .or_insert_with(|| fs::canonicalize(&track.path).ok());
+        path.as_deref() == Some(named)
     }
 }
 
+/// Whether `track`, whose path ends as the list says, is what the list
+/// calls `said`: surely when its title and one it is by are in that, not
+/// at all when its title is not, and a guess (false) while there is no
+/// title to tell by.
+fn fits(track: &Track, said: Option<&str>) -> Option<bool> {
+    let Some(said) = said else {
+        return Some(false);
+    };
+    let together = |text: &str| text.replace(' ', "");
+    let title = words(&track.title);
+    // "ACDC" is "AC/DC", when that is all there is.
+    let whole = together(said) == together(&title);
+    if title.is_empty() || !(whole || holds(said, &title)) {
+        // A track without a title goes by its file, which fits already.
+        return (title.is_empty() || track.title == fallback_title(&track.path)).then_some(false);
+    }
+    let mut by = track.artists().chain(track.album_artists()).map(words);
+    let named = by.any(|name| {
+        let name = name.strip_prefix("the ").unwrap_or(&name);
+        !name.is_empty() && holds(said, name)
+    });
+    Some(whole || named)
+}
+
+/// Whether `text` has the words of `wanted` one after another.
+fn holds(text: &str, wanted: &str) -> bool {
+    format!(" {text} ").contains(&format!(" {wanted} "))
+}
+
 /// Keeps those of several that `are`, if any is.
-fn narrow(found: &mut Vec<&Track>, are: impl Fn(&Track) -> bool) {
-    if found.len() > 1 && found.iter().any(|track| are(track)) {
-        found.retain(|track| are(track));
+fn narrow<T>(found: &mut Vec<T>, are: impl Fn(&T) -> bool) {
+    if found.len() > 1 && found.iter().any(&are) {
+        found.retain(are);
     }
 }
 
@@ -609,7 +754,7 @@ pub(crate) fn export(
     });
     let text = written(name, tracks, path.parent().unwrap_or(Path::new("")));
     if named && !new {
-        return fs::write(&path, text)
+        return replace(&path, |file| file.write_all(text.as_bytes()))
             .map(|()| path)
             .map_err(|error| error.to_string());
     }
@@ -644,6 +789,23 @@ pub(crate) fn export(
         };
     }
     Err("too many files of that name are there".to_owned())
+}
+
+/// Has the file at `path` hold what `write` writes, whole or not at all:
+/// it is written beside it, and takes its place once it is on the disk.
+fn replace(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    // Where a link leads: the link stays.
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut scratch = path.file_name().unwrap_or_default().to_os_string();
+    scratch.push(format!(".{}.tmp", std::process::id()));
+    let scratch = path.with_file_name(scratch);
+    let done = File::create(&scratch)
+        .and_then(|mut file| write(&mut file).and_then(|()| file.sync_all()))
+        .and_then(|()| fs::rename(&scratch, &path));
+    if done.is_err() {
+        let _ = fs::remove_file(&scratch);
+    }
+    done
 }
 
 /// The list of `tracks` as it is written in `folder`.
@@ -790,6 +952,9 @@ mod tests {
         assert_eq!(decoded(b"\xff\xfeB\0\xf6\0"), "Bö");
         assert_eq!(decoded(b"\xfe\xff\0B\0\xf6"), "Bö");
         assert_eq!(decoded(b""), "");
+        // A bad byte is its own line's.
+        let one_bad = [&b"Bj\xf6rk\n"[..], "Sigur Rós\n".as_bytes()].concat();
+        assert_eq!(decoded(&one_bad), "Björk\nSigur Rós\n");
     }
 
     #[test]
@@ -803,17 +968,17 @@ mod tests {
         assert_eq!(read.tracks, [1, 2]);
         assert_eq!((read.songs, read.repeats), (5, 1));
         assert_eq!((read.unmatched, read.absent), (2, 1));
-        let lost = |name: &str, path: &str, kept| Lost {
+        let told = |name: &str, path: &str, why| Told {
             name: name.to_owned(),
             path: path.to_owned(),
-            kept,
+            why,
         };
         assert_eq!(
-            read.lost,
+            read.told,
             [
-                lost("Someone - Gone", "x/gone.flac", false),
-                lost("b.flac", "b.flac", true),
-                lost("a.flac", "http://radio/a.flac", false),
+                told("Someone - Gone", "x/gone.flac", Why::Missing),
+                told("b.flac", "b.flac", Why::Absent),
+                told("a.flac", "http://radio/a.flac", Why::Missing),
             ]
         );
     }
@@ -841,7 +1006,8 @@ mod tests {
             // As macOS writes accents.
             "/Volumes/x/Homogenic/01 Jo\u{301}ga.flac",
         ] {
-            assert_eq!(read_in_lists(line, &tracks).tracks, [1], "{line}");
+            let read = read_in_lists(line, &tracks);
+            assert_eq!((read.tracks, read.guesses), (vec![1], 1), "{line}");
         }
         // A file's name alone says too little, and a folder that is another
         // makes it another song; so does another length.
@@ -849,9 +1015,65 @@ mod tests {
         assert!(read_in_lists("E:\\Live\\01 Jóga.flac", &tracks).tracks.is_empty());
         let mut timed = tracks.clone();
         timed[2].duration_ms = Some(200_900);
-        let of = |seconds| format!("#EXTINF:{seconds},x\nE:\\Else\\CD1\\01.flac");
+        let of = |seconds| format!("#EXTINF:{seconds},\nE:\\Else\\CD1\\01.flac");
         assert_eq!(read_in_lists(&of(201), &timed).tracks, [3]);
         assert!(read_in_lists(&of(90), &timed).tracks.is_empty());
+    }
+
+    #[test]
+    fn a_song_found_by_part_of_its_path_is_what_the_list_calls_it_or_told_as_a_guess() {
+        let mut tracks = library(&["/music/Queen/CD1/01.flac"]);
+        let mut called = |artist: Option<&str>, title: &str| {
+            tracks[0].artist = artist.map(str::to_owned);
+            tracks[0].title = title.to_owned();
+            tracks.clone()
+        };
+        let read = |said: &str, tracks: &[Track]| {
+            let read = read_in_lists(&format!("{said}\nD:\\Rips\\CD1\\01.flac"), tracks);
+            (read.tracks.len(), read.guesses)
+        };
+        let (sure, guess, not_it) = ((1, 0), (1, 1), (0, 0));
+
+        let queen = called(Some("Queen"), "Bohemian Rhapsody");
+        assert_eq!(read("#EXTINF:-1,Abba - Waterloo", &queen), not_it);
+        assert_eq!(read("#EXTINF:-1,Queen - BOHÉMIAN rhapsody!", &queen), sure);
+        assert_eq!(read("#EXTINF:-1,Bohemian Rhapsody", &queen), sure);
+        assert_eq!(read("#EXTINF:-1,Bohemian Rhapsody (Remastered) - Queen", &queen), sure);
+        // Of someone else, nothing to tell by, and only the file's name.
+        assert_eq!(read("#EXTINF:-1,Abba - Bohemian Rhapsody", &queen), guess);
+        assert_eq!(read("#EXTM3U", &queen), guess);
+        assert_eq!(read("#EXTINF:-1,01", &queen), guess);
+        // A title within another word is no title.
+        let one = called(Some("The Band"), "One");
+        assert_eq!(read("#EXTINF:-1,Band - Stoned", &one), not_it);
+        assert_eq!(read("#EXTINF:-1,Band - One", &one), sure);
+        // A track without a title of its own.
+        let untagged = called(None, "01");
+        assert_eq!(read("#EXTINF:-1,Abba - Waterloo", &untagged), guess);
+
+        let told = read_in_lists("E:\\CD1\\01.flac", &queen).told;
+        assert_eq!(told[0].why, Why::Guess("Queen - Bohemian Rhapsody".to_owned()));
+        // The file the list names, whatever it calls it.
+        let own = read_in_lists("#EXTINF:-1,x\n../music/Queen/CD1/01.flac", &queen);
+        assert_eq!((own.tracks.len(), own.guesses), (1, 0));
+    }
+
+    #[test]
+    fn a_list_beside_its_songs_finds_them_in_other_letters_and_no_others() {
+        let tracks = library(&[
+            "/lists/J\u{f3}ga.flac",
+            "/lists/Sub/one.FLAC",
+            "/music/lists/two.flac",
+        ]);
+        for (line, id) in [("Jo\u{301}ga.flac", 1), ("JÓGA.flac", 1), ("sub/ONE.flac", 2)] {
+            let read = read_in_lists(&format!("#EXTINF:-1,x\n{line}"), &tracks);
+            assert_eq!((read.tracks, read.guesses), (vec![id], 0), "{line}");
+        }
+        // Its folder's name is not enough to know another's song by.
+        assert_eq!(read_in_lists("two.flac", &tracks).unmatched, 1);
+        // Two files that differ in nothing else: either may be meant.
+        let twice = library(&["/lists/a.flac", "/lists/A.FLAC"]);
+        assert_eq!(read_in_lists("A.flac", &twice).told[0].why, Why::Several);
     }
 
     #[test]
@@ -871,12 +1093,14 @@ mod tests {
         assert_eq!(read_as_a_copy("two.flac", &tracks).tracks, [3]);
         assert_eq!(read_as_a_copy("B\\two.flac", &tracks).tracks, [3]);
         // Two songs it may be: neither, unless its title tells.
-        assert!(read_as_a_copy("three.flac", &tracks).tracks.is_empty());
+        let read = read_as_a_copy("three.flac", &tracks);
+        assert!(read.tracks.is_empty() && read.told[0].why == Why::Several);
         let mut titled = tracks;
         titled[4].title = "Three".to_owned();
         titled[4].artist = Some("D".to_owned());
         let said = "#EXTINF:-1,D - Three\nthree.flac";
-        assert_eq!(read_as_a_copy(said, &titled).tracks, [5]);
+        let read = read_as_a_copy(said, &titled);
+        assert_eq!((read.tracks, read.guesses), (vec![5], 0));
         // All it says is not so of any.
         assert!(read_as_a_copy("Z/two.flac", &titled).tracks.is_empty());
         assert!(read_as_a_copy("..", &titled).tracks.is_empty());
@@ -923,7 +1147,12 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(root.join("music"), root.join("linked")).unwrap();
-            assert_eq!(read("linked/Album/one.flac").tracks, [1]);
+            let linked = read("linked/Album/one.flac");
+            assert_eq!((linked.tracks, linked.guesses), (vec![1], 0));
+            // A list opened in the linked folder, its songs beside it.
+            let origin = Origin::Folder(root.join("linked/Album"));
+            let beside = matched(&parse("one.flac").unwrap(), &origin, &tracks);
+            assert_eq!(beside.tracks, [1]);
         }
     }
 
@@ -943,7 +1172,7 @@ mod tests {
         }
         // One endless line is told of by its start.
         fs::write(&path, "x".repeat(4 << 20)).unwrap();
-        assert_eq!(import().unwrap().lost[0].path.len(), MOST_SAID);
+        assert_eq!(import().unwrap().told[0].path.len(), MOST_SAID);
         fs::write(&path, "a\n".repeat(MOST_SONGS + 1)).unwrap();
         assert!(import().is_err());
         File::create(&path).unwrap().set_len(MOST_BYTES + 1).unwrap();
@@ -953,8 +1182,9 @@ mod tests {
 
     #[test]
     fn the_songs_not_found_that_are_named_have_an_end_and_all_are_counted() {
-        let read = read_in_lists(&"gone.flac\n".repeat(MOST_LOST + 5), &[]);
-        assert_eq!((read.unmatched, read.lost.len()), (MOST_LOST + 5, MOST_LOST));
+        let read = read_in_lists(&"gone.flac\n".repeat(MOST_TOLD + 5), &[]);
+        assert_eq!((read.unmatched, read.told.len()), (MOST_TOLD + 5, MOST_TOLD));
+        assert!(read.untold);
     }
 
     #[test]
@@ -1043,6 +1273,24 @@ mod tests {
         assert_eq!(save("b.m3u8", true), at("b.m3u8"));
         assert_eq!(save("b.m3u8", true), at("b (2).m3u8"));
         assert!(export("Mix", &[], at("none/a.m3u8"), false).is_err());
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_written_whole_leaves_the_one_that_was_there() {
+        let folder = tempdir().unwrap();
+        let path = folder.path().join("a.m3u8");
+        fs::write(&path, "mine").unwrap();
+        let failed = replace(&path, |file| {
+            file.write_all(b"half")?;
+            Err(io::Error::other("the disk is full"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+
+        assert_eq!(export("Mix", &[], path.clone(), false).unwrap(), path);
+        assert!(fs::read_to_string(&path).unwrap().starts_with("#EXTM3U"));
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
     }
 
     #[test]

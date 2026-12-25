@@ -948,6 +948,9 @@ impl Model {
                         return vec![Effect::ScrollToTop(Listing::Playlist)];
                     }
                 }
+                LibraryEvent::PlaylistImported { ticket, made } => {
+                    self.playlists.imported(ticket, made);
+                }
                 LibraryEvent::Duplicates(found) => duplicates::found(self, found),
                 LibraryEvent::DuplicatesMerged(merged) => {
                     return duplicates::merged(self, *merged);
