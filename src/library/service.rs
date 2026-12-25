@@ -146,9 +146,9 @@ fn run(
     };
 
     service.emit(LibraryEvent::Loaded(service.cache.tracks()));
-    service.tell_loudness();
     service.refresh_playlists();
     service.refresh_folders();
+    service.tell_loudness();
     service.scan_everything();
     service.settle();
 
@@ -547,8 +547,7 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
     fn tell_loudness(&mut self) {
         self.loudness_behind = false;
         if self.scans {
-            let tracks = self.cache.every_track();
-            let told = loudness::gains(self.cache.connection(), tracks);
+            let told = loudness::all_gains(self.cache.connection(), self.cache.by_id());
             self.loudness(true, told);
         }
     }
@@ -556,15 +555,7 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
     /// The analysis measured the track `id`: what is known now of it, and
     /// of the album it may have been the last song of.
     fn measured(&mut self, id: i64) {
-        let Some(track) = self.cache.track(id) else {
-            return;
-        };
-        let album = track.album_identity();
-        let of_it = |other: &&Track| {
-            other.id == id || (!album.is_empty() && other.album_identity() == album)
-        };
-        let tracks = self.cache.every_track().filter(of_it);
-        let told = loudness::gains(self.cache.connection(), tracks);
+        let told = loudness::gains(self.cache.connection(), self.cache.by_id(), id);
         self.loudness(false, told);
     }
 
@@ -1297,6 +1288,30 @@ mod tests {
             })
         });
         library.stop();
+
+        // Started again, the playlists and the folders do not wait for it.
+        let database = home.path().join("library.sqlite3");
+        let (sender, events) = mpsc::channel();
+        let again = Library::spawn_with(
+            move || Cache::open_at(&database),
+            true,
+            move |event| sender.send(event).is_ok(),
+        );
+        let first: Vec<LibraryEvent> =
+            (0..4).map(|_| events.recv_timeout(PATIENCE).unwrap()).collect();
+        assert!(
+            matches!(
+                &first[..],
+                [
+                    LibraryEvent::Loaded(_),
+                    LibraryEvent::Playlists(_),
+                    LibraryEvent::Folders(_),
+                    LibraryEvent::Loudness { whole: true, gains },
+                ] if gains.len() == 3
+            ),
+            "{first:?}"
+        );
+        drop(again);
         for (name, bytes) in [("b.wav", &before[1]), ("c.wav", &before[2])] {
             assert_eq!(&fs::read(music.join(name)).unwrap(), bytes);
         }

@@ -204,7 +204,8 @@ pub(super) fn choose(model: &mut Model, leveling: Leveling) -> Option<Effect> {
         return None;
     }
     state.choice = if scans { Choice::Asked } else { Choice::Answered };
-    state.scan = None;
+    // What it said of the scan stays: turned on again before the library
+    // looked, it has nothing new to say.
     state.first.clear();
     if !scans {
         // The library keeps it for the next time.
@@ -424,6 +425,21 @@ mod tests {
             pick(&mut app, Leveling::Off),
             [scan(false), Effect::SaveLeveling(Leveling::Off)]
         );
+    }
+
+    #[test]
+    fn turned_off_and_on_again_settings_still_says_how_far_the_scan_is() {
+        let mut app = app();
+        pick(&mut app, Leveling::Track);
+        let scan = Scan { total: 4, scanned: 4, failed: 1, activity: Activity::Done };
+        update_app(&mut app, AppMessage::LibraryEvent(LibraryEvent::Scan(scan)));
+        let said = Some("3 songs without loudness tags scanned, 1 could not be read.".to_owned());
+        assert_eq!(app.playback.leveling.said(), said);
+        pick(&mut app, Leveling::Off);
+        assert_eq!(app.playback.leveling.said(), None);
+        // The library says it only once: it may not have seen it was off.
+        pick(&mut app, Leveling::Album);
+        assert_eq!(app.playback.leveling.said(), said);
     }
 
     #[test]

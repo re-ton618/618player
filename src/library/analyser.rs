@@ -217,6 +217,7 @@ impl Analyser {
                         woken,
                         means,
                         tell,
+                        aside: Vec::new(),
                         analysis: None,
                         scan: None,
                     };
@@ -287,6 +288,11 @@ struct Worker<T> {
     woken: Receiver<()>,
     means: Means,
     tell: T,
+    /// The songs whose files were left half-way for one to be measured
+    /// first, the last one last: the scan comes back to them when all else
+    /// is done. One that takes longer than the songs that play would hold
+    /// everything up otherwise, given up and begun again with each.
+    aside: Vec<i64>,
     /// How far it said last that the analysis is and that the scan is, and
     /// when.
     analysis: Option<(Progress, Instant)>,
@@ -388,7 +394,12 @@ impl<T: FnMut(Told)> Worker<T> {
                 self.wait(Some(self.means.look_again));
                 continue;
             }
-            for (work, job) in in_turn(analyse, measure) {
+            let place = |job: &Job| self.aside.iter().position(|song| *song == job.track_id);
+            let (mut last, measure): (Vec<Job>, Vec<Job>) =
+                measure.into_iter().partition(|job| place(job).is_some());
+            last.sort_by_key(place);
+            let last = last.into_iter().map(|job| (Work::Measure, job));
+            for (work, job) in in_turn(analyse, measure).chain(last) {
                 if self.control.leave() || self.held().is_some() {
                     break;
                 }
@@ -409,7 +420,12 @@ impl<T: FnMut(Told)> Worker<T> {
                     Work::Measure => {
                         self.tell_scan(measured, Activity::Working, false);
                         let leave = || self.control.leave() || !self.control.measures();
-                        let Some(told) = self.measure(&connection, &job, leave)? else {
+                        let told = self.measure(&connection, &job, leave)?;
+                        self.aside.retain(|song| *song != job.track_id);
+                        let Some(told) = told else {
+                            if self.control.first_due.load(Ordering::Relaxed) {
+                                self.aside.push(job.track_id);
+                            }
                             break;
                         };
                         (self.tell)(Told::Measured(job.track_id));
@@ -837,6 +853,44 @@ mod tests {
             Vec::<i64>::new()
         );
         assert!(began.elapsed() < PATIENCE / 2, "nothing was waited out");
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_was_left_for_a_song_that_plays_waits_until_all_else_is_done() -> CacheResult<()> {
+        /// The files it was asked to measure, in their order.
+        static READ: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        /// The first takes longer than any song plays.
+        fn long(path: &Path, leave: &dyn Fn() -> bool) -> Result<Measured, Unmeasured> {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            READ.lock().unwrap().push(name.clone());
+            if name == "a.flac" { endless(path, leave) } else { quick(path, leave) }
+        }
+        let read = |files: usize| {
+            let until = Instant::now() + PATIENCE / 2;
+            loop {
+                let read = READ.lock().unwrap().clone();
+                if read.len() >= files {
+                    return read;
+                }
+                assert!(Instant::now() < until, "only {read:?} are read");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let songs = ["a.flac", "b.flac", "c.flac", "d.flac", "e.flac"].map(|name| (name, None, NO_GAIN));
+        let (directory, cache, _) = tagged(&songs)?;
+        let database = directory.path().join("library.sqlite3");
+        let ids: Vec<i64> = cache.tracks().iter().map(|track| track.id).collect();
+        let (analyser, told) = measuring(&database, false, true, long);
+        assert_eq!(read(1), ["a.flac"]);
+
+        // The next song leaves it, and the queue moves on past it: the
+        // others are measured and all are analysed before it is begun again.
+        analyser.measure_first(vec![ids[4]], true);
+        assert_eq!(read(5), ["a.flac", "e.flac", "b.flac", "c.flac", "d.flac"]);
+        measured_until(&told, |told| matches!(told, Told::Analysis(progress) if done(progress)));
+        assert_eq!(read(6)[5], "a.flac");
+        assert_eq!(features::due(cache.connection(), analysis::VERSION, features::now(), 9)?, []);
         Ok(())
     }
 

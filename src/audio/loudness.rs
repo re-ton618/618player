@@ -3,7 +3,12 @@
 //! which hears two excerpts of a file unweighted: this is EBU R 128's
 //! measure (ITU-R BS.1770), of every frame there is.
 //!
-//! The channels are weighted as the ear hears them and taken in blocks of
+//! What is measured is what two speakers are given of the file, as the
+//! player folds it for them ([`super::convert`]), one channel being heard
+//! from both: that is what nearly everyone hears. On a real surround output
+//! a file of more channels plays somewhat louder than the others.
+//!
+//! The two are weighted as the ear hears them and taken in blocks of
 //! 400 ms, one beginning every 100 ms. The loudness is the mean of those
 //! that are neither silence nor far under the rest. What is kept of a file
 //! is how many of its blocks were how loud ([`Blocks`]) and not the
@@ -12,7 +17,8 @@
 //!
 //! The peak is the highest the sound goes between the samples too (the
 //! true peak), as that is what a resampler makes of it on the way to the
-//! output.
+//! output. It is that of the file's own channels: no output can clip then,
+//! as the fold never goes higher than the highest of them.
 //!
 //! [`VERSION`] counts what is told of the same file: a change that tells
 //! it otherwise raises it, and every file is measured again.
@@ -21,6 +27,7 @@ use std::fs::File;
 use std::path::Path;
 
 use super::Format;
+use super::convert::folded;
 use super::decoder::Decoder;
 
 /// The measure whose values these are.
@@ -195,32 +202,12 @@ impl Blocks {
     }
 }
 
-/// What a channel counts for: the ones at the listener's sides more than
-/// those in front, and the one for the bass not at all. A file of one
-/// channel is heard from both front speakers, so it counts twice: once
-/// alone, it would play louder than the same sound in stereo.
-fn weights(channels: usize) -> Vec<f64> {
-    const SIDE: f64 = 1.41;
-    let mut weights = match channels {
-        1 => vec![2.0],
-        2 | 3 => vec![1.0; channels],
-        4 => vec![1.0, 1.0, SIDE, SIDE],
-        5 => vec![1.0, 1.0, 1.0, SIDE, SIDE],
-        6 => vec![1.0, 1.0, 1.0, 0.0, SIDE, SIDE],
-        7 => vec![1.0, 1.0, 1.0, 0.0, 1.0, SIDE, SIDE],
-        _ => vec![1.0, 1.0, 1.0, 0.0, SIDE, SIDE, SIDE, SIDE],
-    };
-    weights.resize(channels, 0.0);
-    weights
-}
-
 /// Hears the frames of one layout.
 struct Meter {
     format: Format,
-    weights: Vec<f64>,
     weighting: [Biquad; 2],
-    /// What the filters of each channel hold.
-    held: Vec<[[f64; 2]; 2]>,
+    /// What the filters hold of the two speakers' channels.
+    held: [[[f64; 2]; 2]; 2],
     /// The frames of a hop, how many of the one under way were heard, and
     /// their power.
     hop: usize,
@@ -236,9 +223,8 @@ impl Meter {
     fn new(format: Format) -> Self {
         Self {
             format,
-            weights: weights(format.channels),
             weighting: weighting(f64::from(format.rate)),
-            held: vec![[[0.0; 2]; 2]; format.channels],
+            held: Default::default(),
             hop: (format.rate.div_ceil(HOPS_PER_SECOND) as usize).max(1),
             heard: 0,
             power: 0.0,
@@ -256,12 +242,10 @@ impl Meter {
             let frames = (self.hop - self.heard).min(rest.len() / channels);
             let (part, after) = rest.split_at(frames * channels);
             rest = after;
-            for (channel, (&weight, held)) in self.weights.iter().zip(&mut self.held).enumerate() {
-                if weight > 0.0 {
-                    let samples = part.iter().skip(channel).step_by(channels);
-                    self.power += weight * power(&self.weighting, held, samples);
-                }
-            }
+            let [left, right] = &mut self.held;
+            let heard = || part.chunks_exact(channels).map(folded);
+            self.power += power(&self.weighting, left, heard().map(|(left, _)| left));
+            self.power += power(&self.weighting, right, heard().map(|(_, right)| right));
             self.heard += frames;
             if self.heard == self.hop {
                 self.hop_over(&mut measured.blocks);
@@ -340,15 +324,15 @@ fn weighting(rate: f64) -> [Biquad; 2] {
 }
 
 /// The power of `samples` through `filters`, summed.
-fn power<'a>(
+fn power(
     filters: &[Biquad; 2],
     held: &mut [[f64; 2]; 2],
-    samples: impl Iterator<Item = &'a f32>,
+    samples: impl Iterator<Item = f32>,
 ) -> f64 {
     let [shelf, bass] = filters;
     let [in_shelf, in_bass] = held;
     let mut power = 0.0;
-    for &sample in samples {
+    for sample in samples {
         let shelved = shelf.step(in_shelf, f64::from(sound(sample)));
         let weighted = bass.step(in_bass, shelved);
         power += weighted * weighted;
@@ -509,18 +493,30 @@ pub(crate) mod tests {
         let mono = sine(44_100, 1, 1_000.0, 0.1, 3.0);
         let stereo = sine(44_100, 2, 1_000.0, 0.1, 3.0);
         assert_near(loudness(44_100, 1, &mono), loudness(44_100, 2, &stereo), 1e-9);
-        // The surrounds count, the bass channel does not.
-        let only = |channel: usize| {
-            let mut frames = sine(48_000, 6, 1_000.0, 0.1, 3.0);
-            for (index, sample) in frames.iter_mut().enumerate() {
-                if index % 6 != channel {
-                    *sample = 0.0;
-                }
-            }
-            measured(48_000, 6, &frames).blocks.loudness()
-        };
-        assert_eq!(only(3), None);
-        assert_near(only(4).unwrap() - only(0).unwrap(), 1.5, 0.11);
+    }
+
+    #[test]
+    fn a_file_of_more_channels_is_as_loud_as_two_speakers_play_it_and_as_high_as_it_is() {
+        for channels in [3, 5, 6, 8] {
+            // Every channel its own tone, as loud as its place.
+            let tones: Vec<Vec<f32>> = (1..=channels)
+                .map(|place| sine(48_000, 1, 300.0 * place as f64, 0.1 * place as f64, 2.0))
+                .collect();
+            let file: Vec<f32> = (0..tones[0].len())
+                .flat_map(|frame| tones.iter().map(move |tone| tone[frame]))
+                .collect();
+            let (from, to) = (Format { rate: 48_000, channels }, Format { rate: 48_000, channels: 2 });
+            let mut played = Vec::new();
+            Converter::new(from, to).unwrap().push(&file, &mut played);
+
+            let told = measured(48_000, channels, &file);
+            assert_near(told.blocks.loudness().unwrap(), loudness(48_000, 2, &played), 1e-9);
+            // Its loudest channel is not heard on two speakers, or hardly:
+            // on eight it is, and may not clip there either.
+            let highest = f64::from(measured(48_000, 2, &played).peak);
+            assert_near(f64::from(told.peak), 0.1 * channels as f64, 0.01);
+            assert!(highest < f64::from(told.peak), "{highest}");
+        }
     }
 
     #[test]

@@ -231,6 +231,11 @@ impl Stream {
         self.settled = false;
         self.off = None;
         self.off_since = None;
+        // Opened for the session that goes, the queued one is opened again
+        // for the next: nothing more of it may be coming.
+        if let Some(next) = &mut self.next {
+            next.tried = None;
+        }
     }
 }
 
@@ -580,17 +585,14 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
     /// Has what the feed holds at another level than it is to play at made
     /// again from what is heard now: the ring holds seconds of it.
     fn make_again(&mut self) {
-        let (Some(session), Some(output)) = (&mut self.session, &self.output) else {
+        let Some(session) = self.session.as_mut().filter(|session| session.stale) else {
             return;
         };
-        if !session.stale {
-            return;
-        }
         if let Some(stream) = &mut self.stream {
             // Opened again where the room is by then.
             stream.seek();
             self.session = None;
-        } else {
+        } else if let Some(output) = &self.output {
             session.make_again(output.format(), || output.begin());
         }
     }
@@ -779,36 +781,14 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                     self.say_waiting(stream, now);
                     return true;
                 }
-                if let Some(next) = &mut stream.next
-                    && session.next.is_none()
-                    && !session.finished
-                    && next.tried != Some(next.source.version())
-                {
-                    next.tried = Some(next.source.version());
-                    match Decoder::open_arriving(&next.source) {
-                        Ok(decoder) => {
-                            session.next = Some(Next {
-                                ticket: next.ticket,
-                                decoder,
-                                level: next.level,
-                                start: None,
-                                decoded: false,
-                                broke: None,
-                            });
-                        }
-                        Err(Lack::NotYet) => {}
-                        Err(Lack::Failed(error)) => {
-                            eprintln!("Queued track failed to open: {error}");
-                            // Of a file of this player's own it is told,
-                            // so that the room's is queued in its place.
-                            let (ticket, own) = (next.ticket, next.source.was_here());
-                            stream.next = None;
-                            if own {
-                                self.emit(Event::Failed { ticket, error });
-                            }
-                            return true;
-                        }
+                if let Some(error) = session.queue_arriving(&mut stream.next) {
+                    // Of a file of this player's own it is told, so that
+                    // the room's is queued in its place.
+                    if let Some(next) = stream.next.take().filter(|next| next.source.was_here()) {
+                        let ticket = next.ticket;
+                        self.emit(Event::Failed { ticket, error });
                     }
+                    return true;
                 }
                 let Some(heard) = session.heard_seconds(format, now) else {
                     return true;
@@ -1149,6 +1129,35 @@ impl Session {
     /// The feed's frame the queued file starts at, once it is in the feed.
     fn next_start(&self) -> Option<u64> {
         self.next.as_ref().and_then(|next| next.start)
+    }
+
+    /// Has the room's track `next` play on when the loaded one ends, once
+    /// enough of it has arrived: tried whenever more of it has. Why it
+    /// cannot be played, when it cannot.
+    fn queue_arriving(&mut self, next: &mut Option<Queued>) -> Option<String> {
+        let next = next.as_mut().filter(|_| self.next.is_none() && !self.finished)?;
+        let version = next.source.version();
+        if next.tried.replace(version) == Some(version) {
+            return None;
+        }
+        match Decoder::open_arriving(&next.source) {
+            Ok(decoder) => {
+                self.next = Some(Next {
+                    ticket: next.ticket,
+                    decoder,
+                    level: next.level,
+                    start: None,
+                    decoded: false,
+                    broke: None,
+                });
+                None
+            }
+            Err(Lack::NotYet) => None,
+            Err(Lack::Failed(error)) => {
+                eprintln!("Queued track failed to open: {error}");
+                Some(error)
+            }
+        }
     }
 
     /// Has the file loaded or queued with `ticket` play at `level` from
@@ -2341,6 +2350,46 @@ pub(super) mod tests {
         engine.handle(Command::Follow { ticket: 2, timeline });
         let stream = engine.stream.as_ref().unwrap();
         assert_eq!((stream.ticket, stream.level), (2, 450));
+    }
+
+    #[test]
+    fn another_level_for_a_rooms_track_leaves_the_queued_one_to_follow_without_a_gap() {
+        let (_folder, first, second, whole) = two_halves();
+        let format = Format { rate: RATE, channels: 1 };
+        let source = |path: &Path| Arriving::whole(path.to_path_buf()).unwrap();
+        let timeline = Timeline {
+            position: Duration::ZERO,
+            at: Instant::now(),
+            playing: true,
+        };
+        let mut engine = Engine::new(|_| true, Clock::default());
+        engine.handle(Command::Stream { ticket: 1, source: source(&first), timeline });
+        engine.handle(Command::QueueStream { ticket: 2, source: source(&second) });
+        // The track plays, with the queued one behind it, both here whole.
+        let opened = |engine: &mut Engine<_>| {
+            let stream = engine.stream.as_mut().unwrap();
+            let (feed, output) = Feed::new(format);
+            let decoder = Decoder::open_arriving(&stream.source).unwrap();
+            let mut session = Session::new(stream.ticket, decoder, feed);
+            session.level = stream.level;
+            assert_eq!(session.queue_arriving(&mut stream.next), None);
+            assert!(session.next.is_some());
+            (session, output)
+        };
+        let (mut session, _output) = opened(&mut engine);
+        let _ = session.advance(format);
+        engine.session = Some(session);
+
+        engine.handle(Command::Level { ticket: 1, level: -600 });
+        engine.make_again();
+
+        // The track is looked for again where the room is, and the queued
+        // one is opened behind it though nothing more of it arrives.
+        assert!(engine.session.is_none());
+        assert_eq!(engine.stream.as_ref().unwrap().phase, Phase::Seeking { tried: None });
+        let (mut session, mut output) = opened(&mut engine);
+        let (heard, _) = play_out(&mut session, &mut output, format);
+        assert_equal(&heard, &[leveled(&whole[..HALF], -600), leveled(&whole[HALF..], 0)].concat());
     }
 
     #[test]

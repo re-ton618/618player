@@ -243,8 +243,7 @@ fn lyrics_lookups(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
-/// Step 9: how loud each song was measured to be
-/// ([`crate::audio::loudness`]), for playing songs as loud as each other
+/// How loud each song was measured to be ([`crate::audio::loudness`]), for playing songs as loud as each other
 /// where their tags do not say how, in a table of its own as the analysis
 /// has: the tags' gains stay the tags'. The blocks are what an album's
 /// gain is made of. A file that could not be measured has a row with why,
@@ -659,16 +658,17 @@ pub(super) mod tests {
     fn a_database_of_the_build_before_the_loudness_gains_its_table_and_keeps_its_tags_gains() {
         let mut connection = Connection::open_in_memory().unwrap();
         connection.execute_batch("PRAGMA foreign_keys = ON").unwrap();
-        let step = MIGRATIONS
-            .iter()
-            .position(|step| std::ptr::fn_addr_eq(*step, track_loudness as Migration))
-            .unwrap();
-        for migration in &MIGRATIONS[..step] {
+        // The steps before it, and it alone: what a later one does to the
+        // tracks is not its doing.
+        let run = |connection: &mut Connection, step: Migration| {
             let transaction = connection.transaction().unwrap();
-            migration(&transaction).unwrap();
+            step(&transaction).unwrap();
             transaction.commit().unwrap();
+        };
+        let loudness = track_loudness as Migration;
+        for step in MIGRATIONS.iter().take_while(|step| !std::ptr::fn_addr_eq(**step, loudness)) {
+            run(&mut connection, *step);
         }
-        connection.pragma_update(None, "user_version", step as u32).unwrap();
         connection
             .execute_batch(
                 "INSERT INTO tracks (id, path, relative_path, size, modified_ns, title,
@@ -679,9 +679,8 @@ pub(super) mod tests {
             )
             .unwrap();
 
-        migrate(&mut connection).unwrap();
+        run(&mut connection, loudness);
 
-        assert_eq!(version(&connection), MIGRATIONS.len());
         // What was analysed is not analysed again for it.
         let kept: (f64, i64, i64) = connection
             .query_row(

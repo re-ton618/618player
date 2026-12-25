@@ -1,6 +1,6 @@
 //! How loud each song was measured to be ([`crate::audio::loudness`]),
 //! kept in the library database in a table of its own
-//! ([`super::migrations`], step 9) and never written to the files; and the
+//! ([`super::migrations`]) and never written to the files; and the
 //! gains that come of it, a song's and its album's.
 //!
 //! Only songs without loudness tags are measured, as it takes every frame
@@ -19,11 +19,13 @@
 //! a file that is broken never will.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
-use rusqlite::{Connection, OptionalExtension, Row, Statement, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::cache::{CacheResult, read_path};
 use super::features::{FAILED_FOR, Job};
+use super::leveling::{is_gain, is_peak, sql_lacks};
 use super::track::{ReplayGain, Track};
 use crate::audio::loudness::{Blocks, Measured, Unmeasured, VERSION};
 
@@ -35,62 +37,32 @@ const MOST_TRIES: u32 = 3;
 
 /// The songs that are there and whose tags have no gain or no peak, as
 /// [`wanted`] has it. One whose tags are still to be read may have them.
-macro_rules! wanted {
-    () => {
-        "tracks.present AND tracks.metadata_state <> 0
-         AND (tracks.track_gain_db IS NULL OR tracks.track_peak IS NULL)"
-    };
+fn sql_wanted() -> String {
+    let lacks = sql_lacks("tracks.track_gain_db", "tracks.track_peak");
+    format!("tracks.present AND tracks.metadata_state <> 0 AND {lacks}")
 }
 
 /// What makes one of them due: no row is of its file as it is and of this
 /// version of the measure (`?1`), or the row says why nothing was told, is
 /// from before `?2` and was not tried `?3` times yet.
-macro_rules! due {
-    () => {
-        "told.track_id IS NULL
-         OR told.version <> ?1
-         OR told.size <> tracks.size
-         OR told.modified_ns <> tracks.modified_ns
-         OR (told.error IS NOT NULL AND told.tries < ?3 AND told.measured_at <= ?2)"
-    };
+const DUE: &str = "(told.track_id IS NULL
+     OR told.version <> ?1
+     OR told.size <> tracks.size
+     OR told.modified_ns <> tracks.modified_ns
+     OR (told.error IS NOT NULL AND told.tries < ?3 AND told.measured_at <= ?2))";
+
+/// `what` of the songs that are wanted, each beside its row.
+fn sql_of_wanted(what: &str) -> String {
+    format!(
+        "SELECT {what} FROM tracks
+         LEFT JOIN track_loudness AS told ON told.track_id = tracks.id
+         WHERE {}",
+        sql_wanted()
+    )
 }
 
-const DUE_JOBS: &str = concat!(
-    "SELECT tracks.id, tracks.path, tracks.size, tracks.modified_ns
-     FROM tracks
-     LEFT JOIN track_loudness AS told ON told.track_id = tracks.id
-     WHERE ",
-    wanted!(),
-    " AND (",
-    due!(),
-    ")
-     ORDER BY tracks.play_count DESC, tracks.id LIMIT ?4"
-);
-
-/// One of them, by its id.
-const DUE_NAMED: &str = concat!(
-    "SELECT tracks.id, tracks.path, tracks.size, tracks.modified_ns
-     FROM tracks
-     LEFT JOIN track_loudness AS told ON told.track_id = tracks.id
-     WHERE tracks.id = ?4 AND ",
-    wanted!(),
-    " AND (",
-    due!(),
-    ")"
-);
-
-const COUNTS: &str = concat!(
-    "SELECT COUNT(*), COUNT(CASE WHEN ",
-    due!(),
-    " THEN 1 END),
-     COUNT(CASE WHEN told.error IS NOT NULL AND NOT (",
-    due!(),
-    ") THEN 1 END)
-     FROM tracks
-     LEFT JOIN track_loudness AS told ON told.track_id = tracks.id
-     WHERE ",
-    wanted!()
-);
+/// What a [`Job`] is made of.
+const JOB: &str = "tracks.id, tracks.path, tracks.size, tracks.modified_ns";
 
 /// How many songs have no loudness tags; how many of them are due, and of
 /// how many it was not told, and is not tried again for now.
@@ -104,7 +76,10 @@ pub(super) struct Counts {
 /// The next `most` songs to measure at `now` (seconds since the Unix
 /// epoch), the ones listened to most first.
 pub(super) fn due(connection: &Connection, now: i64, most: usize) -> CacheResult<Vec<Job>> {
-    let mut statement = connection.prepare(DUE_JOBS)?;
+    let wanted = sql_of_wanted(JOB);
+    let mut statement = connection.prepare(&format!(
+        "{wanted} AND {DUE} ORDER BY tracks.play_count DESC, tracks.id LIMIT ?4"
+    ))?;
     let before = now.saturating_sub(FAILED_FOR);
     let jobs = statement
         .query_map(params![VERSION, before, MOST_TRIES, most as i64], job)?
@@ -115,7 +90,8 @@ pub(super) fn due(connection: &Connection, now: i64, most: usize) -> CacheResult
 /// Those of the songs `named` that are to be measured at `now`, in their
 /// order.
 pub(super) fn named(connection: &Connection, now: i64, named: &[i64]) -> CacheResult<Vec<Job>> {
-    let mut statement = connection.prepare(DUE_NAMED)?;
+    let wanted = sql_of_wanted(JOB);
+    let mut statement = connection.prepare(&format!("{wanted} AND {DUE} AND tracks.id = ?4"))?;
     let before = now.saturating_sub(FAILED_FOR);
     let mut jobs = Vec::with_capacity(named.len());
     for id in named {
@@ -138,8 +114,12 @@ fn job(row: &Row<'_>) -> rusqlite::Result<Job> {
 pub(super) fn counts(connection: &Connection, now: i64) -> CacheResult<Counts> {
     let before = now.saturating_sub(FAILED_FOR);
     let count = |row: &Row<'_>, index| Ok::<_, rusqlite::Error>(row.get::<_, i64>(index)? as usize);
+    let counted = format!(
+        "COUNT(*), COUNT(CASE WHEN {DUE} THEN 1 END),
+         COUNT(CASE WHEN told.error IS NOT NULL AND NOT {DUE} THEN 1 END)"
+    );
     let counts = connection
-        .prepare(COUNTS)?
+        .prepare(&sql_of_wanted(&counted))?
         .query_row(params![VERSION, before, MOST_TRIES], |row| {
             Ok(Counts {
                 wanted: count(row, 0)?,
@@ -190,100 +170,160 @@ pub(super) fn store(
     Ok(())
 }
 
-/// The gains that come of what was measured of `tracks`, for each of them
-/// that there is something of. The tracks of an album are all to be among
-/// them: its gain is of all its blocks, and is told once every one of its
-/// songs without loudness tags is measured, so that it does not move from
-/// one song to the next while they are.
-pub(super) fn gains<'a>(
+/// The gains that come of all that was measured, for each of `tracks` that
+/// there is something of. The table is read once, in the order it is in.
+pub(super) fn all_gains(
     connection: &Connection,
-    tracks: impl Iterator<Item = &'a Track>,
+    tracks: &HashMap<i64, Track>,
 ) -> CacheResult<Vec<(i64, ReplayGain)>> {
-    let mut statement = connection.prepare(
-        "SELECT loudness, peak, blocks FROM track_loudness
-         WHERE track_id = ?1 AND size = ?2 AND modified_ns = ?3 AND version = ?4",
-    )?;
-    let mut told = Vec::new();
-    let mut albums: HashMap<&str, Vec<&Track>> = HashMap::new();
-    for track in tracks.filter(|track| track.present && wanted(track)) {
-        if wants_album(track) {
-            albums.entry(track.album_identity()).or_default().push(track);
-        } else if let Some(Kept { gain, .. }) = kept(&mut statement, track)?.flatten() {
-            told.push((track.id, gain));
+    let mut gathered = Gathered::of(tracks.values());
+    let mut statement = connection.prepare(&format!("{} ORDER BY told.track_id", sql_kept()))?;
+    let mut rows = statement.query([VERSION])?;
+    while let Some(row) = rows.next()? {
+        if let Some(track) = tracks.get(&row.get(0)?) {
+            gathered.take(track, row)?;
         }
     }
-    for songs in albums.into_values() {
-        let first = told.len();
-        let (mut blocks, mut peak, mut whole) = (Blocks::default(), 0.0_f64, true);
-        for track in songs {
-            match kept(&mut statement, track)? {
-                None => whole = false,
-                // One that tells nothing is not waited for.
-                Some(None) => {}
-                Some(Some(kept)) => {
-                    blocks.add(&kept.blocks);
-                    peak = peak.max(kept.gain.track_peak.unwrap_or_default());
-                    told.push((track.id, kept.gain));
+    Ok(gathered.told)
+}
+
+/// The same of the track `id` alone and, where it is of an album, of the
+/// other songs of that: its gain may be known now.
+pub(super) fn gains(
+    connection: &Connection,
+    tracks: &HashMap<i64, Track>,
+    id: i64,
+) -> CacheResult<Vec<(i64, ReplayGain)>> {
+    let Some(track) = tracks.get(&id) else {
+        return Ok(Vec::new());
+    };
+    let songs: Vec<&Track> = if wants_album(track) {
+        let same = |other: &&Track| other.album_identity() == track.album_identity();
+        tracks.values().filter(same).collect()
+    } else {
+        vec![track]
+    };
+    let mut gathered = Gathered::of(songs.iter().copied());
+    let mut statement = connection.prepare(&format!("{} AND told.track_id = ?2", sql_kept()))?;
+    for song in songs {
+        let mut rows = statement.query(params![VERSION, song.id])?;
+        if let Some(row) = rows.next()? {
+            gathered.take(song, row)?;
+        }
+    }
+    Ok(gathered.told)
+}
+
+/// What is kept of the songs that are wanted, of their files as they are
+/// now and this version (`?1`): each one's own numbers, whether it told
+/// nothing, and the blocks of those alone whose album's gain is asked for.
+fn sql_kept() -> String {
+    format!(
+        "SELECT told.track_id, told.loudness, told.peak, told.error IS NOT NULL,
+                CASE WHEN tracks.album IS NOT NULL AND {} THEN told.blocks END
+         FROM track_loudness AS told
+         CROSS JOIN tracks ON tracks.id = told.track_id
+         WHERE told.version = ?1 AND told.size = tracks.size
+           AND told.modified_ns = tracks.modified_ns AND {}",
+        sql_lacks("tracks.album_gain_db", "tracks.album_peak"),
+        sql_wanted(),
+    )
+}
+
+/// The gains of songs, and of their albums, as their rows are gone
+/// through. An album's is of all its blocks, and is told once every one of
+/// its songs without loudness tags is measured, so that it does not move
+/// from one song to the next while they are.
+struct Gathered<'a> {
+    albums: HashMap<&'a str, Album>,
+    told: Vec<(i64, ReplayGain)>,
+}
+
+/// An album some of whose songs are still to come.
+#[derive(Default)]
+struct Album {
+    /// How many of its songs those are.
+    left: usize,
+    blocks: Blocks,
+    peak: f64,
+    /// Where in what is told its songs are that were.
+    songs: Vec<usize>,
+}
+
+impl<'a> Gathered<'a> {
+    fn of(tracks: impl Iterator<Item = &'a Track>) -> Self {
+        let mut left: HashMap<&str, usize> = HashMap::new();
+        for track in tracks.filter(|track| track.present && wanted(track) && wants_album(track)) {
+            *left.entry(track.album_identity()).or_default() += 1;
+        }
+        Self {
+            albums: left
+                .into_iter()
+                .map(|(album, left)| (album, Album { left, ..Album::default() }))
+                .collect(),
+            told: Vec::new(),
+        }
+    }
+
+    /// Takes the row of `track`: one that tells nothing is not waited for
+    /// by its album.
+    fn take(&mut self, track: &'a Track, row: &Row<'_>) -> CacheResult<()> {
+        let (loudness, peak): (Option<f64>, Option<f64>) = (row.get(1)?, row.get(2)?);
+        let failed: bool = row.get(3)?;
+        if !failed {
+            self.told.push((
+                track.id,
+                ReplayGain {
+                    track_gain_db: loudness.map(|loudness| REFERENCE - loudness),
+                    track_peak: peak,
+                    ..ReplayGain::default()
+                },
+            ));
+        }
+        if !wants_album(track) {
+            return Ok(());
+        }
+        let Entry::Occupied(mut entry) = self.albums.entry(track.album_identity()) else {
+            return Ok(());
+        };
+        let album = entry.get_mut();
+        album.left = album.left.saturating_sub(1);
+        if !failed {
+            let blocks = row.get_ref(4)?.as_blob_or_null()?;
+            if let Some(blocks) = blocks.and_then(Blocks::from_bytes) {
+                album.blocks.add(&blocks);
+            }
+            album.peak = album.peak.max(peak.unwrap_or_default());
+            album.songs.push(self.told.len() - 1);
+        }
+        if album.left == 0 {
+            // Let go at once: there may be thousands of them.
+            let album = entry.remove();
+            if let Some(loudness) = album.blocks.loudness() {
+                for song in album.songs {
+                    let (_, gain) = &mut self.told[song];
+                    gain.album_gain_db = Some(REFERENCE - loudness);
+                    gain.album_peak = Some(album.peak);
                 }
             }
         }
-        if whole && let Some(loudness) = blocks.loudness() {
-            for (_, gain) in &mut told[first..] {
-                gain.album_gain_db = Some(REFERENCE - loudness);
-                gain.album_peak = Some(peak);
-            }
-        }
+        Ok(())
     }
-    Ok(told)
 }
 
 /// Whether `track`'s tags have no gain or no peak: the songs that are
 /// measured.
 fn wanted(track: &Track) -> bool {
-    track.replay_gain.track_gain_db.is_none() || track.replay_gain.track_peak.is_none()
+    let tags = &track.replay_gain;
+    !(tags.track_gain_db.as_ref().is_some_and(is_gain) && tags.track_peak.as_ref().is_some_and(is_peak))
 }
 
 /// Whether `track` is of an album its tags have no gain or no peak of.
 fn wants_album(track: &Track) -> bool {
     let tags = &track.replay_gain;
-    !track.album_identity().is_empty() && (tags.album_gain_db.is_none() || tags.album_peak.is_none())
-}
-
-/// What a row tells of a file: its own gain and peak, and its blocks.
-struct Kept {
-    gain: ReplayGain,
-    blocks: Blocks,
-}
-
-/// What was measured of `track`'s file as it is now: nothing while it was
-/// not, and that it told nothing when it did not.
-fn kept(
-    statement: &mut Statement<'_>,
-    track: &Track,
-) -> CacheResult<Option<Option<Kept>>> {
-    let row = statement
-        .query_row(
-            params![track.id, track.size.cast_signed(), track.modified_ns, VERSION],
-            |row| {
-                Ok((
-                    row.get::<_, Option<f64>>(0)?,
-                    row.get::<_, Option<f64>>(1)?,
-                    row.get::<_, Option<Vec<u8>>>(2)?,
-                ))
-            },
-        )
-        .optional()?;
-    Ok(row.map(|(loudness, peak, blocks)| {
-        let blocks = blocks.and_then(|blocks| Blocks::from_bytes(&blocks))?;
-        Some(Kept {
-            gain: ReplayGain {
-                track_gain_db: loudness.map(|loudness| REFERENCE - loudness),
-                track_peak: peak,
-                ..ReplayGain::default()
-            },
-            blocks,
-        })
-    }))
+    !track.album_identity().is_empty()
+        && !(tags.album_gain_db.as_ref().is_some_and(is_gain)
+            && tags.album_peak.as_ref().is_some_and(is_peak))
 }
 
 #[cfg(test)]
@@ -373,9 +413,13 @@ pub(super) mod tests {
 
     fn told(cache: &Cache, name: &str) -> Option<ReplayGain> {
         let id = job(cache, name).track_id;
-        let tracks = cache.tracks();
-        let gains = gains(cache.connection(), tracks.iter()).unwrap();
-        gains.into_iter().find(|(track, _)| *track == id).map(|(_, gain)| gain)
+        let of_it = |gains: Vec<(i64, ReplayGain)>| {
+            gains.into_iter().find(|(track, _)| *track == id).map(|(_, gain)| gain)
+        };
+        let gain = of_it(gains(cache.connection(), cache.by_id(), id).unwrap());
+        // The same, asked for alone and among them all.
+        assert_eq!(of_it(all_gains(cache.connection(), cache.by_id()).unwrap()), gain);
+        gain
     }
 
     fn near(told: Option<f64>, wanted: f64) -> bool {
@@ -403,6 +447,84 @@ pub(super) mod tests {
         // One whose tags are not read yet may have them all.
         let (_directory, unread, _) = library(&["a.flac"])?;
         assert_eq!(names(&unread, now), Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn a_tag_that_says_nonsense_is_measured_as_one_that_is_missing() -> CacheResult<()> {
+        let of = |gain: f64, peak: f64| ReplayGain {
+            track_gain_db: Some(gain),
+            track_peak: Some(peak),
+            album_gain_db: Some(gain),
+            album_peak: Some(peak),
+        };
+        let nonsense = [
+            of(4.0, 0.0),
+            of(4.0, -0.5),
+            of(4.0, 32_767.0),
+            of(500.0, 0.5),
+            of(-500.0, 0.5),
+            of(f64::INFINITY, 0.5),
+        ];
+        let sense = [of(4.0, 0.5), of(-100.0, 10.0), of(100.0, 1e-6)];
+        for (tags, measured) in
+            nonsense.map(|tags| (tags, true)).into_iter().chain(sense.map(|tags| (tags, false)))
+        {
+            let (_directory, cache, _) =
+                tagged(&[("a.flac", Some("Album"), tags), ("b.flac", Some("Album"), NONE)])?;
+            let due = names(&cache, features::now());
+            assert_eq!(due.contains(&"a.flac".to_owned()), measured, "{tags:?}");
+            for name in due {
+                store(cache.connection(), &job(&cache, &name), &Ok(tone(-30.0, 2.0)))?;
+            }
+            // Its album's gain is asked for as its own is, and it counts
+            // for the album where it is measured.
+            let gain = told(&cache, "a.flac");
+            assert_eq!(gain.is_some(), measured, "{tags:?}");
+            assert!(gain.is_none_or(|gain| near(gain.album_gain_db, 12.0)), "{gain:?}");
+            assert!(near(told(&cache, "b.flac").unwrap().album_gain_db, 12.0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn all_that_is_known_is_read_in_one_go_and_blocks_only_where_an_album_wants_them(
+    ) -> CacheResult<()> {
+        let songs: Vec<(String, Option<&str>, ReplayGain)> = (0..40)
+            .map(|place| {
+                let album = [None, Some("One"), Some("Two")][place % 3];
+                (format!("{place}.flac"), album, NONE)
+            })
+            .collect();
+        let songs: Vec<_> =
+            songs.iter().map(|(name, album, tags)| (name.as_str(), *album, *tags)).collect();
+        let (_directory, cache, _) = tagged(&songs)?;
+        for due in due(cache.connection(), features::now(), 100)? {
+            store(cache.connection(), &due, &Ok(tone(-30.0, 1.0)))?;
+        }
+        let gains = all_gains(cache.connection(), cache.by_id())?;
+        assert_eq!(gains.len(), 40);
+        assert!(gains.is_sorted_by_key(|(id, _)| *id));
+
+        // The table is gone through from its start, and each song found by
+        // its id: nothing is sorted, and nothing looked for in it.
+        let mut plan = cache
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {} ORDER BY told.track_id", sql_kept()))?;
+        let steps: Vec<String> =
+            plan.query_map([VERSION], |row| row.get(3))?.collect::<Result<_, _>>()?;
+        let [scan, search] = &steps[..] else {
+            panic!("it takes two steps: {steps:?}");
+        };
+        assert!(scan.starts_with("SCAN told") && search.starts_with("SEARCH tracks"), "{steps:?}");
+
+        let mut kept = cache.connection().prepare(&sql_kept())?;
+        let with_blocks = kept
+            .query_map([VERSION], |row| Ok((row.get(0)?, row.get::<_, Option<Vec<u8>>>(4)?.is_some())))?
+            .collect::<Result<Vec<(i64, bool)>, _>>()?;
+        for (id, blocks) in with_blocks {
+            assert_eq!(blocks, !cache.by_id()[&id].album_identity().is_empty());
+        }
         Ok(())
     }
 
@@ -570,7 +692,7 @@ pub(super) mod tests {
         }
         let tracks = cache.tracks();
         let measured: HashMap<i64, ReplayGain> =
-            gains(cache.connection(), tracks.iter()).unwrap().into_iter().collect();
+            all_gains(cache.connection(), cache.by_id()).unwrap().into_iter().collect();
         names
             .iter()
             .map(|name| {

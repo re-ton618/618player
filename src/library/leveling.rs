@@ -20,7 +20,9 @@ const MOST_BOOST: i32 = 3_000;
 /// a little. It is how far EBU R 128 has a programme stay under it.
 const HEADROOM: i32 = 100;
 /// A tag with a gain or a peak over these, in dB and as a share of full
-/// scale, does not say what it is meant to.
+/// scale, does not say what it is meant to, nor does a peak of nothing,
+/// which was never filled in. Such a tag is as none everywhere: a song that
+/// has it is measured, and plays at what that tells.
 const MOST_TAGGED_DB: f64 = 100.0;
 const MOST_TAGGED_PEAK: f64 = 10.0;
 
@@ -99,18 +101,35 @@ impl Gains {
     }
 }
 
-/// `db` in hundredths, when it is a gain a file may have.
+/// Whether `db` is a gain a file may have.
+pub(super) fn is_gain(db: &f64) -> bool {
+    db.abs() <= MOST_TAGGED_DB
+}
+
+/// Whether `peak` is one a file may have.
+pub(super) fn is_peak(peak: &f64) -> bool {
+    *peak > 0.0 && *peak <= MOST_TAGGED_PEAK
+}
+
+/// That `gain` and `peak`, columns of the database, do not both hold what
+/// [`is_gain`] and [`is_peak`] say a file may have.
+pub(super) fn sql_lacks(gain: &str, peak: &str) -> String {
+    format!(
+        "({gain} IS NULL OR ABS({gain}) > {MOST_TAGGED_DB:?}
+          OR {peak} IS NULL OR {peak} <= 0 OR {peak} > {MOST_TAGGED_PEAK:?})"
+    )
+}
+
+/// `db` in hundredths, when it is a gain.
 fn hundredths(db: Option<f64>) -> Option<i32> {
-    db.filter(|db| db.abs() <= MOST_TAGGED_DB)
-        .map(|db| (db * 100.0).round() as i32)
+    db.filter(is_gain).map(|db| (db * 100.0).round() as i32)
 }
 
 /// How far `peak`, a share of full scale, is over it, in hundredths of a
-/// dB: rounded up, so that no level that is held to it clips. A peak of
-/// nothing is a tag that was never filled in.
+/// dB, when it is a peak: rounded up, so that no level that is held to it
+/// clips.
 fn over_full_scale(peak: Option<f64>) -> Option<i32> {
-    peak.filter(|peak| *peak > 0.0 && *peak <= MOST_TAGGED_PEAK)
-        .map(|peak| (peak.log10() * 2_000.0).ceil() as i32)
+    peak.filter(is_peak).map(|peak| (peak.log10() * 2_000.0).ceil() as i32)
 }
 
 #[cfg(test)]
