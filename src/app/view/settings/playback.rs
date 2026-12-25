@@ -245,7 +245,8 @@ pub(super) fn page(store: Store) -> View {
             label_column_row("Play my own copy of a room's track")
                 .child(own("Off", false))
                 .child(own("On", true)),
-        );
+        )
+        .child(super::friends::friends(store));
     #[cfg(not(target_os = "android"))]
     let page = page.child(section_title("Discord")).child(
         label_column_row("Show what plays")

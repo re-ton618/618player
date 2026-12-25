@@ -796,6 +796,13 @@ enum Effect {
     /// Asks for what is to be done about trusted friends; what is told of
     /// them comes back as [`friends::Message::Told`].
     Friends(crate::platform::room::friends::Command),
+    /// Asks the user whether to trust the friend, who is called so, no more;
+    /// when they are sure it comes back as
+    /// [`friends::Message::RemoveConfirmed`].
+    ConfirmFriendRemoval {
+        friend: crate::platform::room::friends::FriendId,
+        called: String,
+    },
     /// Keeps what was chosen of trusted friends for the next launch.
     SaveFriendsChoices(friends::Choices),
     /// Keeps what this player calls itself in a room for the next launch.
@@ -1458,6 +1465,7 @@ impl Model {
                         room::request_playlist(self, playlist)
                     }
                     room::Message::Get(message) => room::getting::update(self, message),
+                    room::Message::Linked(event) => self.hear_room(event),
                     message => self.room.update(message),
                 };
                 // What a guest picks a track from is listed anew when it
@@ -1799,7 +1807,7 @@ impl Model {
             // the room to be left.
             Message::Closing => return self.room.close(),
             Message::SleepTimer(message) => return sleep_timer::update(self, message),
-            Message::Friends(message) => return self.friends.update(message),
+            Message::Friends(message) => return friends::update(self, message),
             Message::Leveling(message) => return leveling::update(self, message),
             Message::CrossfadeChosen(seconds) => return crossfade::choose(self, seconds),
             Message::Interruption(message) => return interruption::update(self, message),
@@ -2227,6 +2235,20 @@ impl Model {
                     .map(|&position| &self.tracks[position])
             })
         })
+    }
+
+    /// Takes what the room's link tells. A friend whom the user wants let in
+    /// is, and nobody is called to answer for that.
+    fn hear_room(&mut self, event: crate::platform::room::Event) -> Vec<Effect> {
+        let friend = friends::lets_in(self, &event);
+        let mut effects = self.room.update(room::Message::Linked(event));
+        friends::recognise(self);
+        let waits = |peer: &u64| self.room.asking().iter().any(|person| person.id == *peer);
+        if let Some(peer) = friend.filter(waits) {
+            effects.retain(|effect| *effect != Effect::Chime(audio::Chime::JoinRequest));
+            effects.extend(self.room.update(room::Message::AcceptPressed(peer)));
+        }
+        effects
     }
 
     /// The engine plays one thing: the user's own track or, for a guest
@@ -3967,6 +3989,7 @@ mod tests {
             name: "Ada".to_owned(),
             sound: true,
             votes: true,
+            standing: crate::platform::room::friends::Standing::default(),
         };
         let chimed = [Effect::Chime(audio::Chime::JoinRequest)];
         assert_eq!(update(&mut app, linked(asked)), chimed);
@@ -4019,6 +4042,7 @@ mod tests {
             name: "Ada".to_owned(),
             sound: true,
             votes: true,
+            standing: crate::platform::room::friends::Standing::default(),
         };
         let _ = update(&mut app, linked(ada));
         let effects = update(&mut app, Message::Room(room::Message::AcceptPressed(7)));
@@ -4098,6 +4122,7 @@ mod tests {
                 name: format!("P{peer}"),
                 sound: true,
                 votes: peer != 4,
+                standing: crate::platform::room::friends::Standing::default(),
             };
             let _ = update(&mut app, linked(asked));
             let effects = update(&mut app, Message::Room(room::Message::AcceptPressed(peer)));
@@ -4475,6 +4500,7 @@ mod tests {
                 name: "Ada".to_owned(),
                 sound: true,
                 votes: true,
+                standing: crate::platform::room::friends::Standing::default(),
             };
             let _ = update(&mut app, linked(ada));
             let _ = update(&mut app, Message::Room(room::Message::AcceptPressed(1)));
@@ -4564,6 +4590,7 @@ mod tests {
             name: "Ada".to_owned(),
             sound: true,
             votes: true,
+            standing: crate::platform::room::friends::Standing::default(),
         };
         let _ = update(&mut app, linked(ada));
         let _ = update(&mut app, Message::Room(room::Message::AcceptPressed(1)));
@@ -5201,6 +5228,7 @@ mod tests {
             name: "Ada".to_owned(),
             sound: true,
             votes: true,
+            standing: crate::platform::room::friends::Standing::default(),
         };
         let _ = update(&mut app, linked(ada));
         let _ = update(&mut app, Message::Room(room::Message::AcceptPressed(1)));
@@ -5330,6 +5358,7 @@ mod tests {
                 name: name.to_owned(),
                 sound: true,
                 votes: true,
+                standing: crate::platform::room::friends::Standing::default(),
             };
             let _ = update(&mut app, linked(asked));
             let _ = update(&mut app, Message::Room(room::Message::AcceptPressed(peer)));

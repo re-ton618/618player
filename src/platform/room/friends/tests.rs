@@ -309,7 +309,7 @@ fn who_is_let_go_of_in_the_list_is_no_friend_in_the_room_either() {
     let before = sam.book.get(ada.id()).unwrap();
     let (_, news) = pass(at_ada.trust(), &mut at_ada, &mut at_sam);
     assert_eq!(news, [], "it was asked once already");
-    assert!(at_sam.is_wished());
+    assert!(at_sam.standing().wished);
     let news = pass(at_sam.trust(), &mut at_sam, &mut at_ada);
     assert_eq!(news.0, [News::Trusted(Proven::test(ada.id()))]);
     let (at_ada, at_sam) = (ada.book.get(sam.id()).unwrap(), sam.book.get(ada.id()).unwrap());

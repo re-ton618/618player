@@ -41,10 +41,8 @@ use tokio::runtime::Builder;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::watch;
 
-pub(crate) use book::{Book, Friend, FriendId};
-#[allow(unused_imports, reason = "a room shows its friends nothing yet")]
-pub(crate) use meeting::{Meeting, News, Proven, Said, Together, RECOGNISE_TIME};
-#[allow(unused_imports, reason = "a room shows its friends nothing yet")]
+pub(crate) use book::{Book, Friend, FriendId, MOST_FRIENDS};
+pub(crate) use meeting::{Meeting, News, Proven, Said, Standing, Together, Word, RECOGNISE_TIME};
 pub(crate) use proof::{Line, Place, Role};
 
 use super::super::keys::Held;
@@ -97,6 +95,12 @@ pub(crate) struct Friends {
     showing: Arc<Carrying>,
 }
 
+/// The list of a player whose keys are kept in `folder`.
+#[cfg(test)]
+pub(crate) fn test_book(folder: PathBuf) -> Book {
+    Book::open(folder)
+}
+
 impl Friends {
     /// Starts the thread, which reports through `emit` until that returns
     /// false. It waits, and reaches for no network, until there is a friend
@@ -147,7 +151,6 @@ impl Friends {
     }
 
     /// Who is trusted, for the link of a room: its [`Meeting`]s need it.
-    #[allow(dead_code, reason = "a room knows no friend yet")]
     pub(crate) fn book(&self) -> Book {
         self.book.clone()
     }

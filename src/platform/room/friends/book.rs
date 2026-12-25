@@ -269,6 +269,11 @@ impl Book {
         true
     }
 
+    #[cfg(test)]
+    pub(crate) fn forget(&self, id: FriendId) {
+        assert!(self.remove(id));
+    }
+
     /// Who was let go of, and would be a friend again if the app started
     /// anew now.
     pub(super) fn unwritten(&self) -> Vec<Friend> {

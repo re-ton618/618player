@@ -20,7 +20,11 @@
 //! sent only once the host took the request ([`Command::Reply`]) and
 //! fetches it ([`Command::Fetch`]), one file at a time, and where it is put
 //! is the host's own word.
-
+//!
+//! A guest that is a trusted friend of its host is known again as it asks
+//! to be let in, and the host as it lets it in ([`Standing`]); and the users
+//! of the two may tell each other in the room that they would like to be
+//! ([`Command::Trust`]). What that takes is not the link's ([`friends`]).
 //!
 //! # A guest's own copies
 //!
@@ -41,6 +45,7 @@ mod link;
 mod reactions;
 mod wire;
 
+use friends::{Book, News, Standing, Word};
 pub(crate) use reactions::{Reacted, Reaction, Reactions, MOST_PLAYS, MOST_REACTED};
 
 use std::fmt;
@@ -306,6 +311,10 @@ pub(crate) enum Command {
     Answer { peer: u64, accepted: bool },
     /// Puts a guest out of this player's room.
     Remove(u64),
+    /// What this player's user says about trusting `peer`: a guest of this
+    /// player's room, or [`Member::HOST`], the host of the one it is in. What
+    /// came of it comes back as [`Heard::Trust`].
+    Trust { peer: u64, word: Word },
     /// What plays in this player's room now and who is in it, for its
     /// guests: those in it and those let in later.
     Tell(Programme),
@@ -395,12 +404,21 @@ pub(crate) enum Heard {
     Joined(Result<Entered, String>),
     /// To the host: `peer` showed the room's invite and asks to be let in;
     /// whether its player plays a room's sound, and has its user vote on
-    /// what plays.
+    /// what plays; and whether it proved to be a trusted friend.
     Asked {
         peer: u64,
         name: String,
         sound: bool,
         votes: bool,
+        standing: Standing,
+    },
+    /// How this player's user and `peer`'s stand has changed, or there is
+    /// news of it: of a guest or one who asks, to the host, and of
+    /// [`Member::HOST`], to a guest.
+    Trust {
+        peer: u64,
+        standing: Standing,
+        news: Option<News>,
     },
     /// To the host: the file of what plays now is this long, and whether
     /// its guests are sent it (one longer than [`MOST_TRACK`] is not).
@@ -508,6 +526,8 @@ pub(crate) struct Entered {
     pub(crate) me: Option<u64>,
     /// The host takes reactions to what plays.
     pub(crate) reacts: bool,
+    /// Whether the host proved to be a trusted friend.
+    pub(crate) standing: Standing,
 }
 
 #[cfg(test)]
@@ -521,6 +541,10 @@ impl Entered {
             keeping: true,
             me: Some(1),
             reacts: true,
+            standing: Standing {
+                knows: true,
+                ..Standing::default()
+            },
         }
     }
 }
@@ -562,14 +586,19 @@ impl Link {
     /// Starts the link, which reports through `emit` until it returns
     /// false (nobody listens any more). It waits, and reaches for no
     /// network, until a room is opened or joined. A host tells its guests
-    /// where what plays is by what `clock` says is heard.
-    pub(crate) fn spawn(clock: Clock, emit: impl FnMut(Event) -> bool + Send + 'static) -> Self {
+    /// where what plays is by what `clock` says is heard. It knows trusted
+    /// friends by the list in `book`.
+    pub(crate) fn spawn(
+        clock: Clock,
+        book: Book,
+        emit: impl FnMut(Event) -> bool + Send + 'static,
+    ) -> Self {
         let (commands, receiver) = unbounded_channel();
         let carrying = Arc::new(Carrying::default());
         let carried = Arc::clone(&carrying);
         if let Err(error) = std::thread::Builder::new()
             .name("room".to_owned())
-            .spawn(move || link::run(receiver, emit, &carried, &clock))
+            .spawn(move || link::run(receiver, emit, &carried, &clock, &book))
         {
             note(format_args!("the link's thread did not start: {error}"));
         }
@@ -672,7 +701,8 @@ mod tests {
 
         fn link(clock: Clock) -> (Link, Receiver<Event>) {
             let (events, hears) = channel();
-            (Link::spawn(clock, move |event| events.send(event).is_ok()), hears)
+            let nobody = friends::test_book(std::env::temp_dir().join("618player-tests/nobody"));
+            (Link::spawn(clock, nobody, move |event| events.send(event).is_ok()), hears)
         }
         let heard = |hears: &Receiver<Event>| {
             let event = hears.recv_timeout(Duration::from_secs(60));
@@ -745,6 +775,7 @@ mod tests {
                 name,
                 sound: true,
                 votes: true,
+                standing: _,
             } if name == "Ada" => peer,
             other => panic!("Ada did not ask: {other:?}"),
         };
@@ -819,7 +850,8 @@ mod tests {
         }
         fn link(clock: Clock) -> (Link, Receiver<Event>) {
             let (events, hears) = channel();
-            (Link::spawn(clock, move |event| events.send(event).is_ok()), hears)
+            let nobody = friends::test_book(std::env::temp_dir().join("618player-tests/nobody"));
+            (Link::spawn(clock, nobody, move |event| events.send(event).is_ok()), hears)
         }
         fn player() -> (Player, Receiver<audio::Event>) {
             let (events, hears) = channel();

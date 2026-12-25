@@ -35,7 +35,6 @@ use crate::hex;
 
 /// How long a host that answered a greeting waits for the guest's proof
 /// before it asks its user about a guest like any other.
-#[allow(dead_code, reason = "a room knows no friend yet")]
 pub(crate) const RECOGNISE_TIME: Duration = Duration::from_secs(3);
 
 /// Whom the other end of a connection proved to be: only a proof makes one,
@@ -63,7 +62,7 @@ pub(crate) enum News {
     Wished,
     /// Both said yes: the other end is a friend from now on.
     Trusted(Proven),
-    /// The other user said no.
+    /// The other user said no to this one's yes.
     Declined,
     /// The other user trusts this one no longer, and is no friend any more.
     Ended(FriendId),
@@ -72,6 +71,34 @@ pub(crate) enum News {
     /// The two are no friends, as this could not be written down, here or at
     /// the other end.
     Unkept,
+}
+
+/// How this player's user and the one at the other end of a room's connection
+/// stand, as far as either knows by now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Standing {
+    /// The other's player knows of trust: one from before that is asked
+    /// nothing.
+    pub(crate) knows: bool,
+    pub(crate) friend: Option<Proven>,
+    /// The other would like the two to trust each other, and this one has
+    /// not answered.
+    pub(crate) wished: bool,
+    /// This user said yes, and the other has not answered.
+    pub(crate) waiting: bool,
+}
+
+/// What this user says to the other about trusting each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Word {
+    /// Yes: that the two trust each other.
+    Trust,
+    /// No to the other's wish.
+    No,
+    /// Their own yes, which the other had not answered, holds no longer.
+    TakeBack,
+    /// They trust the other no more.
+    End,
 }
 
 /// What is to be told to the other end, a letter each, and to the app.
@@ -149,6 +176,8 @@ pub(crate) struct Together {
     asked: bool,
     /// This end's half of the secret, once its card was given.
     half: Option<Half>,
+    /// The friend was removed from the list, and has not been told so.
+    untold: bool,
 }
 
 struct Half([u8; 32]);
@@ -175,7 +204,6 @@ impl Meeting {
 
     /// The guest was let in: from here on the two can trust each other. The
     /// other end calls itself `name`.
-    #[allow(dead_code, reason = "a room knows no friend yet")]
     pub(crate) fn let_in(mut self, name: &str) -> Together {
         name.clone_into(&mut self.name);
         if let Some(friend) = self.friend() {
@@ -187,6 +215,22 @@ impl Meeting {
             theirs: false,
             asked: false,
             half: None,
+            untold: false,
+        }
+    }
+
+    /// A host's: whether the guest it answered is still to prove who it is.
+    pub(crate) fn awaits_proof(&self) -> bool {
+        matches!(self.known, Known::Answered(_))
+    }
+
+    /// How the two stand while the guest is not let in: whether it is a
+    /// friend is all that is known.
+    pub(crate) fn standing(&self) -> Standing {
+        Standing {
+            knows: true,
+            friend: self.friend(),
+            ..Standing::default()
         }
     }
 
@@ -202,7 +246,6 @@ impl Meeting {
     /// its friends among random ones, always as many, in no order that tells
     /// anything. A host that is no friend learns not even whether there are
     /// any. Empty when the system gives no randomness to hide them in.
-    #[allow(dead_code, reason = "a room knows no friend yet")]
     pub(crate) fn greeting(&mut self) -> String {
         let friends = self.book.kept();
         self.greet(&friends, MOST_FRIENDS)
@@ -329,7 +372,6 @@ impl Meeting {
     }
 }
 
-#[allow(dead_code, reason = "a room trusts nobody yet")]
 impl Together {
     /// The friend the other end proved to be or became, for as long as it is
     /// one.
@@ -337,10 +379,24 @@ impl Together {
         self.meeting.friend()
     }
 
-    /// The other user would like the two to trust each other and this one has
-    /// not answered: true also when nothing was told of it again.
-    pub(crate) fn is_wished(&self) -> bool {
-        self.theirs && !self.ours
+    pub(crate) fn standing(&self) -> Standing {
+        Standing {
+            wished: self.theirs && !self.ours,
+            waiting: self.ours && !self.theirs,
+            ..self.meeting.standing()
+        }
+    }
+
+    /// This user says `word`.
+    pub(crate) fn say(&mut self, word: Word) -> Said {
+        match word {
+            Word::Trust => self.trust(),
+            Word::No => self.decline(),
+            // The other said yes as this one thought better of it.
+            Word::TakeBack if self.friend().is_some() => self.end(),
+            Word::TakeBack => self.decline(),
+            Word::End => self.end(),
+        }
     }
 
     /// Takes a letter of the other end's. One this version does not know, or
@@ -370,6 +426,7 @@ impl Together {
             return None;
         }
         self.meeting.known = Known::No;
+        self.untold = !self.ours;
         self.ours.then(|| {
             self.start_over();
             "gone".to_owned()
@@ -405,13 +462,15 @@ impl Together {
         Said::letter(if given { "gone" } else { "no" }.to_owned())
     }
 
-    /// This user trusts the other no longer.
+    /// This user trusts the other no longer. The other is told also when the
+    /// list let go of it before this.
     pub(crate) fn end(&mut self) -> Said {
-        let Some(friend) = self.friend() else {
+        if let Known::Yes(friend) = self.meeting.known {
+            self.meeting.book.remove(friend);
+        } else if !self.untold {
             return Said::default();
-        };
+        }
         self.forget();
-        self.meeting.book.remove(friend.id());
         Said::letter("gone".to_owned())
     }
 
@@ -424,6 +483,7 @@ impl Together {
     /// The two are strangers again.
     fn forget(&mut self) {
         self.meeting.known = Known::No;
+        self.untold = false;
         self.start_over();
     }
 
@@ -457,7 +517,8 @@ impl Together {
         self.start_over();
         Some(Said {
             letters: if crossed { vec!["no".to_owned()] } else { Vec::new() },
-            news: Some(News::Declined),
+            // Who thought better of its own yes says no to nobody.
+            news: crossed.then_some(News::Declined),
         })
     }
 

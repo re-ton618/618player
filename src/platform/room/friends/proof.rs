@@ -82,7 +82,6 @@ impl Role {
 #[derive(Clone, Copy)]
 pub(crate) enum Place<'a> {
     /// The room with an invite of this secret.
-    #[cfg_attr(not(test), allow(dead_code, reason = "a room knows no friend yet"))]
     Room(&'a [u8; SECRET_LENGTH]),
     /// The door of a host that lets its friends see its room.
     Door,

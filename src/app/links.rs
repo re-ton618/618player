@@ -15,6 +15,7 @@ use nsh_core::prelude::*;
 pub(super) use join::{JoinLink, Refusal};
 
 use super::room::{self, Stage};
+use crate::platform::room::friends::FriendId;
 use super::{Effect, Model, Store, tabs};
 
 #[derive(Debug, Clone)]
@@ -29,6 +30,10 @@ pub(super) enum Message {
     Focused,
     /// The room asked about is to be joined.
     JoinPressed,
+    /// The room this friend has open is to be joined, of those the Listen
+    /// Together tab shows: at once from outside a room, and once the user
+    /// said so in one, as that ends.
+    FriendPressed(FriendId),
     /// It is not, or why a link is to none was read.
     Closed,
 }
@@ -41,6 +46,9 @@ pub(super) enum Asked {
         leaving: Leaving,
         /// Which room that is, by its session.
         session: u64,
+        /// The friend that has the room of `link` open, and what it is
+        /// called here: then no link was followed.
+        friend: Option<(FriendId, String)>,
     },
     Refused(Refusal),
 }
@@ -77,19 +85,34 @@ impl Asked {
             link,
             leaving: Leaving::of(room),
             session: room.session(),
+            friend: None,
+        }
+    }
+
+    /// The same, as `friend` has it open.
+    fn of_friend(self, of: Option<(FriendId, String)>) -> Self {
+        match self {
+            Self::Join { link, leaving, session, .. } => Self::Join {
+                link,
+                leaving,
+                session,
+                friend: of,
+            },
+            refused @ Self::Refused(_) => refused,
         }
     }
 
     pub(super) fn title(&self) -> String {
-        let Self::Join { link, leaving, .. } = self else {
+        let Self::Join { link, leaving, friend, .. } = self else {
             return "The link was not opened".to_owned();
         };
+        let host = friend.as_ref().map(|(_, called)| called).or(link.host.as_ref());
         let ends = match leaving {
             Leaving::Nothing => "Join",
             Leaving::Hosting(_) => "Close your room and join",
             Leaving::Waiting | Leaving::Guest(_) => "Leave this room and join",
         };
-        match (&link.host, leaving) {
+        match (host, leaving) {
             (Some(host), _) => format!("{ends} the room of {}?", quoted(host)),
             (None, Leaving::Nothing) => "Join this room?".to_owned(),
             (None, _) => format!("{ends} another?"),
@@ -97,13 +120,14 @@ impl Asked {
     }
 
     pub(super) fn says(&self) -> Vec<String> {
-        let (link, leaving) = match self {
-            Self::Join { link, leaving, .. } => (link, leaving),
+        let (link, leaving, friend) = match self {
+            Self::Join { link, leaving, friend, .. } => (link, leaving, friend),
             Self::Refused(refusal) => return vec![refusal.to_string()],
         };
-        let known = match &link.host {
-            Some(host) => format!("The link says it is the room of {}.", quoted(host)),
-            None => "The link does not say whose it is.".to_owned(),
+        let known = match (friend, &link.host) {
+            (Some(_), _) => None,
+            (None, Some(host)) => Some(format!("The link says it is the room of {}.", quoted(host))),
+            (None, None) => Some("The link does not say whose it is.".to_owned()),
         };
         let ends = match leaving {
             Leaving::Hosting(1) => Some("One person is in your room, which ends for them too.".to_owned()),
@@ -116,8 +140,10 @@ impl Asked {
             }
             Leaving::Nothing | Leaving::Waiting | Leaving::Hosting(0) | Leaving::Guest(0) => None,
         };
-        let known = format!("{known} The host sees your name, and still has to let you in.");
-        [known].into_iter().chain(ends).collect()
+        let known = known.map(|known| {
+            format!("{known} The host sees your name, and decides whether you come in.")
+        });
+        known.into_iter().chain(ends).collect()
     }
 }
 
@@ -206,7 +232,7 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
         }
         Message::JoinPressed if !state.ready => {}
         Message::JoinPressed => {
-            let Some(Asked::Join { link, leaving, session }) = state.asked.take() else {
+            let Some(Asked::Join { link, leaving, session, friend }) = state.asked.take() else {
                 return Vec::new();
             };
             // What it ends is another than they were asked about: they are
@@ -214,15 +240,30 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
             let now = Leaving::of(&model.room);
             let as_asked = now == leaving && session == model.room.session();
             if !as_asked && now != Leaving::Nothing {
-                return state.ask(Asked::join(link, &model.room));
+                return state.ask(Asked::join(link, &model.room).of_friend(friend));
             }
             let mut effects = match now {
                 Leaving::Nothing => Vec::new(),
                 _ => model.room.update(room::Message::LeaveConfirmed(session)),
             };
-            effects.extend(model.room.update(room::Message::JoinPressed(link.invite.to_string())));
+            effects.extend(model.room.update(match friend {
+                Some((friend, _)) => room::Message::JoinFriend(friend, link.invite),
+                None => room::Message::JoinPressed(link.invite.to_string()),
+            }));
             effects.extend(show(model));
             return effects;
+        }
+        Message::FriendPressed(friend) => {
+            // Closed as it was pressed, the room is not there any more.
+            let Some(invite) = model.friends.invite(friend).cloned() else {
+                return Vec::new();
+            };
+            if model.room.stage() == Stage::Outside {
+                return model.room.update(room::Message::JoinFriend(friend, invite));
+            }
+            let called = model.friends.called(friend).unwrap_or_default();
+            let asked = Asked::join(JoinLink::new(invite, ""), &model.room);
+            return state.ask(asked.of_friend(Some((friend, called))));
         }
     }
     Vec::new()
@@ -420,6 +461,7 @@ mod tests {
             name: "Ada".to_owned(),
             sound: true,
             votes: true,
+            standing: crate::platform::room::friends::Standing::default(),
         };
         heard(&mut app, 1, ada);
         let _ = room(&mut app, room::Message::AcceptPressed(1));

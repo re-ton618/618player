@@ -112,6 +112,8 @@ impl Store {
         player.send(audio::Command::Equalizer(model.equalizer.curve()));
         let player_for_media = player.sender();
         let scans = model.playback.leveling.chosen() != library::Leveling::Off;
+        let friends = Friends::spawn(move |event| friend_events.send(event).is_ok());
+        let link = Link::spawn(heard, friends.book(), move |event| room_events.send(event).is_ok());
         let store = Self {
             model: signal_with(model, SignalEquals::Never),
             lists: Listing::ALL.map(|_| element_ref()),
@@ -130,10 +132,8 @@ impl Store {
                 library_events.send(event).is_ok()
             })),
             session: stored(session::Writer::spawn()),
-            room: stored(Link::spawn(heard, move |event| {
-                room_events.send(event).is_ok()
-            })),
-            friends: stored(Friends::spawn(move |event| friend_events.send(event).is_ok())),
+            room: stored(link),
+            friends: stored(friends),
             thumbnails: Thumbnails::new(Limits::ROWS),
             album_covers: Thumbnails::new(Limits::TILES),
             waveforms: Waveforms::new(),
@@ -610,6 +610,9 @@ impl Store {
                     self.friends.with(|friends| friends.wait_until_hidden());
                 }
                 Effect::Friends(command) => self.friends.with(|friends| friends.send(command)),
+                Effect::ConfirmFriendRemoval { friend, called } => {
+                    self.confirm_friend_removal(friend, called);
+                }
                 Effect::SaveFriendsChoices(choices) => super::friends::save(choices),
                 Effect::SaveRoomName(name) => super::room::save_name(&name),
                 Effect::SaveRoomPlayed(played) => super::room::save_played(&played),
@@ -968,6 +971,30 @@ impl Store {
                 .is_ok_and(|answer| answer.action.as_deref() == Some("leave"));
             if sure {
                 store.dispatch(Message::Room(RoomMessage::LeaveConfirmed(session)));
+            }
+        });
+    }
+
+    /// Asks the user, in the system's alert, whether to trust the friend no
+    /// more: that ends it on both sides, and takes both to begin again.
+    fn confirm_friend_removal(&self, friend: crate::platform::room::friends::FriendId, called: String) {
+        let store = *self;
+        spawn(async move {
+            let answer = alert_dialog()
+                .title(format!("Stop trusting {called}?"))
+                .description(
+                    "You are asked again before they come into your room, and they no longer see \
+                     when you have one open. To trust each other again, both of you have to say \
+                     so in a room.",
+                )
+                .cancel("cancel", "Cancel")
+                .destructive("remove", "Stop trusting")
+                .show();
+            let sure = answer
+                .await
+                .is_ok_and(|answer| answer.action.as_deref() == Some("remove"));
+            if sure {
+                store.dispatch(Message::Friends(super::friends::Message::RemoveConfirmed(friend)));
             }
         });
     }

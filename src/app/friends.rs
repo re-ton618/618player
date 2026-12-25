@@ -13,9 +13,10 @@ use std::path::{Path, PathBuf};
 use nsh_core::platform::Lifecycle;
 use nsh_core::prelude::*;
 
+use super::room::Known;
 use super::{Effect, Model, Store};
-use crate::platform::room::friends::{Command, Event, Friend, FriendId, Proven};
-use crate::platform::room::Invite;
+use crate::platform::room::friends::{Command, Event, Friend, FriendId, Proven, Word};
+use crate::platform::room::{self, Heard, Invite};
 
 type StoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -32,7 +33,6 @@ pub(super) enum Joining {
     Ask,
 }
 
-#[allow(dead_code, reason = "Settings offers neither choice yet")]
 impl Joining {
     /// Every choice, in the order Settings offers them.
     pub(super) const ALL: [Self; 2] = [Self::LetIn, Self::Ask];
@@ -77,16 +77,14 @@ pub(super) enum Message {
     /// The app came in front of its user, or went.
     InFront(bool),
     /// Friends are to see when this player has a room open, or not.
-    #[allow(dead_code, reason = "Settings offers neither choice yet")]
     ShownChosen(bool),
-    #[allow(dead_code, reason = "Settings offers neither choice yet")]
     JoiningChosen(Joining),
-    /// The friend is to be trusted no more.
-    #[allow(dead_code, reason = "no screen lists friends yet")]
+    /// The friend is to be trusted no more, which the user is asked about.
     RemovePressed(FriendId),
+    /// They are sure.
+    RemoveConfirmed(FriendId),
     /// The user calls the friend so from now on; or, when it took another
     /// name, takes note of that one ([`Friend::claims`]).
-    #[allow(dead_code, reason = "no screen lists friends yet")]
     Called(FriendId, String),
 }
 
@@ -105,7 +103,6 @@ pub(super) struct State {
     showing: Option<Invite>,
 }
 
-#[allow(dead_code, reason = "no screen and no room knows friends yet")]
 impl State {
     pub(super) fn choices(&self) -> Choices {
         self.choices
@@ -142,6 +139,21 @@ impl State {
             && friend.is_some_and(|proven| {
                 self.friends.iter().any(|friend| friend.id == proven.id())
             })
+    }
+
+    /// Who the person is that proved to be a friend, or did not and calls
+    /// itself `name`.
+    pub(super) fn known(&self, proven: Option<Proven>, name: &str) -> Known {
+        if let Some(called) = proven.and_then(|proven| self.called(proven.id())) {
+            return Known::Friend(called);
+        }
+        let name = alike(name);
+        let sounds = |friend: &&Friend| {
+            let names = std::iter::once(&friend.name).chain(&friend.claims);
+            !name.is_empty() && names.into_iter().any(|known| alike(known) == name)
+        };
+        let friend = self.friends.iter().find(sounds);
+        friend.and_then(|friend| self.called(friend.id)).map_or(Known::Stranger, Known::Alike)
     }
 
     /// What the friend is called on every screen: by the name it had when it
@@ -220,6 +232,10 @@ impl State {
                 return self.choose(Choices { joining, ..self.choices });
             }
             Message::RemovePressed(friend) => {
+                let asks = |called| Effect::ConfirmFriendRemoval { friend, called };
+                return self.called(friend).map(asks).into_iter().collect();
+            }
+            Message::RemoveConfirmed(friend) => {
                 self.friends.retain(|known| known.id != friend);
                 self.open.retain(|(id, _)| *id != friend);
                 return vec![Effect::Friends(Command::Remove(friend))];
@@ -238,6 +254,43 @@ impl State {
         self.choices = choices;
         vec![Effect::SaveFriendsChoices(choices)]
     }
+}
+
+/// Takes `message`. A friend that is in the room as it is removed is told
+/// so there.
+pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
+    let told = match &message {
+        Message::RemoveConfirmed(friend) => model.room.peer_of(*friend),
+        _ => None,
+    };
+    let word = |peer| Effect::Room(room::Command::Trust { peer, word: Word::End });
+    let mut effects: Vec<Effect> = told.map(word).into_iter().collect();
+    effects.extend(model.friends.update(message));
+    recognise(model);
+    effects
+}
+
+/// Has the room show who of its people is a friend, and who only sounds
+/// like one: once the room tells of anybody, or the friends are others.
+pub(super) fn recognise(model: &mut Model) {
+    let friends = &model.friends;
+    model.room.recognise(|proven, name| friends.known(proven, name));
+}
+
+/// Whether what the room's link tells is that a friend asks to be let in
+/// whom the user wants let in at once: who that is. Not one the user turned
+/// away from this very room.
+pub(super) fn lets_in(model: &Model, event: &room::Event) -> Option<u64> {
+    // What an earlier room tells late is of nobody in this one, whatever
+    // number they have.
+    if event.session != model.room.session() {
+        return None;
+    }
+    let (Heard::Asked { peer, standing, .. } | Heard::Trust { peer, standing, .. }) = &event.heard else {
+        return None;
+    };
+    let turned_out = standing.friend.is_some_and(|proven| model.room.turned_out(proven.id()));
+    (model.friends.lets_in(standing.friend) && !turned_out).then_some(*peer)
 }
 
 /// Has friends see the room this player hosts for as long as it does and the
@@ -336,6 +389,7 @@ mod tests {
     use super::super::room::tests::hosting;
     use super::super::{update, Message as AppMessage};
     use super::*;
+    use crate::app::room::Remark;
     use crate::platform::room::friends::test_friend;
     use crate::platform::room::test_invite;
 
@@ -405,7 +459,14 @@ mod tests {
 
         let _ = send(&mut app, Message::Told(Event::Shut(ada.id)));
         assert_eq!(app.friends.open().collect::<Vec<_>>(), [&sam]);
+        // Asked first, and then for good.
         let effects = send(&mut app, Message::RemovePressed(sam.id));
+        let asks = Effect::ConfirmFriendRemoval {
+            friend: sam.id,
+            called: "Sam".to_owned(),
+        };
+        assert_eq!(effects, [asks]);
+        let effects = send(&mut app, Message::RemoveConfirmed(sam.id));
         assert_eq!(effects, [Effect::Friends(Command::Remove(sam.id))]);
         assert_eq!(app.friends.open().count(), 0);
         assert_eq!(app.friends.friends(), [ada]);
@@ -435,7 +496,7 @@ mod tests {
         let _ = send(&mut app, Message::JoiningChosen(Joining::Ask));
         assert!(!app.friends.lets_in(Some(Proven::test(ada.id))));
         let _ = send(&mut app, Message::JoiningChosen(Joining::LetIn));
-        let _ = send(&mut app, Message::RemovePressed(ada.id));
+        let _ = send(&mut app, Message::RemoveConfirmed(ada.id));
         assert!(!app.friends.lets_in(Some(Proven::test(ada.id))));
     }
 
@@ -517,5 +578,150 @@ mod tests {
         }
         let later = format!("{HEADER}\nlater=thing\nrooms=hidden\njoining=let-in\n");
         assert_eq!(parse(&later).unwrap(), Choices::default());
+    }
+
+    /// Says `heard` to the room of this session.
+    fn tell(app: &mut Model, session: u64, heard: Heard) -> Vec<Effect> {
+        let event = room::Event { session, heard };
+        update(app, AppMessage::Room(super::super::room::Message::Linked(event)))
+    }
+
+    fn asks(peer: u64, name: &str, friend: Option<&Friend>) -> Heard {
+        Heard::Asked {
+            peer,
+            name: name.to_owned(),
+            sound: true,
+            votes: true,
+            standing: standing(friend),
+        }
+    }
+
+    fn standing(friend: Option<&Friend>) -> room::friends::Standing {
+        room::friends::Standing {
+            knows: true,
+            friend: friend.map(|friend| Proven::test(friend.id)),
+            ..room::friends::Standing::default()
+        }
+    }
+
+    fn app_hosting(friends: Vec<Friend>) -> Model {
+        let mut app = Model {
+            room: hosting(),
+            ..Model::default()
+        };
+        let _ = send(&mut app, known(friends));
+        app
+    }
+
+    fn answers(effects: &[Effect]) -> Vec<(u64, bool)> {
+        let answer = |effect: &Effect| match effect {
+            Effect::Room(room::Command::Answer { peer, accepted }) => Some((*peer, *accepted)),
+            _ => None,
+        };
+        effects.iter().filter_map(answer).collect()
+    }
+
+    const CALLED: Effect = Effect::Chime(crate::audio::Chime::JoinRequest);
+
+    #[test]
+    fn a_friend_comes_in_unasked_and_a_stranger_of_the_same_name_waits() {
+        let ada = test_friend(1, "Ada");
+        let mut app = app_hosting(vec![ada.clone()]);
+        let effects = tell(&mut app, 1, asks(1, "Ada", None));
+        assert!(effects.contains(&CALLED) && answers(&effects).is_empty());
+        let [stranger] = app.room.asking() else { panic!("nobody waits") };
+        assert_eq!(stranger.trust.remark("Ada"), Some(Remark::Beware("Not recognized as your trusted friend Ada.".to_owned())));
+
+        // The friend is another, whatever it calls itself now, and rings
+        // for no answer.
+        let effects = tell(&mut app, 1, asks(2, "Zoe", Some(&ada)));
+        assert!(!effects.contains(&CALLED));
+        assert_eq!(answers(&effects), [(2, true)]);
+        assert_eq!(app.room.guests()[0].called(), "Ada");
+        assert_eq!(app.room.asking().len(), 1);
+
+        // What an earlier room says late of its first guest is not of the
+        // one who waits in this.
+        let _ = tell(&mut app, 0, Heard::Trust { peer: 1, standing: standing(Some(&ada)), news: None });
+        assert_eq!(app.room.asking().len(), 1);
+        // Proved late, it is let in as it does.
+        let proved = Heard::Trust { peer: 1, standing: standing(Some(&ada)), news: None };
+        assert_eq!(answers(&tell(&mut app, 1, proved)), [(1, true)]);
+    }
+
+    #[test]
+    fn a_friend_waits_where_the_user_chose_so_or_put_it_out_of_this_room() {
+        let ada = test_friend(1, "Ada");
+        let mut app = app_hosting(vec![ada.clone()]);
+        let _ = tell(&mut app, 1, asks(1, "Ada", Some(&ada)));
+        let _ = update(&mut app, AppMessage::Room(super::super::room::Message::RemovePressed(1)));
+        let effects = tell(&mut app, 1, asks(2, "Ada", Some(&ada)));
+        assert!(effects.contains(&CALLED) && answers(&effects).is_empty());
+
+        let mut app = app_hosting(vec![ada.clone()]);
+        let _ = send(&mut app, Message::JoiningChosen(Joining::Ask));
+        let effects = tell(&mut app, 1, asks(1, "Ada", Some(&ada)));
+        assert!(effects.contains(&CALLED) && answers(&effects).is_empty());
+        // Someone who was a friend and is no more waits too.
+        let mut app = app_hosting(Vec::new());
+        assert!(answers(&tell(&mut app, 1, asks(1, "Ada", Some(&ada)))).is_empty());
+        assert!(!app.room.asking()[0].trust.is_friend());
+    }
+
+    #[test]
+    fn a_friend_removed_while_in_the_room_is_told_there_and_guests_hear_no_nickname() {
+        let mut ada = test_friend(1, "Ada from work");
+        ada.claims = Some("Bo".to_owned());
+        let mut app = app_hosting(vec![ada.clone()]);
+        let effects = tell(&mut app, 1, asks(4, "Bo", Some(&ada)));
+        assert_eq!(app.room.guests()[0].called(), "Bo (was Ada from work)");
+        let told = effects.iter().find_map(|effect| match effect {
+            Effect::Room(room::Command::Tell(programme)) => Some(programme.people[0].name.clone()),
+            _ => None,
+        });
+        assert_eq!(told.as_deref(), Some("Bo"));
+
+        let effects = send(&mut app, Message::RemoveConfirmed(ada.id));
+        let end = Effect::Room(room::Command::Trust { peer: 4, word: Word::End });
+        assert_eq!(effects[..2], [end, Effect::Friends(Command::Remove(ada.id))]);
+        assert_eq!(app.room.guests()[0].called(), "Bo");
+    }
+
+    #[test]
+    fn a_room_joined_as_a_friends_is_told_to_be_another_hosts() {
+        let (ada, sam) = (test_friend(1, "Ada"), test_friend(2, "Sam"));
+        let joined = |host: Option<&Friend>| {
+            let mut app = Model::default();
+            let _ = send(&mut app, known(vec![ada.clone(), sam.clone()]));
+            let _ = send(&mut app, open(&ada));
+            let pressed = super::super::links::Message::FriendPressed(ada.id);
+            let effects = update(&mut app, AppMessage::Links(pressed));
+            let join = |effect: &Effect| matches!(effect, Effect::Room(room::Command::Join { .. }));
+            assert!(effects.iter().any(join));
+            let mut entered = room::Entered::test("Ada");
+            entered.standing = standing(host);
+            let effects = tell(&mut app, 1, Heard::Joined(Ok(entered)));
+            assert!(effects.contains(&CALLED), "the user is told they are in");
+            app
+        };
+        assert_eq!(joined(Some(&ada)).room.not_of(), None);
+        assert_eq!(joined(Some(&sam)).room.not_of(), Some(ada.id));
+        let app = joined(None);
+        assert_eq!(app.room.not_of(), Some(ada.id));
+        assert!(!app.room.host_trust().unwrap().is_friend());
+    }
+
+    #[test]
+    fn a_friends_room_is_joined_from_another_room_only_once_the_user_says_so() {
+        let ada = test_friend(1, "Ada");
+        let mut app = app_hosting(vec![ada.clone()]);
+        let other = Invite::read(&format!("618room1-{}{}", &test_invite().to_string()[9..73], "7".repeat(64)));
+        let _ = send(&mut app, Message::Told(Event::Open { friend: ada.id, invite: other.unwrap() }));
+        let pressed = super::super::links::Message::FriendPressed(ada.id);
+        let _ = update(&mut app, AppMessage::Links(pressed));
+        assert!(app.room.invite().is_some(), "still open");
+        let asked = app.links.asked().unwrap();
+        assert_eq!(asked.title(), "Close your room and join the room of \u{201c}Ada\u{201d}?");
+        assert!(asked.says().is_empty(), "no link said it");
     }
 }
