@@ -10,6 +10,10 @@
 
 use crate::platform::room::friends::{FriendId, News, Standing, Word, MOST_FRIENDS};
 
+/// What trust comes to, wherever it is asked for or asked about.
+const MEANS: &str = "Trusted friends come into each other's rooms without being asked about, unless they \
+                     chose to be asked first.";
+
 /// Who a person of the room is to this player's user.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(in crate::app) struct Trust {
@@ -105,25 +109,30 @@ impl Trust {
     /// friend here already let go of this user and thought better of it.
     pub(in crate::app) fn asks(&self, name: &str) -> Option<String> {
         self.standing.wished.then(|| match self.friend() {
-            Some(_) => format!("{name} wants the two of you to trust each other again."),
-            None => format!("{name} wants the two of you to trust each other."),
+            Some(_) => format!(
+                "{name} wants the two of you to trust each other again. If you say no, they stay on \
+                 your list of trusted friends."
+            ),
+            None => format!("{name} wants the two of you to trust each other. {MEANS}"),
         })
     }
 
-    /// What is said of the person, called `name`, under their name.
-    pub(in crate::app) fn remark(&self, name: &str) -> Option<Remark> {
-        if self.standing.waiting {
-            return Some(Remark::Says("You asked to trust each other. No answer yet.".to_owned()));
-        }
-        if let Some(said) = self.news.and_then(|news| said(news, name)) {
-            return Some(Remark::Says(said));
-        }
-        match &self.known {
+    /// What is said of the person, called `name`, under their row, a line
+    /// each: first that they are not who they sound like, whatever else
+    /// there is to say.
+    pub(in crate::app) fn remarks(&self, name: &str) -> Vec<Remark> {
+        let beware = match &self.known {
             Known::Alike(friend) => {
                 Some(Remark::Beware(format!("Not recognized as your trusted friend {friend}.")))
             }
             Known::Friend(_) | Known::Stranger => None,
-        }
+        };
+        let says = if self.standing.waiting {
+            Some(format!("You asked to trust each other. No answer yet. {MEANS}"))
+        } else {
+            self.news.and_then(|news| said(news, name))
+        };
+        beware.into_iter().chain(says.map(Remark::Says)).collect()
     }
 }
 
@@ -135,7 +144,9 @@ fn said(news: News, name: &str) -> Option<String> {
         News::Declined => format!("{name} said no to trusting each other."),
         News::Ended(_) => format!("{name} stopped trusting you. You are no longer trusted friends."),
         News::Full => format!("You have {MOST_FRIENDS} trusted friends already, which is the most there can be."),
-        News::Unkept => "This could not be saved, so you do not trust each other yet. Try again.".to_owned(),
+        News::Unkept => {
+            format!("You do not trust each other: {name} took it back, or it could not be saved.")
+        }
     })
 }
 
@@ -155,7 +166,7 @@ mod tests {
         // Asked, both answers are beside the question.
         assert_eq!(offers(true, true, false), []);
         let asked = Trust::new(Standing { knows: true, wished: true, ..Standing::default() });
-        assert_eq!(asked.asks("Ada").unwrap(), "Ada wants the two of you to trust each other.");
+        assert_eq!(asked.asks("Ada").unwrap(), format!("Ada wants the two of you to trust each other. {MEANS}"));
 
         let ada = crate::platform::room::friends::test_friend(1, "Ada").id;
         let mut friend = Trust::new(Standing {
@@ -168,6 +179,26 @@ mod tests {
         friend.known = Known::Friend("Ada".to_owned());
         assert_eq!(friend.offers(), [Offer::Remove(ada)]);
         friend.standing.wished = true;
-        assert!(friend.asks("Ada").unwrap().ends_with("again."));
+        assert!(friend.asks("Ada").unwrap().contains("stay on your list"));
+    }
+
+    #[test]
+    fn who_only_sounds_like_a_friend_is_said_so_whatever_else_there_is_to_say() {
+        let mut eve = Trust::new(Standing { knows: true, waiting: true, ..Standing::default() });
+        eve.known = Known::Alike("Ada".to_owned());
+        let beware = Remark::Beware("Not recognized as your trusted friend Ada.".to_owned());
+        let asked = format!("You asked to trust each other. No answer yet. {MEANS}");
+        assert_eq!(eve.remarks("Ada"), [beware.clone(), Remark::Says(asked)]);
+        eve.standing.waiting = false;
+        for news in [News::Declined, News::Unkept, News::Full] {
+            eve.news = Some(news);
+            assert_eq!(eve.remarks("Ada")[0], beware);
+            assert_eq!(eve.remarks("Ada").len(), 2);
+        }
+        let Remark::Says(unkept) = &Trust { news: Some(News::Unkept), ..Trust::default() }.remarks("Ada")[0]
+        else {
+            panic!("a warning");
+        };
+        assert!(unkept.contains("Ada took it back, or"), "{unkept}");
     }
 }

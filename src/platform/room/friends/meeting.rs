@@ -84,7 +84,8 @@ pub(crate) struct Standing {
     /// The other would like the two to trust each other, and this one has
     /// not answered.
     pub(crate) wished: bool,
-    /// This user said yes, and the other has not answered.
+    /// This user said yes, and the two do not trust each other yet: it can
+    /// be taken back.
     pub(crate) waiting: bool,
 }
 
@@ -382,7 +383,9 @@ impl Together {
     pub(crate) fn standing(&self) -> Standing {
         Standing {
             wished: self.theirs && !self.ours,
-            waiting: self.ours && !self.theirs,
+            // For as long as nothing came of it: one who holds its card
+            // back may still make a friend of it.
+            waiting: self.ours,
             ..self.meeting.standing()
         }
     }

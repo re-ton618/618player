@@ -805,6 +805,9 @@ enum Effect {
     },
     /// Keeps what was chosen of trusted friends for the next launch.
     SaveFriendsChoices(friends::Choices),
+    /// The cells that say yes to somebody in the room take a press once this
+    /// much time went by ([`room::Message::Settled`]).
+    SettleRoom { turn: u64, after: std::time::Duration },
     /// Keeps what this player calls itself in a room for the next launch.
     SaveRoomName(String),
     /// Keeps what played in the rooms this player was in for the next
@@ -1012,6 +1015,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     effects.extend(lyrics_lookup::sync(model));
     effects.extend(model.sync_mornye());
     effects.extend(room::sync(model));
+    effects.extend(room::watch_rows(model));
     effects.extend(friends::sync(model));
     effects.extend(model.save_session(closing));
     if leaves_room {
@@ -2246,7 +2250,7 @@ impl Model {
         let waits = |peer: &u64| self.room.asking().iter().any(|person| person.id == *peer);
         if let Some(peer) = friend.filter(waits) {
             effects.retain(|effect| *effect != Effect::Chime(audio::Chime::JoinRequest));
-            effects.extend(self.room.update(room::Message::AcceptPressed(peer)));
+            effects.extend(self.room.let_in(peer));
         }
         effects
     }
@@ -2861,6 +2865,14 @@ impl Model {
     }
 }
 
+/// A moment goes by in which nobody's row in the room moves.
+#[cfg(test)]
+fn settle_rows(app: &mut Model) {
+    for turn in 0..100 {
+        let _ = update(app, Message::Room(room::Message::Settled(turn)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -2869,6 +2881,13 @@ mod tests {
     use crate::library::test_track;
 
     use super::*;
+
+    /// Lets in who asks on this connection, once their row was there for a
+    /// moment.
+    fn accept(app: &mut Model, peer: u64) -> Vec<Effect> {
+        settle_rows(app);
+        update(app, Message::Room(room::Message::AcceptPressed(peer)))
+    }
 
     /// Three tracks of one album, listed by title: 1, 2, 3.
     fn app_with_three_tracks() -> Model {
@@ -3991,9 +4010,12 @@ mod tests {
             votes: true,
             standing: crate::platform::room::friends::Standing::default(),
         };
-        let chimed = [Effect::Chime(audio::Chime::JoinRequest)];
-        assert_eq!(update(&mut app, linked(asked)), chimed);
-        let effects = update(&mut app, Message::Room(room::Message::AcceptPressed(1)));
+        let effects = update(&mut app, linked(asked));
+        assert!(matches!(
+            effects[..],
+            [Effect::Chime(audio::Chime::JoinRequest), Effect::SettleRoom { turn: 1, .. }]
+        ));
+        let effects = accept(&mut app, 1);
         let accepted = Command::Answer {
             peer: 1,
             accepted: true,
@@ -4045,7 +4067,7 @@ mod tests {
             standing: crate::platform::room::friends::Standing::default(),
         };
         let _ = update(&mut app, linked(ada));
-        let effects = update(&mut app, Message::Room(room::Message::AcceptPressed(7)));
+        let effects = accept(&mut app, 7);
         assert_eq!(told(&effects), one(1));
 
         // Sought through and paused, it is the same time it plays.
@@ -4125,7 +4147,7 @@ mod tests {
                 standing: crate::platform::room::friends::Standing::default(),
             };
             let _ = update(&mut app, linked(asked));
-            let effects = update(&mut app, Message::Room(room::Message::AcceptPressed(peer)));
+            let effects = accept(&mut app, peer);
             let needs = [1, 1, 2, 2][usize::try_from(peer).unwrap() - 1];
             if peer != 4 {
                 assert_eq!(votes(&effects), Some((0, needs)));
@@ -4503,7 +4525,7 @@ mod tests {
                 standing: crate::platform::room::friends::Standing::default(),
             };
             let _ = update(&mut app, linked(ada));
-            let _ = update(&mut app, Message::Room(room::Message::AcceptPressed(1)));
+            let _ = accept(&mut app, 1);
             for second in 1..=2 {
                 let position = Duration::from_secs(second);
                 let _ = update(&mut app, Message::Player(audio::Event::Position { ticket, position }));
@@ -4593,7 +4615,7 @@ mod tests {
             standing: crate::platform::room::friends::Standing::default(),
         };
         let _ = update(&mut app, linked(ada));
-        let _ = update(&mut app, Message::Room(room::Message::AcceptPressed(1)));
+        let _ = accept(&mut app, 1);
         let chosen = room::Message::QueueingChosen(1, room::Queueing::Asks);
         let lets = Command::Let {
             peer: 1,
@@ -5231,7 +5253,7 @@ mod tests {
             standing: crate::platform::room::friends::Standing::default(),
         };
         let _ = update(&mut app, linked(ada));
-        let _ = update(&mut app, Message::Room(room::Message::AcceptPressed(1)));
+        let _ = accept(&mut app, 1);
         let all = room::Message::QueueingChosen(1, room::Queueing::All);
         let _ = update(&mut app, Message::Room(all));
 
@@ -5361,7 +5383,7 @@ mod tests {
                 standing: crate::platform::room::friends::Standing::default(),
             };
             let _ = update(&mut app, linked(asked));
-            let _ = update(&mut app, Message::Room(room::Message::AcceptPressed(peer)));
+            let _ = accept(&mut app, peer);
             let all = room::Message::QueueingChosen(peer, room::Queueing::All);
             let _ = update(&mut app, Message::Room(all));
         }

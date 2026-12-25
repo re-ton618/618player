@@ -630,7 +630,8 @@ mod tests {
         let effects = tell(&mut app, 1, asks(1, "Ada", None));
         assert!(effects.contains(&CALLED) && answers(&effects).is_empty());
         let [stranger] = app.room.asking() else { panic!("nobody waits") };
-        assert_eq!(stranger.trust.remark("Ada"), Some(Remark::Beware("Not recognized as your trusted friend Ada.".to_owned())));
+        let beware = Remark::Beware("Not recognized as your trusted friend Ada.".to_owned());
+        assert_eq!(stranger.trust.remarks("Ada"), [beware]);
 
         // The friend is another, whatever it calls itself now, and rings
         // for no answer.
@@ -723,5 +724,91 @@ mod tests {
         let asked = app.links.asked().unwrap();
         assert_eq!(asked.title(), "Close your room and join the room of \u{201c}Ada\u{201d}?");
         assert!(asked.says().is_empty(), "no link said it");
+    }
+
+    fn press(app: &mut Model, message: super::super::room::Message) -> Vec<Effect> {
+        update(app, AppMessage::Room(message))
+    }
+
+    #[test]
+    fn who_is_put_out_is_out_on_every_connection_and_a_friend_takes_two_places_at_most() {
+        use super::super::room::Message as Room;
+
+        let ada = test_friend(1, "Ada");
+        let mut app = app_hosting(vec![ada.clone()]);
+        for peer in [1, 2] {
+            assert_eq!(answers(&tell(&mut app, 1, asks(peer, "Ada", Some(&ada)))), [(peer, true)]);
+        }
+        // A third is turned away, and one that proves later to be too.
+        let effects = tell(&mut app, 1, asks(3, "Ada", Some(&ada)));
+        assert_eq!(answers(&effects), [(3, false)]);
+        assert!(!effects.contains(&CALLED));
+        let _ = tell(&mut app, 1, asks(4, "Zoe", None));
+        let proved = Heard::Trust { peer: 4, standing: standing(Some(&ada)), news: None };
+        assert_eq!(answers(&tell(&mut app, 1, proved)), [(4, false)]);
+        assert!(app.room.asking().is_empty());
+
+        let _ = tell(&mut app, 1, asks(5, "Bo", None));
+        let effects = press(&mut app, Room::RemovePressed(2));
+        let out = |peer| Effect::Room(room::Command::Remove(peer));
+        assert!(effects.contains(&out(1)) && effects.contains(&out(2)));
+        assert!(app.room.guests().is_empty());
+        assert_eq!(app.room.asking().len(), 1, "who waits is somebody else");
+        assert!(answers(&tell(&mut app, 1, asks(6, "Ada", Some(&ada)))).is_empty());
+
+        // Turned away before the list had them as a friend, it counts too.
+        let mut app = app_hosting(Vec::new());
+        let _ = tell(&mut app, 1, asks(1, "Ada", Some(&ada)));
+        let _ = press(&mut app, Room::DeclinePressed(1));
+        let _ = send(&mut app, known(vec![ada.clone()]));
+        assert!(answers(&tell(&mut app, 1, asks(2, "Ada", Some(&ada)))).is_empty());
+    }
+
+    #[test]
+    fn a_host_that_comes_to_be_trusted_is_who_the_room_was_joined_for() {
+        let ada = test_friend(1, "Ada");
+        let mut app = Model::default();
+        let _ = send(&mut app, known(vec![ada.clone()]));
+        let _ = send(&mut app, open(&ada));
+        let pressed = super::super::links::Message::FriendPressed(ada.id);
+        let _ = update(&mut app, AppMessage::Links(pressed));
+        let _ = tell(&mut app, 1, Heard::Joined(Ok(room::Entered::test("Ada"))));
+        assert_eq!(app.room.not_of(), Some(ada.id));
+        let trusted = Heard::Trust {
+            peer: room::Member::HOST,
+            standing: standing(Some(&ada)),
+            news: None,
+        };
+        let _ = tell(&mut app, 1, trusted);
+        assert_eq!(app.room.not_of(), None);
+    }
+
+    #[test]
+    fn a_press_on_its_way_to_another_row_lets_nobody_in_and_trusts_nobody() {
+        use super::super::room::Message as Room;
+
+        let mut app = app_hosting(Vec::new());
+        let _ = tell(&mut app, 1, asks(1, "Ada", None));
+        let _ = tell(&mut app, 1, asks(2, "Bo", None));
+        assert!(!app.room.is_settled(1));
+        assert!(answers(&press(&mut app, Room::AcceptPressed(1))).is_empty());
+        super::super::settle_rows(&mut app);
+        // Who comes after moves nobody before.
+        let _ = tell(&mut app, 1, asks(3, "Cy", None));
+        assert!(app.room.is_settled(1) && !app.room.is_settled(3));
+        assert_eq!(answers(&press(&mut app, Room::AcceptPressed(1))), [(1, true)]);
+        // The second press of a double click is where Bo is now.
+        assert!(answers(&press(&mut app, Room::AcceptPressed(2))).is_empty());
+        // A no is taken at any time.
+        assert_eq!(answers(&press(&mut app, Room::DeclinePressed(2))), [(2, false)]);
+
+        super::super::settle_rows(&mut app);
+        let mut wishes = standing(None);
+        wishes.wished = true;
+        let _ = tell(&mut app, 1, Heard::Trust { peer: 1, standing: wishes, news: None });
+        let says = |word| Effect::Room(room::Command::Trust { peer: 1, word });
+        assert!(!press(&mut app, Room::TrustPressed(1, Word::Trust)).contains(&says(Word::Trust)));
+        super::super::settle_rows(&mut app);
+        assert!(press(&mut app, Room::TrustPressed(1, Word::Trust)).contains(&says(Word::Trust)));
     }
 }

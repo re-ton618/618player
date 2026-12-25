@@ -86,6 +86,8 @@ const REQUEST_ICON_SIZE: f32 = 12.0;
 const FRIEND_MARK_SIZE: f32 = 9.0;
 const FRIEND_TEXT_SIZE: f32 = 10.0;
 const FRIEND_GAP: f32 = 3.0;
+/// A cell that says yes, until it takes a press.
+const UNREADY_OPACITY: f32 = 0.35;
 const NAME_PADDING: f32 = 5.0;
 const MENU_MARK_SIZE: f32 = 8.0;
 const MENU_MARK_GAP: f32 = 4.0;
@@ -99,9 +101,6 @@ const NAME_LENGTH: u32 = 40;
 pub(super) const GUESTS_KEEP: &str = "Guests keep tracks";
 /// And that of [`votes_to_skip`].
 pub(super) const VOTES_TO_SKIP: &str = "Votes to skip";
-
-/// What trust comes to, wherever it is asked for or asked about.
-const TRUST_MEANS: &str = "Trusted friends can come into each other's rooms without being asked about.";
 
 /// What the second piece shows, beside the room's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -593,15 +592,15 @@ fn friends_rooms(store: Store, open: Memo<Vec<(FriendId, String)>>) -> View {
 /// What the user is to know while who they trust no more is on the list on
 /// disk still; none when nobody is.
 pub(super) fn friends_unwritten(unwritten: &[Friend]) -> Option<String> {
-    let name = match unwritten {
+    let who = match unwritten {
         [] => return None,
-        [friend] if friend.name.is_empty() => "Someone",
-        [friend] => friend.name.as_str(),
-        _ => "Some friends",
+        [friend] if friend.name.is_empty() => "Someone is no longer a trusted friend".to_owned(),
+        [friend] => format!("{} is no longer a trusted friend", friend.name),
+        _ => "Some friends are no longer trusted".to_owned(),
     };
     Some(format!(
-        "You stopped trusting {name}, but this could not be saved. 618player keeps trying: leave \
-         it open until this message is gone."
+        "{who}, but this could not be saved. 618player keeps trying: leave it open until this message \
+         is gone."
     ))
 }
 
@@ -622,14 +621,14 @@ fn participants(store: Store) -> View {
             let name = person.called();
             list.child(
                 somebody(format!("{name} asks to be let in"), person.trust.is_friend())
-                    .child(cell("Accept", true, move || {
+                    .child(yes_cell(store, id, "Accept", move || {
                         store.dispatch(Message::Room(RoomMessage::AcceptPressed(id)));
                     }))
                     .child(cell("Decline", false, move || {
                         store.dispatch(Message::Room(RoomMessage::DeclinePressed(id)));
                     })),
             )
-            .children(remark(&person.trust, name))
+            .children(remarks(&person.trust, name))
         });
         let list = guests.into_iter().fold(list, |list, person| {
             let Person { id, sound, queueing, .. } = person;
@@ -648,7 +647,7 @@ fn participants(store: Store) -> View {
                 }))
                 .children(trust_menu(store, id, &person.trust));
             list.child(shown)
-                .children(remark(&person.trust, &name))
+                .children(remarks(&person.trust, &name))
                 .children(wish(store, id, &person.trust, &name))
         });
         list.into_element()
@@ -702,13 +701,27 @@ fn somebody(said: String, friend: bool) -> View {
         )
 }
 
-/// What is said of the person called `name` under their row, when there is
+/// What is said of the person called `name` under their row, where there is
 /// something their row does not say.
-fn remark(trust: &Trust, name: &str) -> Option<View> {
-    match trust.remark(name)? {
-        Remark::Beware(said) => Some(ui::warning_strip(said)),
-        Remark::Says(said) => Some(ui::strip(said)),
-    }
+fn remarks(trust: &Trust, name: &str) -> Vec<View> {
+    let strip = |remark| match remark {
+        Remark::Beware(said) => ui::warning_strip(said),
+        Remark::Says(said) => ui::strip(said),
+    };
+    trust.remarks(name).into_iter().map(strip).collect()
+}
+
+/// A trailing cell of `peer`'s row that says yes to them: muted, and taking
+/// no press, for a moment after the row came or moved.
+fn yes_cell(store: Store, peer: u64, says: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
+    let settled = store.select(move |model| model.room.is_settled(peer));
+    action(says, true, on_press)
+        .w(px(ACTION_WIDTH))
+        .h_full()
+        .border_l_1()
+        .border_color(move || theme().border)
+        .disabled(move || !settled.get())
+        .opacity(move || if settled.get() { 1.0 } else { UNREADY_OPACITY })
 }
 
 /// The row under a person's who wants the two to trust each other: that,
@@ -717,11 +730,10 @@ fn wish(store: Store, peer: u64, trust: &Trust, name: &str) -> Option<View> {
     let say = move |word| {
         move || store.dispatch(Message::Room(RoomMessage::TrustPressed(peer, word)))
     };
-    let said = format!("{} {TRUST_MEANS}", trust.asks(name)?);
     Some(
-        somebody(said, false)
+        somebody(trust.asks(name)?, false)
             .child(cell("No", false, say(Word::No)))
-            .child(cell("Trust", true, say(Word::Trust))),
+            .child(yes_cell(store, peer, "Trust", say(Word::Trust))),
     )
 }
 
@@ -953,7 +965,7 @@ fn guest(store: Store, joining: Signal<bool>, beside: bool) -> View {
                     .child(label_cell("Host"))
                     .children(trust_menu(store, Member::HOST, &trust)),
             )
-            .children(remark(&trust, &host))
+            .children(remarks(&trust, &host))
             .children(wish(store, Member::HOST, &trust, &host));
         listeners
             .into_iter()
@@ -1536,6 +1548,14 @@ mod tests {
 
     fn byline(row: &Row) -> String {
         super::byline(&row.song, row.by.as_deref())
+    }
+
+    #[test]
+    fn a_removal_that_is_not_written_is_told_whoever_ended_it() {
+        let ada = crate::platform::room::friends::test_friend(1, "Ada");
+        let said = friends_unwritten(&[ada]).unwrap();
+        assert!(said.starts_with("Ada is no longer a trusted friend, but"), "{said}");
+        assert_eq!(friends_unwritten(&[]), None);
     }
 
     #[test]

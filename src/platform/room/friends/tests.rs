@@ -249,6 +249,25 @@ fn asks_anew(one: &mut Together) -> [String; 2] {
 }
 
 #[test]
+fn a_yes_can_be_taken_back_until_the_two_trust_each_other() {
+    let (ada, eve) = (Player::new(), Player::new());
+    let (mut at_ada, mut at_eve) = meet(1, &ada, &eve);
+    let wish = at_ada.trust().letters;
+    // Eve says yes and holds back what would make them friends.
+    let _ = at_eve.hear(&wish[0]);
+    let mut yes = at_eve.trust().letters;
+    let card = yes.pop().unwrap();
+    for letter in &yes {
+        let _ = at_ada.hear(letter);
+    }
+    assert!(at_ada.standing().waiting);
+    assert_eq!(at_ada.say(Word::TakeBack).letters, ["gone"]);
+    assert_eq!(at_ada.standing(), Standing { knows: true, ..Standing::default() });
+    assert_eq!(at_ada.hear(&card), Said::default());
+    assert!(ada.book.is_empty());
+}
+
+#[test]
 fn a_no_that_crosses_a_yes_leaves_nothing_behind_on_either_side() {
     let (ada, sam) = (Player::new(), Player::new());
     let (mut at_ada, mut at_sam) = meet(1, &ada, &sam);

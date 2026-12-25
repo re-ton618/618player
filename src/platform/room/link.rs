@@ -2172,8 +2172,10 @@ async fn listen(
 ) {
     connection.set_max_concurrent_uni_streams(VarInt::from_u32(MOST_STREAMS));
     let entered = Instant::now();
-    // What a host that reads nothing is not told is not kept for it.
+    // What a host that reads nothing is not told is not kept for it, but
+    // for what is said of trust: one side alone would think it true.
     let (say, mut says) = channel::<Frame>(MOST_UNSAID);
+    let mut unsaid: VecDeque<String> = VecDeque::new();
     let saying = tokio::spawn(async move {
         while let Some(frame) = says.recv().await {
             if send.write_all(&frame.written()).await.is_err() {
@@ -2234,10 +2236,19 @@ async fn listen(
     };
 
     loop {
-        while let Some(came) = trusting.read() {
-            if !tell_host(came, &say, heard) {
-                break;
+        // Each letter to the host goes in its turn once there is room for
+        // it, and none of the host's is read before: one that reads nothing
+        // has nothing more kept for it.
+        while !unsaid.is_empty() && let Ok(place) = say.try_reserve() {
+            if let Some(letter) = unsaid.pop_front() {
+                place.send(Frame::Friend(Sealed(letter)));
             }
+        }
+        if unsaid.is_empty()
+            && let Some(came) = trusting.read()
+        {
+            tell(came, &mut unsaid, heard);
+            continue;
         }
         tokio::select! {
             frame = frames.recv() => {
@@ -2532,7 +2543,7 @@ async fn listen(
                 }
                 Says::Trust(word) => {
                     if let Some(came) = trusting.say(word) {
-                        tell_host(came, &say, heard);
+                        tell(came, &mut unsaid, heard);
                     }
                 }
             },
@@ -2649,16 +2660,14 @@ async fn listen(
     }
 }
 
-/// Passes on what a letter or a word about trusting the host came to:
-/// whether anyone still listens.
-fn tell_host(came: trust::Came, say: &Sender<Frame>, heard: &UnboundedSender<Heard>) -> bool {
-    for letter in came.letters {
-        let _ = say.try_send(Frame::Friend(Sealed(letter)));
-    }
-    came.told.is_none_or(|(standing, news)| {
+/// Passes on what a letter or a word about trusting the host came to: its
+/// letters to `unsaid`, and the rest to the app.
+fn tell(came: trust::Came, unsaid: &mut VecDeque<String>, heard: &UnboundedSender<Heard>) {
+    unsaid.extend(came.letters);
+    if let Some((standing, news)) = came.told {
         let peer = Member::HOST;
-        heard.send(Heard::Trust { peer, standing, news }).is_ok()
-    })
+        let _ = heard.send(Heard::Trust { peer, standing, news });
+    }
 }
 
 /// Has the own hash of a file reckoned once it is whole and the host said
@@ -4730,5 +4739,52 @@ mod tests {
         send.write_all(&trust::written(proof)).await.unwrap();
         let (standing, _) = stands(&mut host, peer).await;
         assert_eq!(standing.friend.map(|friend| friend.id()), Some(sam.friends()[0].id));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_guest_says_of_trust_reaches_a_host_that_was_slow_to_read() {
+        let folder = tempfile::tempdir().unwrap();
+        let endpoint = local(true).await;
+        let addr = endpoint.addr();
+        let hosting = tokio::spawn(async move {
+            let connection = endpoint.accept().await.unwrap().await.unwrap();
+            let (send, mut recv) = connection.accept_bi().await.unwrap();
+            let _ = read(&mut recv, MOST_ASK).await;
+            (endpoint, connection, send, recv)
+        });
+        let book = test_book(folder.path().join("ada"));
+        let to = (folder.path().join("arrived"), true);
+        let mut ada = visiting_by(&addr, SECRET, "Ada", to, book).await;
+        let (_endpoint, _connection, mut send, mut recv) = hosting.await.unwrap();
+        let accepted = Frame::Accepted {
+            host: "Studio".to_owned(),
+            sound: true,
+            keeping: true,
+            me: Some(1),
+            reacts: true,
+            friends: true,
+        };
+        send.write_all(&accepted.written()).await.unwrap();
+        assert!(matches!(ada.heard().await, Heard::Joined(Ok(_))));
+        // More than is kept for a host that reads nothing.
+        for play in 0..6_000 {
+            ada.send(Command::Vote { play, skip: true });
+        }
+        ada.send(Command::Trust { peer: Member::HOST, word: Word::Trust });
+        assert!(stands(&mut ada, Member::HOST).await.0.waiting);
+        let letter = async {
+            let mut votes = 0;
+            loop {
+                let frame = read(&mut recv, MOST_ASK).await.expect("still connected");
+                match Frame::read(&frame) {
+                    Some(Frame::Friend(letter)) => return (letter.0, votes),
+                    Some(Frame::Vote { .. }) => votes += 1,
+                    _ => {}
+                }
+            }
+        };
+        let (letter, votes) = timeout(Duration::from_secs(20), letter).await.unwrap();
+        assert_eq!(letter, "wish");
+        assert!(votes < 6_000, "none was kept back: {votes}");
     }
 }

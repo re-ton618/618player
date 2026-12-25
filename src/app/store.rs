@@ -668,6 +668,13 @@ impl Store {
                         store.dispatch(Message::Links(super::links::Message::Ready(turn)));
                     });
                 }
+                Effect::SettleRoom { turn, after } => {
+                    let store = *self;
+                    spawn(async move {
+                        let _ = blocking(move || std::thread::sleep(after)).await;
+                        store.dispatch(Message::Room(RoomMessage::Settled(turn)));
+                    });
+                }
                 Effect::ForgetRoomAnswer {
                     session,
                     request,

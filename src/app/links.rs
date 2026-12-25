@@ -464,6 +464,7 @@ mod tests {
             standing: crate::platform::room::friends::Standing::default(),
         };
         heard(&mut app, 1, ada);
+        crate::app::settle_rows(&mut app);
         let _ = room(&mut app, room::Message::AcceptPressed(1));
         let effects = send(&mut app, Message::JoinPressed);
         assert_eq!(asked(&app), Some((link("Alex", '2'), Leaving::Hosting(1))));

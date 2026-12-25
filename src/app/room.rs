@@ -59,6 +59,7 @@ mod trusting;
 mod voting;
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -98,6 +99,13 @@ const MOST_REFUSED: usize = 64;
 /// The rows a guest has of what it asked its host to queue: for the next,
 /// the oldest the host is done with makes way.
 const MOST_OWN: usize = 16;
+/// The places in a room one friend may take, on as many connections: the one
+/// it lost and the one it came back on, while the first is not known to be
+/// gone.
+const MOST_PLACES: usize = 2;
+/// How long a cell that says yes to somebody is where it is before it takes a
+/// press.
+const SETTLES_AFTER: std::time::Duration = std::time::Duration::from_millis(700);
 /// How long a guest's row of what it asked for shows the host's last word
 /// on it, before the row goes.
 const ANSWER_SHOWN: std::time::Duration = std::time::Duration::from_secs(5);
@@ -173,6 +181,11 @@ impl Person {
     pub(super) fn called(&self) -> &str {
         self.trust.called(&self.name)
     }
+
+    /// The friend it proved to be, on the user's list or not.
+    fn proven(&self) -> Option<FriendId> {
+        self.trust.standing.friend.map(Proven::id)
+    }
 }
 
 impl Song {
@@ -227,6 +240,9 @@ pub(super) enum Message {
     DeclinePressed(u64),
     /// The guest is to be put out of the room.
     RemovePressed(u64),
+    /// What was pressed on its way to another row is over, since the people's
+    /// rows moved this many times ([`watch_rows`]).
+    Settled(u64),
     /// The user says this to a guest, or to the host ([`Member::HOST`]),
     /// about trusting each other.
     TrustPressed(u64, Word),
@@ -829,6 +845,8 @@ impl Asked {
     /// What its row shows of it.
     fn row(&self) -> Request {
         let megabytes = |bytes: u64| bytes.div_ceil(1024 * 1024);
+        // Who asks comes first: a narrow row cuts off the end, and the rest
+        // is the guest's own word.
         let from = format!("from {}", self.by);
         let byline = match (&self.list, self.tracks.first()) {
             (Some(_), _) => {
@@ -837,10 +855,10 @@ impl Asked {
                     1 => "1 track".to_owned(),
                     tracks => format!("{tracks} tracks"),
                 };
-                format!("Playlist \u{b7} {tracks} \u{b7} {} MB \u{b7} {from}", megabytes(size))
+                format!("{from} \u{b7} Playlist \u{b7} {tracks} \u{b7} {} MB", megabytes(size))
             }
             (None, Some(track)) if !track.song.artist.is_empty() => {
-                format!("{} \u{b7} {from}", track.song.artist)
+                format!("{from} \u{b7} {}", track.song.artist)
             }
             _ => from,
         };
@@ -955,6 +973,11 @@ pub(super) struct State {
     joined: Option<Invite>,
     /// The friend that had it open, when it was joined as that one's.
     through: Option<FriendId>,
+    /// Where the rows of the people in the room were last, those that moved
+    /// just now and the time each did, and how many times any have.
+    places: Vec<(u64, u64)>,
+    moved: Vec<(u64, u64)>,
+    turn: u64,
     /// Why this player is outside: what kept the last room from being
     /// opened or joined, or ended it.
     said: Option<String>,
@@ -1004,6 +1027,9 @@ impl Default for State {
             place: Place::Outside,
             joined: None,
             through: None,
+            places: Vec::new(),
+            moved: Vec::new(),
+            turn: 0,
             said: None,
             session: 0,
             name: String::new(),
@@ -1163,7 +1189,11 @@ impl State {
     /// or cannot be told to be that one.
     pub(super) fn not_of(&self) -> Option<FriendId> {
         match &self.place {
-            Place::Guest { not_of, .. } => *not_of,
+            // They may have come to trust each other in the room.
+            Place::Guest { not_of, trust, .. } => {
+                let proven = trust.standing.friend.map(Proven::id);
+                not_of.filter(|friend| proven != Some(*friend))
+            }
             _ => None,
         }
     }
@@ -1179,6 +1209,108 @@ impl State {
             Place::Guest { trust, .. } if is(trust) => Some(Member::HOST),
             _ => None,
         }
+    }
+
+    /// Takes everybody out of the room this player hosts whom `goes` is true
+    /// of: who asks is turned away, and who is in is put out.
+    fn put_out(&mut self, goes: impl Fn(&Person) -> bool) -> Vec<Effect> {
+        let Place::Hosting { asking, guests, .. } = &mut self.place else {
+            return Vec::new();
+        };
+        let ids = |people: &mut Vec<Person>| -> Vec<u64> {
+            people.extract_if(.., |person| goes(person)).map(|person| person.id).collect()
+        };
+        let (declined, removed) = (ids(asking), ids(guests));
+        let decline = |peer| Effect::Room(Command::Answer { peer, accepted: false });
+        let mut effects: Vec<Effect> = declined.into_iter().map(decline).collect();
+        for peer in removed {
+            effects.push(Effect::Room(Command::Remove(peer)));
+            effects.extend(self.gone(peer));
+        }
+        effects
+    }
+
+    /// The host wants the person of this connection out: on every other one
+    /// they are the same friend on as well, and not in again unasked.
+    fn turn_out(&mut self, peer: u64) -> Vec<Effect> {
+        let Place::Hosting { asking, guests, turned_out, .. } = &mut self.place else {
+            return Vec::new();
+        };
+        let friend = asking.iter().chain(&*guests).find(|person| person.id == peer);
+        let friend = friend.and_then(Person::proven);
+        turned_out.extend(friend);
+        self.put_out(|person| person.id == peer || friend.is_some() && person.proven() == friend)
+    }
+
+    /// Whether as many others in the room as one friend may take places
+    /// proved to be the friend `peer` is, who is the one too many.
+    fn is_crowding(&self, peer: u64) -> bool {
+        let Place::Hosting { asking, guests, .. } = &self.place else {
+            return false;
+        };
+        let people = || asking.iter().chain(guests);
+        let friend = people().find(|person| person.id == peer).and_then(Person::proven);
+        let same = |person: &&Person| person.id != peer && person.proven() == friend;
+        friend.is_some() && people().filter(same).count() >= MOST_PLACES
+    }
+
+    /// Lets in who asks on this connection.
+    pub(super) fn let_in(&mut self, peer: u64) -> Vec<Effect> {
+        let Place::Hosting { asking, guests, .. } = &mut self.place else {
+            return Vec::new();
+        };
+        let Some(index) = asking.iter().position(|person| person.id == peer) else {
+            return Vec::new();
+        };
+        guests.push(asking.remove(index));
+        vec![Effect::Room(Command::Answer { peer, accepted: true })]
+    }
+
+    /// Whether the cells of `peer`'s rows that say yes take a press: they
+    /// were where they are for a moment.
+    pub(super) fn is_settled(&self, peer: u64) -> bool {
+        !self.moved.iter().any(|(moved, _)| *moved == peer)
+    }
+
+    /// Has the yes of whoever's rows are elsewhere than they were take no
+    /// press for a moment: one that was on its way to another is not theirs.
+    /// `above` is what stands over the people and moves them all.
+    fn watch_rows(&mut self, above: impl Hash) -> Option<Effect> {
+        let mut places = DefaultHasher::new();
+        above.hash(&mut places);
+        let mut now: Vec<(u64, u64)> = Vec::new();
+        let mut place = |peer: u64, asks: bool, trust: &Trust, name: &str| {
+            // What a row is as tall as.
+            (peer, asks, trust.called(name), trust.is_friend()).hash(&mut places);
+            (trust.remarks(name).len(), trust.standing.wished).hash(&mut places);
+            now.push((peer, places.finish()));
+        };
+        match &self.place {
+            Place::Hosting { asking, guests, .. } => {
+                for person in asking {
+                    place(person.id, true, &person.trust, &person.name);
+                }
+                for person in guests {
+                    place(person.id, false, &person.trust, &person.name);
+                }
+            }
+            Place::Guest { trust, host, .. } => place(Member::HOST, false, trust, host),
+            _ => {}
+        }
+        let moved: Vec<u64> =
+            now.iter().filter(|at| !self.places.contains(at)).map(|(peer, _)| *peer).collect();
+        self.moved.retain(|(peer, _)| now.iter().any(|(there, _)| there == peer));
+        self.places = now;
+        if moved.is_empty() {
+            return None;
+        }
+        self.turn += 1;
+        self.moved.retain(|(peer, _)| !moved.contains(peer));
+        self.moved.extend(moved.into_iter().map(|peer| (peer, self.turn)));
+        Some(Effect::SettleRoom {
+            turn: self.turn,
+            after: SETTLES_AFTER,
+        })
     }
 
     /// Whether the user turned the friend away from the room they have open,
@@ -1560,7 +1692,12 @@ impl State {
     }
 
     fn handle(&mut self, message: Message) -> Vec<Effect> {
-        let answer = |peer, accepted| vec![Effect::Room(Command::Answer { peer, accepted })];
+        // A yes is one to whoever's row it was meant for.
+        if let Message::AcceptPressed(peer) | Message::TrustPressed(peer, Word::Trust) = &message
+            && !self.is_settled(*peer)
+        {
+            return Vec::new();
+        }
         let unkept = self.unkept();
         match (message, &mut self.place) {
             (Message::Named(typed), _) => self.name = kept(&typed, MOST_NAME),
@@ -1597,26 +1734,20 @@ impl State {
                 effects.extend(self.leave(None));
                 return effects;
             }
-            (Message::AcceptPressed(peer), Place::Hosting { asking, guests, .. }) => {
-                if let Some(index) = asking.iter().position(|person| person.id == peer) {
-                    guests.push(asking.remove(index));
-                    return answer(peer, true);
-                }
+            (Message::AcceptPressed(peer), Place::Hosting { .. }) => {
+                return self.let_in(peer);
             }
-            (Message::DeclinePressed(peer), Place::Hosting { asking, turned_out, .. }) => {
-                if let Some(index) = asking.iter().position(|person| person.id == peer) {
-                    turned_out.extend(asking.remove(index).trust.friend());
-                    return answer(peer, false);
-                }
+            (Message::DeclinePressed(peer), Place::Hosting { asking, .. })
+                if asking.iter().any(|person| person.id == peer) =>
+            {
+                return self.turn_out(peer);
             }
-            (Message::RemovePressed(peer), Place::Hosting { guests, turned_out, .. }) => {
-                if let Some(index) = guests.iter().position(|person| person.id == peer) {
-                    turned_out.extend(guests.remove(index).trust.friend());
-                    let mut effects = vec![Effect::Room(Command::Remove(peer))];
-                    effects.extend(self.gone(peer));
-                    return effects;
-                }
+            (Message::RemovePressed(peer), Place::Hosting { guests, .. })
+                if guests.iter().any(|person| person.id == peer) =>
+            {
+                return self.turn_out(peer);
             }
+            (Message::Settled(turn), _) => self.moved.retain(|(_, of)| *of != turn),
             (Message::TrustPressed(peer, word), place) => {
                 let trust = match place {
                     Place::Hosting { guests, .. } => {
@@ -1982,6 +2113,9 @@ impl State {
                         votes,
                         queueing: Queueing::No,
                     });
+                    if self.is_crowding(peer) {
+                        return self.put_out(|person| person.id == peer);
+                    }
                     // The host may be looking elsewhere: it is to answer.
                     return vec![Effect::Chime(audio::Chime::JoinRequest)];
                 }
@@ -1997,6 +2131,9 @@ impl State {
                 };
                 if let Some(trust) = trust {
                     (trust.standing, trust.news) = (standing, news);
+                }
+                if self.is_crowding(peer) {
+                    return self.put_out(|person| person.id == peer);
                 }
             }
             (Heard::Left(peer), Place::Hosting { asking, guests, .. }) => {
@@ -3710,6 +3847,25 @@ pub(super) fn showing(model: &Model) -> Option<&Song> {
     } else {
         None
     }
+}
+
+/// After any message: has whoever's rows moved take no yes for a moment. All
+/// that comes and goes over the people counts, but for what a guest could make
+/// come and go to keep the host from answering.
+pub(super) fn watch_rows(model: &mut Model) -> Option<Effect> {
+    if !model.room.in_a_room() {
+        return None;
+    }
+    let open = model.friends.open().filter_map(|friend| model.friends.invite(friend.id));
+    let above = (
+        open.filter(|invite| !model.room.is_in(invite)).count(),
+        model.friends.unwritten().is_empty(),
+        model.room.not_of().is_some(),
+        model.room.has_requests(),
+        model.room.host_note().is_some(),
+        matches!(&model.room.place, Place::Hosting { told: Some(told), .. } if told.playing.is_some()),
+    );
+    model.room.watch_rows(above)
 }
 
 /// What played in the rooms this player was a guest of, the last first: a
@@ -5662,7 +5818,7 @@ pub(super) mod tests {
         let rows = room.requests();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].title, "One");
-        assert_eq!(rows[0].byline, "Someone \u{b7} from Ada");
+        assert_eq!(rows[0].byline, "from Ada \u{b7} Someone");
         assert_eq!(rows[0].standing, Standing::Asked);
         assert!(rows[0].tracks.is_empty());
 
@@ -5691,7 +5847,7 @@ pub(super) mod tests {
         assert_eq!(rows[1].standing, receiving);
         assert_eq!(rows[2].standing, Standing::Asked);
         assert_eq!(rows[2].title, "Mix");
-        assert_eq!(rows[2].byline, "Playlist \u{b7} 2 tracks \u{b7} 1 MB \u{b7} from Ada");
+        assert_eq!(rows[2].byline, "from Ada \u{b7} Playlist \u{b7} 2 tracks \u{b7} 1 MB");
         assert_eq!(rows[2].tracks, ["Four \u{2014} Someone", "Five \u{2014} Someone"]);
 
         // Whatever it asks for is taken where the host said that: what
