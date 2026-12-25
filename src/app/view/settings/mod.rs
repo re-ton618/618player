@@ -7,6 +7,7 @@ mod albums;
 mod appearance;
 mod artists;
 mod debug;
+mod friends;
 mod keybinds;
 mod library;
 mod lists;
