@@ -360,6 +360,8 @@ public final class Room {
     private static void showQuestion() {
         manager().notify(QUESTION, builder(QUESTIONS)
                 .setCategory(Notification.CATEGORY_SOCIAL)
+                // Android would put it together with the room's own, and its answers away.
+                .setGroup(QUESTIONS)
                 .setContentTitle(question.title)
                 .setContentText(question.text)
                 .setStyle(new Notification.BigTextStyle().bigText(question.text))
