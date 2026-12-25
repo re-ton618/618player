@@ -5,6 +5,7 @@
 //! the whole cell on hover (`background`) and press (`border`). Lines are
 //! the cells' own edges, drawn by whoever owns the seam.
 
+mod dropdown;
 mod icons;
 mod menus;
 mod panel;
@@ -15,6 +16,7 @@ mod scrollbar;
 use nsh_base::{theme, ButtonElement};
 use nsh_core::prelude::*;
 
+pub(crate) use dropdown::dropdown;
 pub(crate) use icons::Icon;
 pub(crate) use menus::{
     bar_menu, menu_choice, menu_divider, menu_line, menu_row, menu_submenu, menu_submenu_showing,

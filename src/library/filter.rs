@@ -43,7 +43,7 @@ impl SortDirection {
         }
     }
 
-    fn apply(self, ordering: Ordering) -> Ordering {
+    pub(super) fn apply(self, ordering: Ordering) -> Ordering {
         match self {
             Self::Ascending => ordering,
             Self::Descending => ordering.reverse(),
@@ -110,7 +110,7 @@ fn matches(track: &Track, search: &Search) -> bool {
     track.present && search.finds(track)
 }
 
-fn compare_tracks(
+pub(super) fn compare_tracks(
     left: &Track,
     right: &Track,
     column: SortColumn,

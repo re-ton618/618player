@@ -69,7 +69,7 @@ use nsh_core::prelude::SharedString;
 use super::lyrics::Shown;
 use super::links::JoinLink;
 use super::playback::{Transport, READY_MS};
-use super::{Effect, Model};
+use super::{Effect, Model, smart};
 use crate::audio::{self, Arriving};
 use crate::library::received::{About, Received};
 use crate::library::{Gains, LibraryCommand, Lyrics, MOST_LINE, MOST_LINES, Track, TrackIdentity};
@@ -3777,6 +3777,7 @@ pub(super) fn request_track(model: &mut Model, track_id: i64) -> Vec<Effect> {
 /// this id: the tracks of it whose files are there and can be sent, in
 /// its order, no more of them than a room takes at once.
 pub(super) fn request_playlist(model: &mut Model, playlist: i64) -> Vec<Effect> {
+    smart::fill(model, playlist);
     let Some(playlist) = model.playlists.find(playlist) else {
         return Vec::new();
     };

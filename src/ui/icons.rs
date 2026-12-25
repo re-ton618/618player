@@ -50,6 +50,8 @@ pub(crate) enum Icon {
     StarEmpty,
     /// A folder of the library.
     Folder,
+    /// A funnel: the mark of a playlist that fills itself.
+    Smart,
 }
 
 impl Icon {
@@ -78,6 +80,7 @@ impl Icon {
             Self::SortAscending => r#"<path d="m18 15-6-6-6 6"/>"#,
             Self::SortDescending => r#"<path d="m6 9 6 6 6-6"/>"#,
             Self::Search => r#"<circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35"/>"#,
+            Self::Smart => r#"<path d="M3 4h18l-7 9v7l-4-2v-5z"/>"#,
             Self::Back => r#"<path d="m15 18-6-6 6-6"/>"#,
             Self::Open => r#"<path d="m9 18 6-6-6-6"/>"#,
             Self::More => {

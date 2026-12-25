@@ -17,7 +17,7 @@ use nsh_core::prelude::SharedString;
 use super::keybinds::{Action, Section};
 use super::settings_tab::Category;
 use super::tabs::{Kind, Message as TabMessage};
-use super::{Effect, Layout, Message as AppMessage, Model};
+use super::{Effect, Layout, Message as AppMessage, Model, smart};
 use crate::library::rules::Field;
 use crate::library::{FILTERS, Search, Track, Typing, Words, quoted, unfinished, unread};
 use crate::theme;
@@ -26,6 +26,19 @@ use crate::theme;
 const COMMAND: char = '>';
 /// The values offered of a filter.
 const MOST_VALUES: usize = 8;
+
+/// Whether the library has values of `field` worth offering ([`values`]).
+pub(super) const fn offers_values(field: Field) -> bool {
+    matches!(
+        field,
+        Field::Artist | Field::AlbumArtist | Field::Album | Field::Genre | Field::Format
+    )
+}
+
+/// The values of `field` that the most songs have, the most first.
+pub(super) fn values(field: Field, tracks: &[Track]) -> Vec<String> {
+    tagged(field, tracks, "").into_iter().map(|(name, _)| name).collect()
+}
 
 #[derive(Debug, Clone)]
 pub(super) enum Message {
@@ -70,6 +83,8 @@ enum Command {
     Open(Kind),
     Settings(Category),
     Theme(theme::Id),
+    /// Makes a playlist that fills itself with what the search finds.
+    KeepSearch,
 }
 
 impl Offer {
@@ -214,6 +229,9 @@ fn run(model: &mut Model, command: Command, area: Size<Points>) -> Vec<Effect> {
             effects.extend(model.arranged_by_key(TabMessage::Open(Kind::Settings)));
             effects
         }
+        Command::KeepSearch => {
+            model.handle(AppMessage::Smart(smart::Message::FromSearchPressed))
+        }
         Command::Theme(theme) => {
             let mut effects = model.handle(AppMessage::ThemeChosen(theme));
             effects.extend(model.tabs.focus().map(Effect::FocusPane));
@@ -260,8 +278,16 @@ fn commands(model: &Model, typed: &str) -> Vec<Offer> {
         runs(format!("Theme: {}", id.label()), current, Command::Theme(id))
     });
 
+    let searched = !model.search_query.trim().is_empty();
+    let keep = searched.then(|| {
+        let label = "Save Search as Smart Playlist".to_owned();
+        runs(label, mark(false, ""), Command::KeepSearch)
+    });
+
     let words: Vec<Search> = typed.split_whitespace().map(Search::plain).collect();
-    let mut offers: Vec<Offer> = actions
+    let mut offers: Vec<Offer> = keep
+        .into_iter()
+        .chain(actions)
         .chain(views)
         .chain(settings)
         .chain(themes)
@@ -387,7 +413,7 @@ fn known(field: Field, tracks: &[Track]) -> Vec<(String, String)> {
 /// songs a filter for just that value finds, the most first. A title is a
 /// song's own: none are offered.
 fn tagged(field: Field, tracks: &[Track], typed: &str) -> Vec<(String, usize)> {
-    if field == Field::Title {
+    if !offers_values(field) {
         return Vec::new();
     }
     let present = || tracks.iter().filter(|track| track.present);

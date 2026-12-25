@@ -168,6 +168,7 @@ impl Store {
         super::media_session::bind(store, player_for_media);
         super::sleep_timer::bind(store);
         super::friends::bind(store);
+        super::smart::bind(store);
         super::tag_saves::bind(store);
         super::links::bind(store);
         store.request_audio_access();
@@ -767,7 +768,11 @@ impl Store {
                 Effect::RemoveDuplicateFiles { removals, mode } => {
                     self.remove_duplicate_files(removals, mode);
                 }
-                Effect::BackUp { folders, at } => self.back_up(folders, at),
+                Effect::BackUp {
+                    folders,
+                    playlists,
+                    at,
+                } => self.back_up(folders, playlists, at),
                 Effect::PickBackup => self.pick_backup(),
                 Effect::CopyPreferences(folders) => self.copy_preferences(folders),
                 Effect::PastePreferences => self.paste_preferences(),
@@ -1181,7 +1186,12 @@ impl Store {
     /// Asks the user where to back the settings up to, in the system's
     /// dialog, and writes the backup there off the UI thread. Nothing when
     /// the user chose nowhere.
-    fn back_up(&self, folders: Vec<std::path::PathBuf>, at: crate::library::Moment) {
+    fn back_up(
+        &self,
+        folders: Vec<std::path::PathBuf>,
+        playlists: Vec<backup::SmartPlaylist>,
+        at: crate::library::Moment,
+    ) {
         let store = *self;
         let day = at.local().format("%Y-%m-%d");
         let dialog = file_dialog()
@@ -1198,7 +1208,7 @@ impl Store {
                     return;
                 }
             };
-            let done = blocking(move || backup::back_up(&path, &folders, at))
+            let done = blocking(move || backup::back_up(&path, &folders, &playlists, at))
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()));
             store.dispatch(Message::BackedUp(done.map(|()| at)));
