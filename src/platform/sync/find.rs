@@ -169,13 +169,19 @@ pub(super) fn own_addresses(bound: SocketAddr) -> Vec<SocketAddr> {
 pub(super) struct Networks(Vec<(Ipv4Addr, Ipv4Addr)>);
 
 impl Networks {
-    pub(super) fn now() -> Self {
-        let all = if_addrs::get_if_addrs().unwrap_or_default();
+    /// None where the system does not tell.
+    pub(super) fn now() -> Option<Self> {
+        let all = if_addrs::get_if_addrs().ok()?;
         let own = all.iter().filter_map(|own| match &own.addr {
             IfAddr::V4(own) => Some((own.ip, own.netmask)),
             IfAddr::V6(_) => None,
         });
-        Self(own.collect())
+        Some(Self(own.collect()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn of(own: &[(&str, &str)]) -> Self {
+        Self(own.iter().map(|(ip, netmask)| (ip.parse().unwrap(), netmask.parse().unwrap())).collect())
     }
 
     /// Whether `ip` is an address of one of them, or of this computer
@@ -192,7 +198,7 @@ impl Networks {
 /// Whether `ip` is an address of a network this device is on now
 /// ([`Networks::have`]).
 pub(super) fn is_near(ip: IpAddr) -> bool {
-    Networks::now().have(ip)
+    Networks::now().is_some_and(|networks| networks.have(ip))
 }
 
 /// Whether `ip` is an address of the network `own` is on.

@@ -265,13 +265,25 @@ pub(super) fn replaces(me: DeviceId, other: DeviceId, there: bool, dialed: bool)
     there == dialed || dialed == (me < other)
 }
 
-/// Whether any way there is between the two ends of `connection` goes to an
-/// address that is on none of `networks`.
+/// Whether what is said over `connection` goes to an address that is on
+/// none of `networks`.
 fn strays(connection: &Connection, networks: &Networks) -> bool {
-    connection.paths().iter().any(|path| match path.remote_addr() {
-        TransportAddr::Ip(at) => !networks.have(at.ip()),
-        _ => true,
-    })
+    let paths = connection.paths();
+    let ways = paths.iter().map(|path| {
+        let at = match path.remote_addr() {
+            TransportAddr::Ip(at) => Some(at.ip()),
+            _ => None,
+        };
+        (path.is_selected(), at)
+    });
+    goes_astray(ways, networks)
+}
+
+/// Whether the way that is used of all there are goes anywhere but to one
+/// of `networks`. The others are looked into for a moment, as over a VPN
+/// both devices are on, and carry nothing.
+fn goes_astray(ways: impl Iterator<Item = (bool, Option<IpAddr>)>, networks: &Networks) -> bool {
+    ways.filter(|(is_used, _)| *is_used).any(|(_, at)| at.is_none_or(|at| !networks.have(at)))
 }
 
 /// A line to a device.
@@ -685,8 +697,10 @@ impl<'a> Syncing<'a> {
             self.lines[&device].close(STRANGER);
             self.end_line(device);
         }
-        if !self.lines.is_empty() {
-            let networks = Networks::now();
+        // Where the system does not tell its networks, none is left.
+        if !self.lines.is_empty()
+            && let Some(networks) = Networks::now()
+        {
             let astray = self.lines.iter().filter(|(_, line)| strays(&line.talk.connection, &networks));
             let astray: Vec<DeviceId> = astray.map(|(device, _)| *device).collect();
             for device in astray {
@@ -1740,6 +1754,18 @@ mod tests {
             name: name.to_owned(),
             at: Vec::new(),
         }
+    }
+
+    #[test]
+    fn only_the_way_that_is_used_counts_as_one_off_the_network() {
+        let networks = Networks::of(&[("192.168.1.7", "255.255.255.0")]);
+        let ip = |ip: &str| Some(ip.parse().unwrap());
+        let (near, vpn) = (ip("192.168.1.20"), ip("100.64.0.9"));
+        let astray = |ways: &[(bool, Option<IpAddr>)]| goes_astray(ways.iter().copied(), &networks);
+        assert!(!astray(&[(true, near), (false, vpn)]));
+        assert!(astray(&[(false, near), (true, vpn)]));
+        assert!(astray(&[(true, None)]));
+        assert!(!astray(&[]));
     }
 
     #[tokio::test(flavor = "multi_thread")]
