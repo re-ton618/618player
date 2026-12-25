@@ -83,6 +83,14 @@ pub(super) fn mixes() -> impl IntoElement {
         ))
 }
 
+/// The cell that has the analysis, and the scan for loudness with it, go
+/// on though the phone is not charging.
+pub(super) fn analyse_now(store: Store) -> nsh_base::ButtonElement {
+    ui::button("Analyse Now", move || {
+        store.dispatch(Message::Mixes(MixesMessage::AnalyseNowPressed));
+    })
+}
+
 /// How far the analysis of the tracks is, with the cell that pauses it or
 /// lets it go on; nothing once every track is analysed. A phone that is
 /// not charging says that it waits, with the cell that has it go on anyway.
@@ -117,9 +125,7 @@ fn analysis(store: Store) -> impl IntoElement {
                 Some(Activity::Paused) => ui::button("Resume", move || {
                     store.dispatch(Message::Mixes(MixesMessage::AnalysisPausePressed(false)));
                 }),
-                Some(Activity::Waiting) => ui::button("Analyse Now", move || {
-                    store.dispatch(Message::Mixes(MixesMessage::AnalyseNowPressed));
-                }),
+                Some(Activity::Waiting) => analyse_now(store),
                 _ => ui::button("Pause", move || {
                     store.dispatch(Message::Mixes(MixesMessage::AnalysisPausePressed(true)));
                 }),
