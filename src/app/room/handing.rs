@@ -6,9 +6,9 @@
 //!
 //! **The next host** has a queue already: the last one told its guests of its
 //! own as it went along ([`estate`]). The songs of it that are in the new
-//! host's library are its queue from then on ([`take_over`]), the one that
-//! plays going on where it was; the others are left out, as nobody is there
-//! to send them. What each guest may do and who asked for what come along
+//! host's library come before what is still to play of its own queue
+//! ([`take_over`]), the one that plays going on where it was; the others are
+//! left out, as nobody is there to send them. What each guest may do and who asked for what come along
 //! too, by the members' numbers, which they keep. One that listens to music of
 //! its own goes on with that, which is what the room hears from then on: the
 //! room's songs come right behind it, and nothing of its own queue goes.
@@ -28,6 +28,7 @@ use super::{
     ANSWER_SHOWN, MOST_NAME,
 };
 use crate::app::playback::Transport;
+use crate::app::queue::Repeat;
 use crate::app::{Effect, Model};
 use crate::audio;
 use crate::library::LibraryCommand;
@@ -241,6 +242,9 @@ impl State {
                         }];
                     }
                     Hands::GoesOn => {
+                        // Why no other room was opened meanwhile is no matter
+                        // any more.
+                        standing.news.take_if(|_| standing.still.is_some());
                         (standing.still, standing.long) = (None, false);
                         (standing.offered, standing.gave) = (None, false);
                         // The link opens no other then.
@@ -669,6 +673,12 @@ impl State {
         news.or_else(|| standing.still.map(|_| STANDS.to_owned()))
     }
 
+    /// Whether the room this player hosts waits for those who are out of
+    /// reach: who is in it is not known then.
+    pub(in crate::app) fn stands_still(&self) -> bool {
+        matches!(&self.place, Place::Hosting { standing, .. } if standing.still.is_some())
+    }
+
     /// Whether the host may go on without those who are out of reach.
     pub(in crate::app) fn may_go_on(&self) -> bool {
         matches!(&self.place, Place::Hosting { standing, .. }
@@ -806,8 +816,8 @@ pub(super) fn estate(model: &mut Model) -> Option<Effect> {
 }
 
 /// The library said which of the songs it has of the room this player hosts
-/// from here on (`holds`, one for each): they are its queue now, and the one
-/// the room was in goes on. Nothing for another `ticket`.
+/// from here on (`holds`, one for each): they are what its queue goes on with,
+/// and the one the room was in plays on. Nothing for another `ticket`.
 pub(in crate::app) fn take_over(model: &mut Model, ticket: u64, holds: &[Option<i64>]) -> Vec<Effect> {
     let Place::Hosting { taking, .. } = &mut model.room.place else {
         return Vec::new();
@@ -840,10 +850,14 @@ pub(in crate::app) fn take_over(model: &mut Model, ticket: u64, holds: &[Option<
     if held.is_empty() {
         return Vec::new();
     }
-    model.queue.set_shuffle(false);
-    model.queue.set_repeat(crate::app::queue::Repeat::Off);
-    model.queue.replace(held.iter().map(|(_, id, _)| *id), 0);
-    let keys: Vec<u64> = model.queue.entries().iter().map(|entry| entry.key).collect();
+    // Its own queue comes behind, with the song it left as the room began to be
+    // heard; one song over and over is nothing for a room.
+    if model.queue.repeat() == Repeat::One {
+        model.queue.set_repeat(Repeat::Off);
+    }
+    let left = model.playback.transport() != Transport::Stopped;
+    let entries = model.queue.go_on_with(held.iter().map(|(_, id, _)| *id), left);
+    let keys: Vec<u64> = entries.iter().map(|entry| entry.key).collect();
     let goes_on = at.filter(|(index, ..)| held[0].0 == *index);
     let mut effects = match at {
         Some((_, _, true)) => model.play_current(),

@@ -5323,6 +5323,39 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_that_hears_the_room_and_hosts_it_has_its_own_queue_behind_the_rooms() {
+        let folder = tempfile::tempdir().unwrap();
+        for shuffled in [false, true] {
+            let folder = folder.path().join(shuffled.to_string());
+            std::fs::create_dir(&folder).unwrap();
+            let mut app = hears_a_room(&folder);
+            // It went on to its own music, and back to the room.
+            let _ = update(&mut app, Message::TrackPressed(Listing::Library, 2));
+            if shuffled {
+                let _ = update(&mut app, Message::ShufflePressed);
+            }
+            let own = queued_ids(&app);
+            let at = app.queue.current_index().unwrap();
+            let _ = update(&mut app, Message::Room(room::Message::ListenPressed));
+            assert!(app.room.listening());
+            let _ = comes_to_host(&mut app, plays_the_room());
+            assert_eq!(current_id(&app), Some(3));
+            assert!((30_000..32_000).contains(&app.playback.position_ms()));
+            assert_eq!(app.playback.transport(), playback::Transport::Playing);
+            let mut expected = own.clone();
+            expected.splice(at..at, [3, 5]);
+            assert_eq!(queued_ids(&app), expected);
+            // The order it was queued in is there to go back to.
+            assert_eq!(app.queue.shuffled(), shuffled);
+            if shuffled {
+                let _ = update(&mut app, Message::ShufflePressed);
+                assert_eq!(queued_ids(&app), [1, 3, 5, 2, 3, 4, 5, 6]);
+                assert_eq!(app.queue.current_index(), Some(1));
+            }
+        }
+    }
+
+    #[test]
     fn a_guest_that_hosts_a_room_with_nothing_for_it_goes_on_with_its_own_music() {
         use crate::platform::room::{test_invite, Heard};
 
@@ -5444,6 +5477,8 @@ mod tests {
         let _ = update(&mut app, in_room(Heard::Reopened(Err("No network.".to_owned()))));
         assert_eq!(app.room.standing_note().as_deref(), Some("No network."));
         assert!(app.room.may_go_on());
+        let _ = update(&mut app, in_room(Heard::Hands(Hands::GoesOn)));
+        assert_eq!(app.room.standing_note(), None);
     }
 
     #[test]

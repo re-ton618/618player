@@ -70,12 +70,12 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     }
 }
 
-/// The room this player hosts, while nobody is in it or waits to be, and
-/// nothing plays.
+/// The room this player hosts, while nobody is in it or waits to be, or it
+/// waits for those who are out of reach; and nothing plays.
 fn alone(model: &Model) -> Option<u64> {
     let room = &model.room;
     let is_alone = room.stage() == Stage::Hosting
-        && room.guests().is_empty()
+        && (room.guests().is_empty() || room.stands_still())
         && room.asking().is_empty()
         && model.playback.transport() != Transport::Playing;
     is_alone.then(|| room.session())
@@ -106,6 +106,12 @@ fn shade(model: &Model) -> Option<Shade> {
                 let ask = if asking.len() == 1 { "asks" } else { "ask" };
                 text = format!("{} {ask} to be let in. {text}", listed(&asking));
             }
+            // Who is in it is not known while it waits for them.
+            let text = match room.standing_note() {
+                Some(note) if room.stands_still() => note,
+                Some(note) => format!("{note} {text}"),
+                None => text,
+            };
             shade("Room open".to_owned(), text, "Close the room")
         }
         Stage::Guest => {
@@ -298,6 +304,41 @@ mod tests {
         let next = opened(&mut app);
         assert!(next != session && long(&mut app, session).is_empty());
         assert_eq!(alone(&app), Some(next));
+    }
+
+    #[test]
+    fn a_silent_room_that_waits_for_those_out_of_reach_keeps_no_phone_awake() {
+        use crate::platform::room::Hands;
+
+        let mut app = Model::default();
+        let _ = update_app(&mut app, App::Room(room::Message::CreatePressed));
+        let _ = update_app(&mut app, linked(Heard::Opened(Ok(test_invite()))));
+        let ada = Heard::Asked {
+            peer: 1,
+            name: "Ada".to_owned(),
+            sound: true,
+            votes: true,
+            hands: true,
+            standing: crate::platform::room::friends::Standing::default(),
+        };
+        let _ = update_app(&mut app, linked(ada));
+        crate::app::settle_rows(&mut app);
+        let _ = update_app(&mut app, App::Room(room::Message::AcceptPressed(1)));
+        assert_eq!((alone(&app), text(&app).as_str()), (None, "Ada is in it."));
+
+        let _ = update_app(&mut app, linked(Heard::Hands(Hands::Paused)));
+        let session = app.room.session();
+        assert_eq!(alone(&app), Some(session));
+        assert!(!shade(&app).unwrap().busy);
+        assert_eq!(Some(text(&app)), app.room.standing_note());
+        let _ = update_app(&mut app, linked(Heard::Hands(Hands::GoesOn)));
+        assert!(shade(&app).unwrap().busy);
+        assert!(update_app(&mut app, App::RoomShade(Message::AloneLong(session))).is_empty());
+        assert_eq!(text(&app), "Ada is in it.");
+
+        let _ = update_app(&mut app, linked(Heard::Hands(Hands::Paused)));
+        let effects = update_app(&mut app, App::RoomShade(Message::AloneLong(session)));
+        assert!(effects.contains(&Effect::Room(Command::Leave)), "{effects:?}");
     }
 
     #[test]

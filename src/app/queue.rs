@@ -268,6 +268,24 @@ impl State {
         entries
     }
 
+    /// Goes on with `tracks`, in their order, the first of which is current: the
+    /// entry that was comes right behind them when it is still to play (`left`),
+    /// and stays before them when it is over.
+    pub(super) fn go_on_with(&mut self, tracks: impl IntoIterator<Item = i64>, left: bool) -> Vec<Entry> {
+        let entries: Vec<Entry> = tracks.into_iter().map(|id| self.entry(id)).collect();
+        let Some(first) = entries.first().copied() else { return entries };
+        let current = self.current();
+        for order in self.unshuffled.iter_mut().chain([&mut self.order]) {
+            let at = current.and_then(|current| order.iter().position(|entry| *entry == current));
+            let at = at.map_or(0, |at| if left { at } else { at + 1 });
+            order.splice(at..at, entries.iter().copied());
+        }
+        self.current = self.index_of(first.key);
+        self.settle_up_next();
+        self.revision += 1;
+        entries
+    }
+
     /// Puts `entries` in either order at its [`place_behind`] `waiting`.
     fn insert_behind(&mut self, entries: &[Entry], waiting: &[u64]) {
         let current = self.current();

@@ -1,6 +1,7 @@
 //! Who was put out of a room, as whoever hosts it next is told: so that a
 //! friend of that one's who is let in unasked is not, where the host before
-//! put them out.
+//! put them out. Only who proved to be a friend of that host is known so:
+//! anybody else has no key that the next one could know them by.
 //!
 //! The next host gets no names and no keys. A mark is a hash of the friend's
 //! key and of bytes made for this room, which only somebody who has that key
