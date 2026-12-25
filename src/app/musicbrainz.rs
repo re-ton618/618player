@@ -26,6 +26,7 @@ mod client;
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use nsh_core::prelude::*;
 
@@ -44,6 +45,9 @@ use crate::library::{AlbumTags, TagEdit, TagsWritten, Track, VARIOUS_ARTISTS};
 /// How many releases one search has read whole, at most: each takes a
 /// second.
 const MOST_READ: u8 = 3;
+/// How long a save waits for a cover that is still looked for, which mostly
+/// comes a few seconds after the rest.
+const COVER_PATIENCE: Duration = Duration::from_secs(10);
 /// The releases that are offered, the best of those found.
 const MOST_OFFERED: usize = 30;
 
@@ -86,6 +90,8 @@ pub(crate) enum Message {
     SplitPressed(Field),
     /// What is taken is to be written.
     SavePressed,
+    /// The save of this lookup waited for the cover long enough.
+    CoverWaitedFor(u64),
     /// The files were read again before that.
     Reread {
         look: u64,
@@ -108,6 +114,9 @@ pub(crate) enum Work {
         release: String,
         paths: Vec<PathBuf>,
     },
+    /// Lets [`COVER_PATIENCE`] go by; answered with
+    /// [`Message::CoverWaitedFor`].
+    AwaitCover { look: u64 },
     /// Reads the files' tags once more; answered with [`Message::Reread`].
     Reread { look: u64, paths: Vec<PathBuf> },
 }
@@ -117,6 +126,8 @@ pub(crate) enum Work {
 enum Phase {
     /// Nothing is saved: the user looks on and chooses.
     Open,
+    /// A save was asked for, and the cover is on its way.
+    AwaitingCover,
     /// The files are read again.
     Checking,
     /// The library writes.
@@ -297,7 +308,9 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
 /// Whether a save of it was asked for and is not done.
 pub(super) fn saves(model: &Model) -> bool {
     let look = model.musicbrainz.look.as_ref();
-    look.is_some_and(|look| look.phase == Phase::Checking || look.writes())
+    look.is_some_and(|look| {
+        matches!(look.phase, Phase::AwaitingCover | Phase::Checking) || look.writes()
+    })
 }
 
 /// Whether a save of it that was asked for wrote nothing, which it says.
@@ -305,7 +318,7 @@ pub(super) fn saved_nothing(model: &Model) -> bool {
     model.musicbrainz.look.as_ref().is_some_and(|look| match &look.phase {
         Phase::Open => look.note.is_some(),
         Phase::Done(report) => report.written == 0,
-        Phase::Checking | Phase::Saving { .. } => false,
+        Phase::AwaitingCover | Phase::Checking | Phase::Saving { .. } => false,
     })
 }
 
@@ -692,8 +705,13 @@ impl Look {
     /// Takes `message`; `numbered` gives the next question its number.
     fn take(&mut self, message: Message, numbered: &mut impl FnMut() -> u64) -> Option<Work> {
         // While it is saved nothing of it changes.
-        if self.phase != Phase::Open {
-            return None;
+        match (&self.phase, &message) {
+            (Phase::Open, _)
+            | (
+                Phase::AwaitingCover,
+                Message::CoverCame { .. } | Message::CoverWaitedFor(_),
+            ) => {}
+            _ => return None,
         }
         // Whatever the user does next was done knowing it.
         let does = !matches!(message, Message::CoverCame { .. } | Message::Answered { .. });
@@ -728,7 +746,19 @@ impl Look {
                         }
                     }
                     Ok(None) => {}
-                    Err(why) => self.cover = CoverStep::Failed(why),
+                    Err(why) => {
+                        self.without_cover = self.phase == Phase::AwaitingCover;
+                        self.cover = CoverStep::Failed(why);
+                    }
+                }
+                if self.phase == Phase::AwaitingCover {
+                    return Some(self.read_again());
+                }
+            }
+            Message::CoverWaitedFor(look) => {
+                if look == self.number && self.phase == Phase::AwaitingCover {
+                    self.without_cover = true;
+                    return Some(self.read_again());
                 }
             }
             Message::ReleasePressed(id) => return self.pick(id, numbered),
@@ -767,21 +797,19 @@ impl Look {
                 }
                 comparison.hold(true);
                 self.parts = comparison.parts();
-                // What is still asked for is not waited for: a cover nobody
-                // has seen yet is not written, and that is said.
+                self.asked = None;
+                // A cover on its way is waited for where a song has none: it
+                // goes into those alone.
                 let files = self.files.as_deref().unwrap_or_default();
                 let bare = self.known.iter().zip(files).any(|(known, file)| {
                     file.as_ref().is_ok_and(|file| file.tags.cover.is_none())
                         && accepted.iter().any(|song| song.track == known.track)
                 });
-                self.without_cover = bare && matches!(self.cover, CoverStep::Asked(_));
-                self.asked = None;
-                self.cover = CoverStep::Idle;
-                self.phase = Phase::Checking;
-                return Some(Work::Reread {
-                    look: self.number,
-                    paths: self.paths.clone(),
-                });
+                if bare && matches!(self.cover, CoverStep::Asked(_)) {
+                    self.phase = Phase::AwaitingCover;
+                    return Some(Work::AwaitCover { look: self.number });
+                }
+                return Some(self.read_again());
             }
             Message::TrackPressed(_)
             | Message::AlbumPressed(_)
@@ -789,6 +817,16 @@ impl Look {
             | Message::Closed => {}
         }
         None
+    }
+
+    /// Has the files read once more, to be saved then.
+    fn read_again(&mut self) -> Work {
+        self.cover = CoverStep::Idle;
+        self.phase = Phase::Checking;
+        Work::Reread {
+            look: self.number,
+            paths: self.paths.clone(),
+        }
     }
 
     /// The save ended, `written` songs written and what the album is told by
@@ -1164,6 +1202,9 @@ impl Look {
         };
         match &self.phase {
             Phase::Open => {}
+            Phase::AwaitingCover => {
+                return says("Saving once the cover is here\u{2026}".to_owned(), false);
+            }
             Phase::Checking => return says("Reading the files again\u{2026}".to_owned(), false),
             Phase::Saving { again: true, done, total, .. } => {
                 let said = "A file could not be written. Saving again without it";
@@ -1282,7 +1323,7 @@ impl Report {
             ));
         }
         if self.without_cover {
-            said.push_str(" The cover had not come yet: look it up again for that.");
+            said.push_str(" The cover did not come in time: look it up again for that.");
         }
         said
     }
@@ -1322,6 +1363,12 @@ pub(super) fn carry_out(store: Store, work: Work) {
     match work {
         Work::Read { look, paths } => {
             spawn(async move { tell(Message::Read { look, files: read(paths).await }) });
+        }
+        Work::AwaitCover { look } => {
+            spawn(async move {
+                timer(COVER_PATIENCE).await;
+                tell(Message::CoverWaitedFor(look));
+            });
         }
         Work::Reread { look, paths } => {
             spawn(async move { tell(Message::Reread { look, files: read(paths).await }) });
@@ -2239,22 +2286,70 @@ mod tests {
         assert!(refiles(&edits));
     }
 
+    /// The files read again after `work`, as they were: what is written.
+    fn read_again(app: &mut Model, work: &[Work]) -> (u64, Vec<TagEdit>) {
+        let [Work::Reread { look: number, .. }] = work[..] else {
+            panic!("the files are not read again: {work:?}");
+        };
+        let files = look(app).files.clone().unwrap();
+        let reread = Message::Reread { look: number, files };
+        writes(app_update(app, AppMessage::MusicBrainz(reread))).unwrap()
+    }
+
     #[test]
-    fn a_cover_that_is_still_looked_for_is_said_to_be_missing() {
-        for (bare, stays) in [(true, true), (false, false)] {
+    fn a_save_waits_for_a_cover_that_is_looked_for_and_says_when_it_does_not_come() {
+        // The album compared, its cover asked for, and Save pressed.
+        let pressed = |bare: bool| {
             let mut app = app(DISCOVERY_CD, |_| {});
             let work = open_album(&mut app);
             for file in app.musicbrainz.look.as_mut().unwrap().files.iter_mut().flatten() {
                 file.as_mut().unwrap().tags.cover = (!bare).then_some([1; 32]);
             }
             let work = answer(&mut app, &work, found(DISCOVERY_SEARCH));
-            let _ = answer_release(&mut app, &work, DISCOVERY_CD);
-            assert!(look(&app).cover_said().is_some());
-            let (ticket, edits) = writes(save(&mut app, |_, _| {})).unwrap();
+            let work = answer_release(&mut app, &work, DISCOVERY_CD);
+            let [Work::Cover { number, .. }] = work[..] else {
+                panic!("the cover is not asked for: {work:?}");
+            };
+            let work = send(&mut app, Message::SavePressed);
+            (app, number, work)
+        };
+        let came = |question, cover| Message::CoverCame { question, cover };
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(8, 8).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let mut cover = musicbrainz::cover::compare(png.into_inner(), &[]).unwrap();
+        cover.songs = vec![musicbrainz::cover::Embedded::None; 14];
+
+        // It comes, and goes along; the app would wait for it too.
+        let (mut app, question, work) = pressed(true);
+        assert!(matches!(work[..], [Work::AwaitCover { .. }]), "{work:?}");
+        assert!(saves(&app) && look(&app).status().said.contains("once the cover is here"));
+        assert!(app.musicbrainz.waits_for_cover(question));
+        let work = send(&mut app, came(question, Ok(Some(cover))));
+        let (ticket, edits) = read_again(&mut app, &work);
+        assert!(edits.len() == 14 && edits.iter().all(|song| song.edit.changes_cover()));
+        ended(&mut app, ticket, &tracks(&edits), &[], AlbumTags::AsAsked);
+        assert!(app.musicbrainz.look().is_none());
+
+        // There is none: nothing is left out. It fails, or takes too long:
+        // that is said.
+        for (ends, said) in [(Some(Ok(None)), false), (Some(Err("No.".to_owned())), true), (None, true)] {
+            let (mut app, question, _) = pressed(true);
+            let number = look(&app).number;
+            let work = match ends {
+                Some(cover) => send(&mut app, came(question, cover)),
+                None => send(&mut app, Message::CoverWaitedFor(number)),
+            };
+            let (ticket, edits) = read_again(&mut app, &work);
+            // What comes after that changes nothing.
+            assert!(send(&mut app, Message::CoverWaitedFor(number)).is_empty());
             ended(&mut app, ticket, &tracks(&edits), &[], AlbumTags::AsAsked);
-            let said = app.musicbrainz.look().map(|look| look.status().said);
-            assert_eq!(said.is_some_and(|said| said.contains("cover had not come")), stays);
+            let look = app.musicbrainz.look().map(|look| look.status().said);
+            assert_eq!(look.is_some_and(|look| look.contains("cover did not come")), said);
         }
+
+        // Songs that all have one are saved at once.
+        let (_, _, work) = pressed(false);
+        assert!(matches!(work[..], [Work::Reread { .. }]), "{work:?}");
     }
 
     #[test]

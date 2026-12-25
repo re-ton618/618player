@@ -94,16 +94,20 @@ pub(super) fn shown(model: &Model) -> Option<NowPlaying> {
     if model.room.tuned() {
         let song = model.room.playing()?;
         let named = |value: &String| Some(value.clone()).filter(|name| !name.trim().is_empty());
+        // Paused by its host the room is silent, and plays on by itself: a
+        // phone keeps its hold on the sound until then, and says why.
+        let paused = !model.room.host_plays();
+        let why = model.room.note().filter(|_| paused && cfg!(target_os = "android"));
         return Some(NowPlaying {
             title: song.title.clone(),
-            artist: named(&song.artist),
-            album: named(&song.album),
+            album: named(&song.album).filter(|_| why.is_none()),
+            artist: why.or_else(|| named(&song.artist)),
             path: std::path::PathBuf::new(),
             modified_ns: 0,
             duration_ms: model.room.duration_ms(),
             position_ms: 0,
-            playing: model.room.listening(),
-            waiting: model.interruption.waiting(),
+            playing: model.room.listening() && !paused,
+            waiting: model.interruption.waiting() || (model.room.listening() && paused),
         });
     }
     let transport = model.playback.transport();
@@ -176,5 +180,49 @@ mod tests {
         for remote in [Remote::Play, Remote::Toggle, Remote::Next] {
             assert_eq!(at_once(remote), None);
         }
+    }
+
+    #[test]
+    fn a_guest_whose_host_paused_is_shown_silent_and_holds_on_to_the_sound() {
+        use super::super::{room, update};
+        use crate::platform::room::{Entered, Event, Heard, Programme, Song, Timing, test_invite};
+
+        let mut app = Model::default();
+        let tell = |app: &mut Model, heard| {
+            let _ = update(app, Message::Room(room::Message::Linked(Event { session: 1, heard })));
+        };
+        let timed = |playing| {
+            Heard::Timed(Some(Timing {
+                track: 1,
+                timeline: audio::Timeline {
+                    position: std::time::Duration::from_secs(9),
+                    at: Instant::now(),
+                    playing,
+                },
+            }))
+        };
+        let song = Song {
+            title: "One".to_owned(),
+            artist: "Someone".to_owned(),
+            album: "Songs".to_owned(),
+            year: None,
+        };
+        let _ = update(&mut app, Message::Room(room::Message::JoinPressed(test_invite().to_string())));
+        tell(&mut app, Heard::Joined(Ok(Entered::test("Sam"))));
+        tell(&mut app, Heard::Told(Programme { playing: Some(song), ..Programme::default() }));
+        let state = |app: &Model| {
+            let shown = shown(app).unwrap();
+            (shown.playing, shown.waiting)
+        };
+        tell(&mut app, timed(true));
+        assert_eq!(state(&app), (true, false));
+        tell(&mut app, timed(false));
+        assert_eq!(state(&app), (false, true));
+        // Paused here as well, the sound is let go of.
+        let _ = update(&mut app, Message::PlayPausePressed);
+        assert_eq!(state(&app), (false, false));
+        let _ = update(&mut app, Message::PlayPausePressed);
+        tell(&mut app, timed(true));
+        assert_eq!(state(&app), (true, false));
     }
 }

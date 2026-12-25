@@ -1,6 +1,5 @@
 package com.player618.sync;
 
-import android.app.Activity;
 import android.app.Application;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -14,12 +13,13 @@ import android.graphics.drawable.Icon;
 import android.media.MediaScannerConnection;
 import android.net.wifi.WifiManager;
 import android.os.Build;
-import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
+
+import com.player618.Screen;
 
 /**
  * The system's side of a sync with another device: the foreground service
@@ -37,7 +37,6 @@ public final class Sync {
     static final String ACTION_STOP = "com.player618.sync.STOP";
     private static final String CHANNEL = "sync";
     private static final int NOTIFICATION = 620;
-    private static final String ACTIVITY = "com.longbridge.nsh.AppActivity";
     /** What came of it: apart, as the service takes its own away with it. */
     private static final int OVER = 621;
     /** The system drops what is shown more often than it likes. */
@@ -81,6 +80,9 @@ public final class Sync {
 
     /** Into Rust: the user stops the sync. Registered by Rust as it first calls in. */
     private static native void stop();
+
+    /** Into Rust: the app is closed, and the other device is to hear so before the process goes. */
+    private static native void leave();
 
     /** Rust's: a sync is under way, and how far it is. Any thread. */
     public static void update(Context context, String title, String text, int permille) {
@@ -147,22 +149,18 @@ public final class Sync {
         channel.setShowBadge(false);
         manager().createNotificationChannel(channel);
 
-        ((Application) app).registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
-            @Override public void onActivityDestroyed(Activity a) {
-                // The app's activity going for good takes its engine with it, and the sync.
-                if (ACTIVITY.equals(a.getClass().getName()) && !a.isChangingConfigurations()) close();
+        Screen.follow((Application) app, new Screen.Follower() {
+            @Override public void closed() {
+                // The sync goes with the engine.
+                close();
             }
-            @Override public void onActivityCreated(Activity a, Bundle state) {
-                if (ACTIVITY.equals(a.getClass().getName())) closed = false;
+            @Override public void opened() {
+                closed = false;
             }
-            @Override public void onActivityStarted(Activity a) {}
-            @Override public void onActivityResumed(Activity a) {
+            @Override public void resumed() {
                 // In front the system lets it start what it refused before.
                 if (refused && state != null) begin();
             }
-            @Override public void onActivityPaused(Activity a) {}
-            @Override public void onActivityStopped(Activity a) {}
-            @Override public void onActivitySaveInstanceState(Activity a, Bundle state) {}
         });
     }
 
@@ -226,6 +224,7 @@ public final class Sync {
     /** The app's UI is gone for good, and its engine with it: whatever it still says comes too late. */
     private static void close() {
         closed = true;
+        if (state != null) leave();
         end();
     }
 

@@ -17,7 +17,7 @@ pub(super) fn saved() -> Option<PathBuf> {
 }
 
 /// Keeps `folder` for the next launch.
-pub(super) fn save(folder: &Path) {
+pub(in crate::app) fn save(folder: &Path) {
     if let Err(error) = save_to(&choice_path(), folder) {
         eprintln!("Sync folder save failed: {error}");
     }

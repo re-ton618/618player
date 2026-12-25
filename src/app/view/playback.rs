@@ -53,6 +53,30 @@ const PROGRESS_STEP_MS: f64 = 1_000.0;
 /// takes presses, when the user has it drawn as one.
 const WAVEFORM_MIN_HEIGHT: f32 = 24.0;
 const TIME_TEXT_SIZE: f32 = 10.0;
+/// A cell that does nothing for now.
+const UNREADY_OPACITY: f32 = 0.35;
+
+/// A cell of a playback bar that goes to another track; the caller gives it
+/// its width and its lines. What plays in a room is its host's word: for a
+/// guest that listens it is dim and does nothing.
+pub(in crate::app) fn skip_cell(
+    store: Store,
+    icon: Icon,
+    icon_size: f32,
+    label: &'static str,
+    message: Message,
+) -> View {
+    let hosted = store.select(|model| model.room.tuned());
+    let cell = chrome_button(icon, icon_size, label, Tone::Quiet, move || {
+        store.dispatch(message.clone())
+    });
+    // The lines around it are the bar's: they are not dimmed with it.
+    view().h_full().child(
+        cell.w_full()
+            .disabled(hosted)
+            .style_when(hosted, |s| s.opacity(UNREADY_OPACITY)),
+    )
+}
 
 /// The bar under the workspace: artwork, the track's name and artist and
 /// the transport on the left, the
@@ -73,7 +97,7 @@ pub(super) fn playback_bar() -> impl IntoElement {
     };
     // A guest that listens to its room has the room's track here: the cell
     // stops and starts listening.
-    let playing = store.select(room::sounding);
+    let playing = store.select(|model| room::sounding(model) && !model.room.silent());
     // The modes of the queue: accent while on, as the transport's cell is.
     let mode = move |icon, label, tone, message: Message| {
         chrome_button(icon, BAR_ICON_SIZE, label, tone, move || {
@@ -94,6 +118,12 @@ pub(super) fn playback_bar() -> impl IntoElement {
             model.quality.shown && model.room.in_a_room(),
         )
     });
+    let skip = move |icon, label, message| {
+        skip_cell(store, icon, BAR_ICON_SIZE, label, message)
+            .w(px(BAR_CELL_WIDTH))
+            .border_r_1()
+            .border_color(border)
+    };
     let left = view()
         .w(move || px(side.get().0))
         .min_w(move || px(side.get().1))
@@ -102,12 +132,7 @@ pub(super) fn playback_bar() -> impl IntoElement {
         .flex_row()
         .child(artwork_cell())
         .child(track_info())
-        .child(transport(
-            Icon::Previous,
-            "Previous",
-            Tone::Quiet,
-            Message::PreviousPressed,
-        ))
+        .child(skip(Icon::Previous, "Previous", Message::PreviousPressed))
         .child(
             when(playing, move || {
                 transport(
@@ -121,12 +146,7 @@ pub(super) fn playback_bar() -> impl IntoElement {
                 transport(Icon::Play, "Play", Tone::Accent, Message::PlayPausePressed)
             }),
         )
-        .child(transport(
-            Icon::Next,
-            "Next",
-            Tone::Quiet,
-            Message::NextPressed,
-        ));
+        .child(skip(Icon::Next, "Next", Message::NextPressed));
 
     let right = view()
         .w(move || px(side.get().0))
@@ -225,7 +245,7 @@ fn inset() -> View {
 /// ([`room::showing`]), the line shows where that is and takes nothing:
 /// where a room's track is is its host's word.
 pub(in crate::app) fn progress(store: Store, hit_height: f32, text_size: f32) -> impl IntoElement {
-    let own = |model: &crate::app::Model| room::showing(model).is_none();
+    let own = |model: &crate::app::Model| room::shows_own(model);
     let position = store.select(move |model| {
         if own(model) {
             model.playback.position_ms()
@@ -376,14 +396,16 @@ fn track_info() -> impl IntoElement {
     let store = store();
     let title = store.select(|model| {
         let title = match room::showing(model) {
-            Some(song) => Some(&song.title),
-            None => model.current_track().map(|track| &track.title),
+            Some(song) => &song.title,
+            None if model.room.silent() => return SharedString::from(room::NOTHING_PLAYS),
+            None => return model.current_track().map(|track| track.title.clone().into()).unwrap_or_default(),
         };
-        title.cloned().map(SharedString::from).unwrap_or_default()
+        SharedString::from(title.clone())
     });
     let artist = store.select(|model| {
         let artist = match room::showing(model) {
             Some(song) => Some(Some(&song.artist).filter(|artist| !artist.is_empty())),
+            None if model.room.silent() => None,
             None => model.current_track().map(|track| track.artist.as_ref()),
         };
         artist

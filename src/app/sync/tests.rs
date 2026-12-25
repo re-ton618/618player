@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 
 use super::*;
 use crate::app::Message as AppMessage;
-use crate::library::{test_track, LibraryEvent, Moment, Playlist, Rating, Said, Track};
+use crate::library::{test_track, test_update, LibraryEvent, Moment, Playlist, Rating, Said, Track};
 use crate::platform::sync::{Abilities, Step};
 
 const PHONE: usize = 1;
@@ -54,6 +54,18 @@ fn song(id: i64, name: &str) -> Track {
     track.relative_path = format!("{name}.flac").into();
     track.size = 1_000;
     track
+}
+
+/// `track` as a file at `path` by `artist`, read anew.
+fn song_at(track: &Track, path: PathBuf, artist: &str) -> Track {
+    let mut there = test_track(track.id, path, None);
+    let mut read = test_update(track.id, &track.title);
+    read.metadata.artist = Some(artist.to_owned());
+    read.metadata.album.clone_from(&track.album);
+    read.metadata.duration_ms = track.duration_ms;
+    there.apply(read);
+    there.size = track.size;
+    there
 }
 
 fn moment(ms: i64) -> Moment {
@@ -416,6 +428,23 @@ fn a_song_on_a_drive_that_is_unplugged_is_not_sent_here_again() {
     pair.apps[COMPUTER].model.folders.push(Folder { id: 2, path: "/other".into(), available: true });
     pair.compare(COMPUTER);
     assert_eq!(pair.apps[COMPUTER].choice().sum(Way::From).0, 1);
+}
+
+#[test]
+fn songs_that_come_go_in_no_copy_of_a_folder_and_their_folder_joins_the_library() {
+    let Some((cache, music)) = crate::platform::cache_dir().zip(crate::platform::audio_dir()) else {
+        return;
+    };
+    let mut pair = Pair::new(&["One"], &["One", "Two"]);
+    let copy = Folder { id: 1, path: cache.join("nsh-picked-1/0/Tapes"), available: true };
+    pair.apps[COMPUTER].model.folders = vec![copy];
+    assert_eq!(into(&pair.apps[COMPUTER].model), Some(music.clone()));
+    let adds = |pair: &Pair| pair.apps[COMPUTER].asked.contains(&LibraryCommand::AddFolder(music.clone()));
+    pair.compare(COMPUTER);
+    // Not for a look at what there would be to sync.
+    assert!(!adds(&pair));
+    pair.press(COMPUTER, Message::StartPressed);
+    assert!(adds(&pair));
 }
 
 #[test]
@@ -968,6 +997,92 @@ fn a_playlist_whose_rules_no_sync_takes_is_left_out_and_said_to_be() {
     let (said, is_wrong) = pair.apps[PHONE].model.sync.said().unwrap();
     assert!(said.contains("1 playlist of Computer that fills itself is left out") && !is_wrong, "{said}");
     assert!(!said.contains("have the same"));
+}
+
+#[test]
+fn an_album_of_many_artists_is_one_line_as_the_albums_tab_has_it() {
+    let mut pair = Pair::new(&["One", "Two", "Three", "Four"], &[]);
+    let mut tracks = pair.apps[COMPUTER].model.tracks.clone();
+    for (track, (artist, folder)) in tracks.iter_mut().zip([("Ann", "Mix"), ("Bo", "Mix"), ("Cy", "Other"), ("Di", "Other")]) {
+        let name = track.path.file_name().unwrap().to_owned();
+        let path = PathBuf::from("/Computer").join(folder).join(&name);
+        *track = song_at(track, path, artist);
+    }
+    let _ = pair.apps[COMPUTER].model.set_tracks(tracks);
+    // From either side: the phone can tell neither folder nor tags.
+    for at in [COMPUTER, PHONE] {
+        pair.compare(at);
+        let way = if at == COMPUTER { Way::To } else { Way::From };
+        let choice = pair.apps[at].choice();
+        let titles: Vec<String> = (0..2).map(|album| choice.row(way, Line::Album(album), "there").title).collect();
+        // Another folder's of the same name is another album.
+        assert_eq!(titles, ["Album \u{2014} Various Artists"; 2]);
+        assert_eq!(choice.lines(way).len(), 3);
+        pair.press(at, Message::LeavePressed);
+    }
+}
+
+#[test]
+fn an_app_that_says_it_closes_ends_the_sync_at_once_and_a_silent_one_is_not_promised_back() {
+    let mut pair = Pair::new(&["One"], &[]);
+    pair.holds = true;
+    pair.compare(COMPUTER);
+    pair.press(COMPUTER, Message::StartPressed);
+    pair.meet(false);
+    let said = pair.apps[COMPUTER].model.sync.says_away();
+    assert!(said.contains("If 618 Player is still open on it"), "{said}");
+    let phone = pair.apps[PHONE].id;
+    pair.tell(COMPUTER, Event::Strayed(phone));
+    pair.run();
+    assert!(pair.apps[COMPUTER].model.sync.says_away().contains("over the internet"));
+    // On the network again, that is over.
+    pair.meet(true);
+    pair.meet(false);
+    assert!(!pair.apps[COMPUTER].model.sync.says_away().contains("over the internet"));
+
+    pair.tell(COMPUTER, Event::Left(phone));
+    pair.run();
+    assert!(pair.apps[COMPUTER].over().ended.as_ref().unwrap().contains("closed on Phone"));
+
+    // So it is while its user chooses.
+    pair.apps[PHONE].model.sync.run = None;
+    pair.meet(true);
+    pair.compare(COMPUTER);
+    pair.tell(COMPUTER, Event::Left(phone));
+    pair.run();
+    assert_eq!(pair.apps[COMPUTER].shown(), Shown::Devices);
+    assert!(pair.apps[COMPUTER].model.sync.said().unwrap().0.contains("closed on Phone"));
+}
+
+#[test]
+fn a_sync_whose_device_is_away_tells_how_much_came_and_no_speed() {
+    let mut pair = Pair::new(&["One", "Two"], &[]);
+    pair.holds = true;
+    pair.compare(COMPUTER);
+    pair.press(COMPUTER, Message::StartPressed);
+    let from = pair.apps[COMPUTER].id;
+    let moves = |pair: &mut Pair, file, step| {
+        pair.tell(PHONE, Event::File { device: from, way: Way::From, file, step });
+        pair.run();
+    };
+    moves(&mut pair, 1, Step::Begun { of: 0, name: "One.flac".to_owned(), size: 1_000 });
+    // What is told first may be there from before.
+    moves(&mut pair, 1, Step::Moved(100));
+    moves(&mut pair, 1, Step::Moved(300));
+    pair.apps[PHONE].model.clock = || moment(102_000);
+    moves(&mut pair, 1, Step::Moved(500));
+    let figures = |pair: &Pair| match pair.apps[PHONE].shown() {
+        Shown::Going { from: Some(from), .. } => from.figures,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(figures(&pair), "500 bytes of 2.0 KB \u{b7} 100 bytes/s \u{b7} 15 seconds left");
+    pair.meet(false);
+    assert_eq!(figures(&pair), "500 bytes of 2.0 KB");
+    // Nor is the time away counted once it goes on.
+    pair.apps[PHONE].model.clock = || moment(110_000);
+    pair.meet(true);
+    moves(&mut pair, 1, Step::Moved(600));
+    assert_eq!(figures(&pair), "600 bytes of 2.0 KB");
 }
 
 #[test]

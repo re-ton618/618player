@@ -630,6 +630,7 @@ mod tests {
             name: name.to_owned(),
             sound: true,
             votes: true,
+            hands: true,
             standing: standing(friend),
         }
     }
@@ -817,7 +818,7 @@ mod tests {
         let _ = tell(&mut app, 1, Heard::Joined(Ok(room::Entered::test("Ada"))));
         assert_eq!(app.room.not_of(), Some(ada.id));
         let trusted = Heard::Trust {
-            peer: room::Member::HOST,
+            peer: room::HOST_PEER,
             standing: standing(Some(&ada)),
             news: None,
         };

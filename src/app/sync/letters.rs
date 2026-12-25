@@ -405,7 +405,7 @@ pub(super) fn fit(mut entry: Entry) -> Entry {
 }
 
 /// A song, by a letter a key as there may be many: its title, artist,
-/// album, album's artist, length, ISRC, recording id, place on the album,
+/// album, album's artist and number, length, ISRC, recording id, place on the album,
 /// format, size, whether it can be sent, and what is thought of it. What
 /// there is nothing to say of is left out.
 fn written(entry: &Entry) -> Value {
@@ -420,6 +420,7 @@ fn written(entry: &Entry) -> Value {
     say("a", json!(song.artist));
     say("b", json!(song.album));
     say("c", json!(entry.album_artist));
+    say("g", json!(entry.album));
     say("d", json!(song.duration_ms));
     say("i", json!(song.isrc));
     say("r", json!(song.recording_id));
@@ -453,6 +454,7 @@ fn song(line: &Value) -> Option<Entry> {
             sample_rate: number(&format[2]),
             bitrate_kbps: number(&format[3]),
         },
+        album: number(&line["g"]),
         album_artist: text(&line["c"]),
         place: (number(&line["n"][0]), number(&line["n"][1])),
         size: line["s"].as_u64()?,
@@ -565,6 +567,7 @@ mod tests {
                 bit_depth: Some(16),
                 ..Format::default()
             },
+            album: Some(3),
             album_artist: Some("Various".to_owned()),
             place: (None, Some(7)),
             size: 9,

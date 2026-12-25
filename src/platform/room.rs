@@ -43,10 +43,11 @@
 pub(crate) mod friends;
 mod link;
 mod reactions;
+pub(crate) mod succession;
 mod wire;
 
 pub(super) use link::Pace;
-use friends::{Book, News, Standing, Word};
+use friends::{Book, News, PutOut, Standing, Word};
 pub(crate) use reactions::{Reacted, Reaction, Reactions, MOST_PLAYS, MOST_REACTED};
 
 use std::fmt;
@@ -65,7 +66,7 @@ use crate::library::{Gains, TrackIdentity};
 /// how one is written. An invite of another version is not read.
 const PREFIX: &str = "618room1-";
 /// The bytes of a player's key, by which the link finds it.
-const KEY_LENGTH: usize = 32;
+pub(crate) const KEY_LENGTH: usize = 32;
 /// The bytes of an invite's secret: 256 bits, more than can be guessed.
 const SECRET_LENGTH: usize = 32;
 /// How long the app waits, as it goes, for those in its room to be told.
@@ -115,6 +116,11 @@ pub(crate) struct Invite {
 }
 
 impl Invite {
+    /// Whether it is to a room of the player with this key.
+    pub(crate) fn is_to(&self, key: &[u8; KEY_LENGTH]) -> bool {
+        self.host == *key
+    }
+
     /// The first invite there is in `text`, which may be a message with
     /// anything else in it, and may have broken it over lines.
     pub(crate) fn find(text: &str) -> Option<Self> {
@@ -190,15 +196,16 @@ pub(crate) struct Song {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Member {
     /// The room's number for them, which nobody else in it gets, not after
-    /// they left either: a guest's is the link's own for it, from 1 on, and
-    /// [`Self::HOST`] the host's. None by a host from before its members had one.
+    /// they left either, and which they keep whoever hosts: a guest's is given
+    /// as it is let in, from 1 on, and who opened the room has
+    /// [`Self::FIRST`]. None by a host from before its members had one.
     pub(crate) id: Option<u64>,
     pub(crate) name: String,
 }
 
 impl Member {
-    /// The host's number.
-    pub(crate) const HOST: u64 = 0;
+    /// The number of who opened the room, its host until another is.
+    pub(crate) const FIRST: u64 = 0;
 }
 
 #[cfg(test)]
@@ -211,6 +218,10 @@ impl Member {
         }
     }
 }
+
+/// What a guest's app and link call its host where they call a host's guests
+/// by their connections: no connection to a host is ever called so.
+pub(crate) const HOST_PEER: u64 = 0;
 
 /// What a room's host tells its guests: what plays there, and who listens.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -237,6 +248,71 @@ pub(crate) struct Programme {
 pub(crate) struct Tally {
     pub(crate) has: u32,
     pub(crate) needs: u32,
+}
+
+/// What the next host of a room takes over, as its host tells the guests
+/// while there is one: it cannot when it is gone.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Estate {
+    /// The songs the host has queued, [`MOST_DUE`] at most: what plays when
+    /// anything does, and then what follows.
+    pub(crate) songs: Vec<Due>,
+    pub(crate) playing: bool,
+    /// The number of the last play ([`Programme::play`]).
+    pub(crate) play: u64,
+    /// What each guest, by its number, may have queued: as the app counts it.
+    pub(crate) rights: Vec<(u64, u8)>,
+    /// How many votes it takes to skip, as the app counts it. The votes there
+    /// are each guest says again itself.
+    pub(crate) threshold: u8,
+    pub(crate) keeping: bool,
+    /// Whom the host put out, for whoever hosts next to know them by.
+    pub(crate) out: PutOut,
+    /// The highest number any member was given: the link's to say.
+    pub(crate) given: u64,
+}
+
+/// A song that is queued in a room, and who asked for it when a guest did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Due {
+    pub(crate) song: TrackIdentity,
+    pub(crate) by: Option<Member>,
+}
+
+/// The queued songs a host tells of, at most.
+pub(crate) const MOST_DUE: usize = 100;
+
+/// What is known of who hosts a room, while that is a question. Each is told
+/// by its number in the room ([`Member::id`]), or as its host's link calls its
+/// connection (`peer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hands {
+    /// To a guest: nothing is heard of the host, which is waited for.
+    Waiting,
+    /// To a guest: the host is there, and the room stands still, as too many
+    /// others are out of its reach.
+    StandsStill,
+    /// To a guest: the host is there again, and the room goes on.
+    Back,
+    /// To a guest: this member is asked whether it hosts.
+    Asking(u64),
+    /// To a guest: its user is asked whether to host in the lost host's place,
+    /// or offered the room by the host; or no longer, which it also hears
+    /// after it said yes: that of an offer says that it came to nothing.
+    AskMe,
+    OfferedMe,
+    AskedNoMore,
+    OfferedNoMore,
+    /// To the host: the guest it offered the room to does not take it; or
+    /// would, and too many others could not follow it.
+    NotTaken(u64),
+    NotGiven(u64),
+    /// To the host: the guest has the room from here on, once it is there.
+    Gave(u64),
+    /// To the host: the room stands still, as too many are out of reach; or
+    /// goes on. What the host plays itself is no matter of this.
+    Paused,
+    GoesOn,
 }
 
 /// A track of its own a guest asks its host to queue: what it is called,
@@ -311,11 +387,14 @@ pub(crate) enum Reply {
 pub(crate) enum Command {
     /// Opens a room of this player's, which its guests know as `name`, and
     /// may keep what plays in when `keeping`. Its invite comes back as
-    /// [`Heard::Opened`].
+    /// [`Heard::Opened`]. Should another host it later, this player is a
+    /// guest there: `folder` and `own` are as for [`Self::Join`].
     Open {
         session: u64,
         name: String,
         keeping: bool,
+        folder: PathBuf,
+        own: bool,
     },
     /// Shows the invite to its host, as `name`, and waits to be let in:
     /// what came of it comes back as [`Heard::Joined`]. The files the room
@@ -335,7 +414,7 @@ pub(crate) enum Command {
     /// Puts a guest out of this player's room.
     Remove(u64),
     /// What this player's user says about trusting `peer`: a guest of this
-    /// player's room, or [`Member::HOST`], the host of the one it is in. What
+    /// player's room, or [`HOST_PEER`], the host of the one it is in. What
     /// came of it comes back as [`Heard::Trust`].
     Trust { peer: u64, word: Word },
     /// What plays in this player's room now and who is in it, for its
@@ -407,6 +486,18 @@ pub(crate) enum Command {
         index: u32,
         to: PathBuf,
     },
+    /// Offers the room to this guest, or to nobody any more. What comes of it
+    /// comes back as [`Heard::Hands`], and at last as [`Heard::Followed`].
+    Offer(Option<u64>),
+    /// As a guest: whether its user hosts, being asked or offered the room.
+    /// When it comes to that, [`Heard::Hosts`] follows.
+    Host(bool),
+    /// What the next host takes over, whenever that changes.
+    Estate(Estate),
+    /// As the host of a room that stands still: opens another in its place,
+    /// under a new invite, and takes along the guests who are there. It comes
+    /// back as [`Heard::Reopened`].
+    Reopen,
     /// Closes this player's room, or leaves the one it asks or is in.
     Leave,
 }
@@ -433,16 +524,49 @@ pub(crate) enum Heard {
         name: String,
         sound: bool,
         votes: bool,
+        /// It can go to another host, or be one.
+        hands: bool,
         standing: Standing,
     },
     /// How this player's user and `peer`'s stand has changed, or there is
     /// news of it: of a guest or one who asks, to the host, and of
-    /// [`Member::HOST`], to a guest.
+    /// [`HOST_PEER`], to a guest.
     Trust {
         peer: u64,
         standing: Standing,
         news: Option<News>,
     },
+    /// To the host: `peer` is let in, and is this member of the room.
+    LetIn { peer: u64, member: u64 },
+    /// To the host: a member of the room is there on another connection than
+    /// before: it was out of reach, or followed the room to this player. It
+    /// is in, and nobody is asked. What it was told over the one before, and
+    /// asked for, is gone with that.
+    Returned {
+        peer: u64,
+        member: u64,
+        /// The number it had before: another when this room is in place of
+        /// one that stood still.
+        was: u64,
+        name: String,
+        sound: bool,
+        votes: bool,
+        hands: bool,
+        standing: Standing,
+    },
+    /// What is known of who hosts the room.
+    Hands(Hands),
+    /// This guest is with its host again, or with another that hosts the room
+    /// from here on; or, having hosted it, is a guest from here on.
+    Followed(Entered),
+    /// To a guest: what the next host takes over.
+    Estate(Estate),
+    /// To a guest: this player hosts the room from here on, whose invite is
+    /// this.
+    Hosts(Invite),
+    /// To the host: the room that was opened in place of the one that stood
+    /// still, or why none was.
+    Reopened(Result<Invite, String>),
     /// To the host: the file of what plays now is this long, and whether
     /// its guests are sent it (one longer than [`MOST_TRACK`] is not).
     Carrying { size: u64, sent: bool },
@@ -540,7 +664,7 @@ impl Heard {
     pub(crate) fn is_gone(&self) -> bool {
         match self {
             Self::Joined(Err(_)) => true,
-            Self::Ended(why) => why == link::HOST_CLOSED,
+            Self::Ended(why) => why == link::HOST_CLOSED || why == link::NOBODY_HOSTS,
             _ => false,
         }
     }
@@ -563,6 +687,12 @@ pub(crate) struct Entered {
     pub(crate) reacts: bool,
     /// Whether the host proved to be a trusted friend.
     pub(crate) standing: Standing,
+    /// The host's own number in the room.
+    pub(crate) member: u64,
+    /// The room can go to another host, as this one's player knows how.
+    pub(crate) hands: bool,
+    /// The key an invite of this host's is to ([`Invite`]).
+    pub(crate) key: [u8; KEY_LENGTH],
 }
 
 #[cfg(test)]
@@ -580,6 +710,9 @@ impl Entered {
                 knows: true,
                 ..Standing::default()
             },
+            member: Member::FIRST,
+            hands: true,
+            key: [0; KEY_LENGTH],
         }
     }
 }
@@ -765,6 +898,8 @@ mod tests {
             session: 1,
             name: "Studio".to_owned(),
             keeping: true,
+            folder: folder.path().join("host"),
+            own: true,
         });
         let invite = match heard(&host_hears) {
             Heard::Opened(Ok(invite)) => invite,
@@ -810,6 +945,7 @@ mod tests {
                 name,
                 sound: true,
                 votes: true,
+                hands: true,
                 standing: _,
             } if name == "Ada" => peer,
             other => panic!("Ada did not ask: {other:?}"),
@@ -927,6 +1063,8 @@ mod tests {
             session: 1,
             name: "Studio".to_owned(),
             keeping: true,
+            folder: folder.path().join("host"),
+            own: true,
         });
         let invite = match heard(&host_hears) {
             Heard::Opened(Ok(invite)) => invite,

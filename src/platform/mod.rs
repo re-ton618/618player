@@ -18,6 +18,12 @@ pub(crate) use system::media;
 /// A sync while nobody looks at the app.
 #[cfg(target_os = "android")]
 pub(crate) use system::sync_shade;
+/// A room while nobody looks at the app.
+#[cfg(target_os = "android")]
+pub(crate) use system::room_shade;
+/// The folder the user picks, and whether music can be read by its files.
+#[cfg(target_os = "android")]
+pub(crate) use system::{holds_audio_access, pick_folder, reads_files};
 /// Whether a link is one the app was only reopened with.
 #[cfg(target_os = "android")]
 pub(crate) use system::is_replayed;
@@ -29,7 +35,7 @@ pub(crate) use system::leave_screen;
 pub(crate) use system::presence;
 pub(crate) use system::{
     audio_dir, cache_dir, config_dir, data_local_dir, device_name, export_dir, index, init,
-    may_analyse,
+    may_analyse, music_access_name,
     report_error, request_audio_access, takes_songs,
 };
 
@@ -39,6 +45,10 @@ pub(crate) mod updates;
 
 /// Questions to services on the web.
 pub(crate) mod web;
+
+/// Which folder of the storage the one picked in Android's dialog is.
+#[cfg(any(target_os = "android", test))]
+mod picked_folder;
 
 /// Discord shows no phone's music.
 #[cfg(target_os = "android")]

@@ -51,7 +51,7 @@ impl Shades {
             }),
             Shown::Going { is_away: true, .. } => Some(Shade {
                 title,
-                text: format!("{name} is not there. It goes on by itself once it is back."),
+                text: state.says_away(),
                 share: state.going().map(|going| going.whole().1),
             }),
             Shown::Going { .. } => state.going().map(|going| {

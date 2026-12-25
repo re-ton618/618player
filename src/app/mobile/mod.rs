@@ -50,7 +50,7 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::view::{
-    album_view, artist_view, genre_view, join_prompt, mix_view, musicbrainz, pick_playlist, pick_song,
+    album_view, artist_view, genre_view, host_prompt, join_prompt, mix_view, musicbrainz, pick_playlist, pick_song,
     playlist_notice, playlist_prompt, smart_editor, tag_editor, tag_saves, update_prompt,
 };
 use pages::Pages;
@@ -131,6 +131,7 @@ pub(crate) fn root() -> impl IntoElement {
         .child(playlist_prompt())
         .child(smart_editor())
         .child(playlist_notice())
+        .child(host_prompt())
         .child(join_prompt())
         .child(update_prompt())
 }

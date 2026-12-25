@@ -54,8 +54,15 @@
 //! them is for [`super::friends`] alone, and so is what a guest says of it
 //! as it asks, which is the same to look at whoever it knows.
 //!
+//! Two players that both say so (`"hands"`) keep the room together when its
+//! host goes: they pass words about who hosts ([`Frame::Hand`], in the room's
+//! connection and on lines of their own), and the host tells its guests what
+//! the next one takes over ([`Frame::Estate`]).
+//!
 //! What comes in is another player's word: a frame is no longer than
 //! [`MOST_FRAME`], and one that does not read as a frame is none.
+
+mod hand;
 
 use std::fmt;
 use std::io::Cursor;
@@ -63,8 +70,9 @@ use std::io::Cursor;
 use image::{ImageFormat, ImageReader};
 use serde_json::{json, Value};
 
+use super::succession::{Roster, Word};
 use super::{
-    hex, unhex, unhex_all, Member, Programme, Reacted, Reactions, Recording, Reply, Requested, Song, Tally,
+    hex, unhex, unhex_all, Estate, Invite, Member, Programme, Reacted, Reactions, Recording, Reply, Requested, Song, Tally,
     HASH_LENGTH, MOST_COVER, MOST_LISTED, MOST_REACTED, SECRET_LENGTH,
 };
 use crate::library::{Gain, Gains, TrackIdentity};
@@ -90,6 +98,8 @@ const VOTES: u64 = 1;
 const REACTS: u64 = 1;
 /// The version of how trusted friends are spoken of.
 const FRIENDS: u64 = 1;
+/// The version of how a room goes to another host.
+const HANDS: u64 = 1;
 /// The bytes of what a guest greets with as it asks, and of a letter
 /// between friends, at most: neither is ever longer.
 const MOST_GREETING: usize = 2048;
@@ -150,6 +160,14 @@ pub(super) enum Frame {
         /// The guest's player knows of trusted friends: what it greets the
         /// host with, should that be one.
         friends: Option<Sealed>,
+        /// The guest's player knows how a room goes to another host.
+        hands: bool,
+        /// It is a member of the room, whose key it asks under, and was away
+        /// or follows the room to this host: the secret is none then.
+        back: bool,
+        /// It was given this by the host of a room, to come into the one that
+        /// host opened in its place unasked.
+        pass: Option<[u8; SECRET_LENGTH]>,
     },
     Accepted {
         host: String,
@@ -164,10 +182,30 @@ pub(super) enum Frame {
         reacts: bool,
         /// The host's player knows of trusted friends.
         friends: bool,
+        /// Who is in the room and the host's own number in it, by a host that
+        /// knows how a room goes to another.
+        roster: Option<(Roster, u64)>,
+    },
+    /// The first thing said on a line between two members, by whoever made it.
+    Hello,
+    /// What a member says about who hosts the room.
+    Hand(Word),
+    /// What a guest that hosts next takes over.
+    Estate(Estate),
+    /// The host put this guest out, whose goodbye is waited for.
+    TurnedOut,
+    /// The host opened another room in place of this one, which stands still:
+    /// the way into it, and what lets this guest in there unasked.
+    Moved {
+        invite: Invite,
+        pass: [u8; SECRET_LENGTH],
     },
     /// A letter from one end to the other about their being friends.
     Friend(Sealed),
-    Declined,
+    Declined {
+        /// Not the host's user's word: the room stands still.
+        still: bool,
+    },
     Told(Programme),
     /// The cover of what plays, a JPEG, or that it has none.
     Cover(Option<Vec<u8>>),
@@ -292,6 +330,9 @@ impl Frame {
                 reacts,
                 votes,
                 friends,
+                hands,
+                back,
+                pass,
             } => json!({
                 "is": "ask",
                 "secret": hex(secret),
@@ -302,6 +343,9 @@ impl Frame {
                 "reacts": reacts.then_some(REACTS),
                 "votes": votes.then_some(VOTES),
                 "friends": friends.as_ref().map(|greeting| &greeting.0),
+                "hands": hands.then_some(HANDS),
+                "back": back.then_some(true),
+                "pass": pass.as_ref().map(|pass| hex(pass)),
             }),
             Self::Accepted {
                 host,
@@ -310,6 +354,7 @@ impl Frame {
                 me,
                 reacts,
                 friends,
+                roster,
             } => json!({
                 "is": "accepted",
                 "host": host,
@@ -319,7 +364,17 @@ impl Frame {
                 "you": me,
                 "reacts": reacts.then_some(REACTS),
                 "friends": friends.then_some(FRIENDS),
+                "hands": roster.as_ref().map(|_| HANDS),
+                "roster": roster.as_ref().map(|(roster, _)| hand::roster(roster)),
+                "number": roster.as_ref().map(|(_, host)| host),
             }),
+            Self::Hello => json!({ "is": "hello" }),
+            Self::Hand(word) => json!({ "is": "hand", "word": hand::word(word) }),
+            Self::Estate(estate) => hand::estate(estate),
+            Self::TurnedOut => json!({ "is": "out" }),
+            Self::Moved { invite, pass } => {
+                json!({ "is": "moved", "invite": invite.to_string(), "pass": hex(pass) })
+            }
             Self::Friend(letter) => json!({ "is": "friend", "say": letter.0 }),
             Self::Vote { play, skip } => json!({ "is": "vote", "play": play, "skip": skip }),
             Self::React { play, reactions } => json!({
@@ -344,16 +399,11 @@ impl Frame {
                     "album": told(gains.album),
                 })
             }
-            Self::Named { track, song } => json!({
-                "is": "named",
-                "track": track,
-                "title": song.title,
-                "artist": song.artist,
-                "album": song.album,
-                "isrc": song.isrc,
-                "recording": song.recording_id,
-                "duration": song.duration_ms,
-            }),
+            Self::Named { track, song } => {
+                let mut told = identity(song);
+                (told["is"], told["track"]) = ("named".into(), (*track).into());
+                told
+            }
             Self::Own { track } => json!({ "is": "own", "track": track }),
             Self::Sum { track, hash } => {
                 json!({ "is": "sum", "track": track, "sha256": hex(hash) })
@@ -410,7 +460,7 @@ impl Frame {
                 index,
                 track,
             } => json!({ "is": "fetch", "request": request, "index": index, "track": track }),
-            Self::Declined => json!({ "is": "declined" }),
+            Self::Declined { still } => json!({ "is": "declined", "still": still.then_some(true) }),
             Self::Told(programme) => json!({
                 "is": "told",
                 "playing": programme.playing.as_ref().map(song),
@@ -461,6 +511,9 @@ impl Frame {
                 friends: text("friends")
                     .filter(|greeting| greeting.len() <= MOST_GREETING)
                     .map(Sealed),
+                hands: number("hands") == Some(HANDS),
+                back: flag("back").unwrap_or(false),
+                pass: text("pass").and_then(|pass| unhex(&pass)),
             }),
             "accepted" => Some(Self::Accepted {
                 host: text("host")?,
@@ -469,6 +522,18 @@ impl Frame {
                 me: number("you").filter(|_| number("plays") == Some(PLAYS)),
                 reacts: number("reacts") == Some(REACTS),
                 friends: number("friends") == Some(FRIENDS),
+                roster: match number("hands") == Some(HANDS) {
+                    true => said.get("roster").and_then(hand::read_roster).zip(number("number")),
+                    false => None,
+                },
+            }),
+            "hello" => Some(Self::Hello),
+            "hand" => Some(Self::Hand(hand::read_word(said.get("word")?)?)),
+            "estate" => Some(Self::Estate(hand::read_estate(&said)?)),
+            "out" => Some(Self::TurnedOut),
+            "moved" => Some(Self::Moved {
+                invite: Invite::read(said.get("invite")?.as_str()?)?,
+                pass: unhex(said.get("pass")?.as_str()?)?,
             }),
             "friend" => text("say")
                 .filter(|letter| letter.len() <= MOST_LETTER)
@@ -503,14 +568,7 @@ impl Frame {
             }),
             "named" => Some(Self::Named {
                 track: track()?,
-                song: TrackIdentity {
-                    title: named(&said, "title")??,
-                    artist: named(&said, "artist")?,
-                    album: named(&said, "album")?,
-                    isrc: code(&said, "isrc"),
-                    recording_id: code(&said, "recording"),
-                    duration_ms: number("duration"),
-                },
+                song: read_identity(&said)?,
             }),
             "own" => Some(Self::Own { track: track()? }),
             "sum" => Some(Self::Sum {
@@ -574,7 +632,9 @@ impl Frame {
                 index: small("index")?,
                 track: track()?,
             }),
-            "declined" => Some(Self::Declined),
+            "declined" => Some(Self::Declined {
+                still: flag("still").unwrap_or(false),
+            }),
             "told" => {
                 let playing = match said.get("playing")? {
                     Value::Null => None,
@@ -694,6 +754,29 @@ pub(super) fn tellable(song: &TrackIdentity) -> bool {
         && name(&song.album)
         && code(&song.isrc)
         && code(&song.recording_id)
+}
+
+/// What tells a song from others, as it is told.
+fn identity(song: &TrackIdentity) -> Value {
+    json!({
+        "title": song.title,
+        "artist": song.artist,
+        "album": song.album,
+        "isrc": song.isrc,
+        "recording": song.recording_id,
+        "duration": song.duration_ms,
+    })
+}
+
+fn read_identity(said: &Value) -> Option<TrackIdentity> {
+    Some(TrackIdentity {
+        title: named(said, "title")??,
+        artist: named(said, "artist")?,
+        album: named(said, "album")?,
+        isrc: code(said, "isrc"),
+        recording_id: code(said, "recording"),
+        duration_ms: said.get("duration").and_then(Value::as_u64),
+    })
 }
 
 /// What is told as an ISRC or as a recording's id, under `key`: none for
@@ -947,6 +1030,9 @@ mod tests {
                 reacts: true,
                 votes: true,
                 friends: Some(Sealed("5e".repeat(1024))),
+                hands: true,
+                back: false,
+                pass: None,
             },
             Frame::Ask {
                 secret: [0xa5; SECRET_LENGTH],
@@ -957,6 +1043,9 @@ mod tests {
                 reacts: false,
                 votes: false,
                 friends: None,
+                hands: false,
+                back: false,
+                pass: None,
             },
             Frame::Named {
                 track: 3,
@@ -977,6 +1066,7 @@ mod tests {
                 me: Some(3),
                 reacts: true,
                 friends: true,
+                roster: None,
             },
             Frame::Accepted {
                 host: "Studio".to_owned(),
@@ -985,9 +1075,10 @@ mod tests {
                 me: None,
                 reacts: false,
                 friends: false,
+                roster: None,
             },
             Frame::Friend(Sealed("wish".to_owned())),
-            Frame::Declined,
+            Frame::Declined { still: false },
             Frame::Offer {
                 track: 7,
                 size: 31_457_280,
@@ -1037,7 +1128,7 @@ mod tests {
                 play: 12,
                 by: vec![
                     Reacted {
-                        member: member(Member::HOST, "Studio"),
+                        member: member(Member::FIRST, "Studio"),
                         reactions: Reactions::of([2].into_iter()),
                     },
                     Reacted {
@@ -1269,6 +1360,7 @@ mod tests {
             me: None,
             reacts: false,
             friends: false,
+            roster: None,
         };
         assert_eq!(
             Frame::read(br#"{"is":"accepted","host":"Studio"}"#),
@@ -1290,6 +1382,9 @@ mod tests {
             reacts: true,
             votes: true,
             friends: Some(Sealed("5e".repeat(1024))),
+            hands: true,
+            back: false,
+            pass: None,
         };
         let said: Value = serde_json::from_slice(body(&ask.written())).unwrap();
         assert_eq!(said["is"], "ask");
@@ -1360,6 +1455,9 @@ mod tests {
             reacts: false,
             votes: false,
             friends: None,
+            hands: false,
+            back: false,
+            pass: None,
         };
         let accepted = |sound| Frame::Accepted {
             host: "Studio".to_owned(),
@@ -1368,6 +1466,7 @@ mod tests {
             me: None,
             reacts: false,
             friends: false,
+            roster: None,
         };
         let reply = |reply| Frame::Reply { request: 5, reply };
         let two = Requested {
@@ -1391,7 +1490,7 @@ mod tests {
             ),
             (r#"{"host":"Studio","is":"accepted","keeping":true,"sound":1}"#, accepted(true)),
             (r#"{"host":"Studio","is":"accepted","keeping":false,"sound":null}"#, accepted(false)),
-            (r#"{"is":"declined"}"#, Frame::Declined),
+            (r#"{"is":"declined"}"#, Frame::Declined { still: false }),
             (r#"{"is":"told","people":[],"playing":null}"#, Frame::Told(Programme::default())),
             (
                 r#"{"is":"told","people":["Ada","Bö"],"playing":{"album":"Songs","artist":"Someone \"S\" Else\n","title":"Thrée","year":null}}"#,
@@ -1543,8 +1642,10 @@ mod tests {
         // own copies are played, which is said to be not, and for the
         // numbers of members and plays, for who asked for what plays and
         // for reactions, of which there are none.
-        const BEYOND: [&str; 9] =
-            ["own", "plays", "you", "play", "members", "by", "reacts", "votes", "friends"];
+        const BEYOND: [&str; 15] = [
+            "own", "plays", "you", "play", "members", "by", "reacts", "votes", "friends", "hands", "back", "pass",
+            "roster", "number", "still",
+        ];
         let released = wrote_0_1_14();
         let (mut asked, mut requested) = (None, None);
         for (released, frame) in &released {
@@ -1567,6 +1668,9 @@ mod tests {
             reacts: true,
             votes: true,
             friends: Some(Sealed("5e".repeat(1024))),
+            hands: true,
+            back: false,
+            pass: None,
         };
         for own in [false, true] {
             let said = said(&ask(own));
@@ -1927,6 +2031,9 @@ mod tests {
             reacts: true,
             votes: true,
             friends,
+            hands: true,
+            back: false,
+            pass: None,
         };
         // A host of any version reads this much as it is asked.
         assert!(ask(Some(sealed(MOST_GREETING))).written().len() < 3072);

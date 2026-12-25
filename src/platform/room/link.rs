@@ -3,8 +3,9 @@
 //! through the routers between the two where that works, through n0's
 //! relays where it does not; either way only the two read what is sent.
 //!
-//! The host's endpoint lives as long as its room, under a key made for it:
-//! an invite is of no use once its room is closed. A guest connects, shows
+//! A player's endpoint lives from when it opens a room or asks to come into
+//! one until it leaves, under a key made for that: an invite is of no use
+//! once its host hosts no longer. A guest connects, shows
 //! the invite's secret ([`Frame::Ask`]) and waits for the host's user. Who
 //! does not show the secret is turned away unasked, and nobody is told
 //! anything of the room before the host accepts them.
@@ -39,6 +40,11 @@
 //! ([`trust`]): what they write of it goes between the other frames, on the
 //! same stream.
 //!
+//! When the host is gone, or gives the room to a guest, the others go on
+//! with the next one ([`handing`]): [`carries`] has this player host and
+//! follow in turns. A member comes back to its host, or to the next one, by
+//! the key it was let in under, and nobody is asked again.
+//!
 //! Whoever connects is another player too, and one that has shown nothing
 //! yet. An endpoint takes of a connection only what a room's own end
 //! sends, and says so as the connection is made ([`host_transport`],
@@ -49,6 +55,7 @@
 //! The link's thread waits for a room to be opened or joined, and runs a
 //! runtime only while there is one.
 
+mod handing;
 mod trust;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -56,28 +63,31 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use iroh::endpoint::{
-    presets, ApplicationClose, Builder, Connection, ConnectionError, Incoming, QuicTransportConfig,
+    presets, ApplicationClose, Builder, ConnectOptions, Connection, ConnectionError, QuicTransportConfig,
     RecvStream, SendStream, VarInt,
 };
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::{channel, unbounded_channel, Sender, UnboundedReceiver, UnboundedSender};
-use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, watch, OwnedSemaphorePermit};
 use tokio::time::{timeout, MissedTickBehavior};
 
 use super::friends::{Book, Meeting, News, Role, Standing, Together, Word, RECOGNISE_TIME};
+use super::succession::{self, Input, MemberId, News as Turns, Roster, Stand as Stance, Word as Say};
 use super::wire::{self, Frame, Sealed, Stand};
 use super::{
-    note, Carrying, Command, Entered, Event, Heard, Invite, Member, Mine, Programme, Reactions, Reply, Requested, Timing,
+    note, Carrying, Command, Entered, Estate, Event, Hands, Heard, Invite, Member, Mine, Programme, Reactions,
+    Reply, Requested, Timing,
     COVER_SIDE, HASH_LENGTH, KEY_LENGTH, MOST_ARRIVED, MOST_COVER, MOST_LISTED, MOST_PLAYS,
-    MOST_REQUESTS, MOST_TRACK, SECRET_LENGTH,
+    MOST_REQUESTS, MOST_TRACK, SECRET_LENGTH, HOST_PEER,
 };
 use crate::audio::{Arriving, Clock, Timeline};
 use crate::library::{Gains, TrackIdentity};
+use handing::{standby, Arrival, Handing, Hold, Places};
 use trust::{coming, Coming, Trusting, Waiting};
 
 /// What the two ends of a room's connection agree to speak.
@@ -89,6 +99,10 @@ const FULL: u32 = 2;
 const REMOVED: u32 = 3;
 const CLOSED: u32 = 4;
 const TOO_MUCH: u32 = 5;
+/// Who is asked hosts no room, or none any more, or not at this moment.
+const NOT_HOST: u32 = 6;
+/// The member is on another connection by now.
+const ELSEWHERE: u32 = 7;
 /// Why a file's stream was cut short: its guest wants other bytes, or the
 /// host has the file no more.
 const MOVED_ON: u32 = 1;
@@ -173,6 +187,25 @@ const REACTS_EVERY: Duration = Duration::from_millis(500);
 /// ([`FRAMES_A_SECOND`]), and holds up nothing else it is told.
 const RELAYED_AT_ONCE: u32 = 24;
 const RELAYED_EVERY: Duration = Duration::from_millis(125);
+/// How long the last words have to go out before a connection is closed, which
+/// takes with it what is on its way; and how long a guest that was put out
+/// has to say goodbye.
+const FLUSH_TIME: Duration = Duration::from_millis(200);
+const GOODBYE_TIME: Duration = Duration::from_secs(2);
+/// How long a room that is over goes on telling so to its others.
+const LINGER_TIME: Duration = Duration::from_secs(4);
+/// How long a player that takes a room over has to play something, before its
+/// guests are told that nothing plays.
+const TAKES_TIME: Duration = Duration::from_secs(3);
+/// How often a guest that lost its host's connection tries for another.
+const REJOIN_TIME: Duration = Duration::from_secs(1);
+const REJOIN_PATIENCE: Duration = Duration::from_secs(5);
+/// How many tracks one connection may name: the next one's are numbered from
+/// there on for this player, as each host counts for itself.
+const TRACKS_A_VISIT: u32 = 100_000;
+/// The files a guest keeps of the connections before, at most, to know them
+/// again when they are offered once more.
+const MOST_HELD: usize = 64;
 /// How long the link's runtime has to wind down once its room is left.
 const SHUTDOWN_TIME: Duration = Duration::from_secs(2);
 /// How often a host looks where what plays is; how far from where it last
@@ -204,10 +237,13 @@ const MOST_POSITION: u64 = 24 * 3600 * 1_000_000;
 const MOST_APART: Duration = Duration::from_secs(600);
 
 const OFFLINE: &str = "The room could not be opened: the network could not be reached.";
-const UNREACHED: &str = "The room could not be reached. Its host may have closed it, or be \
-                         offline.";
+const UNREACHED: &str = "The room could not be reached. Its host may have closed it or handed it \
+                         on, or be offline.";
 const LOST: &str = "The connection to the room was lost.";
 const DECLINED: &str = "The host declined.";
+const STANDS_STILL: &str = "The room is waiting for others who lost their connection. Try again in a \
+                            moment.";
+pub(super) const NOBODY_HOSTS: &str = "The host is gone and nobody else hosts, so the room is over.";
 const WRONG: &str = "That join code is not for the room its host has open.";
 const CROWDED: &str = "The room is full.";
 pub(super) const HOST_CLOSED: &str = "The host closed the room.";
@@ -303,6 +339,96 @@ pub(super) fn run(
     }
 }
 
+/// Who this player is in a room, whatever becomes of who hosts it.
+struct Me {
+    session: u64,
+    name: String,
+    /// Where the files the room sends are put.
+    folder: PathBuf,
+    /// It plays its own copy of what the room plays, when it has one.
+    own: bool,
+    book: Book,
+    clock: Clock,
+}
+
+/// This player's seat in a room others can host, for as long as it is in it.
+struct Seat {
+    endpoint: Endpoint,
+    handing: Arc<Handing>,
+    turns: UnboundedReceiver<Turns>,
+    /// Where those go who ask to come into a room this player hosts, while it
+    /// does.
+    arrivals: Arc<Mutex<Option<UnboundedSender<Arrival>>>>,
+    tasks: [tokio::task::JoinHandle<()>; 2],
+}
+
+impl Seat {
+    fn new(
+        endpoint: Endpoint,
+        places: &Places,
+        (handing, turns): (Arc<Handing>, UnboundedReceiver<Turns>),
+    ) -> Self {
+        let arrivals = Arc::default();
+        let taking = handing::takes_in(endpoint.clone(), Arc::clone(&handing), Arc::clone(&arrivals));
+        let going = handing::goes_on(endpoint.clone(), Arc::clone(&handing), places.clone());
+        Self {
+            endpoint,
+            handing,
+            turns,
+            arrivals,
+            tasks: [tokio::spawn(taking), tokio::spawn(going)],
+        }
+    }
+
+    /// Of a room this player opened, in which members have numbers after
+    /// `given`.
+    fn opened(endpoint: Endpoint, places: &Places, me: MemberId, given: MemberId) -> Self {
+        let handing = Handing::opened(succession::Member {
+            id: me,
+            standby: standby(endpoint.id()),
+            trusted: false,
+            able: true,
+        });
+        handing.0.is_given(given);
+        Self::new(endpoint, places, handing)
+    }
+
+    fn arrive_at(&self, to: Option<UnboundedSender<Arrival>>) {
+        *self.arrivals.lock().unwrap_or_else(PoisonError::into_inner) = to;
+    }
+
+    /// Goes on for a moment, for the others to hear that the room is over
+    /// here, and is no more.
+    async fn lingers(self) {
+        tokio::time::sleep(LINGER_TIME).await;
+        self.endpoint.close().await;
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+        self.handing.leaves();
+    }
+}
+
+/// What becomes of a player's part in a room.
+enum Turn {
+    /// It is left: for this, when that is the next room.
+    Left(Option<Command>),
+    /// It is over, and nobody left it.
+    Over,
+    /// This player hosts from here on.
+    Hosts,
+    /// It is a guest of this member from here on.
+    Follows(MemberId),
+    /// It hosts another in place of this one, which this is the seat in, and
+    /// lets in who shows one of these.
+    Reopened(Box<Seat>, Invite, Vec<([u8; SECRET_LENGTH], MemberId)>),
+}
+
 /// Carries the room `first` opens or joins until it is left: what it was
 /// left for, when that is the next room.
 async fn room(
@@ -311,11 +437,14 @@ async fn room(
     emit: &mut impl FnMut(Event) -> bool,
     (clock, book): (&Clock, &Book),
 ) -> Option<Command> {
+    let places = places();
     match first {
         Command::Open {
             session,
             name,
             keeping,
+            folder,
+            own,
         } => match until_left(commands, open()).await {
             Err(next) => next.map(|next| *next),
             Ok(Err(why)) => {
@@ -328,17 +457,15 @@ async fn room(
             }
             Ok(Ok((endpoint, secret))) => {
                 note("the room is open");
-                let invite = Invite {
-                    host: *endpoint.id().as_bytes(),
-                    secret,
-                };
-                let hosting = Hosting {
+                let me = Me {
+                    session,
                     name,
-                    keeping,
-                    clock: clock.clone(),
+                    folder,
+                    own,
                     book: book.clone(),
+                    clock: clock.clone(),
                 };
-                let next = host(endpoint, session, invite, hosting, commands, emit).await;
+                let next = opened(endpoint, places, me, (secret, keeping), commands, emit).await;
                 note("the room is closed");
                 next
             }
@@ -352,18 +479,10 @@ async fn room(
         } => {
             let bound = until_left(commands, async {
                 let host = EndpointId::from_bytes(&invite.host).map_err(|_| WRONG.to_owned())?;
-                let host = match nearby() {
-                    Some(at) => EndpointAddr::new(host).with_ip_addr(at),
-                    None => host.into(),
-                };
-                let endpoint = builder()
-                    .transport_config(guest_transport())
-                    .bind()
-                    .await
-                    .map_err(|error| {
-                        note(format_args!("the endpoint to join with did not start: {error}"));
-                        UNREACHED.to_owned()
-                    })?;
+                let endpoint = bind().await.map_err(|error| {
+                    note(format_args!("the endpoint to join with did not start: {error}"));
+                    UNREACHED.to_owned()
+                })?;
                 Ok::<_, String>((endpoint, host))
             })
             .await;
@@ -377,37 +496,174 @@ async fn room(
                     None
                 }
                 Ok(Ok((endpoint, host))) => {
-                    let asking = Asking {
-                        host,
-                        secret: invite.secret,
+                    let me = Me {
+                        session,
                         name,
-                        patience: CONNECT_TIME,
                         folder,
                         own,
                         book: book.clone(),
+                        clock: clock.clone(),
                     };
-                    guest(endpoint, asking, session, commands, emit).await
+                    let asking = Asking {
+                        host: invited(&places, host),
+                        secret: invite.secret,
+                        pass: None,
+                        back: false,
+                        patience: CONNECT_TIME,
+                    };
+                    joined(endpoint, places, me, asking, commands, emit).await
                 }
             }
         }
-        Command::Answer { .. }
-        | Command::Remove(_)
-        | Command::Trust { .. }
-        | Command::Tell(_)
-        | Command::Show(_)
-        | Command::Carry { .. }
-        | Command::Name(_)
-        | Command::Own { .. }
-        | Command::Reacted { .. }
-        | Command::React { .. }
-        | Command::Vote { .. }
-        | Command::Gains(_)
-        | Command::Keeping(_)
-        | Command::Let { .. }
-        | Command::Request { .. }
-        | Command::Reply { .. }
-        | Command::Fetch { .. }
-        | Command::Leave => None,
+        _ => None,
+    }
+}
+
+/// Is in the room this player opened on `endpoint`, under an invite of this
+/// secret, until it leaves.
+async fn opened(
+    endpoint: Endpoint,
+    places: Places,
+    me: Me,
+    (secret, keeping): ([u8; SECRET_LENGTH], bool),
+    commands: &mut UnboundedReceiver<Command>,
+    emit: &mut impl FnMut(Event) -> bool,
+) -> Option<Command> {
+    let invite = Invite {
+        host: *endpoint.id().as_bytes(),
+        secret,
+    };
+    places.tell(&endpoint);
+    let seat = Seat::opened(endpoint, &places, Member::FIRST, Member::FIRST);
+    let part = Part::Hosts(Opening::First, invite, Vec::new());
+    carries(seat, part, (places, me, keeping, Visits::default()), commands, emit).await
+}
+
+/// Asks to be let into a room from `endpoint`, and is in it until it leaves.
+async fn joined(
+    endpoint: Endpoint,
+    places: Places,
+    me: Me,
+    asking: Asking,
+    commands: &mut UnboundedReceiver<Command>,
+    emit: &mut impl FnMut(Event) -> bool,
+) -> Option<Command> {
+    places.tell(&endpoint);
+    let mut visits = Visits::default();
+    match guest(Err(endpoint), To::Room(asking), (&places, &me), &mut visits, commands, emit).await {
+        (seat, Turn::Left(next)) => {
+            match seat {
+                Ok(seat) => seat.endpoint.close().await,
+                Err(endpoint) => endpoint.close().await,
+            }
+            next
+        }
+        (Ok(seat), Turn::Hosts) => {
+            let part = Part::Takes;
+            carries(seat, part, (places, me, false, visits), commands, emit).await
+        }
+        (seat, _) => {
+            if let Ok(seat) = seat {
+                return over(seat, commands).await;
+            }
+            None
+        }
+    }
+}
+
+/// How a host comes to host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opening {
+    /// It opened the room.
+    First,
+    /// It took the room over.
+    Takes,
+    /// It opened this one in place of one that stood still.
+    Again,
+}
+
+/// What a player is about in its room.
+enum Part {
+    Hosts(Opening, Invite, Vec<([u8; SECRET_LENGTH], MemberId)>),
+    /// It hosts from here on, under an invite of its own.
+    Takes,
+    Follows(MemberId),
+}
+
+/// Has the player host and follow in turns, as it comes, until it is in the
+/// room no more.
+async fn carries(
+    mut seat: Seat,
+    mut part: Part,
+    (places, me, keeping, mut visits): (Places, Me, bool, Visits),
+    commands: &mut UnboundedReceiver<Command>,
+    emit: &mut impl FnMut(Event) -> bool,
+) -> Option<Command> {
+    loop {
+        let turn = match part {
+            Part::Hosts(opening, invite, passes) => {
+                let hosting = Hosting {
+                    opening,
+                    invite,
+                    passes,
+                    keeping,
+                };
+                host(&mut seat, &places, &me, hosting, commands, emit).await
+            }
+            Part::Takes => {
+                let mut secret = [0; SECRET_LENGTH];
+                if let Err(error) = getrandom::fill(&mut secret) {
+                    note(format_args!("no randomness for an invite: {error}"));
+                    seat.handing.step(Input::Closes);
+                    Turn::Over
+                } else {
+                    let invite = Invite {
+                        host: *seat.endpoint.id().as_bytes(),
+                        secret,
+                    };
+                    part = Part::Hosts(Opening::Takes, invite, Vec::new());
+                    continue;
+                }
+            }
+            Part::Follows(member) => {
+                let to = To::Member(member);
+                let (stays, turn) = guest(Ok(seat), to, (&places, &me), &mut visits, commands, emit).await;
+                match stays {
+                    Ok(stays) => seat = stays,
+                    Err(endpoint) => {
+                        endpoint.close().await;
+                        return match turn {
+                            Turn::Left(next) => next,
+                            _ => None,
+                        };
+                    }
+                }
+                turn
+            }
+        };
+        part = match turn {
+            Turn::Left(next) => {
+                seat.endpoint.close().await;
+                return next;
+            }
+            Turn::Over => return over(seat, commands).await,
+            Turn::Hosts => Part::Takes,
+            Turn::Follows(member) => Part::Follows(member),
+            Turn::Reopened(new, invite, passes) => {
+                let old = std::mem::replace(&mut seat, *new);
+                tokio::spawn(old.lingers());
+                Part::Hosts(Opening::Again, invite, passes)
+            }
+        };
+    }
+}
+
+/// The room is over, and goes on telling so for a moment, unless another is
+/// opened or joined meanwhile.
+async fn over(seat: Seat, commands: &mut UnboundedReceiver<Command>) -> Option<Command> {
+    match until_left(commands, seat.lingers()).await {
+        Ok(()) => None,
+        Err(next) => next.map(|next| *next),
     }
 }
 
@@ -426,26 +682,8 @@ async fn until_left<T>(
                 Some(next @ (Command::Open { .. } | Command::Join { .. })) => {
                     return Err(Some(Box::new(next)));
                 }
-                // Asked of a room that is not there yet.
-                Some(
-                    Command::Answer { .. }
-                    | Command::Remove(_)
-                    | Command::Trust { .. }
-                    | Command::Tell(_)
-                    | Command::Show(_)
-                    | Command::Carry { .. }
-                    | Command::Name(_)
-                    | Command::Own { .. }
-                    | Command::Reacted { .. }
-                    | Command::React { .. }
-                    | Command::Vote { .. }
-                    | Command::Gains(_)
-                    | Command::Keeping(_)
-                    | Command::Let { .. }
-                    | Command::Request { .. }
-                    | Command::Reply { .. }
-                    | Command::Fetch { .. },
-                ) => {}
+                // Asked of a room that is not there yet, or any more.
+                Some(_) => {}
             },
         }
     }
@@ -472,6 +710,41 @@ fn builder() -> Builder {
     }
 }
 
+/// Where a room's members find each other.
+fn places() -> Places {
+    match nearby() {
+        Some(at) => {
+            Places::Folder(std::env::temp_dir().join(format!("618player-room-{}", at.port())))
+        }
+        None => Places::Lookup,
+    }
+}
+
+/// Where the host of an invite is: in a build that keeps rooms to this
+/// computer, by the port a room is opened on when it does not tell itself.
+fn invited(places: &Places, host: EndpointId) -> EndpointAddr {
+    let told = places.at(host);
+    match nearby() {
+        Some(at) if told.addrs.is_empty() => told.with_ip_addr(at),
+        _ => told,
+    }
+}
+
+/// A guest's endpoint, under a key made for the room it asks to come into.
+/// Others in that room may reach it as a host's is once it may be one.
+async fn bind() -> Result<Endpoint, String> {
+    let bound = builder()
+        .alpns(alpns())
+        .transport_config(host_transport())
+        .bind()
+        .await;
+    bound.map_err(|error| error.to_string())
+}
+
+fn alpns() -> Vec<Vec<u8>> {
+    vec![ALPN.to_vec(), handing::ALPN.to_vec()]
+}
+
 /// A host's endpoint, under a key of its own, once it can be found from
 /// outside; and the secret of its room's invite.
 async fn open() -> Result<(Endpoint, [u8; SECRET_LENGTH]), String> {
@@ -480,9 +753,14 @@ async fn open() -> Result<(Endpoint, [u8; SECRET_LENGTH]), String> {
         .map_err(|error| format!("The system gave no randomness for an invite: {error}"))?;
     let unopened = |error: &dyn std::fmt::Display| format!("The room could not be opened: {error}");
     let builder = builder()
-        .alpns(vec![ALPN.to_vec()])
+        .alpns(alpns())
         .transport_config(host_transport());
+    // The port is the first room's, as long as that is there.
     if let Some(at) = nearby() {
+        let at = match std::net::UdpSocket::bind(at) {
+            Err(_) => SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            Ok(_) => at,
+        };
         let builder = builder.clear_ip_transports().bind_addr(at);
         let endpoint = builder.map_err(|error| unopened(&error))?.bind().await;
         return Ok((endpoint.map_err(|error| unopened(&error))?, secret));
@@ -498,25 +776,53 @@ async fn open() -> Result<(Endpoint, [u8; SECRET_LENGTH]), String> {
     Ok((endpoint, secret))
 }
 
-/// What a host opens its room with.
+/// What a host hosts.
 struct Hosting {
-    /// What the host is called.
-    name: String,
+    opening: Opening,
+    invite: Invite,
     /// Its guests may keep what plays.
     keeping: bool,
-    /// Where the engine tells what is heard.
-    clock: Clock,
-    /// Whom this player's user trusts.
-    book: Book,
+    /// What each guest of the room this one is in place of shows to come in
+    /// unasked, and the number it had there.
+    passes: Vec<([u8; SECRET_LENGTH], MemberId)>,
 }
 
 /// Someone who showed the invite, as the host's loop keeps them.
 struct Peer {
     connection: Connection,
     /// The host's word, until it is given.
-    decide: Option<oneshot::Sender<bool>>,
+    decide: Option<oneshot::Sender<Answer>>,
     /// What the host asks of its task once it is let in.
     orders: UnboundedSender<Order>,
+    /// Its number in the room, once it is let in.
+    member: Option<MemberId>,
+    /// Its player knows how a room goes to another host.
+    hands: bool,
+    /// The host's user trusts it.
+    trusted: bool,
+    /// It was in the roster the members go by.
+    listed: bool,
+    /// Its connection is, which it may yet have another in place of.
+    gone: bool,
+}
+
+/// The host's word on one who asks.
+enum Answer {
+    /// It is in, as this member and under this number of the app's.
+    In(u64, MemberId),
+    Declined,
+    /// The room stands still.
+    Still,
+}
+
+/// How one who asks to come in has a right to: none by the invite alone,
+/// which its host is asked about.
+enum Right {
+    None,
+    /// It is a member of the room already.
+    Member(MemberId),
+    /// It was one, of this number, of the room this one is in place of.
+    Was(MemberId),
 }
 
 /// What a connection's task tells the host's loop.
@@ -527,8 +833,10 @@ enum Met {
         sound: bool,
         votes: bool,
         standing: Standing,
+        hands: bool,
+        right: Right,
         connection: Connection,
-        decide: oneshot::Sender<bool>,
+        decide: oneshot::Sender<Answer>,
         orders: UnboundedSender<Order>,
     },
     /// How the host's user and the guest's stand has changed.
@@ -563,7 +871,11 @@ enum Met {
         play: u64,
         skip: bool,
     },
-    Gone(u64),
+    /// The guest leaves the room for good.
+    Goodbye(u64),
+    /// The connection the guest had, of this [`Connection::stable_id`], is
+    /// over.
+    Gone(u64, usize),
 }
 
 /// What the host's loop asks of a guest's task.
@@ -576,6 +888,10 @@ enum Order {
     Fetch { request: u32, index: u32, to: PathBuf },
     /// What the host's user says about trusting the guest.
     Trust(Word),
+    /// The guest is out: it is told, and heard until it said goodbye.
+    TurnOut,
+    /// The host opened another room in place of this one.
+    Move(Invite, [u8; SECRET_LENGTH]),
 }
 
 /// What a guest asked its host to queue, as the guest's task keeps it
@@ -727,12 +1043,17 @@ struct Said {
     /// The frames that tell what everybody made of the last plays, by the
     /// play each is of: for the guests whose players know of reactions.
     reactions: BTreeMap<u64, Arc<[u8]>>,
+    /// The frame that tells what the next host takes over.
+    estate: Option<Arc<[u8]>>,
 }
 
 /// What every connection's task has of its room.
 #[derive(Clone)]
 struct Door {
     secret: [u8; SECRET_LENGTH],
+    passes: Arc<[([u8; SECRET_LENGTH], MemberId)]>,
+    /// Who is in the room, and whether this player hosts it at all.
+    handing: Arc<Handing>,
     /// What the host is called.
     name: Arc<str>,
     /// The host's own endpoint, and whom its user trusts.
@@ -744,16 +1065,16 @@ struct Door {
     opened: Instant,
 }
 
-/// Hosts the room of `invite` on `endpoint` until it is closed: what it
-/// was closed for, when that is the next room.
+/// Hosts the room this player has a `seat` in until it no longer does.
 async fn host(
-    endpoint: Endpoint,
-    session: u64,
-    invite: Invite,
+    seat: &mut Seat,
+    places: &Places,
+    me: &Me,
     hosting: Hosting,
     commands: &mut UnboundedReceiver<Command>,
     emit: &mut impl FnMut(Event) -> bool,
-) -> Option<Command> {
+) -> Turn {
+    let session = me.session;
     let mut emit = |heard| emit(Event { session, heard });
     let (met, mut meets) = unbounded_channel();
     let (say, said) = watch::channel(Said {
@@ -761,24 +1082,42 @@ async fn host(
         ..Said::default()
     });
     let opened = Instant::now();
+    let handing = Arc::clone(&seat.handing);
     let door = Door {
-        secret: invite.secret,
-        name: hosting.name.into(),
-        me: endpoint.id(),
-        book: hosting.book,
+        secret: hosting.invite.secret,
+        passes: hosting.passes.into(),
+        handing: Arc::clone(&handing),
+        name: me.name.as_str().into(),
+        me: seat.endpoint.id(),
+        book: me.book.clone(),
         met,
         said,
         opened,
     };
-    let admitting = Arc::new(Semaphore::new(MOST_ADMITTING));
+    let (arrives, mut arriving) = unbounded_channel();
+    seat.arrive_at(Some(arrives));
+    // Players from before a room could go to another host cannot follow it
+    // to this one.
+    if hosting.opening == Opening::Takes {
+        for member in handing.roster().members.iter().filter(|member| !member.able) {
+            handing.step(Input::Left { id: member.id });
+        }
+    }
     let mut peers: HashMap<u64, Peer> = HashMap::new();
-    let mut last_peer = 0;
+    let mut last_peer = HOST_PEER;
+    // Members that were put out while the room stood still, which is done
+    // once it goes on; and that it was given to another, who is not there yet.
+    let mut leaving: Vec<MemberId> = Vec::new();
+    let mut gave = false;
+    let (reopens, mut reopened) = unbounded_channel();
+    let mut reopening = false;
     let mut last_track = 0;
     // What songs the files the room carries are, as its player last said.
     let mut names: Vec<(PathBuf, TrackIdentity)> = Vec::new();
     // Where what plays was last said to be, and when it was said: nothing
     // plays in a room just opened, which goes without saying.
-    let mut stood = Some((None, opened));
+    let takes = hosting.opening == Opening::Takes;
+    let mut stood = (!takes).then_some((None, opened));
     // What the guests are still to be told everybody made of the last
     // plays: the last of it on each.
     let mut relayed: BTreeMap<u64, Arc<[u8]>> = BTreeMap::new();
@@ -792,10 +1131,14 @@ async fn host(
     let mut looking = tokio::time::interval(STAND_TIME);
     looking.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    let mut listening = emit(Heard::Opened(Ok(invite)));
-    let next = loop {
+    let mut listening = emit(match hosting.opening {
+        Opening::First => Heard::Opened(Ok(hosting.invite)),
+        Opening::Takes => Heard::Hosts(hosting.invite),
+        Opening::Again => Heard::Reopened(Ok(hosting.invite)),
+    });
+    let turn = loop {
         if !listening {
-            break None;
+            break Turn::Left(None);
         }
         // What waits goes on as the room looks where what plays is.
         // The votes and the reactions take turns, so that neither holds the
@@ -817,21 +1160,39 @@ async fn host(
         }
         tokio::select! {
             command = commands.recv() => match command {
-                None | Some(Command::Leave) => break None,
-                Some(next @ (Command::Open { .. } | Command::Join { .. })) => break Some(next),
+                None | Some(Command::Leave) => break Turn::Left(None),
+                Some(next @ (Command::Open { .. } | Command::Join { .. })) => break Turn::Left(Some(next)),
                 Some(Command::Answer { peer, accepted }) => {
-                    let decide = peers.get_mut(&peer).and_then(|peer| peer.decide.take());
-                    if let Some(decide) = decide {
-                        // Its task ended with its connection: it is gone.
-                        let _ = decide.send(accepted);
-                        if !accepted {
-                            peers.remove(&peer);
-                        }
+                    let Some(asks) = peers.get_mut(&peer) else { continue };
+                    let Some(decide) = asks.decide.take() else { continue };
+                    // Its task ended with its connection: it is gone.
+                    if !accepted {
+                        let _ = decide.send(Answer::Declined);
+                        peers.remove(&peer);
+                    } else if let Some(member) = lets_in(&handing, asks) {
+                        asks.member = Some(member);
+                        let _ = decide.send(Answer::In(peer, member));
+                        listening = emit(Heard::LetIn { peer, member });
+                    } else {
+                        let _ = decide.send(Answer::Still);
+                        peers.remove(&peer);
+                        listening = emit(Heard::Left(peer));
                     }
                 }
                 Some(Command::Remove(peer)) => {
-                    if let Some(peer) = peers.remove(&peer) {
-                        peer.connection.close(VarInt::from_u32(REMOVED), b"removed");
+                    let Some(out) = peers.remove(&peer) else { continue };
+                    if let Some(member) = out.member {
+                        handing.puts_out(member);
+                        if !handing.step(Input::Left { id: member }) {
+                            leaving.push(member);
+                        }
+                    }
+                    // One that knows how says goodbye, and then its connection
+                    // is closed.
+                    if out.hands && out.member.is_some() && !out.gone {
+                        let _ = out.orders.send(Order::TurnOut);
+                    } else {
+                        out.connection.close(VarInt::from_u32(REMOVED), b"removed");
                     }
                 }
                 Some(Command::Tell(programme)) => {
@@ -893,6 +1254,34 @@ async fn host(
                         relayed.pop_first();
                     }
                 }
+                Some(Command::Offer(to)) => {
+                    let member = to.map(|to| peers.get(&to).and_then(|peer| peer.member));
+                    let taken = match member {
+                        None => handing.step(Input::Offers(None)),
+                        Some(member) => member.is_some_and(|member| {
+                            handing.step(Input::Offers(Some(member)))
+                        }),
+                    };
+                    if let Some(to) = to.filter(|_| !taken) {
+                        listening = emit(Heard::Hands(Hands::NotGiven(to)));
+                    }
+                }
+                Some(Command::Estate(now)) => {
+                    let given = handing.given();
+                    let frame = Frame::Estate(Estate { given, ..now }).written().into();
+                    say.send_modify(|said| said.estate = Some(frame));
+                }
+                Some(Command::Reopen) if !reopening && !handing.hosts() => {
+                    reopening = true;
+                    let reopens = reopens.clone();
+                    tokio::spawn(async move {
+                        let _ = reopens.send(open().await);
+                    });
+                }
+                // Asked already, or of a room that goes on.
+                Some(Command::Reopen) => {}
+                // A guest's to say.
+                Some(Command::Host(_)) => {}
                 Some(Command::Trust { peer, word }) => {
                     if let Some(peer) = peers.get(&peer) {
                         let _ = peer.orders.send(Order::Trust(word));
@@ -920,11 +1309,34 @@ async fn host(
                 Some(Command::Request { .. }) => {}
             },
             _ = looking.tick() => {
+                let roster = handing.roster();
+                for peer in peers.values_mut() {
+                    peer.listed |= peer.member.is_some_and(|member| roster.get(member).is_some());
+                }
+                let out: Vec<u64> = peers
+                    .iter()
+                    .filter(|(_, peer)| {
+                        let is_in = peer.member.is_none_or(|member| roster.get(member).is_some());
+                        peer.gone && peer.listed && !is_in
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                for peer in out {
+                    peers.remove(&peer);
+                    listening &= emit(Heard::Left(peer));
+                }
+                // One who hosts no longer says nothing as one.
+                if !handing.hosts() {
+                    continue;
+                }
                 let playing = say.borrow().playing.clone();
                 let stand = match &playing {
+                    // Its guests hear a song of the host before, and this
+                    // one's own is on its way.
+                    None if stood.is_none() && opened.elapsed() < TAKES_TIME => None,
                     None => Some(None),
                     // Not said while the engine is still at the file before.
-                    Some(sent) => stand_of(&hosting.clock, sent, opened).map(Some),
+                    Some(sent) => stand_of(&me.clock, sent, opened).map(Some),
                 };
                 if let Some(stand) = stand.filter(|stand| moved(stood.as_ref(), stand)) {
                     stood = Some((stand, Instant::now()));
@@ -932,35 +1344,187 @@ async fn host(
                     say.send_modify(|said| said.stand = Some(frame));
                 }
             }
-            incoming = endpoint.accept() => {
-                let Some(incoming) = incoming else {
-                    note("the room's endpoint takes no more connections");
-                    break None;
+            Some((connection, permit)) = arriving.recv() => {
+                last_peer += 1;
+                tokio::spawn(admit(connection, last_peer, door.clone(), permit));
+            }
+            Some(turn) = seat.turns.recv() => {
+                let peer_of = |member| {
+                    let of = |(_, peer): &(&u64, &Peer)| peer.member == Some(member);
+                    peers.iter().find(of).map(|(id, _)| *id)
                 };
-                match Arc::clone(&admitting).try_acquire_owned() {
-                    Ok(permit) => {
-                        last_peer += 1;
-                        tokio::spawn(admit(incoming, last_peer, door.clone(), permit));
+                match turn {
+                    Turns::NotTaken(member) => {
+                        if let Some(peer) = peer_of(member) {
+                            listening = emit(Heard::Hands(Hands::NotTaken(peer)));
+                        }
                     }
-                    Err(_) => {
-                        note("a connection was refused: too many show the invite at once");
-                        incoming.refuse();
+                    Turns::NotGiven(member) => {
+                        if let Some(peer) = peer_of(member) {
+                            listening = emit(Heard::Hands(Hands::NotGiven(peer)));
+                        }
+                    }
+                    Turns::Gave(member) => {
+                        gave = true;
+                        if let Some(peer) = peer_of(member) {
+                            listening = emit(Heard::Hands(Hands::Gave(peer)));
+                        }
+                    }
+                    Turns::Paused => {
+                        note("the room stands still: too many are out of reach");
+                        // Nobody new comes in meanwhile, and whoever asks is
+                        // told why.
+                        let asking: Vec<u64> = peers
+                            .iter_mut()
+                            .filter_map(|(id, peer)| {
+                                let _ = peer.decide.take()?.send(Answer::Still);
+                                Some(*id)
+                            })
+                            .collect();
+                        for peer in asking {
+                            peers.remove(&peer);
+                            listening &= emit(Heard::Left(peer));
+                        }
+                        listening &= emit(Heard::Hands(Hands::Paused));
+                    }
+                    Turns::GoesOn => {
+                        note("the room goes on");
+                        gave = false;
+                        leaving.retain(|&id| !handing.step(Input::Left { id }));
+                        listening = emit(Heard::Hands(Hands::GoesOn));
+                        // What was held back meanwhile is told now.
+                        say.send_modify(|_| {});
+                    }
+                    Turns::Follows(member) => {
+                        note(format_args!("member {member} hosts the room from here on"));
+                        break Turn::Follows(member);
+                    }
+                    Turns::Over => {
+                        let why = if handing.is_closed() { HOST_CLOSED } else { NOBODY_HOSTS };
+                        emit(Heard::Ended(why.to_owned()));
+                        break Turn::Over;
+                    }
+                    // A guest's to know.
+                    Turns::Waiting(_)
+                    | Turns::StandsStill(_)
+                    | Turns::Back
+                    | Turns::Asking(_)
+                    | Turns::AskMe
+                    | Turns::AskNoMore
+                    | Turns::OfferedMe
+                    | Turns::OfferedNoMore
+                    | Turns::Hosts => {}
+                }
+            }
+            Some(opened) = reopened.recv() => {
+                reopening = false;
+                match opened {
+                    // It went on meanwhile, or another hosts it.
+                    Ok((endpoint, _)) if handing.hosts() || gave => {
+                        tokio::spawn(async move { endpoint.close().await });
+                    }
+                    Err(why) => listening = emit(Heard::Reopened(Err(why))),
+                    Ok((endpoint, secret)) => {
+                        places.tell(&endpoint);
+                        let invite = Invite {
+                            host: *endpoint.id().as_bytes(),
+                            secret,
+                        };
+                        // Who is there still comes along: told the way in
+                        // before this room is closed.
+                        let mut passes = Vec::new();
+                        for peer in peers.values().filter(|peer| peer.hands && !peer.gone) {
+                            let mut pass = [0; SECRET_LENGTH];
+                            if let (Some(member), Ok(())) = (peer.member, getrandom::fill(&mut pass)) {
+                                passes.push((pass, member));
+                                let _ = peer.orders.send(Order::Move(invite.clone(), pass));
+                            }
+                        }
+                        let new = Seat::opened(endpoint, places, handing.me, handing.given());
+                        tokio::time::sleep(FLUSH_TIME).await;
+                        break Turn::Reopened(Box::new(new), invite, passes);
                     }
                 }
             }
             Some(met) = meets.recv() => match met {
-                Met::Asked { peer, name, sound, votes, standing, connection, decide, orders } => {
-                    if peers.len() < MOST_PEOPLE {
-                        let decide = Some(decide);
-                        peers.insert(peer, Peer { connection, decide, orders });
-                        listening = emit(Heard::Asked { peer, name, sound, votes, standing });
-                    } else {
+                Met::Asked { peer, name, sound, votes, standing, hands, right, connection, decide, orders } => {
+                    let trusted = standing.friend.is_some();
+                    let mut new = Peer {
+                        connection,
+                        decide: Some(decide),
+                        orders,
+                        member: None,
+                        hands,
+                        trusted,
+                        listed: false,
+                        gone: false,
+                    };
+                    let had = match &right {
+                        Right::Member(member) => {
+                            let of = |(_, peer): &(&u64, &Peer)| peer.member == Some(*member);
+                            peers.iter().find(of).map(|(id, _)| *id)
+                        }
+                        _ => None,
+                    };
+                    if had.is_none() && peers.len() >= MOST_PEOPLE {
                         note(format_args!("connection {peer} was turned away: the room is full"));
-                        connection.close(VarInt::from_u32(FULL), b"full");
+                        new.connection.close(VarInt::from_u32(FULL), b"full");
+                        continue;
                     }
+                    let was = match right {
+                        Right::None if !handing.hosts() => {
+                            if let Some(decide) = new.decide.take() {
+                                let _ = decide.send(Answer::Still);
+                            }
+                            continue;
+                        }
+                        Right::None => {
+                            peers.insert(peer, new);
+                            listening = emit(Heard::Asked { peer, name, sound, votes, hands, standing });
+                            continue;
+                        }
+                        Right::Member(member) => {
+                            new.member = Some(member);
+                            new.listed = true;
+                            member
+                        }
+                        Right::Was(was) => {
+                            new.member = lets_in(&handing, &new);
+                            was
+                        }
+                    };
+                    let Some(member) = new.member else {
+                        if let Some(decide) = new.decide.take() {
+                            let _ = decide.send(Answer::Still);
+                        }
+                        continue;
+                    };
+                    handing.step(Input::Trusts(member, trusted));
+                    // The one that is there again is who it was.
+                    let known = had.unwrap_or(peer);
+                    if let Some(decide) = new.decide.take() {
+                        let _ = decide.send(Answer::In(known, member));
+                    }
+                    if let Some(before) = peers.insert(known, new) {
+                        before.connection.close(VarInt::from_u32(ELSEWHERE), b"elsewhere");
+                    }
+                    listening = emit(Heard::Returned {
+                        peer: known,
+                        member,
+                        was,
+                        name,
+                        sound,
+                        votes,
+                        hands,
+                        standing,
+                    });
                 }
                 Met::Trust { peer, standing, news } => {
-                    if peers.contains_key(&peer) {
+                    if let Some(known) = peers.get_mut(&peer) {
+                        known.trusted = standing.friend.is_some();
+                        if let Some(member) = known.member {
+                            handing.step(Input::Trusts(member, known.trusted));
+                        }
                         listening = emit(Heard::Trust { peer, standing, news });
                     }
                 }
@@ -985,20 +1549,77 @@ async fn host(
                         listening = emit(Heard::Voted { peer, play, skip });
                     }
                 }
-                Met::Gone(peer) => {
-                    // Not who was declined or removed: the app knows of those.
+                Met::Goodbye(peer) => {
                     if peers.remove(&peer).is_some() {
                         listening = emit(Heard::Left(peer));
                     }
                 }
+                Met::Gone(peer, connection) => {
+                    // Not who was declined or removed: the app knows of those.
+                    // Nor one that has another connection by now.
+                    let Some(gone) = peers.get_mut(&peer) else { continue };
+                    if gone.connection.stable_id() != connection {
+                        continue;
+                    }
+                    gone.gone = true;
+                    // One that can come back is waited for, for as long as
+                    // the members count it.
+                    if gone.hands && gone.member.is_some() {
+                        continue;
+                    }
+                    if let Some(id) = gone.member
+                        && !handing.step(Input::Left { id })
+                    {
+                        leaving.push(id);
+                    }
+                    peers.remove(&peer);
+                    listening = emit(Heard::Left(peer));
+                }
             },
         }
     };
-    for peer in peers.values() {
-        peer.connection.close(VarInt::from_u32(CLOSED), b"closed");
+    seat.arrive_at(None);
+    match &turn {
+        Turn::Left(_) => {
+            // The room ends for everybody with its host, unless that gave it
+            // to another: then only its own part does.
+            handing.step(Input::Closes);
+            // It may have been given away just now.
+            while let Ok(turn) = seat.turns.try_recv() {
+                gave = match turn {
+                    Turns::Gave(_) => true,
+                    Turns::GoesOn => false,
+                    _ => gave,
+                };
+            }
+            tokio::time::sleep(FLUSH_TIME).await;
+            let (code, why): (u32, &[u8]) = if gave { (0, b"") } else { (CLOSED, b"closed") };
+            for peer in peers.values() {
+                peer.connection.close(VarInt::from_u32(code), why);
+            }
+        }
+        // Players from before this cannot follow, and hear that it is over.
+        Turn::Follows(_) | Turn::Reopened(..) | Turn::Over | Turn::Hosts => {
+            for peer in peers.values().filter(|peer| !peer.hands || peer.member.is_none()) {
+                peer.connection.close(VarInt::from_u32(CLOSED), b"closed");
+            }
+            if matches!(turn, Turn::Reopened(..)) {
+                handing.step(Input::Closes);
+            }
+        }
     }
-    endpoint.close().await;
-    next
+    turn
+}
+
+/// Lets in who asks: its number in the room, when that can take it now.
+fn lets_in(handing: &Handing, asks: &Peer) -> Option<MemberId> {
+    let member = succession::Member {
+        id: handing.next_member(),
+        standby: standby(asks.connection.remote_id()),
+        trusted: asks.trusted,
+        able: asks.hands,
+    };
+    handing.step(Input::Joined(member)).then_some(member.id)
 }
 
 /// Where the file that plays is, by the host's clock, when it is the file
@@ -1051,11 +1672,8 @@ fn micros(time: Duration) -> u64 {
 /// friend when it says so, then waits for the host's word, and once let in
 /// is told what plays and shown its cover whenever they
 /// change, and sent its sound when its player has any.
-async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphorePermit) {
+async fn admit(connection: Connection, peer: u64, door: Door, permit: OwnedSemaphorePermit) {
     let asked = timeout(ASK_TIME, async {
-        let connection = incoming
-            .await
-            .map_err(|error| format!("its handshake failed: {error}"))?;
         // A guest speaks on the one stream it opens, and sends no file:
         // the endpoint's own word already ([`host_transport`]).
         connection.set_max_concurrent_uni_streams(VarInt::from_u32(0));
@@ -1065,11 +1683,11 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
             .await
             .map_err(|error| format!("it opened no stream: {error}"))?;
         let frame = read(&mut recv, MOST_ASK).await.ok_or("it did not ask")?;
-        Ok::<_, String>((connection, send, recv, frame))
+        Ok::<_, String>((send, recv, frame))
     })
     .await;
     drop(permit);
-    let (connection, mut send, recv, frame) = match asked {
+    let (mut send, recv, frame) = match asked {
         Ok(Ok(asked)) => asked,
         Ok(Err(why)) => {
             note(format_args!("connection {peer} came to nothing: {why}"));
@@ -1082,7 +1700,24 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
             return;
         }
     };
-    let (name, sound, own, plays, reacts, votes, friends) = match Frame::read(&frame) {
+    // A member of the room comes in by the key it asks under, as no other has
+    // it, and has no invite of a host that took the room over.
+    let member = door.handing.who(connection.remote_id());
+    let member = member.filter(|&member| !door.handing.is_put_out(member));
+    let knows = |secret: &[u8; SECRET_LENGTH], back: bool, pass: &Option<[u8; SECRET_LENGTH]>| {
+        if back {
+            return member.map(Right::Member);
+        }
+        if !same(secret, &door.secret) {
+            return None;
+        }
+        let was = pass.and_then(|pass| {
+            let of = |(known, _): &&([u8; SECRET_LENGTH], MemberId)| same(known, &pass);
+            door.passes.iter().find(of).map(|(_, was)| *was)
+        });
+        Some(was.map_or(Right::None, Right::Was))
+    };
+    let (name, sound, own, plays, reacts, votes, friends, hands, right) = match Frame::read(&frame) {
         Some(Frame::Ask {
             secret,
             name,
@@ -1092,7 +1727,18 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
             reacts,
             votes,
             friends,
-        }) if same(&secret, &door.secret) => (name, sound, own, plays, reacts, votes, friends),
+            hands,
+            back,
+            pass,
+        }) if (!back || door.handing.hosts()) && knows(&secret, back, &pass).is_some() => {
+            let right = knows(&secret, back, &pass).unwrap_or(Right::None);
+            (name, sound, own, plays, reacts, votes, friends, hands, right)
+        }
+        // It is a member, and this player hosts at some other time.
+        Some(Frame::Ask { back: true, .. }) if member.is_some() => {
+            connection.close(VarInt::from_u32(NOT_HOST), b"no host");
+            return;
+        }
         _ => {
             note(format_args!(
                 "connection {peer} was turned away: it did not show the room's invite"
@@ -1105,7 +1751,9 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
     let mut waiting = Waiting::new(recv);
     // One whose player knows of friends may be one, whatever it is called.
     let greeted = friends.filter(|_| sound).and_then(|greeting| {
-        let meeting = trust::meeting(&door.book, &connection, door.me, Role::Host, &door.secret, &name);
+        // Of a member that is back there is no invite either end goes by.
+        let secret = if matches!(right, Right::Member(_)) { NO_SECRET } else { door.secret };
+        let meeting = trust::meeting(&door.book, &connection, door.me, Role::Host, &secret, &name);
         meeting.map(|meeting| (meeting, greeting))
     });
     let mut meeting = None;
@@ -1147,6 +1795,8 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
         // Without sound, nothing it says is heard.
         votes: votes && sound,
         standing,
+        hands: hands && sound,
+        right,
         connection: connection.clone(),
         decide,
         orders: order,
@@ -1155,13 +1805,14 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
         return;
     }
     note(format_args!("connection {peer} showed the invite and asks to be let in"));
-    let accepted = loop {
+    let id = connection.stable_id();
+    let answer = loop {
         tokio::select! {
             // No word: the room is full, or closed.
-            decided = &mut decided => break decided.unwrap_or(false),
+            decided = &mut decided => break decided.unwrap_or(Answer::Declined),
             why = connection.closed() => {
                 note(format_args!("connection {peer} went before the host's word: {why}"));
-                let _ = door.met.send(Met::Gone(peer));
+                let _ = door.met.send(Met::Gone(peer, id));
                 return;
             }
             letter = waiting.letter() => match (letter, &mut meeting) {
@@ -1176,24 +1827,25 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
                 (Some(_), None) => {}
                 (None, _) => {
                     turn_away(peer, &connection);
-                    let _ = door.met.send(Met::Gone(peer));
+                    let _ = door.met.send(Met::Gone(peer, id));
                     return;
                 }
             },
         }
     };
-    if !accepted {
+    let still = matches!(answer, Answer::Still);
+    let Answer::In(peer, member) = answer else {
         note(format_args!("connection {peer} is not let in"));
-        if send.write_all(&Frame::Declined.written()).await.is_ok() {
+        if send.write_all(&Frame::Declined { still }.written()).await.is_ok() {
             let _ = send.finish();
             // The guest closes once it has read the host's word.
             let _ = timeout(DECLINE_TIME, connection.closed()).await;
         }
         return;
-    }
+    };
 
     note(format_args!(
-        "connection {peer} is let in: guest {peer}, {} sound, {} plays by number",
+        "guest {peer} is let in as member {member}, {} sound, {} plays by number",
         if sound { "with" } else { "without" },
         if plays { "knows" } else { "does not know" }
     ));
@@ -1201,9 +1853,10 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
         host: door.name.to_string(),
         sound: true,
         keeping: door.said.borrow().keeping,
-        me: Some(peer),
+        me: Some(member),
         reacts: true,
         friends: meeting.is_some(),
+        roster: hands.then(|| (door.handing.roster(), door.handing.me)),
     };
     match send.write_all(&accepted.written()).await {
         Ok(()) => {
@@ -1217,11 +1870,38 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
             let room = (door.opened, keeping, own, reacts);
             let host = (orders, door.met.clone());
             let trusting = Trusting::new(together, standing);
-            serve(peer, &mut send, (says, sound), door.said, &connection, room, (host, trusting)).await;
+            let place = Placed {
+                peer,
+                member,
+                hold: hands.then(|| door.handing.holds(member)),
+                handing: door.handing,
+            };
+            serve(place, &mut send, (says, sound), door.said, &connection, room, (host, trusting)).await;
         }
         Err(error) => note(format_args!("connection {peer} could not be let in: {error}")),
     }
-    let _ = door.met.send(Met::Gone(peer));
+    let _ = door.met.send(Met::Gone(peer, id));
+}
+
+/// A guest that is in the room, as its task has it.
+struct Placed {
+    peer: u64,
+    member: MemberId,
+    /// What there is to say to it about who hosts, when its player knows of
+    /// that.
+    hold: Option<Hold>,
+    handing: Arc<Handing>,
+}
+
+/// The next word there is to say about who hosts; none ever where nothing is.
+async fn next_word(hold: &mut Option<Hold>) -> Say {
+    match hold {
+        Some(hold) => match hold.words.recv().await {
+            Some(word) => word,
+            None => std::future::pending().await,
+        },
+        None => std::future::pending().await,
+    }
 }
 
 /// Ends the connection of one that waits and does not stop saying things.
@@ -1247,7 +1927,12 @@ fn turn_away(peer: u64, connection: &Connection) {
 /// at a time, on streams taken only meanwhile. The letters of the two about
 /// trusting each other are read and written here too (`trusting`).
 async fn serve(
-    peer: u64,
+    Placed {
+        peer,
+        member,
+        mut hold,
+        handing,
+    }: Placed,
     send: &mut SendStream,
     (says, sound): (Option<Coming>, bool),
     mut said: watch::Receiver<Said>,
@@ -1284,7 +1969,7 @@ async fn serve(
     let mut leveled: HashMap<u32, Gains> = HashMap::new();
     let (did, mut done) = unbounded_channel();
     let taking = tokio::spawn(take_streams(connection.clone(), Arc::clone(&files), did.clone()));
-    let mut watching = tokio::time::interval(FETCH_WATCH);
+    let mut watching = tokio::time::interval(FETCH_WATCH.min(GOODBYE_TIME));
     watching.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // Gives a fetch up, and tells the host's loop why.
     let give_up = |fetch: Fetching, why: &str| {
@@ -1298,8 +1983,18 @@ async fn serve(
             fetched: Err(why.to_owned()),
         });
     };
+    // It was put out, and is heard until then, for its goodbye.
+    let mut out: Option<Instant> = None;
+    let hands = hold.is_some();
     'served: loop {
-        while (vote.is_some() || !reactions.is_empty()) && reacting.take(Instant::now()).is_none() {
+        if out.is_some_and(|until| Instant::now() >= until) {
+            connection.close(VarInt::from_u32(REMOVED), b"removed");
+            break;
+        }
+        // One who does not host at this moment does nothing as a host. What
+        // there is to tell waits, and is told once it does.
+        let hosts = out.is_none() && handing.hosts();
+        while hosts && (vote.is_some() || !reactions.is_empty()) && reacting.take(Instant::now()).is_none() {
             if let Some((play, skip)) = vote.take() {
                 let _ = met.send(Met::Voted { peer, play, skip });
             } else if let Some((play, reactions)) = reactions.pop_last() {
@@ -1315,7 +2010,15 @@ async fn serve(
             }
         }
         let latest = said.borrow_and_update().clone();
+        let latest = if hosts { latest } else { has.clone() };
         let mut frames: Vec<Arc<[u8]>> = Vec::new();
+        if hands
+            && let Some(estate) = &latest.estate
+            && has.estate.as_ref().is_none_or(|had| !Arc::ptr_eq(had, estate))
+        {
+            frames.push(Arc::clone(estate));
+            has.estate = Some(Arc::clone(estate));
+        }
         // What plays before its cover: a guest takes a cover to be of
         // what it was last told plays.
         for (frame, had) in [(&latest.told, &mut has.told), (&latest.cover, &mut has.cover)] {
@@ -1334,7 +2037,7 @@ async fn serve(
             }
             has.reactions.clone_from(&latest.reactions);
         }
-        if sound {
+        if sound && hosts {
             if keeping != latest.keeping {
                 keeping = latest.keeping;
                 frames.push(Frame::Keeping(latest.keeping).written().into());
@@ -1416,8 +2119,26 @@ async fn serve(
                 note(format_args!("guest {peer} is gone: {why}"));
                 break;
             }
+            word = next_word(&mut hold) => {
+                if send.write_all(&Frame::Hand(word).written()).await.is_err() {
+                    break;
+                }
+            }
             Some(body) = asks.recv() => {
                 let answer = match Frame::read(&body) {
+                    Some(Frame::Hand(word)) if hands => {
+                        let goes = matches!(&word, Say::With { how: Stance::Over, .. });
+                        handing.step(Input::Said(member, word));
+                        if goes {
+                            note(format_args!("guest {peer} says goodbye"));
+                            let _ = met.send(Met::Goodbye(peer));
+                            // Its word is acted on, and nothing else of it.
+                            out.get_or_insert(Instant::now() + FLUSH_TIME);
+                        }
+                        None
+                    }
+                    // One that is put out is heard on nothing else.
+                    _ if out.is_some() => None,
                     Some(Frame::Ping { sent }) => Some(Frame::Pong {
                         sent,
                         at: micros(opened.elapsed()),
@@ -1469,6 +2190,7 @@ async fn serve(
                             taken: false,
                         };
                         let fits = lets
+                            && handing.hosts()
                             && (1..=MOST_LISTED).contains(&wish.of)
                             && (wish.list.is_some() || wish.of == 1)
                             && requests.len() < MOST_REQUESTS
@@ -1546,6 +2268,11 @@ async fn serve(
             }
             Some(order) = orders.recv() => {
                 let frame = match order {
+                    Order::TurnOut => {
+                        out = Some(Instant::now() + GOODBYE_TIME);
+                        Some(Frame::TurnedOut)
+                    }
+                    Order::Move(invite, pass) => Some(Frame::Moved { invite, pass }),
                     Order::Trust(word) => {
                         let Some(came) = trusting.say(word) else {
                             continue;
@@ -1871,89 +2598,377 @@ async fn read_frames(first: Coming, most: usize, frames: Sender<Vec<u8>>) {
     }
 }
 
-/// What a guest asks with.
+/// The room of a member that is back in it, for what two friends prove to
+/// each other: it knows no invite of its host's.
+const NO_SECRET: [u8; SECRET_LENGTH] = [0; SECRET_LENGTH];
+
+/// How a guest asks to come into a room.
+#[derive(Clone)]
 struct Asking {
     host: EndpointAddr,
     secret: [u8; SECRET_LENGTH],
-    /// What this player is called.
-    name: String,
+    /// What its host let it in with unasked, into the room it opened in place
+    /// of another.
+    pass: Option<[u8; SECRET_LENGTH]>,
+    /// It is in the room already, and comes back or follows it.
+    back: bool,
     /// How long the host is looked for.
     patience: Duration,
-    /// Where the files the room sends are put.
-    folder: PathBuf,
-    /// This player plays its own copy of what the room plays, when it
-    /// has one.
-    own: bool,
-    /// Whom this player's user trusts.
-    book: Book,
 }
 
-/// Asks the host to be let into its room and stays in it until it ends or
-/// is left: what it was left for, when that is the next room.
+/// Where a guest goes.
+enum To {
+    /// Into a room it is not in.
+    Room(Asking),
+    /// To this member of the room it is in, which hosts it.
+    Member(MemberId),
+}
+
+/// The connections a player had to hosts of its room, and what it has of
+/// them: its files, which it knows again when they are offered once more.
+#[derive(Default)]
+struct Visits {
+    count: u32,
+    held: Arc<Mutex<VecDeque<HeldFile>>>,
+}
+
+/// A file that is here whole and is the one its host said, as the app has it.
+#[derive(Clone)]
+struct HeldFile {
+    track: u32,
+    source: Arriving,
+}
+
+/// What a connection's task tells the guest's loop.
+enum Visited {
+    /// The host let this player in. The task goes on once it is given this
+    /// player's part in who hosts, when the host has one.
+    In {
+        entered: Entered,
+        roster: Option<Roster>,
+        go_on: oneshot::Sender<Option<Arc<Handing>>>,
+    },
+    Heard(Heard),
+    /// The host put this player out.
+    TurnedOut,
+    /// The host opened another room in place of this one.
+    Moved(Invite, [u8; SECRET_LENGTH]),
+    /// It is over, or came to nothing: why, as the host closed it for, and
+    /// what the user is told where that is all there is.
+    Over(Option<u32>, &'static str),
+}
+
+/// A guest's connection to a host, and what it is told to say.
+struct Visit {
+    number: u32,
+    task: tokio::task::JoinHandle<()>,
+    ask: UnboundedSender<Asks>,
+    own: UnboundedSender<Owns>,
+    says: UnboundedSender<Says>,
+    /// The host let it in.
+    is_in: bool,
+}
+
+impl Drop for Visit {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Is a guest in a room, whoever hosts it, until it leaves, hosts itself or
+/// the room is over. It has a seat in it from when it was let in, by a host
+/// whose player knows how a room goes to another.
 async fn guest(
-    endpoint: Endpoint,
-    asking: Asking,
-    session: u64,
+    mut seat: Result<Seat, Endpoint>,
+    to: To,
+    (places, me): (&Places, &Me),
+    visits: &mut Visits,
     commands: &mut UnboundedReceiver<Command>,
     emit: &mut impl FnMut(Event) -> bool,
-) -> Option<Command> {
-    let (heard, mut hears) = unbounded_channel();
-    let (ask, asks) = unbounded_channel();
-    let (own, owns) = unbounded_channel();
-    let (word, words) = unbounded_channel();
-    let visiting = tokio::spawn(visit(endpoint.clone(), asking, heard, (asks, owns, words)));
-    let next = loop {
-        tokio::select! {
-            command = commands.recv() => match command {
-                None | Some(Command::Leave) => break None,
-                Some(next @ (Command::Open { .. } | Command::Join { .. })) => break Some(next),
-                // Passed on to the visit, while it lasts.
-                Some(Command::Request { request, list, tracks }) => {
-                    let _ = ask.send((request, list, tracks));
-                }
-                Some(Command::Own { track, mine }) => {
-                    let _ = own.send((track, mine));
-                }
-                Some(Command::React { play, reactions }) => {
-                    let _ = word.send(Says::Of(Frame::React { play, reactions }));
-                }
-                Some(Command::Vote { play, skip }) => {
-                    let _ = word.send(Says::Of(Frame::Vote { play, skip }));
-                }
-                // The host is who a guest's connection is to.
-                Some(Command::Trust { peer: _, word: said }) => {
-                    let _ = word.send(Says::Trust(said));
-                }
-                // A host's to be asked.
-                Some(
-                    Command::Answer { .. }
-                    | Command::Remove(_)
-                    | Command::Tell(_)
-                    | Command::Show(_)
-                    | Command::Carry { .. }
-                    | Command::Name(_)
-                    | Command::Reacted { .. }
-                    | Command::Gains(_)
-                    | Command::Keeping(_)
-                    | Command::Let { .. }
-                    | Command::Reply { .. }
-                    | Command::Fetch { .. },
-                ) => {}
-            },
-            heard = hears.recv() => match heard {
-                Some(heard) => {
-                    if !emit(Event { session, heard }) {
-                        break None;
-                    }
-                }
-                // The visit is over, and said why.
-                None => break None,
-            },
+) -> (Result<Seat, Endpoint>, Turn) {
+    let mut emit = |heard| emit(Event { session: me.session, heard });
+    let (tell, mut hears) = unbounded_channel();
+    let goes = |endpoint: &Endpoint, asking: Asking, visits: &mut Visits| {
+        visits.count += 1;
+        let number = visits.count;
+        let ((ask, asks), (own, owns)) = (unbounded_channel(), unbounded_channel());
+        let (says, words) = unbounded_channel();
+        let has = Has {
+            number,
+            folder: me.folder.clone(),
+            held: Arc::clone(&visits.held),
+        };
+        let who = (me.name.clone(), me.own, me.book.clone());
+        let tell = tell.clone();
+        let visit = visit(endpoint.clone(), asking, who, has, tell, (asks, owns, words));
+        Visit {
+            number,
+            task: tokio::spawn(visit),
+            ask,
+            own,
+            says,
+            is_in: false,
         }
     };
-    visiting.abort();
-    endpoint.close().await;
-    next
+    let member = |seat: &Seat, id: MemberId| {
+        let host = places.at(seat.handing.key_of(id)?);
+        Some(Asking {
+            host,
+            secret: NO_SECRET,
+            pass: None,
+            back: true,
+            patience: REJOIN_PATIENCE,
+        })
+    };
+    // The host it goes to; the connection it has, and one that is to be in
+    // its place. Before the first host let it in, it is in no room.
+    let mut host = None;
+    let (mut has, mut tries): (Option<Visit>, Option<Visit>) = (None, None);
+    let mut enters = false;
+    // The way into a room its host opened in place of this one.
+    let mut moves = false;
+    match (to, &seat) {
+        (To::Room(asking), Err(endpoint)) => {
+            enters = true;
+            tries = Some(goes(endpoint, asking, visits));
+        }
+        (To::Member(id), Ok(_)) => host = Some(id),
+        _ => return (seat, Turn::Left(None)),
+    }
+    let mut again = tokio::time::interval(REJOIN_TIME);
+    again.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // Nothing is heard of the host, though its connection may stand yet.
+    let mut silent = false;
+    let turn = loop {
+        tokio::select! {
+            command = commands.recv() => {
+                let visit = has.as_ref().filter(|visit| visit.is_in);
+                match command {
+                    None | Some(Command::Leave) => break Turn::Left(None),
+                    Some(next @ (Command::Open { .. } | Command::Join { .. })) => {
+                        break Turn::Left(Some(next));
+                    }
+                    // Passed on to the host, while there is one.
+                    Some(Command::Request { request, list, tracks }) => {
+                        let asked = visit.is_some_and(|visit| visit.ask.send((request, list, tracks)).is_ok());
+                        if !asked && !emit(Heard::Replied { request, reply: Reply::Denied }) {
+                            break Turn::Left(None);
+                        }
+                    }
+                    Some(Command::Own { track, mine }) => {
+                        if let Some(visit) = visit {
+                            let _ = visit.own.send((track, mine));
+                        }
+                    }
+                    Some(Command::React { play, reactions }) => {
+                        if let Some(visit) = visit {
+                            let _ = visit.says.send(Says::Of(Frame::React { play, reactions }));
+                        }
+                    }
+                    Some(Command::Vote { play, skip }) => {
+                        if let Some(visit) = visit {
+                            let _ = visit.says.send(Says::Of(Frame::Vote { play, skip }));
+                        }
+                    }
+                    // The host is who a guest's connection is to.
+                    Some(Command::Trust { peer: _, word }) => {
+                        if let Some(visit) = visit {
+                            let _ = visit.says.send(Says::Trust(word));
+                        }
+                    }
+                    Some(Command::Host(yes)) => {
+                        if let Ok(seat) = &seat {
+                            seat.handing.step(Input::Answers(yes));
+                        }
+                    }
+                    // A host's to be asked.
+                    Some(_) => {}
+                }
+            }
+            turn = next_turn(&mut seat) => {
+                let news = match turn {
+                    Turns::Waiting(_) => {
+                        silent = true;
+                        Some(Hands::Waiting)
+                    }
+                    Turns::StandsStill(_) => Some(Hands::StandsStill),
+                    Turns::Back => {
+                        silent = false;
+                        Some(Hands::Back)
+                    }
+                    Turns::Asking(member) => Some(Hands::Asking(member)),
+                    Turns::AskMe => Some(Hands::AskMe),
+                    Turns::OfferedMe => Some(Hands::OfferedMe),
+                    Turns::AskNoMore => Some(Hands::AskedNoMore),
+                    Turns::OfferedNoMore => Some(Hands::OfferedNoMore),
+                    Turns::Follows(member) => {
+                        note(format_args!("member {member} hosts the room from here on"));
+                        (host, silent) = (Some(member), false);
+                        (has, tries) = (None, None);
+                        again.reset_immediately();
+                        None
+                    }
+                    Turns::Hosts => break Turn::Hosts,
+                    Turns::Over => {
+                        let closed = seat.as_ref().is_ok_and(|seat| seat.handing.is_closed());
+                        let why = if closed { HOST_CLOSED } else { NOBODY_HOSTS };
+                        emit(Heard::Ended(why.to_owned()));
+                        break Turn::Over;
+                    }
+                    // A host's to know.
+                    Turns::NotTaken(_)
+                    | Turns::NotGiven(_)
+                    | Turns::Gave(_)
+                    | Turns::Paused
+                    | Turns::GoesOn => None,
+                };
+                if let Some(news) = news && !emit(Heard::Hands(news)) {
+                    break Turn::Left(None);
+                }
+            }
+            _ = again.tick(), if tries.is_none() && !enters && !moves => {
+                if let (Ok(seat), Some(id)) = (&seat, host)
+                    && (has.is_none() || silent)
+                    && let Some(asking) = member(seat, id)
+                {
+                    tries = Some(goes(&seat.endpoint, asking, visits));
+                }
+            }
+            Some((number, visited)) = hears.recv() => {
+                let is = |visit: &Option<Visit>| visit.as_ref().is_some_and(|visit| visit.number == number);
+                let (current, trying) = (is(&has), is(&tries));
+                if !current && !trying {
+                    continue;
+                }
+                match visited {
+                    Visited::In { entered, roster, go_on } => {
+                        let Some(mut visit) = tries.take() else { continue };
+                        visit.is_in = true;
+                        if let Some(before) = has.replace(visit) {
+                            drop(before);
+                        }
+                        silent = false;
+                        if enters || moves {
+                            // From here on it has a seat, when this host's
+                            // player knows how a room goes to another.
+                            seat = match (seat, roster) {
+                                (Err(endpoint), Some(roster)) => {
+                                    host = Some(roster.host());
+                                    let me = entered.me.unwrap_or_default();
+                                    Ok(Seat::new(endpoint, places, Handing::entered(me, roster)))
+                                }
+                                (seat, _) => seat,
+                            };
+                        }
+                        let _ = go_on.send(seat.as_ref().ok().map(|seat| Arc::clone(&seat.handing)));
+                        let heard = if std::mem::take(&mut enters) {
+                            Heard::Joined(Ok(entered))
+                        } else {
+                            moves = false;
+                            Heard::Followed(entered)
+                        };
+                        if !emit(heard) {
+                            break Turn::Left(None);
+                        }
+                    }
+                    Visited::Heard(heard) => {
+                        if !emit(heard) {
+                            break Turn::Left(None);
+                        }
+                    }
+                    Visited::TurnedOut => {
+                        if let Ok(seat) = &seat {
+                            seat.handing.step(Input::Closes);
+                        }
+                        emit(Heard::Ended(HOST_REMOVED.to_owned()));
+                        // Its goodbye is on its way, and the host closes the
+                        // connection once it has that: without it the host
+                        // counts on nobody new for as long as it might be back.
+                        let says_goodbye = async {
+                            while let Some((_, visited)) = hears.recv().await {
+                                if matches!(visited, Visited::Over(..)) {
+                                    break;
+                                }
+                            }
+                        };
+                        let _ = timeout(GOODBYE_TIME, says_goodbye).await;
+                        break Turn::Over;
+                    }
+                    Visited::Moved(invite, pass) => {
+                        // A new key for the new room, as for any.
+                        let (Ok(endpoint), Ok(at)) = (bind().await, EndpointId::from_bytes(&invite.host)) else {
+                            continue;
+                        };
+                        note("the host opened another room in place of this one");
+                        places.tell(&endpoint);
+                        let asking = Asking {
+                            host: invited(places, at),
+                            secret: invite.secret,
+                            pass: Some(pass),
+                            back: false,
+                            patience: CONNECT_TIME,
+                        };
+                        (has, host, moves) = (None, None, true);
+                        tries = Some(goes(&endpoint, asking, visits));
+                        if let Ok(old) = std::mem::replace(&mut seat, Err(endpoint)) {
+                            old.handing.step(Input::Closes);
+                            tokio::spawn(old.lingers());
+                        }
+                    }
+                    Visited::Over(code, why) => {
+                        if trying {
+                            tries = None;
+                        }
+                        if current {
+                            has = None;
+                        }
+                        let ends = match (&seat, code) {
+                            _ if enters => {
+                                emit(Heard::Joined(Err(why.to_owned())));
+                                break Turn::Left(None);
+                            }
+                            // It has no part in who hosts: its host is gone,
+                            // and the room with it.
+                            (Err(_), _) => Some(why),
+                            (Ok(_), Some(REMOVED)) if current => Some(HOST_REMOVED),
+                            (Ok(seat), Some(CLOSED)) if current && Some(seat.handing.host()) == host => {
+                                Some(HOST_CLOSED)
+                            }
+                            // Its connection is, and it has another as soon
+                            // as there is a host to have it to.
+                            (Ok(_), _) => None,
+                        };
+                        if let Some(why) = ends {
+                            if let Ok(seat) = &seat {
+                                seat.handing.step(Input::Closes);
+                            }
+                            note(format_args!("the room ended: {why}"));
+                            emit(Heard::Ended(why.to_owned()));
+                            break Turn::Over;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    if let (Turn::Left(_), Ok(seat)) = (&turn, &seat) {
+        seat.handing.step(Input::Closes);
+        tokio::time::sleep(FLUSH_TIME).await;
+    }
+    drop((has, tries));
+    (seat, turn)
+}
+
+/// What is next to know about who hosts; nothing ever without a seat.
+async fn next_turn(seat: &mut Result<Seat, Endpoint>) -> Turns {
+    let next = match seat {
+        Ok(seat) => seat.turns.recv().await,
+        Err(_) => None,
+    };
+    match next {
+        Some(turn) => turn,
+        None => std::future::pending().await,
+    }
 }
 
 /// What a guest asks its host to queue, as its link is given it: the
@@ -1973,35 +2988,115 @@ enum Says {
     Trust(Word),
 }
 
+/// What a connection has of those before it, and where its files go.
+struct Has {
+    number: u32,
+    folder: PathBuf,
+    held: Arc<Mutex<VecDeque<HeldFile>>>,
+}
+
+/// Where a connection's task tells the guest's loop what it hears. Each host
+/// numbers its tracks by itself, and so does the same one on its next
+/// connection: the app is told numbers that no two of them share.
+#[derive(Clone)]
+struct Teller {
+    number: u32,
+    to: UnboundedSender<(u32, Visited)>,
+    /// The tracks that came over a connection before, by the host's numbers:
+    /// what the app has them under.
+    known: Arc<Mutex<HashMap<u32, u32>>>,
+}
+
+impl Teller {
+    fn known(&self) -> MutexGuard<'_, HashMap<u32, u32>> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn first(&self) -> u32 {
+        self.number.saturating_sub(1).saturating_mul(TRACKS_A_VISIT)
+    }
+
+    /// The host's track, as the app has it.
+    fn number_of(&self, track: u32) -> u32 {
+        let known = self.known().get(&track).copied();
+        known.unwrap_or(self.first().saturating_add(track))
+    }
+
+    /// The app's track, as the host has it; none that is of a connection
+    /// before.
+    fn track_of(&self, number: u32) -> Option<u32> {
+        let known = self.known().iter().find(|(_, known)| **known == number).map(|(track, _)| *track);
+        let own = number.checked_sub(self.first()).filter(|track| *track < TRACKS_A_VISIT);
+        known.or(own)
+    }
+
+    fn is_known(&self, track: u32, number: u32) {
+        self.known().insert(track, number);
+    }
+
+    /// It is not the one it was taken for: whether it was taken for any.
+    fn unknown(&self, track: u32) -> bool {
+        self.known().remove(&track).is_some()
+    }
+
+    fn tell(&self, visited: Visited) -> bool {
+        self.to.send((self.number, visited)).is_ok()
+    }
+
+    fn heard(&self, mut heard: Heard) -> bool {
+        match &mut heard {
+            Heard::Gains { track, .. }
+            | Heard::Named { track, .. }
+            | Heard::Offered { track, .. }
+            | Heard::Refused { track, .. }
+            | Heard::Received { track, .. }
+            | Heard::Owned { track, .. }
+            | Heard::Withdrawn(track)
+            | Heard::Timed(Some(Timing { track, .. })) => *track = self.number_of(*track),
+            _ => {}
+        }
+        self.tell(Visited::Heard(heard))
+    }
+}
+
 /// A guest's side of its connection: what came of asking, then what the
 /// host tells, then why it ended. What the guest asks its host to queue
 /// meanwhile comes in on `asks`, its word on the tracks the host names on
 /// `owns`, and what else it says on `words`.
 async fn visit(
     endpoint: Endpoint,
-    mut asking: Asking,
-    heard: UnboundedSender<Heard>,
+    asking: Asking,
+    who: (String, bool, Book),
+    has: Has,
+    to: UnboundedSender<(u32, Visited)>,
     says: (UnboundedReceiver<Asks>, UnboundedReceiver<Owns>, UnboundedReceiver<Says>),
 ) {
-    let folder = std::mem::take(&mut asking.folder);
-    let (connection, send, mut recv, entered, trusting) = match enter(&endpoint, asking).await {
+    let heard = Teller {
+        number: has.number,
+        to,
+        known: Arc::default(),
+    };
+    let (connection, send, mut recv, entered, roster, trusting) = match enter(&endpoint, asking, &who).await {
         Ok(entered) => entered,
-        Err(why) => {
-            note(format_args!("the room was not joined: {why}"));
-            let _ = heard.send(Heard::Joined(Err(why.to_owned())));
+        Err((code, why)) => {
+            note(format_args!("the room was not come into: {why}"));
+            heard.tell(Visited::Over(code, why));
             return;
         }
     };
-    let sound = entered.sound;
+    let (sound, host) = (entered.sound, entered.member);
     note(format_args!(
         "let into the room, {} sound",
         if sound { "with" } else { "without" }
     ));
-    if heard.send(Heard::Joined(Ok(entered))).is_err() {
+    let (go_on, goes_on) = oneshot::channel();
+    if !heard.tell(Visited::In { entered, roster, go_on }) {
         return;
     }
+    let handing = goes_on.await.ok().flatten();
     if sound {
-        listen(&connection, send, recv, folder, &heard, says, trusting).await;
+        let hands = handing.map(|handing| (handing.holds(host), handing, host));
+        listen(&connection, send, recv, has, &heard, says, (trusting, hands)).await;
     } else {
         // A host from before rooms had sound tells what plays, no more.
         while let Some(frame) = read(&mut recv, wire::MOST_FRAME).await {
@@ -2011,18 +3106,19 @@ async fn visit(
                 // A frame a later version tells is passed over.
                 _ => continue,
             };
-            if heard.send(told).is_err() {
+            if !heard.heard(told) {
                 return;
             }
         }
     }
-    let why = match closed_for(&connection).await {
+    let code = closed_for(&connection).await;
+    let why = match code {
         Some(REMOVED) => HOST_REMOVED,
         Some(CLOSED) => HOST_CLOSED,
         _ => LOST,
     };
-    note(format_args!("the room ended: {why}"));
-    let _ = heard.send(Heard::Ended(why.to_owned()));
+    note(format_args!("the connection to the host ended: {why}"));
+    heard.tell(Visited::Over(code, why));
 }
 
 /// The cover a host sent, as this player shows it: its pixels, read here
@@ -2162,35 +3258,39 @@ async fn listen(
     connection: &Connection,
     mut send: SendStream,
     recv: RecvStream,
-    folder: PathBuf,
-    heard: &UnboundedSender<Heard>,
+    Has { folder, held, .. }: Has,
+    heard: &Teller,
     (mut asks, mut owns, mut words): (
         UnboundedReceiver<Asks>,
         UnboundedReceiver<Owns>,
         UnboundedReceiver<Says>,
     ),
-    mut trusting: Trusting,
+    (mut trusting, hands): (Trusting, Option<(Hold, Arc<Handing>, MemberId)>),
 ) {
+    let (mut hold, handing) = match hands {
+        Some((hold, handing, host)) => (Some(hold), Some((handing, host))),
+        None => (None, None),
+    };
     connection.set_max_concurrent_uni_streams(VarInt::from_u32(MOST_STREAMS));
     let entered = Instant::now();
     // What a host that reads nothing is not told is not kept for it, but
     // for what is said of trust: one side alone would think it true.
     let (say, mut says) = channel::<Frame>(MOST_UNSAID);
     let mut unsaid: VecDeque<String> = VecDeque::new();
-    let saying = tokio::spawn(async move {
+    let saying = Task(tokio::spawn(async move {
         while let Some(frame) = says.recv().await {
             if send.write_all(&frame.written()).await.is_err() {
                 return;
             }
         }
-    });
+    }));
     let (told, mut frames) = channel(FRAMES_WAITING);
-    let reading = tokio::spawn(read_frames(coming(recv, wire::MOST_FRAME), wire::MOST_FRAME, told));
+    let reading = Task(tokio::spawn(read_frames(coming(recv, wire::MOST_FRAME), wire::MOST_FRAME, told)));
     let (did, mut done) = unbounded_channel();
     let files = Files::default();
-    let taking = tokio::spawn(take_streams(connection.clone(), Arc::clone(&files), did.clone()));
+    let taking = Task(tokio::spawn(take_streams(connection.clone(), Arc::clone(&files), did.clone())));
 
-    let mut tracks: HashMap<u32, Taking> = HashMap::new();
+    let mut tracks = Tracks::default();
     // The tracks whose files are here, the first to arrive first; the one
     // that plays, and the one last offered as what follows.
     let mut arrived: VecDeque<u32> = VecDeque::new();
@@ -2252,6 +3352,9 @@ async fn listen(
             continue;
         }
         tokio::select! {
+            word = next_word(&mut hold) => {
+                let _ = say.try_send(Frame::Hand(word));
+            }
             frame = frames.recv() => {
                 let Some(frame) = frame else {
                     break;
@@ -2260,6 +3363,24 @@ async fn listen(
                 // before anything else, it is the song of nothing.
                 let song = named.take();
                 let told = match Frame::read(&frame) {
+                    Some(Frame::Hand(word)) => {
+                        if let Some((handing, host)) = &handing {
+                            handing.step(Input::Said(*host, word));
+                        }
+                        None
+                    }
+                    Some(Frame::Estate(estate)) => handing.as_ref().map(|(handing, _)| {
+                        handing.is_given(estate.given);
+                        Heard::Estate(estate)
+                    }),
+                    Some(Frame::TurnedOut) => {
+                        heard.tell(Visited::TurnedOut);
+                        None
+                    }
+                    Some(Frame::Moved { invite, pass }) if handing.is_some() => {
+                        heard.tell(Visited::Moved(invite, pass));
+                        None
+                    }
                     Some(Frame::Told(programme)) => Some(Heard::Told(programme)),
                     Some(Frame::Cover(cover)) => Some(Heard::Shown(shown(cover))),
                     Some(Frame::Keeping(keeping)) => Some(Heard::Keeping(keeping)),
@@ -2360,15 +3481,24 @@ async fn listen(
                                     break;
                                 };
                                 drop_file(&mut tracks, &files, gone);
-                                let _ = heard.send(Heard::Withdrawn(gone));
+                                heard.heard(Heard::Withdrawn(gone));
                             }
-                            let path = folder.join(track.to_string());
-                            let made = tokio::task::block_in_place(|| {
-                                std::fs::create_dir_all(&folder)?;
-                                Arriving::create(path, size)
-                            });
+                            // One that came over a connection before is here
+                            // already, and stays what it was to the app.
+                            let known = match handing.is_some() {
+                                true => held_as(&held, heard, size),
+                                false => None,
+                            };
+                            let made = match &known {
+                                Some(known) => Ok(known.source.clone()),
+                                None => made(&folder.join(heard.number_of(track).to_string()), size),
+                            };
                             match made {
                                 Ok(source) => {
+                                    if let Some(known) = &known {
+                                        note(format_args!("track {track} is here from before"));
+                                        heard.is_known(track, known.track);
+                                    }
                                     let lacked = did.clone();
                                     source.on_lack(move |offset| {
                                         let _ = lacked.send(Did::Lacked { track, offset });
@@ -2380,7 +3510,7 @@ async fn listen(
                                     arrived.push_back(track);
                                     // Named, nothing of it comes unasked,
                                     // whether or not it is looked for.
-                                    let song = song.filter(|(of, _)| *of == track);
+                                    let song = song.filter(|(of, _)| *of == track && known.is_none());
                                     let named = song.is_some();
                                     let song = song.filter(|_| naming.take(Instant::now()).is_none());
                                     tracks.insert(track, Taking {
@@ -2388,7 +3518,7 @@ async fn listen(
                                         stream: 0,
                                         // What plays is sent unasked,
                                         // unless it was named.
-                                        coming: !next && !named,
+                                        coming: !next && !named && known.is_none(),
                                         asked: Instant::now(),
                                         hash: None,
                                         checking: false,
@@ -2398,7 +3528,7 @@ async fn listen(
                                         },
                                     });
                                     if let Some((_, song)) = song {
-                                        let _ = heard.send(Heard::Named { track, song });
+                                        heard.heard(Heard::Named { track, song });
                                     }
                                     Some(Heard::Offered { track, source, next })
                                 }
@@ -2461,7 +3591,7 @@ async fn listen(
                     _ => None,
                 };
                 if let Some(told) = told
-                    && heard.send(told).is_err()
+                    && !heard.heard(told)
                 {
                     break;
                 }
@@ -2488,15 +3618,47 @@ async fn listen(
                 Did::Failed { track } => {
                     arrived.retain(|&had| had != track);
                     drop_file(&mut tracks, &files, track);
-                    if heard.send(Heard::Withdrawn(track)).is_err() {
+                    if !heard.heard(Heard::Withdrawn(track)) {
                         break;
                     }
                 }
+                Did::Checked { track, whole: false } if heard.unknown(track) => {
+                    // Another file of the same length as one from before.
+                    let Some(taking) = tracks.get_mut(&track) else { continue };
+                    let size = taking.source.size();
+                    let Ok(source) = made(&folder.join(heard.number_of(track).to_string()), size) else {
+                        let _ = did.send(Did::Failed { track });
+                        continue;
+                    };
+                    let lacked = did.clone();
+                    source.on_lack(move |offset| {
+                        let _ = lacked.send(Did::Lacked { track, offset });
+                    });
+                    files
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(track, source.clone());
+                    (taking.source, taking.checking) = (source.clone(), false);
+                    let next = following == Some(track);
+                    if !heard.heard(Heard::Offered { track, source, next }) {
+                        break;
+                    }
+                    want(&mut tracks, track, 0);
+                    if let (Some(stand), Some(ahead)) = (stand.filter(|stand| stand.track == track), reckoned) {
+                        heard.heard(Heard::Timed(timing(stand, ahead, entered)));
+                    }
+                }
                 Did::Checked { track, whole } => {
+                    if whole && let Some(taking) = tracks.get(&track) {
+                        holds(&held, heard, HeldFile {
+                            track: heard.number_of(track),
+                            source: taking.source.clone(),
+                        });
+                    }
                     if !whole {
                         note(format_args!("track {track} is not the file its host said"));
                     }
-                    if heard.send(Heard::Received { track, whole }).is_err() {
+                    if !heard.heard(Heard::Received { track, whole }) {
                         break;
                     }
                 }
@@ -2532,7 +3694,7 @@ async fn listen(
                     // more.
                     None => {
                         let denied = Heard::Replied { request, reply: Reply::Denied };
-                        if heard.send(denied).is_err() {
+                        if !heard.heard(denied) {
                             break;
                         }
                     }
@@ -2549,9 +3711,11 @@ async fn listen(
                 }
             },
             Some((track, mine)) = owns.recv() => {
+                // As the host has it numbered.
+                let Some(track) = heard.track_of(track) else { continue };
                 // Of a track that is not offered any more, it has none.
                 let Some(taking) = tracks.get_mut(&track) else {
-                    if heard.send(Heard::Owned { track, source: None }).is_err() {
+                    if !heard.heard(Heard::Owned { track, source: None }) {
                         break;
                     }
                     continue;
@@ -2591,7 +3755,7 @@ async fn listen(
                         }
                     }
                 }
-                if heard.send(Heard::Owned { track, source }).is_err() {
+                if !heard.heard(Heard::Owned { track, source }) {
                     break;
                 }
                 // The host withdraws none it plays of its own, and they
@@ -2600,15 +3764,15 @@ async fn listen(
                 if let Some(gone) = own_past_most(&tracks, &arrived, kept) {
                     arrived.retain(|&had| had != gone);
                     drop_file(&mut tracks, &files, gone);
-                    let _ = heard.send(Heard::Withdrawn(gone));
+                    heard.heard(Heard::Withdrawn(gone));
                 }
             }
             _ = ping.tick() => {
                 // A named track its player said nothing of is wanted.
-                for (&track, taking) in &mut tracks {
+                for (&track, taking) in tracks.iter_mut() {
                     if matches!(taking.whose, Whose::Asked(since) if since.elapsed() >= OWN_TIME) {
                         taking.whose = Whose::Lacked;
-                        let _ = heard.send(Heard::Owned { track, source: None });
+                        heard.heard(Heard::Owned { track, source: None });
                     }
                 }
                 pings += 1;
@@ -2652,22 +3816,91 @@ async fn listen(
             }
         }
     }
-    saying.abort();
-    reading.abort();
-    taking.abort();
-    // What is not whole is no file: nothing reads it any more.
-    for taking in tracks.values().filter(|taking| !taking.source.is_whole()) {
-        taking.source.withdraw();
-    }
+    drop((saying, reading, taking));
 }
 
 /// Passes on what a letter or a word about trusting the host came to: its
 /// letters to `unsaid`, and the rest to the app.
-fn tell(came: trust::Came, unsaid: &mut VecDeque<String>, heard: &UnboundedSender<Heard>) {
+fn tell(came: trust::Came, unsaid: &mut VecDeque<String>, heard: &Teller) {
     unsaid.extend(came.letters);
     if let Some((standing, news)) = came.told {
-        let peer = Member::HOST;
-        let _ = heard.send(Heard::Trust { peer, standing, news });
+        let peer = HOST_PEER;
+        heard.heard(Heard::Trust { peer, standing, news });
+    }
+}
+
+/// A file for `size` bytes that are to arrive at `path`.
+fn made(path: &Path, size: u64) -> io::Result<Arriving> {
+    tokio::task::block_in_place(|| {
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        Arriving::create(path.to_path_buf(), size)
+    })
+}
+
+/// The file of `size` bytes that came over a connection before this one. Two
+/// different ones are hardly ever as long to the byte, and its hash is held
+/// against what the host says as any other's.
+fn held_as(held: &Mutex<VecDeque<HeldFile>>, heard: &Teller, size: u64) -> Option<HeldFile> {
+    let held = held.lock().unwrap_or_else(PoisonError::into_inner);
+    let is = |had: &&HeldFile| {
+        had.source.size() == size && !had.source.is_gone() && heard.track_of(had.track).is_none()
+    };
+    held.iter().rev().find(is).cloned()
+}
+
+/// Keeps `file` to know it again. The first of those before make way, for as
+/// many bytes and files as a connection may bring, and are gone for the app
+/// too, unless they are this connection's own.
+fn holds(held: &Mutex<VecDeque<HeldFile>>, heard: &Teller, file: HeldFile) {
+    let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+    held.retain(|had| had.track != file.track && !had.source.is_gone());
+    held.push_back(file);
+    let bytes = |held: &VecDeque<HeldFile>| held.iter().map(|had| had.source.size()).sum::<u64>();
+    while held.len() > MOST_HELD || (held.len() > 1 && bytes(&held) > MOST_ARRIVED) {
+        let Some(gone) = held.pop_front() else { break };
+        if heard.track_of(gone.track).is_none() {
+            gone.source.withdraw();
+            let _ = std::fs::remove_file(gone.source.path());
+            heard.tell(Visited::Heard(Heard::Withdrawn(gone.track)));
+        }
+    }
+}
+
+/// A task that ends with whoever started it.
+struct Task(tokio::task::JoinHandle<()>);
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The tracks a connection brings. When it ends, however it does, what is not
+/// whole is no file: nothing reads it any more.
+#[derive(Default)]
+struct Tracks(HashMap<u32, Taking>);
+
+impl Drop for Tracks {
+    fn drop(&mut self) {
+        for taking in self.0.values().filter(|taking| !taking.source.is_whole()) {
+            taking.source.withdraw();
+        }
+    }
+}
+
+impl std::ops::Deref for Tracks {
+    type Target = HashMap<u32, Taking>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Tracks {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
     }
 }
 
@@ -2781,69 +4014,80 @@ async fn take_file(mut stream: RecvStream, files: Files, did: UnboundedSender<Di
     let _ = did.send(Did::Ended { track, stream: id });
 }
 
+/// A connection whose host let this player in, and who is in its room.
+type Came = (Connection, SendStream, RecvStream, Entered, Option<Roster>, Trusting);
+
 /// Connects to the host, shows the invite's secret and waits for the
 /// host's word, as long as its user takes: the connection, its stream and
 /// what the room is, once let in.
 async fn enter(
     endpoint: &Endpoint,
     asking: Asking,
-) -> Result<(Connection, SendStream, RecvStream, Entered, Trusting), &'static str> {
+    (name, own, book): &(String, bool, Book),
+) -> Result<Came, (Option<u32>, &'static str)> {
     let Asking {
         host,
         secret,
-        name,
+        pass,
+        back,
         patience,
-        folder: _,
-        own,
-        book,
     } = asking;
+    let lost = |why| (None, why);
+    let options = || ConnectOptions::new().with_transport_config(guest_transport());
     let reaching = async {
         loop {
-            match endpoint.connect(host.clone(), ALPN).await {
-                Ok(connection) => break connection,
-                Err(error) => {
-                    note(format_args!("the host is not reached yet: {error}"));
-                    tokio::time::sleep(RETRY_TIME).await;
-                }
-            }
+            let error = match endpoint.connect_with_opts(host.clone(), ALPN, options()).await {
+                Ok(connecting) => match connecting.await {
+                    Ok(connection) => break connection,
+                    Err(error) => error.to_string(),
+                },
+                Err(error) => error.to_string(),
+            };
+            note(format_args!("the host is not reached yet: {error}"));
+            tokio::time::sleep(RETRY_TIME).await;
         }
     };
     let connection = timeout(patience, reaching).await.map_err(|_| {
         note(format_args!("the host was not reached within {patience:?}"));
-        UNREACHED
+        lost(UNREACHED)
     })?;
     note("the host is reached: showing the invite");
     let (mut send, mut recv) = connection.open_bi().await.map_err(|error| {
         note(format_args!("no stream to the host opened: {error}"));
-        LOST
+        lost(LOST)
     })?;
-    let mut meeting = trust::meeting(&book, &connection, endpoint.id(), Role::Guest, &secret, "");
+    let mut meeting = trust::meeting(book, &connection, endpoint.id(), Role::Guest, &secret, "");
     // The same to look at whether or not there is a friend, and said to
     // whoever hosts: one that is none learns nothing by it.
     let greeting = meeting.as_mut().map(|meeting| tokio::task::block_in_place(|| meeting.greeting()));
     let ask = Frame::Ask {
         secret,
-        name,
+        name: name.clone(),
         sound: true,
-        own,
+        own: *own,
         plays: true,
         reacts: true,
         votes: true,
         friends: greeting.map(Sealed),
+        hands: true,
+        back,
+        pass,
     }
     .written();
     send.write_all(&ask).await.map_err(|error| {
         note(format_args!("the invite could not be shown: {error}"));
-        LOST
+        lost(LOST)
     })?;
     for _ in 0..MOST_BEFORE {
         let Some(frame) = read(&mut recv, wire::MOST_FRAME).await else {
-            return Err(match closed_for(&connection).await {
+            let code = closed_for(&connection).await;
+            return Err((code, match code {
                 Some(REFUSED) => WRONG,
                 Some(FULL) => CROWDED,
                 Some(CLOSED) => HOST_CLOSED,
+                Some(NOT_HOST) => UNREACHED,
                 _ => LOST,
-            });
+            }));
         };
         match Frame::read(&frame) {
             Some(Frame::Accepted {
@@ -2853,6 +4097,7 @@ async fn enter(
                 me,
                 reacts,
                 friends,
+                roster,
             }) => {
                 let meeting = meeting.filter(|_| friends);
                 let together = meeting.map(|meeting| tokio::task::block_in_place(|| meeting.let_in(&host)));
@@ -2865,22 +4110,28 @@ async fn enter(
                     me,
                     reacts,
                     standing,
+                    member: roster.as_ref().map_or(Member::FIRST, |(_, host)| *host),
+                    hands: roster.is_some(),
+                    key: *connection.remote_id().as_bytes(),
                 };
-                return Ok((connection, send, recv, entered, trusting));
+                let roster = roster.map(|(roster, _)| roster);
+                return Ok((connection, send, recv, entered, roster, trusting));
             }
-            Some(Frame::Declined) => return Err(DECLINED),
+            Some(Frame::Declined { still }) => {
+                return Err(lost(if still { STANDS_STILL } else { DECLINED }));
+            }
             // The host is a friend, or says so, and is shown who asks.
             Some(Frame::Friend(letter)) => {
                 let Some(meeting) = &mut meeting else { continue };
                 let said = tokio::task::block_in_place(|| meeting.hear(&letter.0));
-                send.write_all(&trust::written(said.letters)).await.map_err(|_| LOST)?;
+                send.write_all(&trust::written(said.letters)).await.map_err(|_| lost(LOST))?;
             }
             // A later version's to say.
             _ => {}
         }
     }
     note("the host says much and does not say whether this player is let in");
-    Err(LOST)
+    Err(lost(LOST))
 }
 
 /// The next frame's JSON, when it is no longer than `most` bytes; none
@@ -2926,7 +4177,7 @@ mod tests {
     use tokio::task::JoinHandle;
 
     use super::super::friends::test_book;
-    use super::super::{Member, Reacted, Reaction, Song, Tally};
+    use super::super::{Due, Member, Reacted, Reaction, Song, Tally};
     use crate::library::Gain;
     use super::*;
 
@@ -2945,8 +4196,23 @@ mod tests {
         }
 
         async fn heard(&mut self) -> Heard {
+            loop {
+                let heard = self.heard_all().await;
+                if !matches!(heard, Heard::LetIn { .. }) {
+                    return heard;
+                }
+            }
+        }
+
+        /// As `heard`, and which member each guest let in is.
+        async fn heard_all(&mut self) -> Heard {
             let event = timeout(Duration::from_secs(20), self.events.recv()).await;
-            event.expect("told in time").expect("still linked").heard
+            let mut heard = event.expect("told in time").expect("still linked").heard;
+            // Which key a host has is another's to test.
+            if let Heard::Joined(Ok(entered)) | Heard::Followed(entered) = &mut heard {
+                entered.key = [0; 32];
+            }
+            heard
         }
 
         async fn asked(&mut self, by: &str) -> u64 {
@@ -2963,11 +4229,17 @@ mod tests {
         let builder = Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled);
         // As a room's own endpoints: what each takes of the other.
         let builder = if hosts {
-            builder.alpns(vec![ALPN.to_vec()]).transport_config(host_transport())
+            builder.alpns(alpns()).transport_config(host_transport())
         } else {
             builder.transport_config(guest_transport())
         };
         builder.bind().await.unwrap()
+    }
+
+    /// Where the players of a test find each other.
+    fn found() -> Places {
+        let folder = format!("618player-tests/places-{}", std::process::id());
+        Places::Folder(std::env::temp_dir().join(folder))
     }
 
     /// The list of a player that trusts nobody, and so has no key for it.
@@ -2990,13 +4262,15 @@ mod tests {
         let (tell, events) = unbounded_channel();
         let left = tokio::spawn(async move {
             let mut emit = |event| tell.send(event).is_ok();
-            let hosting = Hosting {
+            let me = Me {
+                session: 1,
                 name: "Studio".to_owned(),
-                keeping: true,
-                clock,
+                folder: std::env::temp_dir().join("618player-tests/studio"),
+                own: true,
                 book,
+                clock,
             };
-            host(endpoint, 1, invite, hosting, &mut asked, &mut emit).await
+            opened(endpoint, found(), me, (invite.secret, true), &mut asked, &mut emit).await
         });
         Side {
             commands,
@@ -3039,21 +4313,27 @@ mod tests {
         (folder, own): (PathBuf, bool),
         book: Book,
     ) -> Side {
-        let endpoint = local(false).await;
+        let endpoint = local(true).await;
         let (commands, mut asked) = unbounded_channel();
         let (tell, events) = unbounded_channel();
         let asking = Asking {
             host: host.clone(),
             secret,
-            name: name.to_owned(),
+            pass: None,
+            back: false,
             patience: Duration::from_secs(2),
+        };
+        let me = Me {
+            session: 2,
+            name: name.to_owned(),
             folder,
             own,
             book,
+            clock: Clock::default(),
         };
         let left = tokio::spawn(async move {
             let mut emit = |event| tell.send(event).is_ok();
-            guest(endpoint, asking, 2, &mut asked, &mut emit).await
+            joined(endpoint, found(), me, asking, &mut asked, &mut emit).await
         });
         Side {
             commands,
@@ -3079,6 +4359,18 @@ mod tests {
                 knows: true,
                 ..Standing::default()
             },
+            member: Member::FIRST,
+            hands: true,
+            key: [0; 32],
+        }
+    }
+
+    /// As `entered`, by a host that is no player and knows nothing of how a
+    /// room goes to another.
+    fn entered_plainly() -> Entered {
+        Entered {
+            hands: false,
+            ..entered()
         }
     }
 
@@ -3144,7 +4436,7 @@ mod tests {
             peer: cy_peer,
             accepted: true,
         });
-        assert_eq!(cy.heard().await, Heard::Joined(Ok(entered_as(cy_peer))));
+        assert_eq!(cy.heard().await, Heard::Joined(Ok(entered_as(2))));
         assert_eq!(cy.heard().await, Heard::Told(programme("Two")));
         cy.send(Command::Leave);
         assert_eq!(cy.left.await.unwrap(), None);
@@ -3158,7 +4450,7 @@ mod tests {
             peer: di_peer,
             accepted: true,
         });
-        assert_eq!(di.heard().await, Heard::Joined(Ok(entered_as(di_peer))));
+        assert_eq!(di.heard().await, Heard::Joined(Ok(entered_as(3))));
         assert_eq!(di.heard().await, Heard::Told(programme("Two")));
         let mut ed = visiting(&address, SECRET, "Ed").await;
         host.asked("Ed").await;
@@ -3245,9 +4537,390 @@ mod tests {
             session: 9,
             name: "Studio".to_owned(),
             keeping: true,
+            folder: PathBuf::new(),
+            own: true,
         };
         host.send(next.clone());
         assert_eq!(host.left.await.unwrap(), Some(next));
+    }
+
+    /// Three players in one room, each with a folder for the room's files:
+    /// the host, who is member 0, and the guests Ada and Bo, 1 and 2.
+    async fn three(folder: &Path) -> (Side, Side, Side) {
+        let endpoint = local(true).await;
+        let address = endpoint.addr();
+        let invite = Invite {
+            host: *endpoint.id().as_bytes(),
+            secret: SECRET,
+        };
+        let mut host = hosting(endpoint, invite);
+        assert!(matches!(host.heard().await, Heard::Opened(Ok(_))));
+        let mut guests = Vec::new();
+        for (name, member) in [("Ada", 1), ("Bo", 2)] {
+            let mut guest = visiting_with(&address, SECRET, name, folder.join(name)).await;
+            let peer = host.asked(name).await;
+            host.send(Command::Answer { peer, accepted: true });
+            assert_eq!(host.heard_all().await, Heard::LetIn { peer, member });
+            assert_eq!(guest.heard().await, Heard::Joined(Ok(entered_as(member))));
+            guests.push(guest);
+        }
+        let bo = guests.pop().unwrap();
+        (host, guests.pop().unwrap(), bo)
+    }
+
+    /// What is heard until `wanted` has something of it, which may take the
+    /// minutes a room waits.
+    async fn until<T>(side: &mut Side, wanted: impl Fn(&Heard) -> Option<T>) -> T {
+        let hears = async {
+            loop {
+                let event = side.events.recv().await.expect("still linked");
+                if let Some(found) = wanted(&event.heard) {
+                    return found;
+                }
+            }
+        };
+        timeout(Duration::from_secs(150), hears).await.expect("told in time")
+    }
+
+    fn hands(wanted: Hands) -> impl Fn(&Heard) -> Option<()> {
+        move |heard| (*heard == Heard::Hands(wanted)).then_some(())
+    }
+
+    fn hosts_now(heard: &Heard) -> Option<Invite> {
+        match heard {
+            Heard::Hosts(invite) => Some(invite.clone()),
+            _ => None,
+        }
+    }
+
+    fn followed(heard: &Heard) -> Option<(String, u64, Option<u64>)> {
+        match heard {
+            Heard::Followed(entered) => Some((entered.host.clone(), entered.member, entered.me)),
+            _ => None,
+        }
+    }
+
+    fn returned(heard: &Heard) -> Option<(u64, u64, String)> {
+        match heard {
+            Heard::Returned { peer, member, name, .. } => Some((*peer, *member, name.clone())),
+            _ => None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_that_takes_the_room_hosts_it_and_everybody_is_in_it_as_who_they_were() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut host, mut ada, mut bo) = three(folder.path()).await;
+        let estate = Estate {
+            songs: vec![Due { song: song("One"), by: None }],
+            play: 4,
+            playing: true,
+            ..Estate::default()
+        };
+        host.send(Command::Estate(estate.clone()));
+        let told = |heard: &Heard| match heard {
+            Heard::Estate(estate) => Some(estate.clone()),
+            _ => None,
+        };
+        // With the highest number a member was given, by the link's own word.
+        let whole = Estate { given: 2, ..estate };
+        assert_eq!(until(&mut ada, told).await, whole);
+        assert_eq!(until(&mut bo, told).await, whole);
+
+        // No is a full answer, and changes nothing.
+        host.send(Command::Offer(Some(1)));
+        until(&mut ada, hands(Hands::OfferedMe)).await;
+        ada.send(Command::Host(false));
+        until(&mut host, hands(Hands::NotTaken(1))).await;
+
+        host.send(Command::Offer(Some(1)));
+        until(&mut ada, hands(Hands::OfferedMe)).await;
+        ada.send(Command::Host(true));
+        until(&mut host, hands(Hands::Gave(1))).await;
+        let invite = until(&mut ada, hosts_now).await;
+        // Nobody is asked about, and each keeps its number.
+        let mut back = [until(&mut ada, returned).await, until(&mut ada, returned).await];
+        back.sort_by_key(|(_, member, _)| *member);
+        let named = back.clone().map(|(_, member, name)| (member, name));
+        assert_eq!(named, [(0, "Studio".to_owned()), (2, "Bo".to_owned())]);
+        assert_eq!(until(&mut host, followed).await, ("Ada".to_owned(), 1, Some(0)));
+        assert_eq!(until(&mut bo, followed).await, ("Ada".to_owned(), 1, Some(2)));
+
+        // What it tells is heard by both, and what they say comes to it.
+        ada.send(Command::Tell(programme("Two")));
+        let tells = |heard: &Heard| (*heard == Heard::Told(programme("Two"))).then_some(());
+        until(&mut host, tells).await;
+        until(&mut bo, tells).await;
+        bo.send(Command::Vote { play: 1, skip: true });
+        let voted = |heard: &Heard| match heard {
+            Heard::Voted { peer, .. } => Some(*peer),
+            _ => None,
+        };
+        assert_eq!(until(&mut ada, voted).await, back[1].0);
+
+        // The way in is the new host's now, and whoever comes is another
+        // than anybody was.
+        let address = found().at(EndpointId::from_bytes(&invite.host).unwrap());
+        let mut cy = visiting(&address, invite.secret, "Cy").await;
+        let asks = |heard: &Heard| match heard {
+            Heard::Asked { peer, .. } => Some(*peer),
+            _ => None,
+        };
+        let peer = until(&mut ada, asks).await;
+        ada.send(Command::Answer { peer, accepted: true });
+        until(&mut ada, |heard| (*heard == Heard::LetIn { peer, member: 3 }).then_some(())).await;
+        assert!(matches!(cy.heard().await, Heard::Joined(Ok(Entered { me: Some(3), member: 1, .. }))));
+
+        // The host closes the room for everybody.
+        ada.send(Command::Leave);
+        for side in [&mut host, &mut bo, &mut cy] {
+            let ended = |heard: &Heard| match heard {
+                Heard::Ended(why) => Some(why.clone()),
+                _ => None,
+            };
+            assert_eq!(until(side, ended).await, HOST_CLOSED);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_of_an_older_version_stays_as_long_as_its_host_and_is_told_that_it_is_over() {
+        let folder = tempfile::tempdir().unwrap();
+        let endpoint = local(true).await;
+        let address = endpoint.addr();
+        let invite = Invite {
+            host: *endpoint.id().as_bytes(),
+            secret: SECRET,
+        };
+        let mut host = hosting(endpoint, invite);
+        assert!(matches!(host.heard().await, Heard::Opened(Ok(_))));
+        let mut ada = visiting_with(&address, SECRET, "Ada", folder.path().join("Ada")).await;
+        let peer = host.asked("Ada").await;
+        host.send(Command::Answer { peer, accepted: true });
+        assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
+        // One that says nothing of how a room goes to another.
+        let (_endpoint, connection, _send, mut recv) = outsider(&address, |_, _| String::new()).await;
+        let peer = host.asked("Ada").await;
+        host.send(Command::Answer { peer, accepted: true });
+        let accepted = read(&mut recv, wire::MOST_FRAME).await.unwrap();
+        assert!(matches!(Frame::read(&accepted), Some(Frame::Accepted { me: Some(2), .. })));
+
+        // It hosts nothing, whoever asks it to.
+        host.send(Command::Offer(Some(peer)));
+        until(&mut host, hands(Hands::NotGiven(peer))).await;
+        host.send(Command::Offer(Some(1)));
+        until(&mut ada, hands(Hands::OfferedMe)).await;
+        ada.send(Command::Host(true));
+        until(&mut ada, hosts_now).await;
+        until(&mut host, followed).await;
+        assert_eq!(closed_for(&connection).await, Some(CLOSED));
+        // And nothing it was told till then is a frame of what it knows not.
+        while let Some(frame) = read(&mut recv, wire::MOST_FRAME).await {
+            let frame = Frame::read(&frame);
+            assert!(!matches!(frame, Some(Frame::Hand(_) | Frame::Estate(_))), "{frame:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_whose_yes_comes_to_nothing_is_told_so() {
+        let folder = tempfile::tempdir().unwrap();
+        let endpoint = local(true).await;
+        let address = endpoint.addr();
+        let invite = Invite {
+            host: *endpoint.id().as_bytes(),
+            secret: SECRET,
+        };
+        let mut host = hosting(endpoint, invite);
+        assert!(matches!(host.heard().await, Heard::Opened(Ok(_))));
+        let mut ada = visiting_with(&address, SECRET, "Ada", folder.path().join("Ada")).await;
+        let peer = host.asked("Ada").await;
+        host.send(Command::Answer { peer, accepted: true });
+        assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
+        // Two of an older version, who could not follow her: they are half.
+        let mut older = Vec::new();
+        for _ in 0..2 {
+            let (endpoint, connection, send, mut recv) = outsider(&address, |_, _| String::new()).await;
+            let peer = host.asked("Ada").await;
+            host.send(Command::Answer { peer, accepted: true });
+            let accepted = read(&mut recv, wire::MOST_FRAME).await.unwrap();
+            assert!(matches!(Frame::read(&accepted), Some(Frame::Accepted { .. })));
+            older.push((endpoint, connection, send, recv));
+        }
+        host.send(Command::Offer(Some(1)));
+        until(&mut ada, hands(Hands::OfferedMe)).await;
+        ada.send(Command::Host(true));
+        until(&mut host, hands(Hands::NotGiven(1))).await;
+        until(&mut ada, hands(Hands::OfferedNoMore)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_that_is_put_out_says_goodbye_though_nobody_else_is_there() {
+        // A host that is no player, whose other guest is out of reach: that
+        // the one it puts out will not be back it knows by her word alone.
+        let endpoint = local(true).await;
+        let address = endpoint.addr();
+        let mut ada = visiting(&address, SECRET, "Ada").await;
+        let connection = endpoint.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+        let ask = read(&mut recv, MOST_ASK).await.unwrap();
+        assert!(matches!(Frame::read(&ask), Some(Frame::Ask { hands: true, .. })));
+        let member = |id, standby| succession::Member {
+            id,
+            standby,
+            trusted: false,
+            able: true,
+        };
+        let term = succession::Term { round: 1, host: 0 };
+        let roster = Roster {
+            stamp: succession::Stamp { term, number: 1 },
+            members: vec![
+                member(0, standby(endpoint.id())),
+                member(1, standby(connection.remote_id())),
+                member(2, succession::Standby([2; 32])),
+            ],
+        };
+        let accepted = Frame::Accepted {
+            host: "Studio".to_owned(),
+            sound: true,
+            keeping: true,
+            me: Some(1),
+            reacts: true,
+            friends: true,
+            roster: Some((roster, 0)),
+        };
+        send.write_all(&accepted.written()).await.unwrap();
+        assert!(matches!(ada.heard().await, Heard::Joined(Ok(_))));
+        send.write_all(&Frame::TurnedOut.written()).await.unwrap();
+        loop {
+            let frame = read(&mut recv, MOST_ASK).await.expect("a goodbye before the connection ends");
+            if let Some(Frame::Hand(Say::With { how: Stance::Over, .. })) = Frame::read(&frame) {
+                break;
+            }
+        }
+        connection.close(VarInt::from_u32(REMOVED), b"removed");
+        assert_eq!(ada.heard().await, Heard::Ended(HOST_REMOVED.to_owned()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_that_is_here_from_the_host_before_is_the_one_it_was_to_the_next() {
+        let folder = tempfile::tempdir().unwrap();
+        let (one, _) = file(folder.path(), "one.flac", 300_000);
+        // As long, and another.
+        let (two, two_bytes) = file(folder.path(), "second.flac", 200_000);
+        let (third, third_bytes) = file(folder.path(), "the-third.flac", 200_000);
+        let (host, mut ada, mut bo) = three(folder.path()).await;
+        let received = |of: u32| move |heard: &Heard| (*heard == Heard::Received { track: of, whole: true }).then_some(());
+        for (track, path) in [(1, &one), (2, &two)] {
+            host.send(Command::Carry { playing: Some(path.clone()), next: None });
+            until(&mut bo, received(track)).await;
+        }
+
+        host.send(Command::Offer(Some(1)));
+        until(&mut ada, hands(Hands::OfferedMe)).await;
+        ada.send(Command::Host(true));
+        until(&mut ada, hosts_now).await;
+        ada.send(Command::Carry { playing: Some(one), next: None });
+        let offered = |heard: &Heard| match heard {
+            Heard::Offered { track, source, .. } => Some((*track, source.clone())),
+            _ => None,
+        };
+        let (track, source) = until(&mut bo, offered).await;
+        assert_eq!(track, 1);
+        assert!(source.is_whole());
+        ada.send(Command::Carry { playing: Some(third), next: None });
+        // The one that is as long as another is taken for that until the host
+        // says what it is, and then sent.
+        assert_eq!(until(&mut bo, offered).await.0, 2);
+        let (track, source) = until(&mut bo, offered).await;
+        assert!(track > TRACKS_A_VISIT);
+        until(&mut bo, received(track)).await;
+        assert_eq!(std::fs::read(source.path()).unwrap(), third_bytes);
+        assert_ne!(two_bytes, third_bytes);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_that_gives_the_room_away_and_goes_at_once_leaves_it_to_the_next() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut host, mut ada, mut bo) = three(folder.path()).await;
+        host.send(Command::Offer(Some(1)));
+        until(&mut ada, hands(Hands::OfferedMe)).await;
+        ada.send(Command::Host(true));
+        until(&mut host, hands(Hands::Gave(1))).await;
+        host.send(Command::Leave);
+        assert_eq!(host.left.await.unwrap(), None);
+        until(&mut ada, hosts_now).await;
+        assert_eq!(until(&mut bo, followed).await, ("Ada".to_owned(), 1, Some(2)));
+        assert_eq!(until(&mut ada, returned).await.2, "Bo");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_put_out_is_told_so_and_not_let_in_again_by_its_key() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut host, mut ada, mut bo) = three(folder.path()).await;
+        host.send(Command::Remove(1));
+        let ended = |heard: &Heard| match heard {
+            Heard::Ended(why) => Some(why.clone()),
+            _ => None,
+        };
+        assert_eq!(until(&mut ada, ended).await, HOST_REMOVED);
+        // The room is for those who are in it as it was.
+        host.send(Command::Offer(Some(2)));
+        until(&mut bo, hands(Hands::OfferedMe)).await;
+        bo.send(Command::Host(true));
+        until(&mut bo, hosts_now).await;
+        assert_eq!(until(&mut host, followed).await, ("Bo".to_owned(), 2, Some(0)));
+        assert_eq!(until(&mut bo, returned).await.2, "Studio");
+    }
+
+    /// Waits as long as a room does when its host is gone: over a minute.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "waits for minutes; run it when the link or the succession changed"]
+    async fn a_room_whose_host_is_gone_goes_on_with_whoever_says_yes() {
+        let folder = tempfile::tempdir().unwrap();
+        let (host, mut ada, mut bo) = three(folder.path()).await;
+        // Gone without a word, as when the power is.
+        host.left.abort();
+        until(&mut ada, hands(Hands::Waiting)).await;
+        until(&mut bo, hands(Hands::Waiting)).await;
+        let asked = |heard: &Heard| match heard {
+            Heard::Hands(Hands::AskMe) => Some(true),
+            Heard::Hands(Hands::Asking(_)) => Some(false),
+            _ => None,
+        };
+        // One is asked and the other told whom: whoever is asked first says
+        // no, and then the other is.
+        let (first, second) = match until(&mut ada, asked).await {
+            true => (&mut ada, &mut bo),
+            false => (&mut bo, &mut ada),
+        };
+        if !matches!(first.commands.send(Command::Host(false)), Ok(())) {
+            panic!("its link is gone");
+        }
+        until(second, hands(Hands::AskMe)).await;
+        second.send(Command::Host(true));
+        until(second, hosts_now).await;
+        until(first, followed).await;
+    }
+
+    /// Waits until the others count as out of reach, and are.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "waits for minutes; run it when the link or the succession changed"]
+    async fn a_host_whose_guests_are_all_out_of_reach_goes_on_in_a_new_room() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut host, ada, mut bo) = three(folder.path()).await;
+        ada.left.abort();
+        bo.left.abort();
+        until(&mut host, hands(Hands::Paused)).await;
+        host.send(Command::Reopen);
+        let reopened = |heard: &Heard| match heard {
+            Heard::Reopened(opened) => Some(opened.clone().unwrap()),
+            _ => None,
+        };
+        let invite = until(&mut host, reopened).await;
+        let address = found().at(EndpointId::from_bytes(&invite.host).unwrap());
+        bo = visiting(&address, invite.secret, "Bo").await;
+        let peer = host.asked("Bo").await;
+        host.send(Command::Answer { peer, accepted: true });
+        assert!(matches!(bo.heard().await, Heard::Joined(Ok(Entered { me: Some(3), .. }))));
     }
 
     /// A file of `length` bytes that are not all the same, in `folder`.
@@ -3615,9 +5288,10 @@ mod tests {
             me: Some(1),
             reacts: true,
             friends: true,
+            roster: None,
         };
         send.write_all(&accepted.written()).await.unwrap();
-        assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
+        assert_eq!(ada.heard().await, Heard::Joined(Ok(entered_plainly())));
         // No stream it would have to answer on, either.
         assert!(timeout(Duration::from_millis(300), connection.open_bi()).await.is_err());
 
@@ -4094,7 +5768,7 @@ mod tests {
             me: None,
             reacts: false,
             standing: Standing::default(),
-            ..entered()
+            ..entered_plainly()
         };
         assert_eq!(ada.heard().await, Heard::Joined(Ok(joined)));
         let told = Programme {
@@ -4367,9 +6041,10 @@ mod tests {
             me: Some(1),
             reacts: true,
             friends: true,
+            roster: None,
         };
         send.write_all(&accepted.written()).await.unwrap();
-        assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
+        assert_eq!(ada.heard().await, Heard::Joined(Ok(entered_plainly())));
 
         let named = |track: u32| Frame::Named {
             track,
@@ -4460,9 +6135,10 @@ mod tests {
             me: Some(1),
             reacts: true,
             friends: true,
+            roster: None,
         };
         send.write_all(&accepted.written()).await.unwrap();
-        assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
+        assert_eq!(ada.heard().await, Heard::Joined(Ok(entered_plainly())));
         let offer = |track: u32| Frame::Offer {
             track,
             size: 1,
@@ -4603,8 +6279,8 @@ mod tests {
             let (mut host, mut guest, asked) = room_of(&sam, &ada).await;
             assert_eq!(asked, Standing { knows: true, ..Standing::default() });
 
-            guest.send(trust(Member::HOST, Word::Trust));
-            let (at_guest, news) = stands(&mut guest, Member::HOST).await;
+            guest.send(trust(HOST_PEER, Word::Trust));
+            let (at_guest, news) = stands(&mut guest, HOST_PEER).await;
             assert!(at_guest.waiting && news.is_none(), "{at_guest:?} {news:?}");
             let (at_host, news) = stands(&mut host, 1).await;
             assert!(at_host.wished && at_host.friend.is_none(), "{at_host:?}");
@@ -4613,7 +6289,7 @@ mod tests {
             assert!(sam.friends().is_empty() && ada.friends().is_empty());
 
             host.send(trust(1, Word::Trust));
-            for (side, with) in [(&mut host, 1), (&mut guest, Member::HOST)] {
+            for (side, with) in [(&mut host, 1), (&mut guest, HOST_PEER)] {
                 let friend = loop {
                     if let (Standing { friend: Some(friend), .. }, news) = stands(side, with).await {
                         break (friend, news);
@@ -4634,7 +6310,7 @@ mod tests {
         ada.forget(ada.friends()[0].id);
         host.send(trust(1, Word::End));
         assert_eq!(stands(&mut host, 1).await.0.friend, None);
-        let (at_guest, news) = stands(&mut guest, Member::HOST).await;
+        let (at_guest, news) = stands(&mut guest, HOST_PEER).await;
         assert_eq!((at_guest.friend, sam.friends().len()), (None, 0));
         assert!(matches!(news, Some(News::Ended(_))), "{news:?}");
     }
@@ -4698,6 +6374,9 @@ mod tests {
             reacts: true,
             votes: true,
             friends: Some(Sealed(greets(&connection, endpoint.id()))),
+            hands: false,
+            back: false,
+            pass: None,
         };
         send.write_all(&ask.written()).await.unwrap();
         (endpoint, connection, send, recv)
@@ -4746,7 +6425,7 @@ mod tests {
         {
             let (host, guest, _) = room_of(&sam, &ada).await;
             host.send(Command::Trust { peer: 1, word: Word::Trust });
-            guest.send(Command::Trust { peer: Member::HOST, word: Word::Trust });
+            guest.send(Command::Trust { peer: HOST_PEER, word: Word::Trust });
             let both = async {
                 while sam.friends().is_empty() || ada.friends().is_empty() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -4808,6 +6487,7 @@ mod tests {
             me: Some(1),
             reacts: true,
             friends: true,
+            roster: None,
         };
         send.write_all(&accepted.written()).await.unwrap();
         assert!(matches!(ada.heard().await, Heard::Joined(Ok(_))));
@@ -4815,8 +6495,8 @@ mod tests {
         for play in 0..6_000 {
             ada.send(Command::Vote { play, skip: true });
         }
-        ada.send(Command::Trust { peer: Member::HOST, word: Word::Trust });
-        assert!(stands(&mut ada, Member::HOST).await.0.waiting);
+        ada.send(Command::Trust { peer: HOST_PEER, word: Word::Trust });
+        assert!(stands(&mut ada, HOST_PEER).await.0.waiting);
         let letter = async {
             let mut votes = 0;
             loop {

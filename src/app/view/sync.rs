@@ -7,6 +7,7 @@ use nsh_base::{button, theme, ButtonElement};
 use nsh_core::prelude::*;
 
 use super::format::file_size;
+use crate::app::access;
 use crate::app::store::{store, Store};
 use crate::app::sync::{
     called, into, songs_of, Line, Message as SyncMessage, Over, Progress, Shown, Ticked,
@@ -332,8 +333,7 @@ fn pairing(store: Store) -> View {
 /// folders.
 fn folder(store: Store) -> View {
     let folders = store.select(|model: &Model| {
-        let there = model.folders.iter().filter(|folder| folder.available);
-        there.map(|folder| folder.path.clone()).collect::<Vec<_>>()
+        access::homes(model.folders.iter().filter(|folder| folder.available))
     });
     let chosen = store.select(into);
     view().w_full().child(section_title("Where new songs go")).child(dynamic(move || {
@@ -365,8 +365,11 @@ fn folder(store: Store) -> View {
                         move || is_chosen.get(),
                         move || send(store, SyncMessage::FolderChosen(path.clone())),
                     )
+                    // As wide as what it says, which a share of the row is not.
+                    .flex_auto()
                     .flex_grow(0.0)
                     .flex_shrink_0()
+                    .px(px(CELL_PADDING))
                     .border_l_1()
                     .border_color(border),
                 )
@@ -748,10 +751,7 @@ fn tick(ticked: Ticked) -> View {
 fn going(store: Store) -> impl IntoElement {
     let title = store.select(|model| format!("Sync with {}", model.sync.with()));
     let away = store.select(|model| match model.sync.shows() {
-        Shown::Going { is_away: true, .. } => Some(format!(
-            "{} is not there. The sync goes on by itself once it is back, from where it was.",
-            model.sync.with()
-        )),
+        Shown::Going { is_away: true, .. } => Some(model.sync.says_away()),
         _ => None,
     });
     let progress = move |way: Way| {

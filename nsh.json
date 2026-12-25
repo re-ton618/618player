@@ -6,7 +6,11 @@
   "icon": {
     "windows": "icon.png",
     "linux": "icon.png",
-    "android": "icon-android.png"
+    "android": {
+      "foreground": "icon-android.png",
+      "background": "#0D0E10",
+      "monochrome": "icon-android-monochrome.png"
+    }
   },
   "appearance": "dark",
   "theme": "themes/dark-modern.json",
@@ -22,6 +26,7 @@
     "permissions": [
       "android.permission.READ_MEDIA_AUDIO",
       "android.permission.READ_EXTERNAL_STORAGE",
+      { "name": "android.permission.WRITE_EXTERNAL_STORAGE", "maxSdkVersion": 29 },
       "android.permission.CHANGE_WIFI_MULTICAST_STATE",
       "android.permission.FOREGROUND_SERVICE",
       "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
@@ -34,6 +39,7 @@
     ],
     "application": [
       "<service android:name=\"com.player618.media.PlaybackService\" android:exported=\"false\" android:foregroundServiceType=\"mediaPlayback\" />",
+      "<service android:name=\"com.player618.room.RoomService\" android:exported=\"false\" android:foregroundServiceType=\"connectedDevice\" />",
       "<service android:name=\"com.player618.sync.SyncService\" android:exported=\"false\" android:foregroundServiceType=\"connectedDevice\" />",
       "<provider android:name=\"com.player618.update.UpdateFiles\" android:authorities=\"com.player618.app.updates\" android:exported=\"false\" android:grantUriPermissions=\"true\" />"
     ]

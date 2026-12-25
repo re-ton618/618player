@@ -99,8 +99,11 @@ pub(crate) struct Entry {
     pub(crate) id: i64,
     pub(crate) song: TrackIdentity,
     pub(crate) format: Format,
-    /// Who its album is by, as tagged, and its place there: the disc, then
-    /// the number on it.
+    /// The number its side knows its album by, equal for two songs of one;
+    /// none for a song of no album.
+    pub(crate) album: Option<u32>,
+    /// Who its album is filed under, and its place there: the disc, then the
+    /// number on it.
     pub(crate) album_artist: Option<String>,
     pub(crate) place: (Option<u32>, Option<u32>),
     /// The bytes of its file.
@@ -123,6 +126,7 @@ impl Entry {
             id: track.id,
             song: TrackIdentity::of(track),
             format: Format::of(track),
+            album: None,
             album_artist: track.album_artist.clone(),
             place: (track.disc_number, track.track_number),
             size: track.size,
@@ -416,6 +420,7 @@ mod tests {
                 ..TrackIdentity::default()
             },
             format,
+            album: None,
             album_artist: None,
             place: (None, None),
             size: 1_000 + id.unsigned_abs(),

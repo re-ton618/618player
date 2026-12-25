@@ -51,7 +51,7 @@ fn lyrics() -> impl IntoElement {
     let store = store();
     let shown = store.select(current_lyrics);
     // Where a room's track is is its host's.
-    let seeks = store.select(|model| room::showing(model).is_none());
+    let seeks = store.select(room::shows_own);
     let synced = computed(move || {
         shown.with(|shown| matches!(shown, Shown::Ready(lyrics) if lyrics.synced))
     });

@@ -758,15 +758,22 @@ pub(crate) fn export(
             .map(|()| path)
             .map_err(|error| error.to_string());
     }
-    let mut stem = path.into_os_string();
-    let mut kind = format!(".{}", EXTENSIONS[0]);
-    if named {
-        let whole = PathBuf::from(&stem);
-        if let Some(extension) = whole.extension() {
-            kind = format!(".{}", extension.to_string_lossy());
-        }
-        stem = whole.with_extension("").into_os_string();
-    }
+    let path = if named {
+        path
+    } else {
+        let mut whole = path.into_os_string();
+        whole.push(format!(".{}", EXTENSIONS[0]));
+        PathBuf::from(whole)
+    };
+    write_new(path, text.as_bytes())
+}
+
+/// Writes `contents` to a file of its own at `path`, numbered when one of
+/// that name is there: a phone lets the app write over none that another
+/// app made, or this one before it was installed again. Tells where it wrote.
+pub(crate) fn write_new(path: PathBuf, contents: &[u8]) -> Result<PathBuf, String> {
+    let kind = path.extension().map(|kind| format!(".{}", kind.to_string_lossy())).unwrap_or_default();
+    let stem = path.with_extension("").into_os_string();
     for number in 1..=MOST_NUMBERED {
         let mut path = stem.clone();
         if number > 1 {
@@ -779,10 +786,10 @@ pub(crate) fn export(
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.to_string()),
         };
-        return match file.write_all(text.as_bytes()) {
+        return match file.write_all(contents) {
             Ok(()) => Ok(path),
             Err(error) => {
-                // Half a list is none.
+                // Half a file is none.
                 let _ = fs::remove_file(&path);
                 Err(error.to_string())
             }

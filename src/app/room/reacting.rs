@@ -24,6 +24,43 @@ impl Plays {
         self.0.push((play, Vec::new()));
     }
 
+    /// The plays of the room this player hosts from here on, the last one
+    /// last, as it knows them from when it was its guest: what everybody made
+    /// of each, and what `me` did.
+    pub(super) fn taken_over(
+        plays: impl Iterator<Item = (u64, Vec<Reacted>, Reactions)>,
+        me: &Member,
+    ) -> Self {
+        let mut taken = Self::default();
+        for (play, mut by, mine) in plays {
+            by.retain(|reacted| reacted.member.id != me.id);
+            if !mine.is_empty() {
+                by.push(Reacted {
+                    member: me.clone(),
+                    reactions: mine,
+                });
+            }
+            taken.begins(play);
+            if let Some((_, had)) = taken.0.last_mut() {
+                *had = by;
+            }
+        }
+        taken
+    }
+
+    /// Those of them that anybody reacted to, and how.
+    pub(super) fn reacted(&self) -> impl Iterator<Item = (u64, &Vec<Reacted>)> {
+        self.0.iter().filter(|(_, by)| !by.is_empty()).map(|(play, by)| (*play, by))
+    }
+
+    /// The member `was` is `now` in the room.
+    pub(super) fn renumbered(&mut self, was: u64, now: u64) {
+        let reacted = self.0.iter_mut().flat_map(|(_, by)| by);
+        for reacted in reacted.filter(|reacted| reacted.member.id == Some(was)) {
+            reacted.member.id = Some(now);
+        }
+    }
+
     pub(super) fn of(&self, play: u64) -> Option<&Vec<Reacted>> {
         self.0.iter().find(|(number, _)| *number == play).map(|(_, by)| by)
     }
