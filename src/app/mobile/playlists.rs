@@ -9,13 +9,15 @@ use nsh_core::prelude::*;
 
 use super::pages::{back_bar, index_row, Pages, BAR_HEIGHT};
 use crate::app::listing::Listing;
-use crate::app::playlists::Summary;
+use crate::app::playlists::{Message as PlaylistsMessage, Summary};
 use crate::app::store::{store, Store};
 use crate::app::tabs::Kind;
-use crate::app::view::{confirm_delete, total_duration, track_count, track_list, year_span};
+use crate::app::view::{
+    add_menu, confirm_delete, total_duration, track_count, track_list, year_span, EXPORT,
+};
 use crate::app::Message;
 use crate::theme as tokens;
-use crate::ui::{bar_menu, caption, chrome_button, chrome_glyph, menu_row, strip, subject_menu};
+use crate::ui::{bar_menu, caption, chrome_glyph, menu_row, strip, subject_menu};
 use crate::ui::{Icon, Tone};
 
 const KIND: Kind = Kind::Playlists;
@@ -68,7 +70,7 @@ fn line(strip: View) -> View {
     strip.border_b_1().border_color(move || theme().border)
 }
 
-/// The index: its title, whose cell makes a playlist, over the playlists,
+/// The index: its title, whose cell adds a playlist, over the playlists,
 /// which scroll.
 fn index(store: Store, pages: Pages) -> View {
     let border = move || theme().border;
@@ -109,18 +111,15 @@ fn index(store: Store, pages: Pages) -> View {
                 ),
         )
         .child(
-            chrome_button(
-                Icon::Add,
-                ICON_SIZE,
-                "New playlist",
-                Tone::Quiet,
-                move || {
-                    store.dispatch(Message::NewPlaylistPressed(Vec::new()));
-                },
-            )
-            .w(px(BAR_HEIGHT))
-            .border_l_1()
-            .border_color(border),
+            add_menu(
+                store,
+                chrome_glyph(Icon::Add, ICON_SIZE, "Add playlist", Tone::Quiet)
+                    .w(px(BAR_HEIGHT))
+                    .h(px(BAR_HEIGHT))
+                    .border_l_1()
+                    .border_color(border),
+                MENU_ROW_HEIGHT,
+            ),
         );
 
     view()
@@ -130,7 +129,7 @@ fn index(store: Store, pages: Pages) -> View {
         .child(dynamic(move || {
             if !any.get() {
                 return line(strip(
-                    "No playlists yet. Press + to make one, or hold a track and choose Add to Playlist.",
+                    "No playlists yet. Press + to make or import one, or hold a track and choose Add to Playlist.",
                 ))
                 .into_element();
             }
@@ -152,8 +151,8 @@ fn index(store: Store, pages: Pages) -> View {
         }))
 }
 
-/// A playlist of the index: a press opens it; held, its menu renames or
-/// deletes it.
+/// A playlist of the index: a press opens it; held, its menu renames,
+/// exports or deletes it.
 fn row(store: Store, pages: Pages, entry: Entry) -> impl IntoElement {
     let Entry { id, name, count } = entry;
     let held = match count {
@@ -175,6 +174,12 @@ fn row(store: Store, pages: Pages, entry: Entry) -> impl IntoElement {
                 .h(px(MENU_ROW_HEIGHT)),
             )
             .child(
+                menu_row(EXPORT, move || {
+                    store.dispatch(Message::Playlists(PlaylistsMessage::ExportPressed(id)));
+                })
+                .h(px(MENU_ROW_HEIGHT)),
+            )
+            .child(
                 menu_row("Delete\u{2026}", move || {
                     confirm_delete(store, id, name.clone(), || ());
                 })
@@ -183,8 +188,8 @@ fn row(store: Store, pages: Pages, entry: Entry) -> impl IntoElement {
     })
 }
 
-/// The chosen playlist's page: the bar back to the index, whose ⋯ renames
-/// or deletes it, over its header and its tracks.
+/// The chosen playlist's page: the bar back to the index, whose ⋯ renames,
+/// exports or deletes it, over its header and its tracks.
 fn playlist(store: Store, pages: Pages) -> View {
     let border = move || theme().border;
     let chosen = store.select(|model| {
@@ -211,6 +216,14 @@ fn playlist(store: Store, pages: Pages) -> View {
         menu_row("Rename\u{2026}", move || {
             if let Some((id, _)) = chosen.get_untracked() {
                 store.dispatch(Message::RenamePlaylistPressed(id));
+            }
+        })
+        .h(px(MENU_ROW_HEIGHT)),
+    )
+    .child(
+        menu_row(EXPORT, move || {
+            if let Some((id, _)) = chosen.get_untracked() {
+                store.dispatch(Message::Playlists(PlaylistsMessage::ExportPressed(id)));
             }
         })
         .h(px(MENU_ROW_HEIGHT)),

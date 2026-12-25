@@ -25,7 +25,7 @@ const PANEL_MAX_HEIGHT: f32 = 720.0;
 const LIST_MAX_WIDTH: f32 = 420.0;
 /// A row of the header under its bottom line: the title's, and the
 /// search's where it has one of its own.
-const HEADER_HEIGHT: f32 = 40.0;
+pub(super) const HEADER_HEIGHT: f32 = 40.0;
 const HEADER_PADDING: f32 = 12.0;
 const TITLE_TEXT_SIZE: f32 = 12.0;
 /// The search cell beside the title, its right edge included; its inset,
@@ -241,7 +241,7 @@ fn holds(count: usize) -> String {
 
 /// A row of a panel's header, on `card` with its bottom line; the caller
 /// adds its cells.
-fn bar() -> View {
+pub(super) fn bar() -> View {
     view()
         .w_full()
         .h(px(HEADER_HEIGHT + CHROME_BORDER_WIDTH))
@@ -253,7 +253,7 @@ fn bar() -> View {
 }
 
 /// What a panel is for: it fills what its row has left.
-fn titled(says: &'static str) -> View {
+pub(super) fn titled(says: &'static str) -> View {
     view()
         .flex_1()
         .min_w(px(0.0))
