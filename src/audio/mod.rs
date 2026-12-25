@@ -6,7 +6,8 @@
 //!
 //! The engine runs on a thread of its own: it decodes (Symphonia), converts
 //! to the output's layout and rate (Rubato) and feeds a ring that the
-//! output's callback (CPAL) drains, through the equalizer.
+//! output's callback drains, through the equalizer: CPAL's, or on Linux
+//! the sound server's when the user chose a device (`pulse`).
 //!
 //! Apart from all that, [`waveform`] reads the shape of a whole file for
 //! the seek bar, on the thread of whoever asks.
@@ -23,6 +24,8 @@ pub(crate) mod equalizer;
 /// How loud a whole file is, for playing songs as loud as each other.
 pub(crate) mod loudness;
 mod output;
+#[cfg(target_os = "linux")]
+mod pulse;
 pub(crate) mod tap;
 pub(crate) mod waveform;
 
