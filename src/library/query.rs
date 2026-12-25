@@ -214,7 +214,7 @@ pub(crate) fn unread(typed: &str) -> Option<String> {
     let unread = tokens.iter().find_map(|token| {
         let filter = token.filter?;
         let says = !token.text.trim().is_empty() && !filter.takes.is_empty();
-        (says && condition(filter, token, Moment::now()).is_none()).then_some(filter)
+        (says && condition(filter, token).is_none()).then_some(filter)
     })?;
     Some(format!("{}: takes {}", unread.name, unread.takes))
 }
@@ -238,6 +238,8 @@ pub(crate) struct Search {
     without: Vec<Words>,
     /// The filters, when there are any.
     filters: Option<Sieve>,
+    /// What they let through is another as the days go by.
+    by_day: bool,
 }
 
 impl Search {
@@ -251,40 +253,27 @@ impl Search {
             words: vec![Words::of(text)],
             without: Vec::new(),
             filters: None,
+            by_day: false,
         }
     }
 
     /// What `typed` says at `now`.
     pub(crate) fn at(typed: &str, now: Moment) -> Self {
-        let (mut words, mut without, mut conditions) = (Vec::new(), Vec::new(), Vec::new());
-        let tokens = tokens(typed);
-        // The words that follow one another so far.
-        let mut run: Option<(usize, usize)> = None;
-        for (at, token) in tokens.iter().enumerate() {
-            let plain = !token.not && token.filter.is_none() && !token.quoted;
-            if plain {
-                // A minus that nothing follows yet.
-                if token.text != "-" || at + 1 < tokens.len() {
-                    run = Some((run.map_or(token.start, |(start, _)| start), token.end));
-                }
-                continue;
-            }
-            words.extend(run.take().map(|(start, end)| Words::of(&typed[start..end])));
-            match token.filter {
-                Some(filter) => conditions.extend(condition(filter, token, now)),
-                None if token.not => without.push(Words::of(token.text)),
-                None => words.push(Words::of(token.text)),
-            }
-        }
-        words.extend(run.map(|(start, end)| Words::of(&typed[start..end])));
+        let Parts {
+            words,
+            without,
+            conditions,
+        } = parts(typed);
+        let mut without: Vec<Words> = without.into_iter().map(Words::of).collect();
         without.retain(|words| !matches!(words, Words::Everything));
         let rules = Rules {
             all: true,
             conditions,
         };
         Self {
-            words,
+            words: words.into_iter().map(Words::of).collect(),
             without,
+            by_day: rules.follow_the_day(),
             filters: (!rules.conditions.is_empty()).then(|| Sieve::of(&rules, now)),
         }
     }
@@ -328,32 +317,82 @@ impl Search {
         })
     }
 
+    /// Whether it finds others as the days go by.
+    pub(crate) fn follows_the_day(&self) -> bool {
+        self.by_day
+    }
+
     /// Whether what it finds changes with any of `fields`.
     pub(crate) fn follows(&self, fields: &[Field]) -> bool {
         self.filters.as_ref().is_some_and(|filters| filters.follows(fields))
     }
 }
 
+/// What is typed into a search, told apart.
+#[derive(Default)]
+struct Parts<'a> {
+    words: Vec<&'a str>,
+    /// What none may be found of.
+    without: Vec<&'a str>,
+    conditions: Vec<Condition>,
+}
+
+fn parts(typed: &str) -> Parts<'_> {
+    let mut parts = Parts::default();
+    let tokens = tokens(typed);
+    // The words that follow one another so far.
+    let mut run: Option<(usize, usize)> = None;
+    for (at, token) in tokens.iter().enumerate() {
+        let plain = !token.not && token.filter.is_none() && !token.quoted;
+        if plain {
+            // A minus that nothing follows yet.
+            if token.text != "-" || at + 1 < tokens.len() {
+                run = Some((run.map_or(token.start, |(start, _)| start), token.end));
+            }
+            continue;
+        }
+        parts.words.extend(run.take().map(|(start, end)| &typed[start..end]));
+        match token.filter {
+            Some(filter) => parts.conditions.extend(condition(filter, token)),
+            None if token.not => parts.without.push(token.text),
+            None => parts.words.push(token.text),
+        }
+    }
+    parts.words.extend(run.map(|(start, end)| &typed[start..end]));
+    parts
+}
+
+/// What a search for `typed` finds, as rules that may be kept.
+pub(crate) fn rules(typed: &str) -> Rules {
+    let Parts {
+        words,
+        without,
+        mut conditions,
+    } = parts(typed);
+    let word = |not| {
+        move |text: &str| Condition {
+            field: Field::Any,
+            not,
+            test: Test::Has(text.trim().to_owned()),
+        }
+    };
+    let says = |text: &&str| !matches!(Words::of(text), Words::Everything);
+    let found = words.into_iter().filter(says).map(word(false));
+    let left_out = without.into_iter().filter(says).map(word(true));
+    conditions.splice(..0, found.chain(left_out));
+    Rules {
+        all: true,
+        conditions,
+    }
+}
+
 /// What a filter asks for; nothing while its value says nothing yet.
-fn condition(filter: &Filter, token: &Token<'_>, now: Moment) -> Option<Condition> {
+fn condition(filter: &Filter, token: &Token<'_>) -> Option<Condition> {
     let text = token.text.trim();
     let mut not = token.not;
     let test = match filter.field.kind() {
         Kind::Text if text.is_empty() => return None,
         Kind::Text if token.whole => Test::Is(text.to_owned()),
-        Kind::Text => Test::Has(text.to_owned()),
-        Kind::Number => {
-            let one = match filter.field {
-                Field::Year => years,
-                Field::Length => seconds,
-                _ => |text: &str| text.parse().ok().map(|number| (number, number)),
-            };
-            let (least, most) = between(text, one, |most| most.checked_add(1), |least| least.checked_sub(1))?;
-            Test::Between { least, most }
-        }
-        // Every file was changed once.
-        Kind::Time => time(text, now)
-            .filter(|test| *test != Test::Never || filter.field == Field::LastPlayed)?,
         Kind::Flag => {
             match text.to_ascii_lowercase().as_str() {
                 "" | "yes" => {}
@@ -362,12 +401,69 @@ fn condition(filter: &Filter, token: &Token<'_>, now: Moment) -> Option<Conditio
             }
             Test::Yes
         }
+        Kind::Text | Kind::Number | Kind::Time => asked(filter.field, text)?,
     };
     Some(Condition {
         field: filter.field,
         not,
         test,
     })
+}
+
+/// What `text`, typed as the value of `field`, asks of it; nothing while
+/// it says nothing yet.
+pub(crate) fn asked(field: Field, text: &str) -> Option<Test> {
+    let text = text.trim();
+    match field.kind() {
+        Kind::Text => (!text.is_empty()).then(|| Test::Has(text.to_owned())),
+        Kind::Number => {
+            let one = match field {
+                Field::Year => years,
+                Field::Length => seconds,
+                _ => |text: &str| digits(text).map(|number| (number, number)),
+            };
+            let (least, most) = between(text, one, |most| most.checked_add(1), |least| least.checked_sub(1))?;
+            Some(Test::Between { least, most })
+        }
+        // Every file was changed once.
+        Kind::Time => {
+            time(text).filter(|test| *test != Test::Never || field == Field::LastPlayed)
+        }
+        Kind::Flag => None,
+    }
+}
+
+/// `test` as it is typed after the colon of a filter on `field`
+/// ([`asked`]); nothing of one no text asks for.
+pub(crate) fn typed(field: Field, test: &Test) -> String {
+    let number = |number: u32| match field {
+        Field::Year => format!("{number:04}"),
+        Field::Length if number >= 3_600 => {
+            format!("{}:{:02}:{:02}", number / 3_600, number / 60 % 60, number % 60)
+        }
+        Field::Length => format!("{}:{:02}", number / 60, number % 60),
+        _ => number.to_string(),
+    };
+    fn span<T: PartialEq>(least: Option<T>, most: Option<T>, to: &str, one: impl Fn(T) -> String) -> String {
+        match (least, most) {
+            (Some(least), Some(most)) if least == most => one(least),
+            (Some(least), Some(most)) => format!("{}{to}{}", one(least), one(most)),
+            (Some(least), None) => format!(">={}", one(least)),
+            (None, Some(most)) => format!("<={}", one(most)),
+            (None, None) => String::new(),
+        }
+    }
+    match test {
+        Test::Has(text) | Test::Is(text) => text.clone(),
+        Test::Between { least, most } => span(*least, *most, "-", number),
+        Test::Within(days) => format!("{days}d"),
+        Test::Before(days) => format!(">{days}d"),
+        Test::Dates { first, last } => span(*first, *last, "..", |day| day.to_string()),
+        Test::Today => "today".to_owned(),
+        Test::Yesterday => "yesterday".to_owned(),
+        Test::Never => "never".to_owned(),
+        Test::Yes => String::new(),
+    }
 }
 
 /// Reads a value or a span of them: `5`, `>5`, `<=5`, `5-10`, `5..10` and
@@ -457,23 +553,11 @@ fn seconds(text: &str) -> Option<(u32, u32)> {
 
 /// A time: `never`, `today`, `7d`, `2w`, `3m`, `1y` (in the last so many
 /// days), `>30d` (before them), and days, months or years by their dates.
-fn time(text: &str, now: Moment) -> Option<Test> {
-    let today = now.local().date();
+fn time(text: &str) -> Option<Test> {
     match text.to_ascii_lowercase().as_str() {
         "never" => return Some(Test::Never),
-        "today" => {
-            return Some(Test::Dates {
-                first: Some(today),
-                last: None,
-            });
-        }
-        "yesterday" => {
-            let day = today.pred_opt();
-            return Some(Test::Dates {
-                first: day,
-                last: day,
-            });
-        }
+        "today" => return Some(Test::Today),
+        "yesterday" => return Some(Test::Yesterday),
         _ => {}
     }
     let ago = |text: &str| days(text.trim_start_matches('=').trim());
@@ -595,7 +679,7 @@ mod tests {
     fn asks(typed: &str) -> Option<Test> {
         let tokens = tokens(typed);
         assert_eq!(tokens.len(), 1, "{typed}");
-        condition(tokens[0].filter.expect(typed), &tokens[0], NOW).map(|asked| asked.test)
+        condition(tokens[0].filter.expect(typed), &tokens[0]).map(|asked| asked.test)
     }
 
     #[test]
@@ -732,13 +816,13 @@ mod tests {
     fn times_are_asked_for_by_how_long_ago_or_by_date() {
         let day = |text: &str| Some(text.parse::<NaiveDate>().unwrap());
         assert_eq!(asks("played:never"), Some(Test::Never));
+        assert_eq!(asks("played:today"), Some(Test::Today));
+        assert_eq!(asks("played:Yesterday"), Some(Test::Yesterday));
         for (typed, days) in [("played:7d", 7), ("played:<2w", 14), ("played:3m", 90), ("played:30", 30)] {
             assert_eq!(asks(typed), Some(Test::Within(days)), "{typed}");
         }
         assert_eq!(asks("changed:>1y"), Some(Test::Before(365)));
         for (typed, first, last) in [
-            ("played:today", day("2023-11-14"), None),
-            ("played:yesterday", day("2023-11-13"), day("2023-11-13")),
             ("played:2024", day("2024-01-01"), day("2024-12-31")),
             ("played:2024-", day("2024-01-01"), day("2024-12-31")),
             ("played:2024-0", day("2024-01-01"), day("2024-12-31")),
@@ -753,6 +837,35 @@ mod tests {
         }
         assert_eq!(asks("played:2024-13-01"), None);
         assert_eq!(asks("played:9999999999d"), None);
+    }
+
+    #[test]
+    fn what_was_asked_is_typed_as_it_is_read() {
+        for typed_in in [
+            "year:1994", "year:<=0850", "year:1990-1999", "rating:0", "rating:>=4", "plays:3-7",
+            "length:3:25", "length:>=1:02:03", "length:0:00-0:59", "played:30d", "played:>365d",
+            "played:never", "played:today", "changed:yesterday", "changed:2024-02-29",
+            "changed:2024-02-01..2024-02-29", "changed:>=2024-02-01", "changed:<=2024-02-01",
+            "genre:rock",
+        ] {
+            let (_, value) = typed_in.split_once(':').unwrap();
+            let field = tokens(typed_in)[0].filter.unwrap().field;
+            assert_eq!(typed(field, &asks(typed_in).unwrap()), value, "{typed_in}");
+        }
+    }
+
+    #[test]
+    fn the_rules_of_a_search_find_what_it_finds() {
+        for typed in [
+            "", "hunter", "hunter -live", "hunter artist:bjork", "\"more time\" plays:>5",
+            "-\"one more\" -hunter", "fav", "-genre:=pop year:199", "artist: -", "re: hunter",
+        ] {
+            let sieve = Sieve::of(&rules(typed), NOW);
+            let kept: Vec<i64> =
+                songs().iter().filter(|track| sieve.lets(track)).map(|track| track.id).collect();
+            assert_eq!(kept, found(typed), "{typed}");
+        }
+        assert!(rules(" artist: \"\" -").conditions.is_empty());
     }
 
     #[test]
@@ -792,6 +905,8 @@ mod tests {
         let follows = |typed: &str| Search::at(typed, NOW).follows(&[Field::Plays, Field::LastPlayed]);
         assert!(follows("hunter plays:0") && follows("played:7d"));
         assert!(!follows("plays year:1999"));
+        assert!(Search::at("hunter changed:yesterday", NOW).follows_the_day());
+        assert!(!Search::at("today played:2024 plays:0", NOW).follows_the_day());
     }
 
     #[test]

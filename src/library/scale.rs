@@ -6,6 +6,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use std::num::NonZeroU32;
+
+use super::smart::{By, Limit, Smart};
 use super::cache::Cache;
 use super::catalog::Catalog;
 use super::filter::{matching_track_indices, SortColumn, SortDirection};
@@ -230,6 +233,23 @@ fn scale_of_search_sort_and_catalog_at_50_000_tracks() {
         timed(&format!("sort: all 50,000 by {column:?}"), || {
             matching_track_indices(&tracks, "", column, SortDirection::Descending)
         });
+    }
+    for (what, rules, by, limit) in [
+        ("all by artist", "", By::Artist, None),
+        ("50 most played", "", By::Plays, NonZeroU32::new(50).map(Limit::Songs)),
+        ("random, by three rules", "genre:genre year:1990-1999 plays:0", By::Random(1), None),
+        ("an hour of random", "", By::Random(1), NonZeroU32::new(60).map(Limit::Minutes)),
+    ] {
+        let smart = Smart {
+            rules: super::query::rules(rules),
+            by,
+            descending: true,
+            limit,
+        };
+        let songs = timed(&format!("smart playlist: {what}"), || {
+            smart.fill(&tracks, super::Moment::now())
+        });
+        println!("    {} tracks", songs.len());
     }
     let catalog = timed("catalog: albums and artists of 50,000 tracks", || {
         Catalog::of(&tracks)

@@ -1,6 +1,6 @@
 //! Rules over the library's tracks: what the filters of a search say
 //! ([`super::query`]), and what a playlist that fills itself keeps
-//! ([`Rules::text`]). A track is let through when all of the conditions
+//! ([`super::smart`]). A track is let through when all of the conditions
 //! hold of it, or any, as the rules say.
 //!
 //! What a track does not tell holds for no condition: a song without a
@@ -22,6 +22,9 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 /// What of a track a condition is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Field {
+    /// Any of its tags, or its path, as a word typed into a search is
+    /// looked for ([`Test::Has`] alone).
+    Any,
     /// Any of its artists.
     Artist,
     AlbumArtist,
@@ -59,7 +62,8 @@ pub(crate) enum Kind {
 }
 
 impl Field {
-    pub(crate) const ALL: [Self; 13] = [
+    pub(crate) const ALL: [Self; 14] = [
+        Self::Any,
         Self::Artist,
         Self::AlbumArtist,
         Self::Album,
@@ -77,7 +81,8 @@ impl Field {
 
     pub(crate) const fn kind(self) -> Kind {
         match self {
-            Self::Artist
+            Self::Any
+            | Self::Artist
             | Self::AlbumArtist
             | Self::Album
             | Self::Title
@@ -89,9 +94,15 @@ impl Field {
         }
     }
 
+    /// The one of this [`Self::slug`].
+    pub(crate) fn called(slug: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|field| field.slug() == slug)
+    }
+
     /// What it is called where rules are kept.
-    const fn slug(self) -> &'static str {
+    pub(crate) const fn slug(self) -> &'static str {
         match self {
+            Self::Any => "any",
             Self::Artist => "artist",
             Self::AlbumArtist => "album-artist",
             Self::Album => "album",
@@ -168,6 +179,10 @@ pub(crate) enum Test {
         first: Option<NaiveDate>,
         last: Option<NaiveDate>,
     },
+    /// It was today, whichever day that is.
+    Today,
+    /// It was the day before today.
+    Yesterday,
     /// It never was.
     Never,
     /// It is so.
@@ -179,7 +194,12 @@ impl Test {
         match self {
             Self::Has(_) | Self::Is(_) => Kind::Text,
             Self::Between { .. } => Kind::Number,
-            Self::Within(_) | Self::Before(_) | Self::Dates { .. } | Self::Never => Kind::Time,
+            Self::Within(_)
+            | Self::Before(_)
+            | Self::Dates { .. }
+            | Self::Today
+            | Self::Yesterday
+            | Self::Never => Kind::Time,
             Self::Yes => Kind::Flag,
         }
     }
@@ -201,35 +221,56 @@ pub(crate) struct Rules {
 }
 
 impl Rules {
+    /// Whether they ask something of any of `fields`.
+    pub(crate) fn follow(&self, fields: &[Field]) -> bool {
+        self.conditions.iter().any(|condition| fields.contains(&condition.field))
+    }
+
+    /// Whether they let other tracks through as the days go by.
+    pub(crate) fn follow_the_day(&self) -> bool {
+        self.conditions.iter().any(|condition| {
+            matches!(
+                condition.test,
+                Test::Within(_) | Test::Before(_) | Test::Today | Test::Yesterday
+            )
+        })
+    }
+
     /// The rules as they are kept.
-    pub(crate) fn text(&self) -> String {
+    pub(super) fn value(&self) -> Value {
         let conditions: Vec<Value> = self.conditions.iter().map(Condition::value).collect();
-        json!({ "version": VERSION, "all": self.all, "conditions": conditions }).to_string()
+        json!({ "version": VERSION, "all": self.all, "conditions": conditions })
     }
 
     /// Reads rules that were kept: all of them, or none. Rules without one
     /// this build knows would let other tracks through than were meant.
-    pub(crate) fn read(text: &str) -> Result<Self, String> {
-        let kept: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
-        let version = kept["version"].as_u64();
-        if version != Some(VERSION) {
-            return Err(match version {
-                Some(version) if version > VERSION => {
-                    "the rules are of a newer version of the app".to_owned()
-                }
-                _ => "these are no rules".to_owned(),
-            });
-        }
-        let all = kept["all"].as_bool().ok_or("the rules say neither all nor any")?;
+    pub(super) fn from_value(kept: &Value) -> Result<Self, String> {
+        version(kept, VERSION)?;
+        let all = kept["all"].as_bool().ok_or("they are damaged")?;
         let conditions = kept["conditions"]
             .as_array()
-            .ok_or("the rules have no conditions")?
+            .ok_or("they are damaged")?
             .iter()
             .map(|condition| {
-                Condition::read(condition).ok_or_else(|| format!("no rule is {condition}"))
+                Condition::read(condition).ok_or(UNKNOWN)
             })
             .collect::<Result<_, _>>()?;
-        Ok(Self { all, conditions })
+        let rules = Self { all, conditions };
+        // What more is said there would change what they let through.
+        if rules.value() == *kept { Ok(rules) } else { Err(UNKNOWN.to_owned()) }
+    }
+}
+
+/// Why what was kept cannot be read, when it says more than is known here.
+pub(super) const UNKNOWN: &str = "they ask something this version does not know";
+
+/// Whether what was kept says it is of the version `known`; if not, why it
+/// cannot be read.
+pub(super) fn version(kept: &Value, known: u64) -> Result<(), String> {
+    match kept["version"].as_u64() {
+        Some(version) if version == known => Ok(()),
+        Some(version) if version > known => Err("they are of a newer version of the app".to_owned()),
+        _ => Err("they are damaged".to_owned()),
     }
 }
 
@@ -255,6 +296,8 @@ impl Condition {
                 put("first", first.as_ref().map(day).into());
                 put("last", last.as_ref().map(day).into());
             }
+            Test::Today => put("day", "today".into()),
+            Test::Yesterday => put("day", "yesterday".into()),
             Test::Never => put("never", true.into()),
             Test::Yes => put("yes", true.into()),
         }
@@ -262,8 +305,7 @@ impl Condition {
     }
 
     fn read(value: &Value) -> Option<Self> {
-        let slug = value["field"].as_str()?;
-        let field = Field::ALL.into_iter().find(|field| field.slug() == slug)?;
+        let field = Field::called(value["field"].as_str()?)?;
         let not = match value.get("not") {
             Some(not) => not.as_bool()?,
             None => false,
@@ -296,6 +338,10 @@ impl Condition {
                 first: day("first")?,
                 last: day("last")?,
             }
+        } else if value["day"] == "today" {
+            Test::Today
+        } else if value["day"] == "yesterday" {
+            Test::Yesterday
         } else if value["never"] == true {
             Test::Never
         } else if value["yes"] == true {
@@ -303,7 +349,10 @@ impl Condition {
         } else {
             return None;
         };
-        (field.kind() == test.kind()).then_some(Self { field, not, test })
+        // What is any of the tags is not all of one.
+        let fits = field.kind() == test.kind()
+            && !(field == Field::Any && matches!(test, Test::Is(_)));
+        fits.then_some(Self { field, not, test })
     }
 }
 
@@ -335,6 +384,7 @@ enum ReadyTest {
 impl Sieve {
     /// `rules` as they are at `now`, which "the last 30 days" are before.
     pub(crate) fn of(rules: &Rules, now: Moment) -> Self {
+        let today = now.local().date();
         let conditions = rules.conditions.iter().map(|condition| {
             let ago = |days: u32| now.utc_ms.saturating_sub(i64::from(days) * DAY_MS);
             let starts = |day: NaiveDate| starts_ms(day.and_time(chrono::NaiveTime::MIN));
@@ -356,6 +406,11 @@ impl Sieve {
                     Test::Dates { first, last } => ReadyTest::Times(
                         first.map_or(i64::MIN, starts),
                         last.and_then(|day| day.succ_opt()).map_or(i64::MAX, starts),
+                    ),
+                    Test::Today => ReadyTest::Times(starts(today), i64::MAX),
+                    Test::Yesterday => ReadyTest::Times(
+                        today.pred_opt().map_or(i64::MIN, starts),
+                        starts(today),
                     ),
                     Test::Never => ReadyTest::Never,
                     Test::Yes => ReadyTest::Yes,
@@ -409,7 +464,8 @@ impl Ready {
         let tagged = |words: &Words| field == Field::Format || words.finds(track);
         let holds = match &self.test {
             ReadyTest::Has(words) => {
-                tagged(words) && field.values(track, |value| words.finds_in(value))
+                tagged(words)
+                    && (field == Field::Any || field.values(track, |value| words.finds_in(value)))
             }
             ReadyTest::Is(words) => tagged(words) && field.values(track, |value| words.is(value)),
             ReadyTest::Between(least, most) => field
@@ -463,6 +519,11 @@ mod tests {
         };
         change(&mut metadata);
         track_at(1, "Björk/Rock/01.flac", metadata)
+    }
+
+    fn read(text: &str) -> Result<Rules, String> {
+        let value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        Rules::from_value(&value)
     }
 
     fn condition(field: Field, test: Test) -> Condition {
@@ -565,6 +626,18 @@ mod tests {
             assert_eq!(played(on_the_day.clone(), &track), on, "{at}");
         }
 
+        // Today and yesterday are days, not so many hours.
+        let today = starts_ms(NOW.local().date().and_time(chrono::NaiveTime::MIN));
+        for (at, is_today, is_yesterday) in [
+            (today, true, false),
+            (today - 1, false, true),
+            (today - DAY_MS - 1, false, false),
+        ] {
+            track.last_played_ms = Some(at);
+            assert_eq!(played(Test::Today, &track), is_today, "{at}");
+            assert_eq!(played(Test::Yesterday, &track), is_yesterday, "{at}");
+        }
+
         track.last_played_ms = None;
         // Plays without a time: not never, and at no time known.
         assert!(!played(Test::Never, &track) && !played(Test::Before(0), &track));
@@ -608,6 +681,9 @@ mod tests {
             (Field::Favourite, Test::Yes),
             (Field::LastPlayed, Test::Within(30)),
             (Field::LastPlayed, Test::Never),
+            (Field::LastPlayed, Test::Today),
+            (Field::FileChanged, Test::Yesterday),
+            (Field::Any, Test::Has("live".into())),
             (Field::FileChanged, Test::Before(7)),
             (Field::FileChanged, Test::Dates { first: day, last: None }),
         ];
@@ -621,27 +697,30 @@ mod tests {
                 all,
                 conditions: conditions.clone().collect(),
             };
-            assert_eq!(Rules::read(&rules.text()), Ok(rules));
+            assert_eq!(read(&rules.value().to_string()), Ok(rules));
         }
         // As a build kept them once: what is on disk stays readable.
         let kept = r#"{"version":1,"all":true,"conditions":[{"field":"artist","has":"a"}]}"#;
         assert_eq!(
-            Rules::read(kept).unwrap().conditions,
+            read(kept).unwrap().conditions,
             [condition(Field::Artist, Test::Has("a".into()))]
         );
 
-        assert!(Rules::read(&kept.replace(":1", ":2")).unwrap_err().contains("newer"));
+        assert!(read(&kept.replace(":1", ":2")).unwrap_err().contains("newer"));
         for bad in [
             "",
             "[]",
             r#"{"version":1,"all":true}"#,
             r#"{"version":1,"all":true,"conditions":[{"field":"mood","has":"a"}]}"#,
             r#"{"version":1,"all":true,"conditions":[{"field":"year","has":"a"}]}"#,
+            r#"{"version":1,"all":true,"conditions":[{"field":"any","is":"a"}]}"#,
             r#"{"version":1,"all":true,"conditions":[{"field":"year","least":-1,"most":null}]}"#,
             r#"{"version":1,"all":true,"conditions":[{"field":"year","least":1}]}"#,
+            r#"{"version":1,"all":true,"conditions":[{"field":"artist","has":"a","from":1}]}"#,
+            r#"{"version":1,"all":true,"conditions":[],"least":1}"#,
             r#"{"version":1,"all":true,"conditions":[{"field":"file-changed","first":"x","last":null}]}"#,
         ] {
-            assert!(Rules::read(bad).is_err(), "read {bad}");
+            assert!(read(bad).is_err(), "read {bad}");
         }
     }
 
