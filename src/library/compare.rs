@@ -21,6 +21,8 @@
 //! Songs are told by their place in the list they came in, on either side:
 //! an id is another device's word, and two may be the same.
 
+pub(crate) mod playlists;
+
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
@@ -147,6 +149,31 @@ pub(crate) struct Compared {
     pub(crate) ours: Vec<There>,
     /// What this device has of the other's.
     pub(crate) theirs: Vec<There>,
+}
+
+/// Where a song of one side is on the other once the sync is done: what a
+/// playlist and an opinion are about there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Item {
+    /// At this place of the other side's list, all along.
+    There(usize),
+    /// It is sent: the song at this place of its own side's list.
+    Comes(usize),
+}
+
+impl Item {
+    /// Where `song` is, of which the other side has `there`, when `goes`
+    /// tells which songs are sent; none when it stays behind.
+    fn of(song: usize, there: There, goes: impl Fn(usize) -> bool) -> Option<Self> {
+        if let Some(at) = there.same() {
+            return Some(Self::There(at));
+        }
+        let copy = match there {
+            There::Twice(better) if !goes(song) => better,
+            _ => song,
+        };
+        goes(copy).then_some(Self::Comes(copy))
+    }
 }
 
 /// Compares this device's songs with the other's.
