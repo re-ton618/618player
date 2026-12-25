@@ -21,7 +21,7 @@ use super::lrclib::{self, Found, Lookup};
 use super::lyrics;
 use super::metadata::{self, MetadataJob};
 use super::mixes::{self, Mixes};
-use super::scanner::{self, DiscoveredTrack, is_within};
+use super::scanner::{self, DiscoveredTrack, Walks, is_within};
 use super::stats::{self, Period, Report};
 use super::watcher::{Change, Dirty, Pending, Watcher};
 use super::tag_writer::{self, Outcome, WriteError};
@@ -39,7 +39,8 @@ enum Input {
     Disk(Change),
     /// The analysis' thread says how far it is.
     Analysis(Progress),
-    /// Answered once everything sent before it is done.
+    /// Answered once whatever sent before it only writes to the database
+    /// is written ([`only_writes`]).
     Sync(Sender<()>),
     Stop,
 }
@@ -83,8 +84,8 @@ impl Library {
         let _ = self.inputs.send(Input::Command(command));
     }
 
-    /// Waits, at most `patience`, until what was sent before is done: the
-    /// app closing waits for its last listen to be written.
+    /// Waits, at most `patience`, until what the user did before, and what
+    /// was listened to, is written: the app closing waits for it.
     pub(crate) fn sync(&self, patience: Duration) {
         let (done, answer) = mpsc::channel();
         if self.inputs.send(Input::Sync(done)).is_ok() {
@@ -119,6 +120,8 @@ fn run(
     });
     let mut service = Service {
         cache,
+        inputs,
+        waiting: VecDeque::new(),
         folders: Vec::new(),
         watcher,
         pending: Pending::default(),
@@ -141,14 +144,18 @@ fn run(
 
     while service.listening {
         // With tags left to read or to write nothing is waited for.
-        let wait = if service.busy() {
+        let wait = if service.busy() || !service.waiting.is_empty() {
             Duration::ZERO
         } else if let Some(due) = service.pending.due() {
             due.saturating_duration_since(Instant::now())
         } else {
             FOLDER_CHECK_INTERVAL
         };
-        let mut input = match inputs.recv_timeout(wait) {
+        let first = match service.waiting.pop_front() {
+            Some(input) => Ok(input),
+            None => inputs.recv_timeout(wait),
+        };
+        let mut input = match first {
             Ok(input) => Some(input),
             Err(RecvTimeoutError::Timeout) => {
                 if !service.busy() && service.pending.due().is_none() {
@@ -169,7 +176,10 @@ fn run(
                 }
                 Input::Stop => return,
             }
-            input = inputs.try_recv().ok();
+            input = service
+                .waiting
+                .pop_front()
+                .or_else(|| inputs.try_recv().ok());
         }
 
         // While tags are written the watcher's changes wait: every file
@@ -190,8 +200,13 @@ fn run(
     }
 }
 
-struct Service<E> {
+struct Service<'a, E> {
     cache: Cache,
+    /// Where whatever is asked and told comes from.
+    inputs: &'a Receiver<Input>,
+    /// What came while a folder was walked and could not be done there: it
+    /// is before what is still in `inputs`.
+    waiting: VecDeque<Input>,
     folders: Vec<Folder>,
     watcher: Watcher,
     /// Changes on disk that wait to be scanned.
@@ -232,7 +247,60 @@ struct Writing {
     taken_up: Vec<i64>,
 }
 
-impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
+/// Whether `command` does no more than write what the user did, or
+/// listened to, to the database. Such a one never waits for the end of a
+/// walk of the folders ([`Walks::between_files`]): it is done between two
+/// files, also ahead of a command that waits, which finds it done then as
+/// it would have found it later. What changes folders or files, looks at
+/// them, or works something out waits its turn.
+fn only_writes(command: &LibraryCommand) -> bool {
+    match command {
+        LibraryCommand::CreatePlaylist { .. }
+        | LibraryCommand::RenamePlaylist { .. }
+        | LibraryCommand::DeletePlaylist(_)
+        | LibraryCommand::AddToPlaylist { .. }
+        | LibraryCommand::RemoveFromPlaylist { .. }
+        | LibraryCommand::RecordListen(_)
+        | LibraryCommand::KeepOpinions(_)
+        | LibraryCommand::PauseAnalysis(_) => true,
+        LibraryCommand::AddFolder(_)
+        | LibraryCommand::RemoveFolder(_)
+        | LibraryCommand::Rescan
+        | LibraryCommand::Stats(_)
+        | LibraryCommand::ExportListens(_)
+        | LibraryCommand::FindDuplicates
+        | LibraryCommand::DismissDuplicates(_)
+        | LibraryCommand::RestoreDismissedDuplicates
+        | LibraryCommand::MergeDuplicates(_)
+        | LibraryCommand::DuplicatesLeft(_)
+        | LibraryCommand::FindHeld { .. }
+        | LibraryCommand::Mixes(_)
+        | LibraryCommand::AnalyseNow
+        | LibraryCommand::WriteTags(_)
+        | LibraryCommand::FindLyricsLookup(_)
+        | LibraryCommand::KeepLyricsLookup { .. } => false,
+    }
+}
+
+impl<E: FnMut(LibraryEvent) -> bool> Walks for Service<'_, E> {
+    fn knows(&self, path: &Path, size: u64, modified_ns: i64) -> bool {
+        self.cache.knows(path, size, modified_ns)
+    }
+
+    fn between_files(&mut self) {
+        while let Ok(input) = self.inputs.try_recv() {
+            match input {
+                Input::Command(command) if only_writes(&command) => self.handle(command),
+                Input::Sync(done) => {
+                    let _ = done.send(());
+                }
+                input => self.waiting.push_back(input),
+            }
+        }
+    }
+}
+
+impl<E: FnMut(LibraryEvent) -> bool> Service<'_, E> {
     /// Whether tags are left to read or to write: work that goes on
     /// between whatever else is asked.
     fn busy(&self) -> bool {
@@ -758,15 +826,9 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
         }
         let whole = [root.to_path_buf()];
         let (directories, discovered) = if available {
-            // A file the library has as it is keeps the identity it has.
-            let cache = &self.cache;
             let discovered = directories
                 .iter()
-                .flat_map(|directory| {
-                    scanner::scan(root, directory, |path, size, modified_ns| {
-                        cache.knows(path, size, modified_ns)
-                    })
-                })
+                .flat_map(|directory| scanner::scan(root, directory, self))
                 .collect();
             (directories, discovered)
         } else {
@@ -1690,6 +1752,88 @@ mod tests {
         // Before the next file, not after the last.
         assert_eq!(answered_after, Some(1));
         assert_eq!(library.written.len(), paths.len());
+        library.stop();
+    }
+
+    #[test]
+    fn what_the_user_does_while_a_folder_is_walked_is_written_before_the_walk_ends() {
+        use crate::library::{Listen, Opinion, Rating};
+
+        let (home, music) = music();
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| all_read(library, 4));
+        let id = library.named("1.wav").unwrap().id;
+        library.stop();
+
+        // The next run has a new file to find. It is held before its first
+        // walk, and everything below is asked by the time that begins: all
+        // that is told before the walk's own find was done during it.
+        write_wav(&music.join("first/new.wav"), 44_100, 4_410);
+        let elsewhere = home.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let (go_on, resumed) = mpsc::channel::<()>();
+        let mut library = Following::start_with(home.path(), &music, move |event| {
+            if matches!(event, LibraryEvent::Folders(_)) {
+                let _ = resumed.recv_timeout(PATIENCE);
+            }
+        });
+        let rated = Opinion {
+            rating: Opinion::default().rating.changed(Rating::of(4), 1_000).unwrap(),
+            ..Opinion::default()
+        };
+        library.send(LibraryCommand::AddFolder(elsewhere));
+        library.send(LibraryCommand::KeepOpinions(vec![(id, rated)]));
+        library.send(LibraryCommand::RecordListen(Listen {
+            track_id: id,
+            started: Moment::now().earlier(60_000),
+            heard_ms: 60_000,
+            counted: true,
+            end: None,
+        }));
+        library.send(LibraryCommand::CreatePlaylist {
+            name: "Mix".into(),
+            tracks: vec![id],
+        });
+        // As the app closing does.
+        let (written, answer) = mpsc::channel();
+        let asked = Input::Sync(written);
+        library.library.as_ref().unwrap().inputs.send(asked).unwrap();
+        // Let go for good: nothing holds it again.
+        drop(go_on);
+
+        let deadline = Instant::now() + PATIENCE;
+        let mut told = Vec::new();
+        while told.last() != Some(&"the folder added") {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match library.events.recv_timeout(left).expect("told in time") {
+                LibraryEvent::Playlists(playlists) if !playlists.is_empty() => {
+                    told.push("the playlist made");
+                }
+                LibraryEvent::Changed(_) => {
+                    // Found as the walk ended: by then the app that waited
+                    // to close was let go, with everything written.
+                    assert!(answer.try_recv().is_ok());
+                    let database = rusqlite::Connection::open(home.path().join("library.sqlite3"));
+                    let kept: (u8, u32) = database
+                        .unwrap()
+                        .query_row(
+                            "SELECT rating, play_count FROM tracks WHERE id = ?1",
+                            [id],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .unwrap();
+                    assert_eq!(kept, (4, 1));
+                    told.push("the new file");
+                }
+                LibraryEvent::Folders(folders) if folders.len() == 2 => {
+                    told.push("the folder added");
+                }
+                LibraryEvent::Failed(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
+        // The folder waited for the walk, though it was asked first.
+        assert_eq!(told, ["the playlist made", "the new file", "the folder added"]);
         library.stop();
     }
 

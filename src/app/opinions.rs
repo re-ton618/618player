@@ -56,7 +56,7 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
 /// Shows what is thought of these tracks, where it is a later word than
 /// the one shown.
 pub(super) fn take(model: &mut Model, told: &[(i64, Opinion)]) {
-    let mut changed = false;
+    let (mut favourites, mut ratings) = (false, false);
     for &(id, opinion) in told {
         let Some(&position) = model.track_positions.get(&id) else {
             continue;
@@ -65,11 +65,18 @@ pub(super) fn take(model: &mut Model, told: &[(i64, Opinion)]) {
         let latest = shown.latest(opinion);
         if latest != shown {
             model.tracks[position].opinion = latest;
-            changed = true;
+            favourites |= latest.favourite.value != shown.favourite.value;
+            ratings |= latest.rating.value != shown.rating.value;
         }
     }
-    // The lists in the order the user chose are in another one now.
-    if changed && matches!(model.sort_column, SortColumn::Favourite | SortColumn::Rating) {
+    // The lists in the order the user chose are in another one now, where
+    // that is the order of what changed.
+    let reordered = match model.sort_column {
+        SortColumn::Favourite => favourites,
+        SortColumn::Rating => ratings,
+        _ => false,
+    };
+    if reordered {
         model.mark_stale(Listing::Library);
         model.mark_stale(Listing::Request);
     }
@@ -189,6 +196,33 @@ mod tests {
         let _ = tell(&mut app, LibraryEvent::Changed(vec![later]));
         assert_eq!(track(&app, 1).opinion.rating, cleared);
         assert_eq!(track(&app, 1).opinion.favourite, said.favourite);
+    }
+
+    #[test]
+    fn only_what_a_list_is_sorted_by_sorts_it_again() {
+        let mut app = app();
+        // The rows are made again when they are behind, and only then:
+        // put in an order they are not sorted in, they tell which.
+        let mut sorted_again = |by, said: &dyn Fn(&mut Model)| {
+            app.sort_column = by;
+            app.listed[Listing::Library.index()] = vec![2, 1, 0];
+            app.stale[Listing::Library.index()] = false;
+            said(&mut app);
+            app.rows(Listing::Library) != [2, 1, 0]
+        };
+        let heart = |app: &mut Model| {
+            let favourite = !track(app, 1).opinion.favourite.value;
+            let _ = favour(app, vec![1], favourite);
+        };
+        let stars = |app: &mut Model| {
+            let stars = track(app, 1).opinion.rating.value.map_or(5, |_| 0);
+            let _ = rate(app, vec![1], stars);
+        };
+        assert!(sorted_again(SortColumn::Favourite, &heart));
+        assert!(!sorted_again(SortColumn::Rating, &heart));
+        assert!(sorted_again(SortColumn::Rating, &stars));
+        assert!(!sorted_again(SortColumn::Favourite, &stars));
+        assert!(!sorted_again(SortColumn::Title, &heart));
     }
 
     #[test]

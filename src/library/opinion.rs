@@ -28,11 +28,12 @@ impl Rating {
 }
 
 /// Something the user said, and when it last changed, in milliseconds
-/// since 1970; no moment while they never said anything.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// since 1970; no moment while they never said anything. In the order they
+/// were said in: the moment is compared before the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub(crate) struct Said<T> {
-    pub(crate) value: T,
     pub(crate) changed_ms: Option<i64>,
+    pub(crate) value: T,
 }
 
 impl<T: Copy + PartialEq> Said<T> {
@@ -48,14 +49,14 @@ impl<T: Copy + PartialEq> Said<T> {
             ),
         })
     }
+}
 
-    /// Whichever of the two was said last.
+impl<T: Ord> Said<T> {
+    /// Whichever of the two was said last. Two said at one moment, on two
+    /// devices, are told apart by what they say, so that both devices
+    /// choose the same one: the favourite, and the more stars.
     fn latest(self, other: Self) -> Self {
-        if other.changed_ms > self.changed_ms {
-            other
-        } else {
-            self
-        }
+        self.max(other)
     }
 }
 
@@ -86,7 +87,7 @@ impl Opinion {
             .iter()
             .map(|copy| copy.favourite)
             .filter(|favourite| favourite.value)
-            .max_by_key(|favourite| favourite.changed_ms)
+            .max()
             .and_then(|theirs| {
                 self.favourite
                     .changed(true, theirs.changed_ms.unwrap_or_default())
@@ -95,7 +96,7 @@ impl Opinion {
             .iter()
             .map(|copy| copy.rating)
             .filter(|rating| self.rating.value.is_none() && rating.value.is_some())
-            .max_by_key(|rating| rating.changed_ms)
+            .max()
             .and_then(|theirs| {
                 self.rating
                     .changed(theirs.value, theirs.changed_ms.unwrap_or_default())
@@ -151,6 +152,18 @@ mod tests {
         assert_eq!(taken_back.latest(first), taken_back);
         // Saying what holds already changes nothing, not even when.
         assert_eq!(first.changed(true, 2_000), None);
+    }
+
+    #[test]
+    fn two_words_of_one_moment_come_out_the_same_whichever_is_asked_first() {
+        for (left, right, wins) in [
+            (favourite(true, 7), favourite(false, 7), favourite(true, 7)),
+            (rated(2, 7), rated(5, 7), rated(5, 7)),
+            (rated(1, 7), rated(0, 7), rated(1, 7)),
+        ] {
+            assert_eq!(left.latest(right), wins);
+            assert_eq!(right.latest(left), wins);
+        }
     }
 
     #[test]

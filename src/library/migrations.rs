@@ -42,7 +42,7 @@ pub(super) fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Step 1: the schema the builds before versioning made in place, whose
+/// The schema the builds before versioning made in place, whose
 /// databases all say version 0. One of those has its tables already,
 /// the oldest without the two columns added since; a new one has nothing.
 fn baseline(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
@@ -101,7 +101,7 @@ fn baseline(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Step 2: the folders the library is made of, and what an audiophile's
+/// The folders the library is made of, and what an audiophile's
 /// library tells of a track. Tracks that were read before are read once
 /// more for the new columns, keeping what they show until then.
 fn library_model(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
@@ -141,13 +141,13 @@ fn library_model(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
-/// Step 3: how many times each track was listened to.
+/// How many times each track was listened to.
 fn play_counts(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     transaction
         .execute_batch("ALTER TABLE tracks ADD COLUMN play_count INTEGER NOT NULL DEFAULT 0;")
 }
 
-/// Step 4: every listen, when it was and how much of it was heard
+/// Every listen, when it was and how much of it was heard
 /// (`super::listens`). The track and the moment it started name one; its
 /// end is NULL while it is under way, or when the app went without
 /// saying.
@@ -168,9 +168,9 @@ fn listening_history(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
-/// Step 5: what tells a recording whatever file it is in
+/// What tells a recording whatever file it is in
 /// (`super::identity`): its ISRC and its MusicBrainz recording id. Tracks
-/// that were read before are read once more for them, as at step 2:
+/// that were read before are read once more for them, as in [`library_model`]:
 /// keeping what they show until then, the absent ones when they are back.
 /// A track whose tags could not be read has none to give, and is left.
 fn track_identifiers(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
@@ -182,7 +182,7 @@ fn track_identifiers(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
-/// Step 6: the sets of tracks the user said are not duplicates of each
+/// The sets of tracks the user said are not duplicates of each
 /// other (`super::duplicates`), named by the ids of their tracks, which a
 /// track keeps through every rescan.
 fn dismissed_duplicates(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
@@ -198,7 +198,7 @@ fn dismissed_duplicates(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
-/// Step 7: what each track sounds like, as the analysis told it
+/// What each track sounds like, as the analysis told it
 /// ([`crate::audio::analysis`]), in a table of its own: the tracks are
 /// not touched. A row says which file it was told of (its size and when
 /// it was written) and by which version of the analysis; a file that
@@ -227,7 +227,7 @@ fn track_features(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
-/// Step 8: what came of looking up the lyrics of tracks that have none
+/// What came of looking up the lyrics of tracks that have none
 /// (`super::lrclib`): when it was asked and what, and the words where they
 /// could not be put beside the song. A row without words says there were
 /// none to find, so that it is not asked at every play.
@@ -243,7 +243,7 @@ fn lyrics_lookups(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
-/// Step 9: what the user thinks of each track (`super::opinion`): whether
+/// What the user thinks of each track (`super::opinion`): whether
 /// it is a favourite, and its stars, 1 to 5, NULL without any. Beside each
 /// is when it last changed, taking it back included, in milliseconds since
 /// 1970; NULL while it never did.
@@ -578,15 +578,8 @@ pub(super) mod tests {
     fn a_database_of_the_build_before_the_analysis_gains_its_table_and_loses_nothing() {
         let mut connection = Connection::open_in_memory().unwrap();
         connection.execute_batch("PRAGMA foreign_keys = ON").unwrap();
-        // As the build with six steps left it, with a track and a listen.
-        for (index, step) in MIGRATIONS[..6].iter().enumerate() {
-            let transaction = connection.transaction().unwrap();
-            step(&transaction).unwrap();
-            transaction
-                .pragma_update(None, "user_version", index as u32 + 1)
-                .unwrap();
-            transaction.commit().unwrap();
-        }
+        // As that build left it, with a track and a listen.
+        before(&mut connection, track_features);
         connection
             .execute_batch(
                 "INSERT INTO tracks (id, path, relative_path, size, modified_ns, title,
@@ -600,9 +593,10 @@ pub(super) mod tests {
 
         // That step alone: a later one may add to the tracks.
         let transaction = connection.transaction().unwrap();
-        MIGRATIONS[6](&transaction).unwrap();
-        transaction.pragma_update(None, "user_version", 7).unwrap();
+        track_features(&transaction).unwrap();
         transaction.commit().unwrap();
+        let steps = version(&connection) as u32 + 1;
+        connection.pragma_update(None, "user_version", steps).unwrap();
         // The step adds its table and changes no other.
         assert_eq!(columns(&connection, "tracks"), tracks_before);
         assert_eq!(

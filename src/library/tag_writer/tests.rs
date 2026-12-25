@@ -753,7 +753,7 @@ fn a_copy_a_crash_left_is_no_track_of_the_library() {
     std::mem::forget(scratch);
     assert!(left.exists());
 
-    let found = scanner::scan(folder.path(), folder.path(), |_, _, _| false);
+    let found = scanner::scan(folder.path(), folder.path(), &mut |_: &Path, _, _| false);
 
     let found: Vec<_> = found.iter().map(|track| track.path.clone()).collect();
     assert_eq!(found, std::slice::from_ref(&path));
