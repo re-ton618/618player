@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
+use std::cell::RefCell;
+
 use super::files::{Offer, Shelf};
 use super::link::ALPN;
 use super::pair::Between;
@@ -31,6 +33,8 @@ struct Side {
 /// Where a device keeps what outlasts its app.
 struct Install {
     folder: TempDir,
+    /// Whose files are taken as it is opened.
+    takes: RefCell<Vec<DeviceId>>,
     free: Arc<AtomicU64>,
 }
 
@@ -40,6 +44,7 @@ impl Install {
         fs::create_dir(folder.path().join("Music")).unwrap();
         Self {
             folder,
+            takes: RefCell::default(),
             free: Arc::new(AtomicU64::new(u64::MAX)),
         }
     }
@@ -67,6 +72,7 @@ impl Install {
     fn knows(&self, device: DeviceId) {
         let mut paired = Paired::load(&self.folder.path().join("sync")).unwrap();
         paired.keep(device, "Other").unwrap();
+        self.takes.borrow_mut().push(device);
     }
 
     fn opens(&self, name: &str) -> Side {
@@ -83,6 +89,9 @@ impl Install {
         let Event::Opened(at) = opened else {
             panic!("not opened: {opened:?}");
         };
+        for from in self.takes.borrow().iter().copied() {
+            link.send(Command::Take { from, takes: true });
+        }
         Side {
             link,
             events,
@@ -1055,6 +1064,7 @@ fn a_device_that_takes_no_files_is_sent_none_and_may_send() {
     phone.send(Command::Dial(computer.at));
     phone.types(&code, computer.id());
     computer.until_ready(phone.id());
+    computer.send(Command::Take { from: phone.id(), takes: true });
     computer.send(Command::Send {
         to: phone.id(),
         files: vec![other.song("One.mp3", b"one")],
@@ -1155,6 +1165,26 @@ fn nothing_a_device_calls_a_file_leaves_the_librarys_folder() {
     let around = fs::read_dir(install.folder.path()).unwrap().flatten();
     let around: HashSet<_> = around.map(|entry| entry.file_name()).collect();
     assert_eq!(around, ["Music", "keys", "sync"].map(Into::into).into());
+}
+
+#[test]
+fn a_file_is_taken_only_while_the_app_says_so() {
+    let install = Install::new();
+    let peer = Peer::new(1);
+    install.knows(peer.id());
+    let mut side = install.opens("Computer");
+    let take = |takes| Command::Take { from: peer.id(), takes };
+    side.send(take(false));
+    let mut talks = peer.opens(side.at);
+    side.until_ready(peer.id());
+    peer.says(&mut talks, &offered(&offer(1, &["One.mp3"], 5)));
+    let refused = Frame::Refuse { file: 1, why: Failure::Unwilling };
+    assert_eq!(peer.hears(&mut talks), Some(refused));
+    side.send(take(true));
+    // Another word of the app's, answered once that one is taken.
+    side.shows();
+    peer.says(&mut talks, &offered(&offer(2, &["One.mp3"], 5)));
+    assert_eq!(peer.hears(&mut talks), Some(Frame::Want { file: 2, from: 0 }));
 }
 
 #[test]

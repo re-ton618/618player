@@ -145,7 +145,8 @@ fn devices(store: Store) -> impl IntoElement {
     // The device whose code is being typed.
     let typing: Signal<Option<DeviceId>> = signal(None);
 
-    scroll().flex_1().min_h(px(0.0)).child(
+    // A press on a cell is one also while the keyboard is up.
+    scroll().keyboard_taps(KeyboardTaps::Handled).flex_1().min_h(px(0.0)).child(
         view()
             .w_full()
             .child(dynamic(move || match over.get() {
@@ -265,6 +266,7 @@ fn entry(store: Store, device: DeviceId, typing: Signal<Option<DeviceId>>) -> Vi
         auto_focus: true,
         select_on_focus: true,
         edged: false,
+        digits: true,
     };
     view()
         .w_full()
@@ -382,8 +384,9 @@ fn summary(store: Store, over: &Over) -> View {
     let lines = over.lines.iter().map(|line| row_line(line.clone()));
     let failed = over.failed.iter().map(|(name, why)| row().child(two_lines(name.clone(), why.to_string())));
     let count = over.failed.len() + over.more;
-    let more = (over.more > 0).then(|| strip(format!("And {} more.", songs_of(over.more))));
+    let more = (over.more > 0 && !over.failed.is_empty()).then(|| strip(format!("And {} more.", songs_of(over.more))));
     let device = over.device.clone();
+    let ended = over.ended.is_some();
     view()
         .w_full()
         .child(section_title(title).child(
@@ -395,8 +398,9 @@ fn summary(store: Store, over: &Over) -> View {
         .children(lines)
         .when(count > 0, |view| {
             view.child(warning(format!(
-                "{} did not make it between this device and {device}. Everything else did.",
-                songs_of(count)
+                "{} did not make it between this device and {device}.{}",
+                songs_of(count),
+                if ended { "" } else { " Everything else did." }
             )))
         })
         .children(failed)

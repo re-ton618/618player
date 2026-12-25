@@ -80,6 +80,12 @@ pub(in crate::app) fn bind(store: crate::app::Store) {
         }
     });
 
+    effect(move || {
+        if lifecycle() == Lifecycle::Active {
+            sync_shade::seen();
+        }
+    });
+
     let shades = store.select(|model| Shades::of(&model.sync));
     let before = std::cell::RefCell::new(Shades::default());
     effect(move || {

@@ -69,6 +69,14 @@ pub(crate) fn done(title: &str, text: &str) {
     });
 }
 
+/// The user looks at the app, which shows what came of the last sync.
+pub(crate) fn seen() {
+    call(|env, class, context| {
+        env.call_static_method(class, "seen", "(Landroid/content/Context;)V", &[JValue::Object(&context)])
+            .map(drop)
+    });
+}
+
 /// Has Android take these new files into its index of the device's music.
 pub(crate) fn index(files: &[PathBuf]) {
     let files: Vec<&str> = files.iter().filter_map(|file| file.to_str()).collect();

@@ -119,6 +119,10 @@ fn app() {
                 device: DeviceId::read(device).unwrap(),
                 code: code.to_owned(),
             }),
+            ["take", device] => link.send(Command::Take {
+                from: DeviceId::read(device).unwrap(),
+                takes: true,
+            }),
             ["send", device, name] => link.send(Command::Send {
                 to: DeviceId::read(device).unwrap(),
                 files: vec![Outgoing {
@@ -333,7 +337,7 @@ END"
     }
     computer.tell("search");
     let id = mobile.finds("Computer");
-    computer.finds("Phone");
+    let phone = computer.finds("Phone");
     computer.tell("show");
     let code = computer.until("a code", |line| match line {
         ["code", code] => Some((*code).to_owned()),
@@ -351,6 +355,7 @@ END"
     // by itself.
     mobile.tell("rest");
     computer.tell("rest");
+    computer.tell(&format!("take {phone}"));
     mobile.tell(&format!("send {id} One.flac"));
     if scene == "breaks" {
         let mut came = computer.moved(10_000_000);
@@ -375,6 +380,7 @@ END"
         // It is not looked for by its user, but by the phone; and it is
         // opened as its user opens it.
         computer.tell("search");
+        computer.tell(&format!("take {phone}"));
         came = goes_on(&mut computer, came);
         came = computer.moved(came + 10_000_000);
 

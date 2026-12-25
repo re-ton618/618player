@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use super::choice::songs_of;
 use super::letters::{Failed, Gain, Plan};
 use crate::app::view::{count, file_size, time_left};
+use crate::library::compare::opinions::Tally;
 use crate::library::compare::Item;
 use crate::library::Opinion;
 use crate::platform::sync::{Failure, Step, Way};
@@ -58,7 +59,8 @@ impl Speed {
     fn add(&mut self, bytes: u64, now_ms: i64) {
         self.moved = self.moved.saturating_add(bytes);
         self.at.push_back((now_ms, self.moved));
-        while self.at.front().is_some_and(|(at, _)| now_ms.saturating_sub(*at) > SPEED_OVER_MS) {
+        // Two are kept: with a slow line that is all there is.
+        while self.at.len() > 2 && self.at.front().is_some_and(|(at, _)| now_ms.saturating_sub(*at) > SPEED_OVER_MS) {
             self.at.pop_front();
         }
     }
@@ -165,6 +167,12 @@ impl Flow {
         (&self.failed, self.failures)
     }
 
+    /// How many songs were to go this way, and how many of them nothing was
+    /// said of.
+    pub(super) fn planned(&self) -> (usize, usize) {
+        (self.songs, self.songs.saturating_sub(self.done + self.failures))
+    }
+
     /// Whether anything goes this way at all.
     pub(super) fn has_any(&self) -> bool {
         self.songs > 0
@@ -221,16 +229,6 @@ pub(super) enum Ended {
     Closed,
 }
 
-/// The library reads what came.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Settling {
-    /// How many of its scans had ended by then.
-    pub(super) scans: u32,
-    /// It was asked for another one, as one that was under way may have
-    /// passed by what came during it.
-    pub(super) again: bool,
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct Going {
     /// The songs this device sends, by their places in its list.
@@ -242,16 +240,16 @@ pub(super) struct Going {
     pub(super) words: Vec<(u32, Opinion)>,
     /// The files that came, by the numbers the plan knows their songs by.
     pub(super) landed: BTreeMap<u32, PathBuf>,
-    /// The songs here that are thought of in another way since.
-    pub(super) changed: usize,
+    /// What is thought of the songs here in another way since.
+    pub(super) changed: Tally,
     /// The other device has the plan, and files may go.
     pub(super) is_begun: bool,
     /// This device said that it has sent all there was, and the other did.
     pub(super) has_told: bool,
     pub(super) was_told: bool,
     pub(super) ended: Option<Ended>,
-    /// The library is asked for the tracks of what came.
-    pub(super) settling: Option<Settling>,
+    /// Nothing goes any more: the library reads what came.
+    pub(super) settles: bool,
 }
 
 impl Going {
@@ -262,19 +260,23 @@ impl Going {
             Item::Comes(song) => Some((u32::try_from(song).ok()?, word)),
             Item::There(_) => None,
         });
+        // Each once, and by a number the link has for it.
+        let mut sends = plan.sends;
+        let mut told = HashSet::new();
+        sends.retain(|song| u32::try_from(*song).is_ok() && told.insert(*song));
         Self {
-            to: Flow::of(plan.sends.len(), bytes),
+            to: Flow::of(sends.len(), bytes),
             from: Flow::of(plan.gets.0, plan.gets.1),
-            sends: plan.sends,
+            sends,
             gains: plan.gains,
             words: words.collect(),
             landed: BTreeMap::new(),
-            changed: 0,
+            changed: Tally::default(),
             is_begun: false,
             has_told: false,
             was_told: false,
             ended: None,
-            settling: None,
+            settles: false,
         }
     }
 
@@ -312,7 +314,9 @@ pub(in crate::app) struct Over {
     pub(in crate::app) ended: Option<String>,
     /// What came from whom and went where, a line each.
     pub(in crate::app) lines: Vec<String>,
-    /// The songs that did not make it, each with why, and how many more.
+    /// The songs that did not make it, each with why, and how many more
+    /// there are of which no more is known; of a sync that ended early only
+    /// those that failed.
     pub(in crate::app) failed: Vec<(String, Failure)>,
     pub(in crate::app) more: usize,
 }

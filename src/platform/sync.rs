@@ -233,6 +233,10 @@ pub(crate) enum Command {
     Forget(DeviceId),
     /// Sends files to a paired device, after those it is being sent.
     Send { to: DeviceId, files: Vec<Outgoing> },
+    /// Takes the files a paired device offers from now on, or no longer. Any
+    /// it offers without that are turned away: nothing comes but for a sync
+    /// this device knows of.
+    Take { from: DeviceId, takes: bool },
     /// Ends what is being sent either way. What arrived in part stays, to
     /// go on from.
     Stop(DeviceId),
@@ -257,6 +261,7 @@ impl fmt::Debug for Command {
             Self::CancelPair => "CancelPair",
             Self::Forget(_) => "Forget",
             Self::Send { .. } => "Send",
+            Self::Take { .. } => "Take",
             Self::Stop(_) => "Stop",
             Self::Tell { .. } => "Tell",
             Self::Close => "Close",

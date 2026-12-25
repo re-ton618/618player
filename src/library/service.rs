@@ -163,6 +163,7 @@ fn run(
         jobs: VecDeque::new(),
         writes: VecDeque::new(),
         finishing: Vec::new(),
+        settling: Vec::new(),
         tags_alone: false,
         walk_ended: false,
         tag_undo: None,
@@ -285,6 +286,8 @@ struct Service<'a, E> {
     writes: VecDeque<Writing>,
     /// Who waits until none of them is left.
     finishing: Vec<Sender<()>>,
+    /// The tickets of who waits until nothing is left to read.
+    settling: Vec<u64>,
     /// Nothing but tags is worked on, as the app ends after them.
     tags_alone: bool,
     /// A walk was ended for that: the folders are not as the disk is.
@@ -487,6 +490,7 @@ fn only_writes(command: &LibraryCommand) -> bool {
         LibraryCommand::AddFolder(_)
         | LibraryCommand::RemoveFolder(_)
         | LibraryCommand::Rescan
+        | LibraryCommand::Settle { .. }
         | LibraryCommand::Stats(_)
         | LibraryCommand::ExportListens(_)
         | LibraryCommand::FindDuplicates
@@ -630,6 +634,12 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<'_, E> {
                 ));
             }
             LibraryCommand::Rescan => self.rescan(Dirty::Everything),
+            LibraryCommand::Settle { ticket, rescans } => {
+                if rescans {
+                    self.rescan(Dirty::Everything);
+                }
+                self.settling.push(ticket);
+            }
             LibraryCommand::FindDuplicates => self.find_duplicates(),
             LibraryCommand::DismissDuplicates(tracks) => {
                 if let Err(error) = self.cache.dismiss_duplicates(&tracks) {
@@ -1323,6 +1333,11 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<'_, E> {
             }
             self.analyse();
         }
+        if self.jobs.is_empty() {
+            for ticket in std::mem::take(&mut self.settling) {
+                self.emit(LibraryEvent::Settled(ticket));
+            }
+        }
     }
 }
 
@@ -1398,6 +1413,7 @@ mod tests {
         merged: Option<Merged>,
         /// What it last told it holds of the songs it was asked for.
         held: Option<(u64, Vec<Option<i64>>)>,
+        settled: Option<u64>,
         /// What it told of the tags it was asked to write.
         written: Vec<TagsWritten>,
         /// Whether it can take back what it wrote last.
@@ -1453,6 +1469,7 @@ mod tests {
                 duplicates: None,
                 merged: None,
                 held: None,
+                settled: None,
                 written: Vec::new(),
                 undoable: false,
                 album: None,
@@ -1523,6 +1540,7 @@ mod tests {
                 LibraryEvent::Duplicates(found) => self.duplicates = Some(*found),
                 LibraryEvent::DuplicatesMerged(merged) => self.merged = Some(*merged),
                 LibraryEvent::Held { ticket, tracks } => self.held = Some((ticket, tracks)),
+                LibraryEvent::Settled(ticket) => self.settled = Some(ticket),
                 LibraryEvent::TagsWritten { written, undoable, album, .. } => {
                     self.written.extend(written);
                     self.album = Some(album);
@@ -3440,6 +3458,23 @@ mod tests {
         library.send(LibraryCommand::MergeDuplicates(merges));
         library.until_told("the merge", |library| library.merged.is_some());
         library.merged.take().unwrap()
+    }
+
+    #[test]
+    fn who_waits_for_the_library_is_told_whether_anything_was_new_or_not() {
+        let (home, music) = music();
+        let mut library = Following::start(home.path(), &music);
+        // Asked as it is being read, it is told once all of it is.
+        library.send(LibraryCommand::Settle { ticket: 1, rescans: false });
+        library.until_told("the first answer", |library| library.settled == Some(1));
+        assert!(all_read(&library, 4));
+        // Nothing is new, and yet it is told; and what is new is told first.
+        library.send(LibraryCommand::Settle { ticket: 2, rescans: true });
+        library.until_told("the second answer", |library| library.settled == Some(2));
+        copies(&music);
+        library.send(LibraryCommand::Settle { ticket: 3, rescans: true });
+        library.until_told("the third answer", |library| library.settled == Some(3));
+        assert!(all_read(&library, 7));
     }
 
     #[test]

@@ -126,6 +126,7 @@ fn manager(store: Store) -> View {
         auto_focus: true,
         select_on_focus: true,
         edged: false,
+        digits: false,
     };
     // As tall as a track's row, its cell as wide as a row's last: the
     // piece's right edge is one column of cells.

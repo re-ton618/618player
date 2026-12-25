@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 
 use super::*;
 use crate::app::Message as AppMessage;
-use crate::library::{test_track, Moment, Playlist, Rating, Said, Track};
+use crate::library::{test_track, LibraryEvent, Moment, Playlist, Rating, Said, Track};
 use crate::platform::sync::{Abilities, Step};
 
 const PHONE: usize = 1;
@@ -23,6 +23,8 @@ struct App {
     receives: bool,
     /// What it is to be told next.
     inbox: VecDeque<AppMessage>,
+    /// The tickets its library has yet to answer, as it is not read.
+    waiting: Vec<u64>,
     /// What its library was asked, and the last wait there is.
     asked: Vec<LibraryCommand>,
     wait: Option<(u64, Duration)>,
@@ -76,13 +78,13 @@ impl App {
         let songs: Vec<Track> = songs.collect();
         let next_id = songs.len() as i64 + 1;
         let _ = model.set_tracks(songs);
-        model.sync.is_scanned = true;
         Self {
             model,
             id: device(seed),
             name,
             receives: true,
             inbox: VecDeque::new(),
+            waiting: Vec::new(),
             asked: Vec::new(),
             wait: None,
             links: Vec::new(),
@@ -132,6 +134,15 @@ impl App {
 
     fn library(&mut self, event: LibraryEvent) {
         self.inbox.push_back(AppMessage::LibraryEvent(event));
+    }
+
+    /// Its library says that it is read, if it is.
+    fn answer(&mut self) {
+        if unread(&self.model) == 0 {
+            for ticket in std::mem::take(&mut self.waiting) {
+                self.library(LibraryEvent::Settled(ticket));
+            }
+        }
     }
 }
 
@@ -195,7 +206,13 @@ impl Pair {
         let Some(at) = [COMPUTER, PHONE].into_iter().find(|&at| !self.apps[at].inbox.is_empty()) else {
             return false;
         };
-        let message = self.apps[at].inbox.pop_front().unwrap();
+        self.step_of(at);
+        true
+    }
+
+    /// The device `at` takes the next thing it was told.
+    fn step_of(&mut self, at: usize) {
+        let message = self.apps[at].inbox.pop_front().expect("something is told");
         for effect in crate::app::update(&mut self.apps[at].model, message) {
             match effect {
                 Effect::Sync(Work::Link(command)) => self.link(at, command),
@@ -209,7 +226,6 @@ impl Pair {
                 _ => {}
             }
         }
-        true
     }
 
     fn link(&mut self, at: usize, command: Command) {
@@ -224,6 +240,8 @@ impl Pair {
                 self.held.extend(files.into_iter().map(|file| (at, file)));
             }
             Command::Send { files, .. } => files.into_iter().for_each(|file| self.carry(at, file)),
+            // One that is away hears nothing of it, and goes on.
+            Command::Stop(_) if !self.is_near => self.held.retain(|(from, _)| *from != at),
             Command::Stop(_) => {
                 self.held.clear();
                 let from = self.apps[at].id;
@@ -257,21 +275,30 @@ impl Pair {
         FOUND.with_borrow_mut(|found| found.push((app.id, track)));
     }
 
+    /// The library of the device `at`, which answers as the real one does:
+    /// nothing at all to a scan that finds nothing, and a ticket once
+    /// everything is read.
     fn library(&mut self, at: usize, command: LibraryCommand) {
         let app = &mut self.apps[at];
-        if command == LibraryCommand::Rescan {
-            let mut found = Vec::new();
-            FOUND.with_borrow_mut(|all| {
-                all.retain(|(id, track)| {
-                    let is_own = *id == app.id;
-                    if is_own {
-                        found.push(track.clone());
-                    }
-                    !is_own
+        if let LibraryCommand::Settle { ticket, rescans } = command {
+            if rescans {
+                let mut found = Vec::new();
+                FOUND.with_borrow_mut(|all| {
+                    all.retain(|(id, track)| {
+                        let is_own = *id == app.id;
+                        if is_own {
+                            found.push(track.clone());
+                        }
+                        !is_own
+                    });
                 });
-            });
-            app.library(LibraryEvent::Changed(found));
-            app.library(LibraryEvent::Complete);
+                if !found.is_empty() {
+                    app.library(LibraryEvent::Changed(found));
+                    app.library(LibraryEvent::Complete);
+                }
+            }
+            app.waiting.push(ticket);
+            app.answer();
         }
         app.asked.push(command);
     }
@@ -324,7 +351,7 @@ fn songs_playlists_and_ratings_go_both_ways_and_each_side_is_told_what_came_from
     assert_eq!(over.lines[2], "1 playlist here got songs at its end");
     assert_eq!((&over.ended, over.failed.len()), (&None, 0));
     assert_eq!(pair.apps[COMPUTER].over().lines[0], "1 song came from Phone \u{b7} 1000 bytes");
-    let changed = "Favourites and ratings here are up to date: 1 song changed";
+    let changed = "Favourites and ratings here: 1 rating given or changed";
     assert_eq!((over.lines[3].as_str(), pair.apps[COMPUTER].over().lines[3].as_str()), (changed, changed));
 
     // Once more, there is nothing left to do.
@@ -369,6 +396,8 @@ fn a_library_that_is_still_read_is_waited_for_on_either_side() {
         let mut read = pair.apps[at].model.tracks[0].clone();
         read.metadata_state = MetadataState::Ready;
         pair.apps[at].library(LibraryEvent::MetadataBatch(vec![read]));
+        pair.run();
+        pair.apps[at].answer();
         pair.run();
         assert_eq!(pair.apps[COMPUTER].choice().sum(Way::To).0, 1);
         assert_eq!(pair.apps[COMPUTER].choice().sum(Way::From).0, 0);
@@ -464,7 +493,9 @@ fn a_sync_that_is_stopped_keeps_what_came_and_says_so_on_both() {
             assert!(ended.contains("Songs that already arrived stay"), "{ended}");
             assert_eq!(ended.starts_with("The sync was stopped."), at == stops);
         }
-        assert_eq!(pair.apps[PHONE].over().lines[0], "1 song came from Computer \u{b7} 1000 bytes");
+        assert_eq!(pair.apps[PHONE].over().lines[0], "1 of 2 songs came from Computer \u{b7} 1000 bytes");
+        // It ended early, and is not told as if songs had failed.
+        assert_eq!((pair.apps[PHONE].over().failed.len(), pair.apps[PHONE].over().more), (0, 0));
     }
 }
 
@@ -637,28 +668,194 @@ fn songs_are_put_in_the_folder_that_was_chosen_while_it_is_there() {
     assert_eq!(opened(&pair), Some("/a".into()));
 }
 
-#[test]
-fn a_plan_that_names_what_there_is_not_does_nothing() {
-    let mut pair = Pair::new(&["One"], &[]);
+/// Has the computer in a sync that a phone chose for, which says no word but
+/// those a test has it say; and what the phone tells it.
+fn told_by_a_phone(songs: &[&str]) -> (Pair, impl Fn(&mut Pair, &Word)) {
+    let mut pair = Pair::new(songs, &[]);
+    // Nothing gets through to the phone, so that nothing of its answers.
+    pair.is_near = false;
     let from = pair.apps[PHONE].id;
-    let said = |pair: &mut Pair, word: &Word| {
-        let letter = letters::letter(5, word);
-        pair.tell(COMPUTER, Event::Told { from, letter: letter.into() });
+    let said = move |pair: &mut Pair, word: &Word| {
+        pair.tell(COMPUTER, Event::Told { from, letter: letters::letter(5, word).into() });
         pair.run();
     };
     said(&mut pair, &Word::Ask);
+    assert!(matches!(pair.apps[COMPUTER].shown(), Shown::Busy(_)));
+    (pair, said)
+}
+
+fn page(plan: &Plan) -> Word {
+    Word::Page { page: 0, of: 1, now_ms: 0, lines: plan.pages().remove(0) }
+}
+
+#[test]
+fn a_plan_that_names_what_there_is_not_does_nothing_and_comes_to_an_end() {
+    let (mut pair, said) = told_by_a_phone(&["One"]);
     let plan = Plan {
-        sends: vec![7, usize::MAX],
+        sends: vec![7, usize::MAX, 7],
         gets: (0, 0),
         gains: vec![letters::Gain { name: "Mix".to_owned(), onto: Some(9), songs: vec![Item::There(8), Item::Comes(3)], rules: None }],
         words: vec![(Item::There(6), Opinion::default()), (Item::Comes(usize::MAX), Opinion::default())],
     };
-    let lines = plan.pages().remove(0);
-    said(&mut pair, &Word::Page { page: 0, of: 1, lines });
-    said(&mut pair, &Word::Sent { failed: Vec::new(), count: 0 });
+    said(&mut pair, &page(&plan));
     assert!(pair.lists(COMPUTER).is_empty());
     assert!(!pair.apps[COMPUTER].links.iter().any(|command| matches!(command, Command::Send { .. })));
-    assert_eq!(pair.apps[COMPUTER].shown(), Shown::Devices);
+    // The song there is not is told of, once.
+    assert_eq!(pair.apps[COMPUTER].over().failed.len(), 1);
+}
+
+#[test]
+fn a_song_that_is_asked_for_twice_goes_once() {
+    let (mut pair, said) = told_by_a_phone(&["One", "Two"]);
+    pair.holds = true;
+    said(&mut pair, &page(&Plan { sends: vec![1, 0, 1], ..Plan::default() }));
+    assert_eq!(pair.held.len(), 2);
+    for (at, file) in std::mem::take(&mut pair.held) {
+        pair.carry(at, file);
+    }
+    pair.run();
+    assert_eq!(pair.apps[COMPUTER].over().lines, ["2 songs went to Phone \u{b7} 2.0 KB"]);
+}
+
+#[test]
+fn songs_the_other_device_promised_and_did_not_send_are_missed() {
+    let (mut pair, said) = told_by_a_phone(&["One"]);
+    said(&mut pair, &page(&Plan { gets: (3, 3_000), ..Plan::default() }));
+    said(&mut pair, &Word::Sent { failed: Vec::new(), count: 0 });
+    let over = pair.apps[COMPUTER].over();
+    assert_eq!((over.lines[0].as_str(), over.more), ("0 of 3 songs came from Phone \u{b7} 0 bytes", 3));
+}
+
+#[test]
+fn what_another_device_takes_away_is_told_where_nobody_agreed_to_it() {
+    let mut pair = Pair::new(&["One"], &["One"]);
+    pair.apps[PHONE].rate("One", 4, 5);
+    pair.apps[COMPUTER].rate("One", 0, 9);
+    pair.compare(COMPUTER);
+    pair.press(COMPUTER, Message::StartPressed);
+    assert_eq!(pair.apps[PHONE].over().lines, ["Favourites and ratings here: 1 rating taken away"]);
+}
+
+#[test]
+fn a_sync_ends_though_a_song_that_came_is_not_in_the_library() {
+    let mut pair = Pair::new(&["One", "Two"], &[]);
+    pair.apps[COMPUTER].list(50, "Mix", &["One", "Two"]);
+    pair.holds = true;
+    pair.compare(COMPUTER);
+    pair.press(COMPUTER, Message::StartPressed);
+    let mut held = std::mem::take(&mut pair.held);
+    let (at, two) = held.pop().unwrap();
+    let (at_one, one) = held.pop().unwrap();
+    pair.carry(at_one, one);
+    // It was deleted before the library ever saw it.
+    FOUND.with_borrow_mut(Vec::clear);
+    pair.carry(at, two);
+    pair.run();
+    assert_eq!(pair.apps[PHONE].titles(), ["Two"]);
+    assert_eq!(pair.lists(PHONE).len(), 1);
+    assert_eq!(pair.apps[PHONE].shown(), Shown::Devices);
+}
+
+#[test]
+fn a_library_that_does_not_answer_can_be_left_with_what_is_there() {
+    let mut pair = Pair::new(&["One"], &["Two"]);
+    pair.compare(COMPUTER);
+    pair.apps[PHONE].model.tracks[0].metadata_state = MetadataState::Pending;
+    pair.press(COMPUTER, Message::StartPressed);
+    assert!(matches!(pair.apps[PHONE].shown(), Shown::Busy(said) if said.contains("Adding")));
+    pair.press(PHONE, Message::LeavePressed);
+    assert_eq!(pair.apps[PHONE].over().ended, None);
+    assert_eq!(pair.apps[PHONE].shown(), Shown::Devices);
+}
+
+#[test]
+fn a_file_is_known_by_the_name_the_system_takes_for_the_same() {
+    let landed = [(1, PathBuf::from("/Phone/The Beatles/One.flac"))].into();
+    let mut pair = Pair::new(&[], &["One"]);
+    pair.apps[PHONE].model.tracks[0].path = "/Phone/the beatles/One.flac".into();
+    let found = tracks_at(&pair.apps[PHONE].model, &landed).len();
+    assert_eq!(found, usize::from(IGNORES_CASE));
+    for ignores in [true, false] {
+        assert_eq!(spelled(Path::new("/A/\u{d6}"), ignores) == spelled(Path::new("/a/\u{f6}"), ignores), ignores);
+    }
+}
+
+#[test]
+fn a_sync_that_was_stopped_while_the_other_was_away_ends_there_as_it_is_back() {
+    let mut pair = Pair::new(&["One", "Two"], &["Three"]);
+    pair.holds = true;
+    pair.compare(COMPUTER);
+    pair.press(COMPUTER, Message::StartPressed);
+    pair.meet(false);
+    pair.press(COMPUTER, Message::LeavePressed);
+    assert!(pair.apps[COMPUTER].over().ended.is_some());
+    // Nothing is taken from the phone any more, whatever it goes on with.
+    let phone = pair.apps[PHONE].id;
+    let takes = pair.apps[COMPUTER].links.iter().rev().find_map(|command| match command {
+        Command::Take { from, takes } => Some((*from, *takes)),
+        _ => None,
+    });
+    assert_eq!(takes, Some((phone, false)));
+    assert!(matches!(pair.apps[PHONE].shown(), Shown::Going { is_away: true, .. }));
+    pair.meet(true);
+    assert!(pair.apps[PHONE].over().ended.as_ref().unwrap().contains("stopped on Computer"));
+}
+
+#[test]
+fn a_device_that_had_nothing_to_get_is_not_said_to_have_been_closed() {
+    let mut pair = Pair::new(&[], &["One"]);
+    pair.compare(COMPUTER);
+    pair.send(COMPUTER, AppMessage::Sync(Message::StartPressed));
+    pair.step_of(COMPUTER);
+    // The phone does its part alone, and the line breaks on its answers.
+    while pair.apps[PHONE].model.sync.run.is_some() {
+        pair.step_of(PHONE);
+    }
+    pair.meet(false);
+    assert!(pair.lost > 0);
+    pair.meet(true);
+    assert_eq!(pair.apps[COMPUTER].titles(), ["One"]);
+    assert_eq!(pair.apps[COMPUTER].over().ended, None);
+}
+
+#[test]
+fn a_break_as_the_library_is_told_does_not_shift_its_times() {
+    let mut pair = Pair::new(&["One"], &["One"]);
+    pair.apps[COMPUTER].rate("One", 5, 95_000);
+    pair.apps[PHONE].rate("One", 2, 90_000);
+    let phone = pair.apps[PHONE].id;
+    pair.send(COMPUTER, AppMessage::Sync(Message::SyncPressed(phone)));
+    // The library is written out, and what is told of it is lost.
+    while pair.apps[PHONE].model.sync.run.as_ref().is_none_or(|run| run.pages.is_empty()) {
+        assert!(pair.step());
+    }
+    pair.meet(false);
+    // Eight minutes later, on both.
+    for app in &mut pair.apps {
+        app.model.clock = || moment(580_000);
+    }
+    pair.meet(true);
+    pair.press(COMPUTER, Message::StartPressed);
+    assert_eq!((pair.apps[PHONE].stars("One"), pair.apps[COMPUTER].stars("One")), (Some(5), Some(5)));
+    assert_eq!(pair.apps[PHONE].model.tracks[0].opinion.rating.changed_ms, Some(95_000));
+}
+
+#[test]
+fn a_device_that_waits_for_a_user_who_is_gone_ends_it_and_one_who_is_there_keeps_it() {
+    let mut pair = Pair::new(&["One"], &[]);
+    pair.compare(COMPUTER);
+    let (turn, after) = pair.apps[PHONE].wait.unwrap();
+    assert_eq!(after, PATIENCE);
+    // A tick on the computer gives it all its time again.
+    pair.apps[COMPUTER].model.clock = || moment(200_000);
+    pair.press(COMPUTER, Message::WayShown(Way::To));
+    assert!(pair.apps[PHONE].wait.unwrap().0 > turn);
+    pair.press(PHONE, Message::Waited(turn));
+    assert!(matches!(pair.apps[PHONE].shown(), Shown::Busy(_)));
+    let (turn, _) = pair.apps[PHONE].wait.unwrap();
+    pair.press(PHONE, Message::Waited(turn));
+    assert_eq!(pair.apps[PHONE].shown(), Shown::Devices);
+    assert!(pair.apps[COMPUTER].model.sync.said().unwrap().0.contains("ended on Phone"));
 }
 
 #[test]
@@ -668,7 +865,7 @@ fn what_cannot_be_read_ends_the_sync() {
     let from = pair.apps[PHONE].id;
     pair.is_near = false;
     pair.press(COMPUTER, Message::SyncPressed(from));
-    let page = Word::Page { page: 0, of: 1, lines: b"not a line".to_vec() };
+    let page = Word::Page { page: 0, of: 1, now_ms: 0, lines: b"not a line".to_vec() };
     pair.tell(COMPUTER, Event::Told { from, letter: letters::letter(100_000, &page).into() });
     pair.run();
     assert_eq!(pair.apps[COMPUTER].shown(), Shown::Devices);

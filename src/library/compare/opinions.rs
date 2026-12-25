@@ -52,6 +52,16 @@ impl Tally {
         tally
     }
 
+    /// The two as one.
+    pub(crate) fn with(self, other: Self) -> Self {
+        Self {
+            hearts: self.hearts + other.hearts,
+            hearts_gone: self.hearts_gone + other.hearts_gone,
+            ratings: self.ratings + other.ratings,
+            ratings_gone: self.ratings_gone + other.ratings_gone,
+        }
+    }
+
     pub(crate) fn is_nothing(self) -> bool {
         self == Self::default()
     }

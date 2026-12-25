@@ -556,7 +556,7 @@ pub(in crate::app) fn songs_of(songs: usize) -> String {
 }
 
 /// "12 new favourites, 3 taken away; 40 ratings changed, 2 taken away".
-fn tally_said(tally: Tally) -> String {
+pub(super) fn tally_said(tally: Tally) -> String {
     let Tally {
         hearts,
         hearts_gone,

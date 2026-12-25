@@ -110,6 +110,11 @@ public final class Sync {
         });
     }
 
+    /** Rust's: the user looks at the app, which shows what came of the last sync. Any thread. */
+    public static void seen(Context context) {
+        ((NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE)).cancel(OVER);
+    }
+
     /**
      * Rust's: these files are new. Other apps, and this one after it is
      * installed again, know of songs only by the system's index, which looks

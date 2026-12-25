@@ -1013,7 +1013,6 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     }
     if let Message::LibraryEvent(event) = &message {
         model.duplicates.library_changed(event);
-        model.sync.library_changed(event);
     }
     let (held, tuned) = (model.room.holds_engine(), model.room.tuned());
     let had_guests = interruption::has_guests(model);
@@ -1090,6 +1089,7 @@ impl Model {
                     return effects;
                 }
                 LibraryEvent::Opinions(told) => opinions::take(self, &told),
+                LibraryEvent::Settled(ticket) => return sync::settled(self, ticket),
                 LibraryEvent::Folders(folders) => {
                     self.folders = folders;
                     self.folder_tab.library_changed();

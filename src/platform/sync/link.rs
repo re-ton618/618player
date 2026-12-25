@@ -30,7 +30,7 @@
 //! gets a few small frames through and nothing else ([`transport`]), and
 //! after that no more than is read.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -424,6 +424,8 @@ struct Syncing<'a> {
     picked: Option<Picked>,
 
     queues: HashMap<DeviceId, Queue>,
+    /// Those whose files are taken.
+    takes: HashSet<DeviceId>,
     /// How many more letters of each device may be held here, over however
     /// many lines.
     unread: HashMap<DeviceId, Arc<Semaphore>>,
@@ -493,6 +495,7 @@ impl<'a> Syncing<'a> {
             queues: HashMap::new(),
             unread: HashMap::new(),
             lost: HashMap::new(),
+            takes: HashSet::new(),
         })
     }
 
@@ -642,6 +645,8 @@ impl<'a> Syncing<'a> {
                 }
                 self.send_next(to);
             }
+            Command::Take { from, takes: true } => drop(self.takes.insert(from)),
+            Command::Take { from, takes: false } => drop(self.takes.remove(&from)),
             Command::Stop(device) => {
                 if let Some(line) = self.lines.get(&device) {
                     line.say(&Frame::Stop);
@@ -1439,8 +1444,17 @@ impl<'a> Syncing<'a> {
         self.send_next(device);
     }
 
-    /// Takes a file that `device` offers.
+    /// Takes a file that `device` offers, if any are taken of it now.
     fn offered(&mut self, device: DeviceId, offer: Offer) {
+        if !self.takes.contains(&device) {
+            if let Some(line) = self.lines.get(&device) {
+                line.say(&Frame::Refuse {
+                    file: offer.file,
+                    why: Failure::Unwilling,
+                });
+            }
+            return;
+        }
         let round = self.queues.entry(device).or_default().round;
         let Some(line) = self.lines.get_mut(&device) else {
             return;
