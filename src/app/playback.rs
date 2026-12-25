@@ -120,7 +120,7 @@ const MAX_HEARD_STEP_MS: u64 = 5_000;
 /// How long before the end of a track the one behind it may be ready in the
 /// player: the two seconds it is ahead of what is heard, and what its last
 /// word of where it is may be late by.
-const READY_MS: u64 = 3_000;
+pub(super) const READY_MS: u64 = 3_000;
 /// How much more of a listen is heard before it is told again while it is
 /// under way: what a crash can lose of it.
 const LISTEN_REPORT_STEP_MS: u64 = 15_000;

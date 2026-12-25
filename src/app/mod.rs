@@ -967,7 +967,6 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     effects.extend(lyrics_lookup::sync(model));
     effects.extend(model.sync_mornye());
     effects.extend(room::sync(model));
-    model.quality.follow(&effects);
     effects.extend(model.save_session(closing));
     if leaves_room {
         effects.push(Effect::AwaitRoomLeft);
@@ -4133,6 +4132,258 @@ mod tests {
         assert_eq!(votes(&effects), Some((0, 1)));
         let _ = update(&mut app, Message::PlayPausePressed);
         assert_eq!(plays(&app), Some(1));
+    }
+
+    /// The gain of a track, in hundredths of a dB, of a song that has room
+    /// for more.
+    fn gained(gain: i32) -> crate::library::Gains {
+        crate::library::Gains {
+            track: Some(crate::library::Gain {
+                gain,
+                peak: Some(-2_000),
+            }),
+            album: None,
+        }
+    }
+
+    /// What tags say, or was measured, of a song this many dB too loud.
+    fn loud(db: f64) -> crate::library::ReplayGain {
+        crate::library::ReplayGain {
+            track_gain_db: Some(-db),
+            track_peak: Some(0.1),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_host_tells_how_loud_its_songs_are_whatever_it_chose_for_itself() {
+        use crate::library::Leveling;
+        use crate::platform::room::{test_invite, Command, Event, Heard};
+
+        let told = |effects: &[Effect]| {
+            let gains = |command| match command {
+                Command::Gains(gains) => {
+                    let song = |(path, gains): (PathBuf, crate::library::Gains)| (path, gains.track.unwrap().gain);
+                    Some(gains.into_iter().map(song).collect::<Vec<_>>())
+                }
+                _ => None,
+            };
+            room_commands(effects).into_iter().find_map(gains)
+        };
+        let chosen = |leveling| Message::Leveling(leveling::Message::Chosen(leveling));
+        let measured = |gains| Message::LibraryEvent(LibraryEvent::Loudness { whole: false, gains });
+
+        let mut app = app_with_tracks(3);
+        app.tracks[1].replay_gain = loud(3.0);
+        let effects = update(&mut app, Message::TrackPressed(Listing::Library, 1));
+        let first = |tracks: Vec<i64>| Effect::Library(LibraryCommand::MeasureFirst(tracks));
+        assert!(!effects.contains(&first(vec![1, 2])));
+        let _ = update(&mut app, Message::Room(room::Message::CreatePressed));
+        let opened = Message::Room(room::Message::Linked(Event {
+            session: 1,
+            heard: Heard::Opened(Ok(test_invite())),
+        }));
+        // Evened out or not here: what plays and what follows are measured
+        // for the guests, and what is known already is told with them,
+        // before their files are.
+        let effects = update(&mut app, opened);
+        assert!(effects.contains(&first(vec![1, 2])));
+        assert_eq!(told(&effects), Some(vec![(track_path(2), -300)]));
+        let commands = room_commands(&effects);
+        let place = |is: fn(&Command) -> bool| commands.iter().position(is).unwrap();
+        let gains = place(|command| matches!(command, Command::Gains(_)));
+        assert!(gains < place(|command| matches!(command, Command::Carry { .. })));
+
+        // Measured, it is told, once.
+        let both = vec![(track_path(1), -700), (track_path(2), -300)];
+        assert_eq!(told(&update(&mut app, measured(vec![(1, loud(7.0))]))), Some(both));
+        assert_eq!(told(&update(&mut app, measured(vec![(1, loud(7.0))]))), None);
+        // The host's choice, made and undone, takes nothing of it back.
+        for leveling in [Leveling::Album, Leveling::Off] {
+            assert_eq!(told(&update(&mut app, chosen(leveling))), None);
+        }
+        let effects = update(&mut app, Message::NextPressed);
+        assert_eq!(told(&effects), Some(vec![(track_path(2), -300)]));
+    }
+
+    #[test]
+    fn a_guest_has_a_rooms_songs_evened_out_by_its_own_choice() {
+        use crate::audio::{Arriving, Timeline};
+        use crate::library::{Leveling, TrackIdentity};
+        use crate::platform::room::{test_invite, Entered, Event, Heard, Programme, Song, Timing};
+
+        let linked = |heard| Message::Room(room::Message::Linked(Event { session: 1, heard }));
+        let chosen = |leveling| Message::Leveling(leveling::Message::Chosen(leveling));
+        let folder = tempfile::tempdir().unwrap();
+        let file = |name: &str| Arriving::create(folder.path().join(name), 1_000).unwrap();
+        let offered = |track: u32, next| Heard::Offered {
+            track,
+            source: file(&track.to_string()),
+            next,
+        };
+        let gains = |track, gain| Heard::Gains {
+            track,
+            gains: gained(gain),
+        };
+        let timed = |track| {
+            Heard::Timed(Some(Timing {
+                track,
+                timeline: Timeline {
+                    position: Duration::from_secs(30),
+                    at: std::time::Instant::now(),
+                    playing: true,
+                },
+            }))
+        };
+        // What the engine was given of the room, in order, and at which
+        // levels.
+        let heard = |effects: &[Effect]| {
+            let heard = commands(effects).into_iter().filter_map(|command| match command {
+                audio::Command::Stream { ticket, .. } => Some(("stream", *ticket, 0)),
+                audio::Command::QueueStream { ticket, .. } => Some(("queue", *ticket, 0)),
+                audio::Command::Level { ticket, level } => Some(("level", *ticket, *level)),
+                _ => None,
+            });
+            heard.collect::<Vec<_>>()
+        };
+        let mut app = app_with_tracks(2);
+        app.tracks[0].replay_gain = loud(9.0);
+        let _ = update(&mut app, chosen(Leveling::Track));
+        // The library told what it knows: the choice was heard.
+        let known = || {
+            Message::LibraryEvent(LibraryEvent::Loudness {
+                whole: true,
+                gains: Vec::new(),
+            })
+        };
+        let _ = update(&mut app, known());
+        let pasted = room::Message::JoinPressed(test_invite().to_string());
+        let _ = update(&mut app, Message::Room(pasted));
+        let _ = update(&mut app, linked(Heard::Joined(Ok(Entered::test("Studio")))));
+
+        // Told before the file is, it starts at its level.
+        let _ = update(&mut app, linked(gains(1, -700)));
+        let _ = update(&mut app, linked(offered(1, false)));
+        let effects = update(&mut app, linked(timed(1)));
+        let [("stream", first, _), ("level", leveled, -700)] = heard(&effects)[..] else {
+            panic!("not at its level: {effects:?}");
+        };
+        assert_eq!(leveled, first);
+        // Known otherwise before anything of it was heard, it starts at
+        // that; and as it plays, it plays on as it is.
+        assert_eq!(heard(&update(&mut app, linked(gains(1, -650)))), [("level", first, -650)]);
+        let started = audio::Event::Started {
+            ticket: first,
+            duration: None,
+        };
+        let _ = update(&mut app, Message::Player(started));
+        assert_eq!(heard(&update(&mut app, linked(gains(1, -700)))), [("level", first, -700)]);
+        let at = |ticket, seconds| {
+            Message::Player(audio::Event::Position {
+                ticket,
+                position: Duration::from_secs(seconds),
+            })
+        };
+        let _ = update(&mut app, at(first, 31));
+        assert_eq!(heard(&update(&mut app, linked(gains(1, -100)))), []);
+        assert_eq!(app.room.level(), -700);
+
+        // One that waits behind is given its level when that is known, as
+        // long as what plays is not about to end: which it may be, while
+        // it does not say how long it is.
+        let effects = update(&mut app, linked(offered(2, true)));
+        let [("queue", second, _)] = heard(&effects)[..] else {
+            panic!("not queued: {effects:?}");
+        };
+        assert_eq!(heard(&update(&mut app, linked(gains(2, -200)))), []);
+        let long = audio::Event::Started {
+            ticket: first,
+            duration: Some(Duration::from_secs(200)),
+        };
+        assert_eq!(heard(&update(&mut app, Message::Player(long))), [("level", second, -200)]);
+        assert_eq!(heard(&update(&mut app, linked(gains(2, -300)))), [("level", second, -300)]);
+        assert_eq!(heard(&update(&mut app, Message::VolumeChanged(40))), []);
+        let _ = update(&mut app, at(first, 198));
+        assert_eq!(heard(&update(&mut app, linked(gains(2, -400)))), []);
+        let _ = update(&mut app, at(first, 32));
+
+        // Whatever a host says, no louder and no quieter than the user's
+        // own songs may be.
+        let effects = update(&mut app, linked(gains(2, i32::MIN)));
+        let [("level", _, quietest)] = heard(&effects)[..] else {
+            panic!("no level: {effects:?}");
+        };
+        assert_eq!(quietest, gained(i32::MIN).level(Leveling::Track));
+        assert!((-6_000..0).contains(&quietest) || quietest == -6_000);
+
+        // The user's choice is heard at once, in both.
+        let off = heard(&update(&mut app, chosen(Leveling::Off)));
+        assert_eq!(off, [("level", first, 0), ("level", second, 0)]);
+        assert_eq!(app.room.level(), 0);
+        assert_eq!(heard(&update(&mut app, linked(gains(2, -300)))), []);
+
+        // However much its host says of others, what it says of what plays
+        // and follows is not forgotten.
+        for other in 10..40 {
+            let _ = update(&mut app, linked(gains(other, -900)));
+        }
+        let effects = update(&mut app, chosen(Leveling::Album));
+        assert_eq!(heard(&effects), [("level", first, -100), ("level", second, -300)]);
+        let _ = update(&mut app, known());
+
+        // Played once more from its start, it is at what is known by then:
+        // not from the middle of it, as a leap in it is no other play.
+        let from = |seconds| {
+            Heard::Timed(Some(Timing {
+                track: 1,
+                timeline: Timeline {
+                    position: Duration::from_secs(seconds),
+                    at: std::time::Instant::now(),
+                    playing: true,
+                },
+            }))
+        };
+        let play = |play| {
+            Heard::Told(Programme {
+                playing: Some(Song {
+                    title: "One".to_owned(),
+                    artist: "Someone".to_owned(),
+                    album: String::new(),
+                    year: None,
+                }),
+                play: Some(play),
+                ..Programme::default()
+            })
+        };
+        let _ = update(&mut app, linked(play(1)));
+        let _ = update(&mut app, linked(from(40)));
+        let _ = update(&mut app, at(first, 40));
+        assert_eq!(heard(&update(&mut app, linked(gains(1, -700)))), []);
+        assert_eq!(heard(&update(&mut app, linked(from(0)))), []);
+        let _ = update(&mut app, linked(play(2)));
+        assert_eq!(heard(&update(&mut app, linked(from(0)))), [("level", first, -700)]);
+        let _ = update(&mut app, at(first, 1));
+        assert_eq!(heard(&update(&mut app, linked(gains(1, -100)))), []);
+
+        // Its own copy of a song plays as its own library has it.
+        app.tracks[0].metadata_state = crate::library::MetadataState::Ready;
+        app.tracks[0].duration_ms = Some(200_000);
+        app.tracks[0].artist = Some("Someone".to_owned());
+        app.tracks[0].album = Some("Songs".to_owned());
+        let song = TrackIdentity::of(&app.tracks[0]);
+        let _ = update(&mut app, linked(gains(3, -300)));
+        let _ = update(&mut app, linked(Heard::Named { track: 3, song }));
+        let _ = update(&mut app, linked(offered(3, false)));
+        let source = Some(file("own"));
+        let _ = update(&mut app, linked(Heard::Owned { track: 3, source }));
+        let effects = update(&mut app, linked(timed(3)));
+        assert!(
+            matches!(
+                heard(&effects)[..],
+                [("stream", own, _), ("queue", ..), ("level", of, -900), ("level", ..)] if own == of
+            ),
+            "{effects:?}"
+        );
     }
 
     #[test]

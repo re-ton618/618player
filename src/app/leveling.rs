@@ -67,6 +67,8 @@ pub(super) struct State {
     /// What was measured of the tracks, by their ids.
     measured: HashMap<i64, ReplayGain>,
     choice: Choice,
+    /// A choice is heard in what plays already, as of the last message.
+    at_once: bool,
     /// How far the library's scan of the songs without loudness tags is.
     scan: Option<Scan>,
     /// The tracks it was last asked to measure first.
@@ -82,6 +84,12 @@ impl State {
     /// and tells what it knows by itself.
     pub(super) fn restore(&mut self, leveling: Leveling) {
         self.leveling = leveling;
+    }
+
+    /// Whether the choice, as it was just made, is to be heard in what
+    /// plays already: the user's own tracks, and a room's.
+    pub(super) fn is_at_once(&self) -> bool {
+        self.at_once
     }
 
     /// The gains of `track`, by its tags and by what was measured of it.
@@ -219,6 +227,7 @@ pub(super) fn choose(model: &mut Model, leveling: Leveling) -> Option<Effect> {
 /// first.
 pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
     let at_once = model.playback.leveling.heard_at_once();
+    model.playback.leveling.at_once = at_once;
     let (tracks, positions) = (&model.tracks, &model.track_positions);
     let track = |id: i64| positions.get(&id).map(|&position| &tracks[position]);
     let levels = model.playback.relevel(track, at_once);
