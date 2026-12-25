@@ -6699,7 +6699,7 @@ mod tests {
         assert_eq!(shown.field("AUDIO", "Bitrate"), Some("900 kbps"));
         assert_eq!(quality::lines(&app).expect("its file was read"), ["FLAC", "16-BIT"]);
         let fine = quality::told(&app).expect("its file was read");
-        assert!(fine.changed.iter().any(|(name, _)| *name == "Speed"));
+        assert!(fine.file.contains(&("Bitrate", "900 kbps".to_owned())));
         assert_eq!(shown.field("ROOM", "Size"), Some("2.0 KB"));
         assert_eq!(shown.field("FILE", "Name"), None);
         let lyrics::Shown::Ready(words) = lyrics::current_lyrics(&app) else {
