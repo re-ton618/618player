@@ -88,6 +88,52 @@ fn context<'local>() -> JObject<'local> {
     unsafe { JObject::from_raw(ndk_context::android_context().context() as jobject) }
 }
 
+/// Whether the system opened the app with `link` only as it reopened it from
+/// Recents, with what it was started with once: the user followed no link
+/// then. True once for each time it is reopened, as one they follow after
+/// that is theirs.
+pub(crate) async fn is_replayed(link: String) -> bool {
+    /// `Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`.
+    const FROM_HISTORY: i32 = 0x0010_0000;
+    let asked = nsh_core::element::run_on_main_thread(move || {
+        nsh_android::with_env(|env| -> JniResult<bool> {
+            use nsh_android::jni::objects::JString;
+
+            let Some(activity) = nsh_android::presenting_activity(env)? else {
+                return Ok(false);
+            };
+            let intent = env
+                .call_method(activity.as_obj(), "getIntent", "()Landroid/content/Intent;", &[])?
+                .l()?;
+            if intent.is_null() {
+                return Ok(false);
+            }
+            let flags = env.call_method(&intent, "getFlags", "()I", &[])?.i()?;
+            let data = env
+                .call_method(&intent, "getDataString", "()Ljava/lang/String;", &[])?
+                .l()?;
+            if flags & FROM_HISTORY == 0 || data.is_null() {
+                return Ok(false);
+            }
+            let started_with: String = env.get_string(&JString::from(data))?.into();
+            if started_with != link {
+                return Ok(false);
+            }
+            let flags = JValue::Int(flags & !FROM_HISTORY);
+            env.call_method(&intent, "setFlags", "(I)Landroid/content/Intent;", &[flags])?;
+            Ok(true)
+        })
+    });
+    match asked.await {
+        Ok(Ok(replayed)) => replayed,
+        Ok(Err(error)) => {
+            log::warn!("What the app was opened with is not known: {error}");
+            false
+        }
+        Err(_) => false,
+    }
+}
+
 /// The app's class `name` (`android/media.jar`), `natives` bound to it.
 /// Found by the application's class loader: a thread Rust started finds
 /// only the system's classes by name.

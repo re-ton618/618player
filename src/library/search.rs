@@ -1,4 +1,4 @@
-//! What a search finds. It passes over accents and punctuation, those
+//! How text is looked for in tracks and names. It passes over accents and punctuation, those
 //! typed as those of the tags: "sigur ros" finds "Sigur Rós", "björk"
 //! finds "Bjork", and "acdc" finds "AC/DC" as "ac dc" does.
 //!
@@ -24,9 +24,11 @@ use super::track::Track;
 /// Punctuation within a word. No other punctuation is in folded text.
 const JOINT: char = '-';
 
-/// What was typed into a search, ready to be looked for in many tracks.
+/// Text ready to be looked for in many tracks: what was typed of it into a
+/// search ([`super::Search`]), or what a rule asks of one tag
+/// ([`super::rules`]).
 #[derive(Debug)]
-pub(crate) enum Search {
+pub(crate) enum Words {
     /// Nothing was typed: every track is found.
     Everything,
     /// Only punctuation: looked for in the tags and the path as they are.
@@ -35,7 +37,7 @@ pub(crate) enum Search {
     Folded(String),
 }
 
-impl Search {
+impl Words {
     pub(crate) fn of(typed: &str) -> Self {
         let typed = typed.trim().to_lowercase();
         if typed.is_empty() {
@@ -61,17 +63,50 @@ impl Search {
     }
 }
 
-impl Search {
-    /// Whether `name` has it, for what goes by a name no tag has.
+impl Words {
+    /// Whether `name` has it, for one tag, or what goes by a name no tag
+    /// has.
     pub(crate) fn finds_in(&self, name: &str) -> bool {
+        self.compare(name, |name, typed| name.contains(typed), holds)
+    }
+
+    /// Whether `name` is it and nothing more.
+    pub(crate) fn is(&self, name: &str) -> bool {
+        // Each goes on as the other does: neither has more.
+        self.compare(name.trim(), |name, typed| name == typed, |name, wanted| {
+            goes_on(name, wanted) && goes_on(wanted, name)
+        })
+    }
+
+    /// A key that names written one way or another share, for those that
+    /// are one to be told as one: "AC/DC" and "acdc". Two of different keys
+    /// may still be each other's ([`Self::is`]), as "AC/DC" and "AC DC" are.
+    pub(crate) fn key(name: &str) -> String {
+        match Self::of(name) {
+            Self::Everything => String::new(),
+            Self::Typed(typed) => typed,
+            Self::Folded(mut folded) => {
+                folded.retain(|letter| letter != JOINT);
+                folded
+            }
+        }
+    }
+
+    /// Compares `name` as it is typed, or both folded.
+    fn compare(
+        &self,
+        name: &str,
+        typed: impl Fn(&str, &str) -> bool,
+        folded: impl Fn(&[u8], &[u8]) -> bool,
+    ) -> bool {
         let name = name.to_lowercase();
         match self {
             Self::Everything => true,
-            Self::Typed(typed) => name.contains(typed.as_str()),
+            Self::Typed(wanted) => typed(&name, wanted),
             Self::Folded(wanted) => {
-                let mut folded = String::with_capacity(name.len());
-                fold(&mut folded, &name, false);
-                holds(folded.as_bytes(), wanted.as_bytes())
+                let mut letters = String::with_capacity(name.len());
+                fold(&mut letters, &name, false);
+                folded(letters.as_bytes(), wanted.as_bytes())
             }
         }
     }
@@ -185,7 +220,7 @@ mod tests {
             title: title.into(),
             ..Metadata::default()
         };
-        Search::of(typed).finds(&track_at(1, "1.flac", metadata))
+        Words::of(typed).finds(&track_at(1, "1.flac", metadata))
     }
 
     #[test]
@@ -277,12 +312,28 @@ mod tests {
                 ..Metadata::default()
             },
         );
-        let finds = |typed: &str| Search::of(typed).finds(&track);
+        let finds = |typed: &str| Words::of(typed).finds(&track);
         assert!(finds("ending") && finds("start"));
         assert!(!finds("ending start") && !finds("endingstart"));
         assert!(finds("band/record/01 song.flac"));
         assert!(finds("band\\record") && finds("band record"));
         assert!(!finds("bandrecord"));
+    }
+
+    #[test]
+    fn a_name_is_what_was_typed_when_neither_has_more() {
+        for (typed, name) in [
+            ("acdc", "AC/DC"),
+            ("AC/DC", "ACDC"),
+            (" sigur ros ", "Sigur Rós"),
+            ("!!!", "!!!"),
+            ("", "Anything"),
+        ] {
+            assert!(Words::of(typed).is(name), "{typed} is {name}");
+        }
+        for (typed, name) in [("Sigur", "Sigur Rós"), ("Sigur Rós", "Sigur"), ("!!!", "!!!!")] {
+            assert!(!Words::of(typed).is(name), "{typed} is not {name}");
+        }
     }
 
     #[test]
@@ -296,10 +347,10 @@ mod tests {
             },
         );
         track.apply(crate::library::test_update(1, "Bachelorette"));
-        assert!(!Search::of("joga").finds(&track));
-        assert!(Search::of("bachelorette").finds(&track));
+        assert!(!Words::of("joga").finds(&track));
+        assert!(Words::of("bachelorette").finds(&track));
         track.relocate("/music/Néw/1.flac".into(), "Néw/1.flac".into());
-        assert!(Search::of("new").finds(&track));
-        assert!(!Search::of("old").finds(&track));
+        assert!(Words::of("new").finds(&track));
+        assert!(!Words::of("old").finds(&track));
     }
 }

@@ -15,6 +15,9 @@ use desktop as system;
 
 /// The system's media controls (macOS has none yet).
 pub(crate) use system::media;
+/// Whether a link is one the app was only reopened with.
+#[cfg(target_os = "android")]
+pub(crate) use system::is_replayed;
 /// Discord's Rich Presence.
 #[cfg(not(target_os = "android"))]
 pub(crate) use system::presence;

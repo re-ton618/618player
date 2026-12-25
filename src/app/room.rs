@@ -65,12 +65,13 @@ use std::time::Instant;
 use nsh_core::prelude::SharedString;
 
 use super::lyrics::Shown;
+use super::links::JoinLink;
 use super::playback::{Transport, READY_MS};
 use super::{Effect, Model};
 use crate::audio::{self, Arriving};
 use crate::library::received::{About, Received};
 use crate::library::{Gains, LibraryCommand, Lyrics, MOST_LINE, MOST_LINES, Track, TrackIdentity};
-use crate::names::shown as kept;
+pub(super) use crate::names::shown as kept;
 use crate::platform::room::{
     Command, Entered, Event, Heard, Invite, Member, Programme, Reacted, Reaction, Reactions, Reply,
     Requested, Song, Tally, Timing, MOST_LISTED, MOST_PLAYS, MOST_REACTED, MOST_REQUESTS, MOST_TRACK,
@@ -86,7 +87,7 @@ const MOST_PLAYED: usize = 200;
 const MOST_PEOPLE: usize = 16;
 /// The characters kept of what a player calls itself, of a track's name or
 /// one of its tags, and of why a room ended.
-const MOST_NAME: usize = 40;
+pub(super) const MOST_NAME: usize = 40;
 const MOST_TITLE: usize = 200;
 const MOST_SAID: usize = 200;
 /// The tracks a guest remembers its host said are too long to be sent: the
@@ -217,8 +218,9 @@ pub(super) enum Message {
     /// room it waits for given up. A guest with tracks it did not keep is
     /// asked first ([`Effect::ConfirmRoomLeave`]).
     LeavePressed,
-    /// The guest is sure: the room is left, and what was not kept goes.
-    LeaveConfirmed,
+    /// The guest is sure: the room of this session is left, and what was not
+    /// kept goes.
+    LeaveConfirmed(u64),
     /// What was played in the rooms this player was in is to be forgotten.
     ClearPlayedPressed,
     /// The room's track of this number is to be kept: now when it is here
@@ -926,6 +928,8 @@ impl Own {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct State {
     place: Place,
+    /// The invite of the room this player last asked to be let into.
+    joined: Option<Invite>,
     /// Why this player is outside: what kept the last room from being
     /// opened or joined, or ended it.
     said: Option<String>,
@@ -973,6 +977,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             place: Place::Outside,
+            joined: None,
             said: None,
             session: 0,
             name: String::new(),
@@ -1023,6 +1028,12 @@ impl State {
         }
     }
 
+    /// Which room this is among those of this run: another for each that is
+    /// opened or joined.
+    pub(super) fn session(&self) -> u64 {
+        self.session
+    }
+
     pub(super) fn stage(&self) -> Stage {
         match self.place {
             Place::Outside => Stage::Outside,
@@ -1031,6 +1042,21 @@ impl State {
             Place::Asking => Stage::Asking,
             Place::Guest { .. } => Stage::Guest,
         }
+    }
+
+    /// Whether `invite` is to the room this player hosts, is in or waits to
+    /// be let into.
+    pub(super) fn is_in(&self, invite: &Invite) -> bool {
+        match &self.place {
+            Place::Hosting { invite: own, .. } => own == invite,
+            Place::Asking | Place::Guest { .. } => self.joined.as_ref() == Some(invite),
+            Place::Outside | Place::Opening => false,
+        }
+    }
+
+    /// The link a host shares its room by.
+    pub(super) fn link(&self) -> Option<JoinLink> {
+        self.invite().map(|invite| JoinLink::new(invite.clone(), &self.name))
     }
 
     /// Whether this player hosts a room or is a guest of one.
@@ -1459,6 +1485,7 @@ impl State {
             (Message::JoinPressed(pasted), Place::Outside) => match Invite::read(&pasted) {
                 Some(invite) => {
                     self.place = Place::Asking;
+                    self.joined = Some(invite.clone());
                     let own = self.own;
                     return self.enter(|session, name| Command::Join {
                         session,
@@ -1472,10 +1499,15 @@ impl State {
             },
             // What a guest did not keep goes with the room: it is asked.
             (Message::LeavePressed, Place::Guest { .. }) if unkept > 0 => {
-                return vec![Effect::ConfirmRoomLeave { unkept }];
+                return vec![Effect::ConfirmRoomLeave {
+                    session: self.session,
+                    unkept,
+                }];
             }
+            // The room it was asked about is gone already.
+            (Message::LeaveConfirmed(session), _) if session != self.session => {}
             (
-                Message::LeavePressed | Message::LeaveConfirmed,
+                Message::LeavePressed | Message::LeaveConfirmed(_),
                 Place::Opening | Place::Hosting { .. } | Place::Asking | Place::Guest { .. },
             ) => {
                 let mut effects = vec![Effect::Room(Command::Leave)];
@@ -2992,7 +3024,7 @@ impl State {
     /// The app is about to go: the room this player opens, hosts, asks to
     /// be let into or is in is left, so that the link tells the others now.
     pub(super) fn close(&mut self) -> Vec<Effect> {
-        self.update(Message::LeaveConfirmed)
+        self.update(Message::LeaveConfirmed(self.session))
     }
 
     /// Has the link tell the guests `now`, when this player hosts and it
@@ -4899,7 +4931,7 @@ pub(super) mod tests {
         assert_eq!(room.update(was_kept(2, Err("disk full".to_owned()))), []);
         assert_eq!(room.cells(), [Cell::Failed(2, "disk full".to_owned()), Cell::Kept]);
         assert_eq!(room.unkept(), 1);
-        let asks = [Effect::ConfirmRoomLeave { unkept: 1 }];
+        let asks = [Effect::ConfirmRoomLeave { session, unkept: 1 }];
         assert_eq!(room.update(Message::LeavePressed), asks);
         assert_eq!(room.stage(), Stage::Guest);
 
@@ -4909,7 +4941,9 @@ pub(super) mod tests {
             Effect::Room(Command::Leave),
             Effect::ClearRoomFiles(files::folder(session)),
         ];
-        assert_eq!(room.update(Message::LeaveConfirmed), left);
+        assert_eq!(room.update(Message::LeaveConfirmed(session + 1)), []);
+        assert_eq!(room.stage(), Stage::Guest);
+        assert_eq!(room.update(Message::LeaveConfirmed(session)), left);
         assert_eq!(room.stage(), Stage::Outside);
         assert_eq!(titles(room.played()), ["Two", "One (remaster)"]);
         assert_eq!(room.cells(), [Cell::None, Cell::None]);

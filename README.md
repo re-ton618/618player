@@ -96,6 +96,22 @@ and changes any single key. These are the Omarchy ones:
 | Space, Ctrl+← and →, Shift+← and → | Play or pause, previous and next, back and forward 5 seconds |
 | Ctrl+↑ and ↓, Ctrl+S, Ctrl+R, Ctrl+F | Volume, shuffle, repeat, search (Enter goes back to the pane) |
 
+## Search
+
+Words find songs by any tag or the path. Filters narrow it down, and are
+offered as you type:
+
+```text
+artist:bjork year:1990-1999 genre:"post rock" rating:>=4 fav -live
+```
+
+- `artist`, `albumartist`, `album`, `title`, `genre` and `format` ask for text, or for all of it with `=`: `genre:=rock`.
+- `year`, `rating`, `plays` and `length` take `5`, `>5`, `<=5` or `5-10`: `length:>5:00`.
+- `played` and `changed` (the file) take `7d`, `>1y`, `today` or a date: `played:2024-05`. `played:never` finds what was never played.
+- `fav` finds favourites, and a minus leaves out what follows it.
+
+A `>` runs commands instead: `>stats`, `>theme nord`, or anything the keys do.
+
 ## Install
 
 Every release has its builds on
@@ -136,6 +152,47 @@ itself from inside the app.
 
 The source builds against NSH's macOS backend with `cargo run`. There is no
 release for macOS yet, and it has no system media controls.
+
+## Join links
+
+A room in Listen Together has a link that opens 618player on a friend's
+device. This section is for developers of bots, embeds and other apps that
+pass such links on.
+
+```text
+player618://join/1?room=618room1-<128 hex digits>&host=Alex
+```
+
+| Part | |
+| --- | --- |
+| `player618://join/` | A link to a room |
+| `1` | The version of the format |
+| `room` | The room's join code, the same one that can be pasted into the app |
+| `host` | What the host calls itself, at most 40 characters. Left out when it has no name |
+
+- **A link is private.** It contains the room's invite: whoever has the link
+  can ask to be let in. Show it only where its sender did, and do not log it,
+  index it or send it to a link preview service.
+- **`host` is a claim, not a fact.** Anyone can write any name into a link.
+- A link only opens the app. It never joins a room by itself, and it stops
+  working when the room closes.
+- Pass a link on as it is. If you write one, percent-encode the name as
+  UTF-8 (`Ada%20Lovelace`; `+` is read as a space too). `room` and `host`
+  can come in either order.
+- The app refuses a link with any other part, a part given twice, a name that
+  is too long, or more than 1024 bytes in all. Do not add tracking parameters.
+- The format of version 1 will not change. Anything new gets a new version
+  number, and an app that does not know that version says so instead of
+  guessing. Check the version before you read the rest.
+
+Discord makes the link clickable only between angle brackets:
+`<player618://join/1?room=…>`. Many other chat apps link no scheme of an
+app at all, so put the join code next to the link: it can always be pasted
+into Listen Together, also where the app could not register the scheme.
+
+The app registers `player618://` for your user when it runs (on Android, when
+it is installed). With several copies on one computer, Windows opens links
+with the one started last.
 
 ## Development
 

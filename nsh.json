@@ -12,6 +12,8 @@
   "theme": "themes/dark-modern.json",
   "rust": ".",
   "root": "App",
+  "schemes": ["player618"],
+  "singleInstance": true,
   "updater": {
     "github": "re-ton618/618player",
     "publicKey": "DcWGGOnGK4ObRm9E0DnMvuckY4eI9Bt/gU4xea003qk="
