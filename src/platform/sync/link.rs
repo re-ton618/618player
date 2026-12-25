@@ -1062,12 +1062,14 @@ impl<'a> Syncing<'a> {
             }
             Frame::Offer {
                 file,
+                of,
                 name,
                 size,
                 modified,
             } if is_ready => {
                 let offer = Offer {
                     file,
+                    of,
                     name,
                     size,
                     modified,
@@ -1343,7 +1345,7 @@ impl<'a> Syncing<'a> {
             }
             let name = queued.out.name.last().cloned().unwrap_or_default();
             let size = std::fs::metadata(&queued.out.path).map_or(0, |file| file.len());
-            begun.push((file, Step::Begun { name, size }));
+            begun.push((file, Step::Begun { of: file, name, size }));
             let number = line.next;
             line.next = line.next.wrapping_add(1);
             let (word, mut words) = channel(MOST_WAITING);
@@ -1429,7 +1431,7 @@ impl<'a> Syncing<'a> {
         if line.taking.len() >= MOST_OFFERED || line.taking.contains_key(&offer.file) {
             return line.close(UNFIT);
         }
-        let file = offer.file;
+        let (file, of) = (offer.file, offer.of);
         let spot = self.shelf.into.as_deref().and_then(|into| Spot::of(into, &offer.name));
         let size = offer.size;
         let (bring, mut brought) = channel(MOST_WAITING);
@@ -1450,7 +1452,7 @@ impl<'a> Syncing<'a> {
                 .await;
         });
         if let Some(name) = spot.map(|spot| spot.name()) {
-            self.tell_file(device, Way::From, file, Step::Begun { name, size });
+            self.tell_file(device, Way::From, file, Step::Begun { of, name, size });
         }
     }
 

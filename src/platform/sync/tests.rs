@@ -351,6 +351,7 @@ impl Peer {
 fn offer(file: u32, name: &[&str], size: usize) -> Offer {
     Offer {
         file,
+        of: file,
         name: name.iter().map(|part| (*part).to_owned()).collect(),
         size: size as u64,
         modified: 7,
@@ -360,6 +361,7 @@ fn offer(file: u32, name: &[&str], size: usize) -> Offer {
 fn offered(offer: &Offer) -> Frame {
     Frame::Offer {
         file: offer.file,
+        of: offer.of,
         name: offer.name.clone(),
         size: offer.size,
         modified: offer.modified,
@@ -900,7 +902,8 @@ fn a_sender_goes_on_from_where_it_is_asked_and_never_joins_two_files() {
         files: vec![song.clone()],
     });
     let hears_offer = |talks: &mut Talks| match peer.hears(talks) {
-        Some(Frame::Offer { file, name, size, modified }) => {
+        Some(Frame::Offer { file, of, name, size, modified }) => {
+            assert_eq!(of, song.file);
             assert_eq!(name, ["One.mp3"]);
             (file, size, modified)
         }

@@ -22,6 +22,9 @@ pub(crate) struct Listed {
 /// What one playlist gains on the side the sync goes to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Addition {
+    /// The playlist it is of, by its place in the list of the side it
+    /// comes from.
+    pub(crate) from: usize,
     pub(crate) name: String,
     /// The playlist it goes to the end of, by its place in that side's
     /// list; none when one is to be made.
@@ -45,7 +48,7 @@ pub(crate) fn additions(
     // Two of one name on a side are told apart by their order.
     let names: HashMap<(String, usize), usize> = numbered(into).into_iter().zip(0..).collect();
     let mut additions = Vec::new();
-    for (list, name) in from.iter().zip(numbered(from)) {
+    for (at, (list, name)) in from.iter().zip(numbered(from)).enumerate() {
         let onto = names.get(&name).copied();
         let held = onto.map(|at| into[at].songs.as_slice()).unwrap_or_default();
         // A song counts as held in whatever copy of it the playlist has.
@@ -53,6 +56,7 @@ pub(crate) fn additions(
             held.iter().filter_map(|&song| back.get(song)?.same()).collect();
         let mut taken: HashSet<Item> = held.iter().map(|&song| Item::There(song)).collect();
         let mut addition = Addition {
+            from: at,
             name: list.name.clone(),
             onto,
             songs: Vec::new(),

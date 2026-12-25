@@ -389,15 +389,17 @@ pub(crate) enum Way {
     /// To the device: the number is the app's ([`Outgoing::file`]).
     To,
     /// From the device: the number is the link's, another each time the
-    /// file is begun or gone on with.
+    /// file is begun or gone on with ([`Step::Begun`] tells which it is).
     From,
 }
 
 /// How a file fares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// It is offered, or goes on: what it is called here, and its bytes.
-    Begun { name: String, size: u64 },
+    /// It is offered, or goes on: the number the app of the device that
+    /// has it knows it by ([`Outgoing::file`]), what it is called here, and
+    /// its bytes.
+    Begun { of: u32, name: String, size: u64 },
     /// How many of its bytes are there, those from before included.
     Moved(u64),
     /// All of it is there, and is what was sent. Where, on the device it

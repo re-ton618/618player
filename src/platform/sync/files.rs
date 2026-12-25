@@ -106,6 +106,7 @@ pub(super) enum Brought {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Offer {
     pub(super) file: u32,
+    pub(super) of: u32,
     pub(super) name: Vec<String>,
     pub(super) size: u64,
     pub(super) modified: i64,
@@ -179,6 +180,7 @@ pub(super) async fn give(
     })?;
     talk.say(&Frame::Offer {
         file: number,
+        of: out.file,
         name: out.name.clone(),
         size: source.size,
         modified: source.modified,

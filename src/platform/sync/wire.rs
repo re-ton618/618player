@@ -59,9 +59,11 @@ pub(super) enum Frame {
     Open(Abilities),
     /// A file, by the number that names it from here on, as large and last
     /// written when its device says: the two tell whether what arrived of it
-    /// earlier is of the same.
+    /// earlier is of the same. `of` is the number its device's app knows it
+    /// by, the same however often it is offered.
     Offer {
         file: u32,
+        of: u32,
         name: Vec<String>,
         size: u64,
         modified: i64,
@@ -97,11 +99,13 @@ impl Frame {
             }
             Self::Offer {
                 file,
+                of,
                 name,
                 size,
                 modified,
             } => json!({
-                "is": "offer", "file": file, "name": name, "size": size, "modified": modified,
+                "is": "offer", "file": file, "of": of, "name": name, "size": size,
+                "modified": modified,
             }),
             Self::Want { file, from } => json!({"is": "want", "file": file, "from": from}),
             Self::Check { file } => json!({"is": "check", "file": file}),
@@ -163,6 +167,7 @@ impl Frame {
                     .then(|| name.iter().map(|part| Some(part.as_str()?.to_owned())).collect())?;
                 Self::Offer {
                     file: file()?,
+                    of: u32::try_from(said["of"].as_u64()?).ok()?,
                     name: name.filter(|name| is_tellable(name))?,
                     size: said["size"].as_u64()?,
                     modified: said["modified"].as_i64()?,
@@ -322,6 +327,7 @@ mod tests {
             Frame::Open(Abilities { receives: false }),
             Frame::Offer {
                 file: u32::MAX,
+                of: 7,
                 name: vec!["A\\B".to_owned(), "\u{1}.flac".to_owned()],
                 size: u64::MAX,
                 modified: i64::MIN,
@@ -383,6 +389,7 @@ mod tests {
     #[test]
     fn a_name_is_told_and_read_only_as_long_as_a_path_gets() {
         let offer = |name: Vec<String>| Frame::Offer {
+            of: 1,
             file: 1,
             name,
             size: 1,
