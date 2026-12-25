@@ -48,21 +48,19 @@ pub(crate) fn load_embedded_cover(path: &Path, side: u32) -> Result<Option<Strin
 }
 
 /// The picture `bytes` are, scaled to a square of `side` pixels, as
-/// [`load_embedded_cover`] gives one, and how large it is itself: its
-/// width and height. One larger than any cover is not decoded.
-pub(crate) fn picture_cover(bytes: &[u8], side: u32) -> Result<(String, (u32, u32)), String> {
-    /// The most pixels along a side of a picture that is decoded.
-    const MOST_SIDE: u32 = 10_000;
+/// [`load_embedded_cover`] gives one.
+pub(crate) fn picture_cover(bytes: &[u8], side: u32) -> Result<String, String> {
+    encoded_cover(thumbnail(bytes, side)?)
+}
 
-    let size = image::ImageReader::new(std::io::Cursor::new(bytes))
+/// How large the picture `bytes` are is, its width and height, without
+/// decoding it.
+pub(crate) fn picture_size(bytes: &[u8]) -> Result<(u32, u32), String> {
+    image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|error| error.to_string())?
         .into_dimensions()
-        .map_err(|error| error.to_string())?;
-    if size.0 > MOST_SIDE || size.1 > MOST_SIDE {
-        return Err("The picture is too large to show.".to_owned());
-    }
-    Ok((encoded_cover(thumbnail(bytes, side)?)?, size))
+        .map_err(|error| error.to_string())
 }
 
 /// `cover` as a `data:` URI: a JPEG, or a PNG when some of it is

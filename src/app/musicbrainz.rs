@@ -21,7 +21,9 @@ use nsh_core::prelude::*;
 
 use super::store::Store;
 use super::{Effect, Message as AppMessage, Model, tag_editor};
-use crate::library::musicbrainz::changes::{Accepted, Comparison, Field, Known, Line as Changed};
+use crate::library::musicbrainz::changes::{
+    Accepted, Comparison, Field, Filed, Known, Line as Changed,
+};
 use crate::library::musicbrainz::cover::Found;
 use crate::library::musicbrainz::matching::{Match, Song, Subject, Sureness, earlier, weigh};
 use crate::library::musicbrainz::{self, Question, Release};
@@ -65,6 +67,8 @@ pub(crate) enum Message {
     MorePressed,
     /// The question that failed is to be asked again.
     RetryPressed,
+    /// The cover that did not come is.
+    CoverRetryPressed,
     /// The change of a line is to be taken, or left out.
     ChangePressed(Changed),
     /// A change all songs share is to be shown under each.
@@ -178,6 +182,12 @@ impl State {
         let asked = self.look.as_ref().and_then(|look| look.asked.as_ref());
         asked.is_some_and(|(asked, _)| *asked == number)
     }
+
+    /// Whether the cover that was asked for with this number is.
+    fn waits_for_cover(&self, number: u64) -> bool {
+        let look = self.look.as_ref();
+        look.is_some_and(|look| look.cover == CoverStep::Asked(number))
+    }
 }
 
 pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
@@ -232,7 +242,11 @@ fn open(model: &mut Model, heading: String, tracks: Vec<i64>, album: bool) -> Ve
         track: track.id,
         title: track.title.clone(),
         recording: track.recording_id.clone(),
-        release: track.release_id.as_deref().and_then(musicbrainz::id),
+        filed: Filed {
+            release: track.release_id.clone(),
+            artist: track.album_artist.clone(),
+            album: track.album.clone(),
+        },
     });
     let known = known.collect();
     let paths: Vec<PathBuf> = songs.iter().map(|track| track.path.clone()).collect();
@@ -274,7 +288,8 @@ fn open(model: &mut Model, heading: String, tracks: Vec<i64>, album: bool) -> Ve
 }
 
 /// The songs as they are looked up. An album is by its album artist, else
-/// by the artist all its songs share.
+/// by the artist all its songs share, or the first of them where some have
+/// a guest.
 fn subject(songs: &[&Track], album: bool) -> Subject {
     let shared = |of: fn(&Track) -> Option<&str>| {
         let first = of(songs[0]);
@@ -286,10 +301,18 @@ fn subject(songs: &[&Track], album: bool) -> Subject {
     let compilation = songs.iter().any(|song| song.compilation)
         || album_artist.is_some_and(|artist| !several(&artist));
     let artist = if album { album_artist.or(artist) } else { artist.or(album_artist) };
+    let artist = artist.filter(several).map(str::to_owned);
+    // An artist nobody shares, unless the album is of several.
+    let first = || {
+        let artists = songs.iter().map(|song| song.artist.as_deref());
+        musicbrainz::first_artist(artists.collect::<Option<Vec<_>>>()?)
+    };
+    let artist = artist.or_else(|| if album_artist.is_none() { first() } else { None });
     Subject {
         album,
-        title: shared(|track| track.album.as_deref()).map(str::to_owned),
-        artist: artist.filter(several).map(str::to_owned),
+        // The songs of an album may spell it in more than one case.
+        title: songs[0].album.clone(),
+        artist,
         year: songs[0].year.filter(|_| songs.iter().all(|song| song.year == songs[0].year)),
         // Some of an album may have been tagged with it, and some not yet.
         release: songs.iter().find_map(|song| musicbrainz::id(song.release_id.as_deref()?)),
@@ -354,7 +377,7 @@ impl Look {
                 self.busy = false;
                 match answer {
                     Ok(releases) => return self.found(&asked, releases, numbered),
-                    Err(why) => self.failed = Some((asked, why)),
+                    Err(why) => return self.unanswered(asked, why, numbered),
                 }
             }
             Message::CoverCame { question, cover } => {
@@ -385,11 +408,15 @@ impl Look {
                 let (question, _) = self.failed.take()?;
                 return Some(self.ask(question, numbered));
             }
+            Message::CoverRetryPressed => {
+                if matches!(self.cover, CoverStep::Failed(_)) {
+                    return self.ask_cover(numbered);
+                }
+            }
             Message::ChangePressed(line) => {
                 let comparison = self.comparison.as_mut()?;
                 match line {
-                    Changed::Cover => comparison.cover_taken = !comparison.cover_taken,
-                    Changed::Release => comparison.release_taken = !comparison.release_taken,
+                    Changed::Release => comparison.toggle_release(),
                     Changed::Shared(field) => comparison.toggle_shared(field),
                     Changed::Song(song) => comparison.toggle_song(song),
                     Changed::Change(song, field) => comparison.toggle(song, field),
@@ -409,6 +436,24 @@ impl Look {
         Work::Ask { number, question }
     }
 
+    /// `asked` got no answer. What was found by then is not lost: it is
+    /// compared when it fits well enough without, and listed otherwise.
+    fn unanswered(
+        &mut self,
+        asked: Question,
+        why: String,
+        numbered: &mut impl FnMut() -> u64,
+    ) -> Option<Work> {
+        let fits = self.best().filter(|best| best.matched.sureness >= Sureness::Likely);
+        if let Some(best) = fits.filter(|_| !self.settled) {
+            self.picked = Some(best.release.id.clone());
+            self.settled = true;
+            return self.compare(numbered);
+        }
+        self.failed = Some((asked, why));
+        None
+    }
+
     /// `asked` was answered with `releases`.
     fn found(
         &mut self,
@@ -417,6 +462,12 @@ impl Look {
         numbered: &mut impl FnMut() -> u64,
     ) -> Option<Work> {
         if let Question::Release(id) = asked {
+            // The files may say the id of one that was merged into another.
+            if self.subject.release.as_ref() == Some(id)
+                && let Some(release) = releases.first()
+            {
+                self.subject.release = Some(release.id.clone());
+            }
             // It is gone from there, or goes by another id by now.
             let place = self.candidates.iter().position(|known| known.release.id == *id);
             let known = place.map(|place| self.candidates.remove(place));
@@ -453,7 +504,13 @@ impl Look {
                 .cmp(&rank(right))
                 .then_with(|| earlier(&left.release, &right.release))
         });
-        self.candidates.truncate(MOST_OFFERED);
+        // The best of them, and the one the user looks at wherever it is.
+        let picked = self.picked.as_ref();
+        let mut place = 0;
+        self.candidates.retain(|found| {
+            place += 1;
+            place <= MOST_OFFERED || picked == Some(&found.release.id)
+        });
         if self.picked.is_some() {
             return self.compare(numbered);
         }
@@ -496,12 +553,13 @@ impl Look {
     }
 
     /// The best release that was not read yet, when it may be better than
-    /// those that were: another edition of one of them with as many tracks
-    /// has the same songs.
+    /// those that were: another edition with as many tracks as one that has
+    /// every song by its name has the same songs.
     fn worth_reading(&self) -> Option<String> {
         let read = |release: &Release| {
             self.candidates.iter().any(|known| {
                 known.release.whole
+                    && known.matched.fits_by_name()
                     && known.release.group == release.group
                     && known.release.track_count == release.track_count
             })
@@ -547,6 +605,9 @@ impl Look {
         self.cover = CoverStep::Idle;
         if !release.whole {
             let question = Question::Release(release.id.clone());
+            if self.asked.as_ref().is_some_and(|(_, asked)| *asked == question) {
+                return None;
+            }
             return Some(self.ask(question, numbered));
         }
         let files = self.files.as_ref()?;
@@ -560,11 +621,17 @@ impl Look {
         if release.front == Some(false) {
             return None;
         }
+        self.ask_cover(numbered)
+    }
+
+    /// Asks for the cover of the release that is compared.
+    fn ask_cover(&mut self, numbered: &mut impl FnMut() -> u64) -> Option<Work> {
+        let release = self.comparison.as_ref()?.release().to_owned();
         let number = numbered();
         self.cover = CoverStep::Asked(number);
         Some(Work::Cover {
             number,
-            release: release.id.clone(),
+            release,
             paths: self.paths.clone(),
         })
     }
@@ -612,9 +679,14 @@ impl Look {
     }
 
     /// Whether all of them are listed: when the user wants that, and while
-    /// the user is to say which it is.
+    /// the user is to say which it is, or nothing more is asked by itself.
     pub(crate) fn others_listed(&self) -> bool {
-        self.others_shown || (self.settled && self.picked.is_none())
+        self.others_shown || ((self.settled || self.failed.is_some()) && self.picked.is_none())
+    }
+
+    /// Whether they can be listed or not: there is one beside them.
+    pub(crate) fn foldable(&self) -> bool {
+        self.picked.is_some() && self.others() > 0
     }
 
     /// Whether more releases can be looked for.
@@ -641,12 +713,37 @@ impl Look {
     }
 
     /// What came of the cover, when there is none to show for it.
-    pub(crate) fn cover_said(&self) -> Option<String> {
-        match &self.cover {
-            CoverStep::Idle => None,
-            CoverStep::Asked(_) => Some("Looking for the cover\u{2026}".to_owned()),
-            CoverStep::Failed(why) => Some(format!("The cover did not come: {why}")),
+    pub(crate) fn cover_said(&self) -> Option<Status> {
+        let (said, failed) = match &self.cover {
+            CoverStep::Idle => return None,
+            CoverStep::Asked(_) => ("Looking for the cover\u{2026}".to_owned(), false),
+            CoverStep::Failed(why) => (format!("The cover did not come: {why}"), true),
+        };
+        Some(Status {
+            said,
+            warning: failed,
+            failed,
+        })
+    }
+
+    /// The songs that are called something else than the track they are
+    /// given, by name: they may be other songs.
+    fn renamed_said(&self, Candidate { release, matched }: &Candidate) -> Option<String> {
+        /// How many are named; the rest are counted.
+        const MOST_NAMED: usize = 3;
+
+        let tracks: Vec<_> = release.tracks().collect();
+        let mut named = matched.renamed.iter().filter_map(|&song| {
+            let (_, track) = tracks.get((*matched.counterparts.get(song)?)?)?;
+            let ours = &self.known.get(song)?.title;
+            Some(format!("\u{201c}{ours}\u{201d} is \u{201c}{}\u{201d} there", track.title))
+        });
+        let mut said: Vec<String> = named.by_ref().take(MOST_NAMED).collect();
+        let more = named.count();
+        if more > 0 {
+            said.push(format!("{more} more differ"));
         }
+        (!said.is_empty()).then(|| said.join(", "))
     }
 
     /// Where the lookup is, or how surely the release is the one.
@@ -676,7 +773,7 @@ impl Look {
         }
         let what = if self.subject.album { "album" } else { "song" };
         let picked = self.candidates.iter().find(|found| self.is_picked(found));
-        let Some(Candidate { matched, .. }) = picked else {
+        let Some(found @ Candidate { matched, .. }) = picked else {
             return if self.candidates.is_empty() {
                 says(format!("MusicBrainz knows no {what} like this."), true)
             } else {
@@ -698,11 +795,20 @@ impl Look {
             _ if count == songs => ": every song has its track".to_owned(),
             _ => format!(": {count} of {songs} songs have their track"),
         };
-        match matched.sureness {
-            Sureness::Sure => says(format!("This is the {what}{how_many}."), false),
-            Sureness::Likely => says(format!("This is probably the {what}{how_many}."), false),
-            Sureness::Unsure => says(format!("This may not be the {what}{how_many}."), true),
+        let sure = match matched.sureness {
+            Sureness::Sure => "This is",
+            Sureness::Likely => "This is probably",
+            Sureness::Unsure => "This may not be",
+        };
+        let mut said = format!("{sure} the {what}{how_many}.");
+        let renamed = self.renamed_said(found);
+        if let Some(renamed) = &renamed {
+            said.push_str(&format!(" But {renamed}: see that it is the same song."));
         }
+        if self.comparison.as_ref().is_some_and(Comparison::guessed) {
+            said.push_str(" Its file names no album, so this one is a guess: only what is the song's own is ticked.");
+        }
+        says(said, matched.sureness == Sureness::Unsure || renamed.is_some())
     }
 }
 
@@ -737,11 +843,13 @@ pub(super) fn carry_out(store: Store, work: Work) {
             paths,
         } => {
             spawn(async move {
-                let cover = client::find_cover(release, paths).await;
-                tell(Message::CoverCame {
-                    question: number,
-                    cover,
-                });
+                let wanted = || store.peek(|model| model.musicbrainz.waits_for_cover(number));
+                if let Some(cover) = client::find_cover(release, paths, wanted).await {
+                    tell(Message::CoverCame {
+                        question: number,
+                        cover,
+                    });
+                }
             });
         }
     }
@@ -1094,6 +1202,165 @@ mod tests {
         assert_eq!(look(&app).cover_said(), None);
         let work = answer_release(&mut app, &work, DISCOVERY_VINYL);
         assert!(matches!(work[..], [Work::Cover { .. }]));
-        assert_eq!(look(&app).cover_said().as_deref(), Some("Looking for the cover\u{2026}"));
+        assert!(look(&app).cover_said().is_some_and(|status| !status.failed));
+
+        // One that does not come can be asked for again.
+        let [Work::Cover { number, .. }] = work[..] else {
+            panic!("the cover is not asked for");
+        };
+        assert!(app.musicbrainz.waits_for_cover(number));
+        let failed = Message::CoverCame {
+            question: number,
+            cover: Err("offline".to_owned()),
+        };
+        let _ = send(&mut app, failed);
+        assert!(look(&app).cover_said().is_some_and(|status| status.failed));
+        let work = send(&mut app, Message::CoverRetryPressed);
+        let [Work::Cover { number, .. }] = work[..] else {
+            panic!("the cover is not asked for again");
+        };
+        // Closed, it is not wanted any more.
+        assert!(app.musicbrainz.waits_for_cover(number));
+        let _ = send(&mut app, Message::Closed);
+        assert!(!app.musicbrainz.waits_for_cover(number));
+    }
+
+    #[test]
+    fn an_id_that_was_merged_into_another_is_followed() {
+        let mut app = app(MERGED, |track| {
+            track.artist = Some("Martin Eve".to_owned());
+            track.release_id = Some(MERGED_ID.to_owned());
+        });
+        let work = open_album(&mut app);
+        assert_eq!(asked(&work).1, Question::Release(MERGED_ID.to_owned()));
+        let _ = answer(&mut app, &work, vec![whole(MERGED)]);
+        let comparison = look(&app).comparison().expect("it is compared");
+        assert_ne!(comparison.release(), MERGED_ID);
+        assert!(look(&app).status().said.starts_with("This is the album"));
+        assert_eq!(comparison.release_change().unwrap().0, Some(MERGED_ID));
+    }
+
+    #[test]
+    fn an_edition_with_another_bonus_track_has_the_others_read_and_is_said_to_differ() {
+        let mut app = app(DISCOVERY_CD, |track| {
+            if track.id == 14 {
+                track.title = "Horizon".to_owned();
+            }
+        });
+        let work = open_album(&mut app);
+        let work = answer(&mut app, &work, found(DISCOVERY_SEARCH));
+        let second = answer_release(&mut app, &work, DISCOVERY_CD);
+        let (_, Question::Release(right)) = asked(&second) else {
+            panic!("no other edition is read: {second:?}");
+        };
+        // The next one has it.
+        let mut release = whole(DISCOVERY_CD);
+        release.id = right.clone();
+        release.discs[0].tracks[13].title = "Horizon".to_owned();
+        let _ = answer(&mut app, &second, vec![release]);
+        assert_eq!(look(&app).comparison().unwrap().release(), right);
+        assert!(!look(&app).status().warning);
+        let _ = send(&mut app, Message::Closed);
+
+        // None has: the best is compared, and the song named.
+        let work = open_album(&mut app);
+        let mut work = answer(&mut app, &work, found(DISCOVERY_SEARCH));
+        while !matches!(work[..], [Work::Cover { .. }]) {
+            work = answer_release(&mut app, &work, DISCOVERY_CD);
+        }
+        let status = look(&app).status();
+        assert!(status.warning && status.said.starts_with("This is probably the album"));
+        assert!(
+            status.said.contains("\u{201c}Horizon\u{201d} is \u{201c}Too Long\u{201d} there"),
+            "{}",
+            status.said
+        );
+    }
+
+    #[test]
+    fn what_was_found_before_a_question_failed_is_compared_or_listed() {
+        let fail = |app: &mut Model, work: &[Work]| {
+            let answer = Err("offline".to_owned());
+            let question = asked(work).0;
+            send(app, Message::Answered { question, answer })
+        };
+        // One read and probably it, and another that does not come.
+        let mut app = app(DISCOVERY_CD, |track| {
+            if track.id == 14 {
+                track.title = "Horizon".to_owned();
+            }
+        });
+        let work = open_album(&mut app);
+        let work = answer(&mut app, &work, found(DISCOVERY_SEARCH));
+        let work = answer_release(&mut app, &work, DISCOVERY_CD);
+        let work = fail(&mut app, &work);
+        assert!(matches!(work[..], [Work::Cover { .. }]));
+        assert!(look(&app).comparison().is_some() && !look(&app).status().failed);
+
+        // None read: they are listed, and it can be asked again.
+        let mut app = self::app(DISCOVERY_CD, |_| {});
+        let work = open_album(&mut app);
+        let work = answer(&mut app, &work, found(DISCOVERY_SEARCH));
+        assert!(fail(&mut app, &work).is_empty());
+        assert!(look(&app).status().failed);
+        assert_eq!(look(&app).lines().len(), 26, "the title and each of them");
+        let work = send(&mut app, Message::RetryPressed);
+        assert!(!answer_release(&mut app, &work, DISCOVERY_CD).is_empty());
+    }
+
+    #[test]
+    fn an_album_with_a_guest_is_searched_by_the_artist_of_all_its_songs() {
+        let guest = |track: &mut Track| {
+            if track.id == 1 {
+                track.artist = Some("Daft Punk feat. Romanthony".to_owned());
+            }
+        };
+        let mut app = app(DISCOVERY_CD, guest);
+        let work = open_album(&mut app);
+        assert!(matches!(asked(&work).1, Question::Releases(query) if query.contains("daft punk")));
+        let work = answer(&mut app, &work, found(DISCOVERY_SEARCH));
+        let _ = answer_release(&mut app, &work, DISCOVERY_CD);
+        assert!(look(&app).status().said.starts_with("This is the album"));
+    }
+
+    #[test]
+    fn the_release_the_user_looks_at_is_kept_however_many_are_found() {
+        let mut app = app(DISCOVERY_CD, |_| {});
+        let work = open_album(&mut app);
+        let work = answer(&mut app, &work, found(DISCOVERY_SEARCH));
+        let _ = answer_release(&mut app, &work, DISCOVERY_CD);
+        let last = look(&app).candidate(24).unwrap().release.id.clone();
+        let work = send(&mut app, Message::ReleasePressed(last.clone()));
+        let _ = answer_release(&mut app, &work, DISCOVERY_CD);
+        // It falls behind forty better ones.
+        {
+            let look = app.musicbrainz.look.as_mut().unwrap();
+            let picked = look.candidates.iter_mut().find(|found| found.release.id == last);
+            picked.unwrap().matched.score = -5_000;
+        }
+        let more = (0..40).map(|number| {
+            let mut release = whole(DISCOVERY_CD);
+            release.id = format!("00000000-0000-4000-8000-0000000000{number:02}");
+            release
+        });
+        let more = more.collect();
+        let work = send(&mut app, Message::MorePressed);
+        let _ = answer(&mut app, &work, more);
+        let look = look(&app);
+        assert!((0..=30).any(|at| look.candidate(at).is_some_and(|found| look.is_picked(found))));
+        assert_eq!(look.others(), 30);
+        assert!(!look.status().said.starts_with("None of these"));
+    }
+
+    #[test]
+    fn a_release_is_asked_for_once_though_the_files_are_read_meanwhile() {
+        let mut app = app(DISCOVERY_CD, |_| {});
+        let album = app.tracks[app.track_positions[&1]].album_identity().to_owned();
+        let work = send(&mut app, Message::AlbumPressed(album.into()));
+        let _ = answer(&mut app, &work, found(DISCOVERY_SEARCH));
+        let other = look(&app).candidate(5).unwrap().release.id.clone();
+        assert_eq!(send(&mut app, Message::ReleasePressed(other)).len(), 1);
+        // Nothing more is asked by reading them.
+        read_files(&mut app, &work);
     }
 }

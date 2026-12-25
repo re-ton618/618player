@@ -16,7 +16,7 @@
 
 use super::super::identity::{self, DURATION_REJECT_MS, DURATION_SUPPORT_MS};
 use super::super::track::VARIOUS_ARTISTS;
-use super::{Release, outside_brackets};
+use super::{Release, asides, outside_brackets};
 
 /// How alike two titles are, of a hundred, for one to be the other
 /// misspelled.
@@ -70,6 +70,9 @@ pub(crate) struct Match {
     /// The track each song is: which of [`Release::tracks`], in the order
     /// of the songs.
     pub(crate) counterparts: Vec<Option<usize>>,
+    /// The songs that are called something else than their track: given it
+    /// by their place and their length alone.
+    pub(crate) renamed: Vec<usize>,
     pub(crate) sureness: Sureness,
     /// What speaks against it, in words.
     pub(crate) against: Vec<&'static str>,
@@ -81,6 +84,12 @@ impl Match {
     pub(crate) fn matched(&self) -> usize {
         self.counterparts.iter().flatten().count()
     }
+
+    /// Whether every song has a track of its name or its id: another
+    /// edition with as many tracks cannot fit better.
+    pub(crate) fn fits_by_name(&self) -> bool {
+        self.renamed.is_empty() && self.matched() == self.counterparts.len()
+    }
 }
 
 /// A title ready to be compared with many.
@@ -88,15 +97,21 @@ struct Name {
     /// What it is called and which version of it, folded.
     key: Option<String>,
     /// What it is called.
-    base: Vec<char>,
+    base: String,
+    /// The pairs of letters in that, sorted.
+    pairs: Vec<[char; 2]>,
 }
 
 impl Name {
     fn of(title: &str) -> Self {
         let (base, _) = identity::name_and_version(&identity::decomposed(title), false);
+        let letters: Vec<char> = base.chars().collect();
+        let mut pairs: Vec<[char; 2]> = letters.array_windows().copied().collect();
+        pairs.sort_unstable();
         Self {
             key: identity::title_key(title),
-            base: base.chars().collect(),
+            base,
+            pairs,
         }
     }
 
@@ -110,12 +125,7 @@ impl Name {
         if self.base == other.base {
             return if self.base.is_empty() { 0 } else { ALIKE - 20 };
         }
-        let pairs = |name: &Self| {
-            let mut pairs: Vec<[char; 2]> = name.base.array_windows().copied().collect();
-            pairs.sort_unstable();
-            pairs
-        };
-        let (left, right) = (pairs(self), pairs(other));
+        let (left, right) = (&self.pairs, &other.pairs);
         let all = left.len() + right.len();
         let (mut at, mut shared) = ((0, 0), 0);
         while let (Some(a), Some(b)) = (left.get(at.0), right.get(at.1)) {
@@ -128,11 +138,12 @@ impl Name {
     }
 }
 
-/// How well one song and one track go together, when they may at all.
-fn kinship(song: (&Song, &Name), track: (u32, &super::Track, &Name)) -> Option<i32> {
+/// How well one song and one track go together, when they may at all; and
+/// whether they do by place and length alone, called something else.
+fn kinship(song: (&Song, &Name), track: (u32, &super::Track, &Name)) -> Option<(i32, bool)> {
     let ((song, name), (disc, track, other)) = (song, track);
     if song.recording.as_deref() == Some(track.recording.as_str()) {
-        return Some(10_000);
+        return Some((10_000, false));
     }
     let apart = song.duration_ms.zip(track.length_ms).map(|(a, b)| a.abs_diff(b));
     if apart.is_some_and(|apart| apart > DURATION_REJECT_MS) {
@@ -148,32 +159,35 @@ fn kinship(song: (&Song, &Name), track: (u32, &super::Track, &Name)) -> Option<i
     }
     let closeness = apart.map_or(0, |apart| (DURATION_REJECT_MS - apart) / 200);
     let places = i32::from(there) * 60 + i32::from(near) * 100;
-    Some(like as i32 * 4 + places + closeness as i32)
+    Some((like as i32 * 4 + places + closeness as i32, like < ALIKE))
 }
 
 /// The track of `release` each song of `subject` is, the surest pairs
-/// first.
-fn pair(subject: &Subject, release: &Release) -> Vec<Option<usize>> {
+/// first; and the songs that are called something else than theirs.
+fn pair(subject: &Subject, release: &Release) -> (Vec<Option<usize>>, Vec<usize>) {
     let names: Vec<Name> = subject.songs.iter().map(|song| Name::of(&song.title)).collect();
     let mut pairs = Vec::new();
     for (index, (disc, track)) in release.tracks().enumerate() {
         let other = Name::of(&track.title);
         for (at, song) in subject.songs.iter().zip(&names).enumerate() {
-            if let Some(kinship) = kinship(song, (disc.position, track, &other)) {
-                pairs.push((std::cmp::Reverse(kinship), at, index));
+            if let Some((kinship, renamed)) = kinship(song, (disc.position, track, &other)) {
+                pairs.push((std::cmp::Reverse(kinship), at, index, renamed));
             }
         }
     }
     pairs.sort_unstable();
     let mut counterparts = vec![None; subject.songs.len()];
     let mut taken = vec![false; release.tracks().count()];
-    for (_, at, index) in pairs {
+    let mut called_else = Vec::new();
+    for (_, at, index, renamed) in pairs {
         if counterparts[at].is_none() && !taken[index] {
             counterparts[at] = Some(index);
             taken[index] = true;
+            called_else.extend(renamed.then_some(at));
         }
     }
-    counterparts
+    called_else.sort_unstable();
+    (counterparts, called_else)
 }
 
 /// What `release` is that the tags of the songs do not say of them. `same`
@@ -182,46 +196,56 @@ fn pair(subject: &Subject, release: &Release) -> Vec<Option<usize>> {
 /// "live" or not. A remaster is told by nothing but its name and its year.
 fn cautions(subject: &Subject, release: &Release, counterparts: &[Option<usize>], same: bool) -> Vec<&'static str> {
     let folded = |text: &str| identity::fold_text(&identity::decomposed(text));
-    let of_ours = folded(subject.title.as_deref().unwrap_or_default());
-    let titles: Vec<String> = subject.songs.iter().map(|song| folded(&song.title)).collect();
-    let says = |text: &str, start: &str| text.split(' ').any(|word| word.starts_with(start));
-    let we_say = |word: &str| {
-        says(&of_ours, word) || !titles.is_empty() && titles.iter().all(|title| says(title, word))
+    // The version a title names in brackets or after a dash: "Demon Days"
+    // and "Live Through This" name none.
+    let version = |title: &str| folded(&asides(title));
+    let says = |text: &str, words: &[&str]| text.split(' ').any(|word| words.contains(&word));
+    let of_all = |texts: &[String], words: &[&str]| {
+        !texts.is_empty() && texts.iter().all(|text| says(text, words))
     };
+    let ours = subject.title.as_deref().unwrap_or_default();
+    let titles: Vec<String> = subject.songs.iter().map(|song| folded(&song.title)).collect();
+    // Anywhere in our names it may say what theirs is.
+    let we_say = |words: &[&str]| says(&folded(ours), words) || of_all(&titles, words);
     let is = |kind: &str| release.also.iter().any(|also| also == kind);
     let notes: Vec<String> = {
         let tracks: Vec<_> = release.tracks().collect();
         let found = counterparts.iter().flatten().filter_map(|&index| tracks.get(index));
-        found.map(|(_, track)| folded(&format!("{} {}", track.note, track.title))).collect()
+        found
+            .map(|(_, track)| format!("{} {}", folded(&track.note), version(&track.title)))
+            .collect()
     };
-    let they_say = |word: &str| {
-        says(&folded(&format!("{} {}", release.note, release.title)), word)
-            || !notes.is_empty() && notes.iter().all(|note| says(note, word))
-    };
+    let note = format!("{} {}", folded(&release.note), version(&release.title));
+    let they_say = |words: &[&str]| says(&note, words) || of_all(&notes, words);
 
     let mut against = Vec::new();
     if !same {
-        let live = is("Live") || they_say("live");
-        if live && !we_say("live") {
+        let live = is("Live") || they_say(&["live"]);
+        let versions: Vec<String> = subject.songs.iter().map(|song| version(&song.title)).collect();
+        if live && !we_say(&["live"]) {
             against.push("A live recording");
-        } else if !live && we_say("live") {
+        } else if !live && (says(&version(ours), &["live"]) || of_all(&versions, &["live"])) {
             against.push("Not a live recording");
         }
         if is("Compilation") && !subject.compilation {
             against.push("A compilation");
         }
-        if (is("Remix") || is("DJ-mix") || is("Mixtape/Street") || they_say("remix"))
-            && !we_say("remix")
-            && !we_say("mix")
+        const MIXED: [&str; 6] = ["remix", "remixes", "remixed", "mix", "mixes", "mixed"];
+        if (is("Remix") || is("DJ-mix") || is("Mixtape/Street") || they_say(&MIXED[..3]))
+            && !we_say(&MIXED)
         {
             against.push("Remixed or mixed");
         }
-        if (is("Demo") || they_say("demo")) && !we_say("demo") {
+        const DEMO: [&str; 2] = ["demo", "demos"];
+        if (is("Demo") || they_say(&DEMO)) && !we_say(&DEMO) {
             against.push("A demo");
         }
     }
     let of_its_year = subject.year.is_some() && subject.year == release.year();
-    if they_say("remaster") && !we_say("remaster") && !of_its_year {
+    let remastered = |text: &str| folded(text).split(' ').any(|word| word.starts_with("remaster"));
+    let theirs = remastered(&release.note) || remastered(&release.title);
+    let known = remastered(ours) || !titles.is_empty() && titles.iter().all(|title| remastered(title));
+    if theirs && !known && !of_its_year {
         against.push("A remaster");
     }
     if release.status.as_deref() == Some("Bootleg") && !same {
@@ -254,7 +278,7 @@ fn same_album(ours: &str, theirs: &str) -> bool {
 /// How `subject` and `release` go together, by the tracks the release has;
 /// by its name, its year and how many tracks it has where it has none here.
 pub(crate) fn weigh(subject: &Subject, release: &Release) -> Match {
-    let counterparts = pair(subject, release);
+    let (counterparts, renamed) = pair(subject, release);
     let matched = counterparts.iter().flatten().count();
     let songs = subject.songs.len();
     let tracks: Vec<_> = release.tracks().collect();
@@ -292,13 +316,22 @@ pub(crate) fn weigh(subject: &Subject, release: &Release) -> Match {
     if album == Some(false) {
         against.push("Another title");
     }
+    if !renamed.is_empty() {
+        against.push("A song is called something else");
+    }
 
     let complete = !subject.album || matched == release.track_count as usize;
-    let sureness = if by_id && all && near {
+    let sureness = if by_id && all && near && renamed.is_empty() {
         Sureness::Sure
     } else if speaks_against || artist == Some(false) || release.tracks().next().is_none() {
         Sureness::Unsure
-    } else if all && near && complete && artist == Some(true) && album == Some(true) {
+    } else if all
+        && near
+        && complete
+        && renamed.is_empty()
+        && artist == Some(true)
+        && album == Some(true)
+    {
         Sureness::Sure
     } else if subject.album {
         let most = matched * 5 >= songs * 4;
@@ -360,6 +393,7 @@ pub(crate) fn weigh(subject: &Subject, release: &Release) -> Match {
     }
     Match {
         counterparts,
+        renamed,
         sureness,
         against,
         score,
@@ -449,10 +483,58 @@ pub(crate) mod tests {
     fn a_song_in_another_script_is_the_one_in_its_place_of_its_length() {
         let mut album = album_of(DISCOVERY_CD);
         album.songs[4].title = "\u{30af}\u{30ec}\u{30c3}\u{30bb}\u{30f3}".to_owned();
-        assert_eq!(weigh(&album, &whole(DISCOVERY_CD)).counterparts[4], Some(4));
+        let matched = weigh(&album, &whole(DISCOVERY_CD));
+        assert_eq!((matched.counterparts[4], &matched.renamed[..]), (Some(4), &[4][..]));
         // Of another length, or in another place, it is nobody.
         album.songs[4].duration_ms = Some(216_000);
         assert_eq!(weigh(&album, &whole(DISCOVERY_CD)).counterparts[4], None);
+    }
+
+    #[test]
+    fn an_edition_with_another_bonus_track_is_never_certain() {
+        // Ours ends with a song of about the length of what theirs does.
+        let mut album = album_of(DISCOVERY_CD);
+        album.songs[13].title = "Horizon".to_owned();
+        let theirs = whole(DISCOVERY_CD);
+        for release in [None, Some(DISCOVERY_CD_ID.to_owned())] {
+            album.release = release;
+            let matched = weigh(&album, &theirs);
+            assert_eq!((matched.matched(), &matched.renamed[..]), (14, &[13][..]));
+            assert_eq!(matched.sureness, Sureness::Likely);
+            assert_eq!(matched.against, ["A song is called something else"]);
+            assert!(!matched.fits_by_name());
+        }
+        // The edition that has it goes before.
+        let right = like(DISCOVERY_CD, |release| {
+            release.discs[0].tracks[13].title = "Horizon".to_owned();
+        });
+        let better = weigh(&album, &right);
+        assert_eq!(better.sureness, Sureness::Sure);
+        assert!(better.fits_by_name());
+    }
+
+    #[test]
+    fn a_word_of_a_name_is_no_version_of_it() {
+        // Called as they are, with lengths that leave it open.
+        let told = |title: &str, change: fn(&mut Release)| {
+            let mut release = like(DISCOVERY_CD, change);
+            release.title = title.to_owned();
+            let mut song = one_of(album_of(DISCOVERY_CD), 0);
+            song.title = None;
+            weigh(&song, &release).against
+        };
+        for title in ["Demon Days", "Live Through This", "Remixology", "Alive", "Demolition"] {
+            assert!(told(title, |_| {}).is_empty(), "{title}");
+        }
+        assert_eq!(told("Discovery (Demos)", |_| {}), ["A demo"]);
+        assert_eq!(told("Discovery (Live)", |_| {}), ["A live recording"]);
+        assert_eq!(told("Discovery (Remixes)", |_| {}), ["Remixed or mixed"]);
+        assert_eq!(told("X", |release| release.note = "live, 1999".to_owned()), ["A live recording"]);
+        // Nor is ours.
+        let mut album = album_of(DISCOVERY_CD);
+        album.title = Some("Live Through This".to_owned());
+        let studio = like(DISCOVERY_CD, |release| release.title = "Live Through That".to_owned());
+        assert!(!weigh(&album, &studio).against.contains(&"Not a live recording"));
     }
 
     #[test]

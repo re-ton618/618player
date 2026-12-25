@@ -12,7 +12,7 @@ use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
 use super::BAR_ICON_SIZE;
-use super::format::{file_size, length};
+use super::format::length;
 use crate::app::musicbrainz::{Candidate, Line, Look, Message as LookMessage, Status};
 use crate::app::store::{Store, store};
 use crate::app::{Message, Model};
@@ -26,9 +26,9 @@ use crate::ui::{
 
 const LABEL: &str = "Look up on MusicBrainz";
 /// What is sent, said for as long as the panel is open.
-const SENT: &str = "The title, artist, album, length and MusicBrainz ids of what is looked up are \
-                    sent to musicbrainz.org, and the id of the release that fits to \
-                    coverartarchive.org for its cover.";
+const SENT: &str = "The title, artist, album and MusicBrainz ids of what is looked up, and how \
+                    many songs an album has, are sent to musicbrainz.org. The id of the release \
+                    is sent to coverartarchive.org for its cover, which comes from archive.org.";
 /// The panel: as wide and as tall as this, where the window has room.
 const PANEL_WIDTH: f32 = 860.0;
 const PANEL_HEIGHT: f32 = 720.0;
@@ -148,11 +148,11 @@ fn panel(store: Store) -> impl IntoElement {
                     ),
             )
             .child(strip(SENT).border_b_1().border_color(border))
-            .child(dynamic(move || status.get().map(|status| said(store, status))))
             .child(dynamic(move || {
-                cover.get().map(|said| {
-                    strip(SharedString::from(said)).border_b_1().border_color(border)
-                })
+                status.get().map(|status| said(store, status, || LookMessage::RetryPressed))
+            }))
+            .child(dynamic(move || {
+                cover.get().map(|status| said(store, status, || LookMessage::CoverRetryPressed))
             }))
             .child(
                 list(move || count.get(), move |at| line(store, at))
@@ -195,16 +195,20 @@ fn heading(says: impl Into<SharedString>) -> Text {
         .text_color(move || theme().muted_foreground)
 }
 
-/// How far the lookup is; with the cell that asks again when a question
-/// failed.
-fn said(store: Store, Status { said, warning, failed }: Status) -> View {
+/// How far the lookup is, or its cover; with the cell that asks `again`
+/// when a question failed.
+fn said(
+    store: Store,
+    Status { said, warning, failed }: Status,
+    again: fn() -> LookMessage,
+) -> View {
     let border = move || theme().border;
     let said = SharedString::from(said);
     let line = if warning { warning_strip(said) } else { strip(said) };
     let row = view().w_full().flex_shrink_0().flex_row().border_b_1().border_color(border);
     row.child(line.flex_1().min_w(px(0.0))).when_some(failed.then_some(()), |row, ()| {
         row.child(
-            ui::button("Try again", move || send(store, LookMessage::RetryPressed))
+            ui::button("Try again", move || send(store, again()))
                 .border_l_1()
                 .border_color(border),
         )
@@ -237,9 +241,13 @@ enum Row {
     },
     Changes,
     Cover {
-        was: Option<Picture>,
-        now: Picture,
+        line: Changed,
+        /// What the song has and the release does: each its picture and
+        /// what is said of it.
+        was: (Option<Picture>, String),
+        now: (Option<Picture>, String),
         taken: bool,
+        split: Option<Field>,
     },
     Song {
         line: Changed,
@@ -273,7 +281,7 @@ impl Row {
             Line::Releases => Self::Releases {
                 others: look.others(),
                 listed: look.others_listed(),
-                foldable: look.comparison().is_some() && look.others() > 0,
+                foldable: look.foldable(),
                 more: look.offers_more(),
             },
             Line::Release(place) => {
@@ -341,12 +349,27 @@ fn release_row(look: &Look, candidate: &Candidate) -> Row {
 fn changed_row(look: &Look, line: Changed) -> Option<Row> {
     let comparison = look.comparison()?;
     Some(match line {
-        Changed::Cover => {
-            let cover = comparison.cover()?;
+        Changed::Shared(Field::Cover) => {
+            let shared = comparison.shared(Field::Cover)?;
+            let (was, now) = comparison.pictures(None)?;
             Row::Cover {
-                was: cover.was.clone(),
-                now: cover.picture.clone(),
-                taken: comparison.cover_taken,
+                line,
+                was: (was.cloned(), shared.was.to_owned()),
+                now: (Some(now.clone()), shared.now.to_owned()),
+                taken: shared.taken,
+                split: Some(Field::Cover),
+            }
+        }
+        Changed::Change(index, Field::Cover) => {
+            let song = comparison.songs.get(index)?;
+            let change = song.changes.iter().find(|change| change.field == Field::Cover)?;
+            let (was, now) = comparison.pictures(Some(index))?;
+            Row::Cover {
+                line,
+                was: (was.cloned(), change.was.clone()),
+                now: (Some(now.clone()), change.now.clone()),
+                taken: change.taken && !song.left,
+                split: None,
             }
         }
         Changed::Shared(field) => {
@@ -358,7 +381,7 @@ fn changed_row(look: &Look, line: Changed) -> Option<Row> {
                 now: shared.now.to_owned(),
                 taken: shared.taken,
                 split: Some(field),
-                withheld: None,
+                withheld: comparison.withheld(field),
             }
         }
         Changed::Release => {
@@ -409,7 +432,7 @@ fn changed_row(look: &Look, line: Changed) -> Option<Row> {
                 now: change.now.clone(),
                 taken: change.taken && !song.left,
                 split: None,
-                withheld: None,
+                withheld: comparison.withheld(field),
             }
         }
     })
@@ -438,7 +461,16 @@ fn line(store: Store, at: Position) -> impl IntoElement {
                 picked,
             } => release(store, id, [name, details, said], doubt, picked).into_element(),
             Row::Changes => changes().into_element(),
-            Row::Cover { was, now, taken } => cover(store, was, now, taken).into_element(),
+            Row::Cover {
+                line,
+                was,
+                now,
+                taken,
+                split,
+            } => framed(COVER_HEIGHT)
+                .child(cover(store, line, was, now, taken))
+                .child(split_cell(store, split))
+                .into_element(),
             Row::Song {
                 line,
                 title,
@@ -457,22 +489,25 @@ fn line(store: Store, at: Position) -> impl IntoElement {
                 let pressed = change(store, line, label, [was, now], taken, withheld);
                 framed(CHANGE_HEIGHT)
                     .child(pressed)
-                    .child(match split {
-                        Some(field) => ui::button("Each song", move || {
-                            send(store, LookMessage::SplitPressed(field));
-                        })
-                        .w(px(SPLIT_WIDTH))
-                        .justify_center()
-                        .tooltip(hint("Shows this change under each song"))
-                        .border_l_1()
-                        .border_color(move || theme().border)
-                        .into_element(),
-                        None => no_split().into_element(),
-                    })
+                    .child(split_cell(store, split))
                     .into_element()
             }
         })
     }))
+}
+
+/// The cell that shows a change all songs share under each of them.
+fn split_cell(store: Store, split: Option<Field>) -> AnyElement {
+    let Some(field) = split else {
+        return no_split().into_element();
+    };
+    ui::button("Each song", move || send(store, LookMessage::SplitPressed(field)))
+        .w(px(SPLIT_WIDTH))
+        .justify_center()
+        .tooltip(hint("Shows this change under each song"))
+        .border_l_1()
+        .border_color(move || theme().border)
+        .into_element()
 }
 
 /// The room of [`SPLIT_WIDTH`] in a row that has no such cell.
@@ -689,13 +724,16 @@ fn song(store: Store, line: Changed, title: String, said: String, taken: Option<
     )
 }
 
-/// The cover: the one the songs have, and the release's.
-fn cover(store: Store, was: Option<Picture>, now: Picture, taken: bool) -> View {
-    let shown = |picture: Option<Picture>| {
-        let said = picture.as_ref().map_or_else(
-            || "None".to_owned(),
-            |of| format!("{} \u{d7} {} \u{b7} {}", of.width, of.height, file_size(of.bytes as u64)),
-        );
+/// A cover: the one that is there, and the release's.
+fn cover(
+    store: Store,
+    line: Changed,
+    was: (Option<Picture>, String),
+    now: (Option<Picture>, String),
+    taken: bool,
+) -> ButtonElement {
+    let shown = |(picture, said): (Option<Picture>, String)| {
+        let said = if said.is_empty() { "None".to_owned() } else { said };
         view()
             .flex_1()
             .min_w(px(0.0))
@@ -703,9 +741,9 @@ fn cover(store: Store, was: Option<Picture>, now: Picture, taken: bool) -> View 
             .items_center()
             .px(px(PADDING))
             .gap(px(PADDING))
-            .when_some(picture, |cell, picture| {
+            .when_some(picture.and_then(|picture| picture.uri), |cell, uri| {
                 cell.child(
-                    image(move || ImageSrc::from(picture.uri.clone()))
+                    image(move || ImageSrc::from(uri.to_string()))
                         .w(px(PICTURE_SIDE))
                         .h(px(PICTURE_SIDE))
                         .flex_shrink_0()
@@ -722,12 +760,9 @@ fn cover(store: Store, was: Option<Picture>, now: Picture, taken: bool) -> View 
     };
     let does = if taken { "taken; press to leave it out" } else { "left out; press to take it" };
     let row = pressable(format!("Cover: {does}"), move || {
-        send(store, LookMessage::ChangePressed(Changed::Cover));
+        send(store, LookMessage::ChangePressed(line));
     });
-    framed(COVER_HEIGHT).child(
-        row.child(tick(taken))
-            .child(now_half(label_cell("Cover"), shown(was)))
-            .child(shown(Some(now)).opacity(strength(taken)))
-            .child(no_split()),
-    )
+    row.child(tick(taken))
+        .child(now_half(label_cell("Cover"), shown(was)))
+        .child(shown(now).opacity(strength(taken)))
 }

@@ -27,12 +27,13 @@ const MOST_ANSWER: usize = 8 << 20;
 /// The most releases taken of an answer, the discs of one, the tracks of a
 /// disc, and the characters of a name.
 const MOST_RELEASES: usize = 100;
-const MOST_DISCS: usize = 100;
+const MOST_DISCS: usize = 1_000;
 const MOST_TRACKS: usize = 1_000;
 const MOST_NAME: usize = 500;
 
 /// What MusicBrainz is asked. It holds the ids or the titles, artists and
-/// lengths of the songs that are looked up, and nothing else of them.
+/// albums of what is looked up, and how many songs an album has, and
+/// nothing else of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Question {
     /// The release of this id, with all its tracks.
@@ -66,7 +67,10 @@ impl Question {
     /// The releases a response comes to: none when MusicBrainz has none,
     /// and why when it is no answer.
     pub(crate) fn answer(&self, status: u16, body: &[u8]) -> Result<Vec<Release>, String> {
-        match status {
+        // A release that was merged into another is answered with that one,
+        // beside the address it is at now.
+        let moved = status == 301 && matches!(self, Self::Release(_));
+        match if moved { 200 } else { status } {
             200 if body.len() > MOST_ANSWER => Err("the answer is over 8 MiB".to_owned()),
             200 => {
                 let said: Value = serde_json::from_slice(body).map_err(|error| error.to_string())?;
@@ -138,6 +142,14 @@ pub(crate) fn search_recording(id: &str) -> Question {
     Question::Recordings(format!("rid:{id}"))
 }
 
+/// Who all of `artists` are by, when their first is one and the same: "A"
+/// and "A feat. B" are both by A. Folded, as it is compared and looked for.
+pub(crate) fn first_artist<'a>(artists: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut artists = artists.into_iter().map(identity::artist_key);
+    let first = artists.next()??;
+    artists.all(|artist| artist.as_ref() == Some(&first)).then_some(first)
+}
+
 /// The first of the artists a tag lists.
 fn first_of(artist: &str) -> &str {
     artist.split(';').next().unwrap_or(artist)
@@ -179,6 +191,30 @@ fn outside_brackets(text: &str) -> String {
         }
     }
     if outside.trim().is_empty() { text.to_owned() } else { outside }
+}
+
+/// What `text` says in brackets and after a spaced dash: "Song (Live)",
+/// "Song - Live at Home".
+fn asides(text: &str) -> String {
+    let mut depth = 0_usize;
+    let mut aside = String::new();
+    for letter in text.chars() {
+        match letter {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1);
+                aside.push(' ');
+            }
+            letter if depth > 0 => aside.push(letter),
+            _ => {}
+        }
+    }
+    let dashes = [" - ", " \u{2013} ", " \u{2014} "];
+    if let Some((_, after)) = dashes.iter().find_map(|dash| text.split_once(dash)) {
+        aside.push(' ');
+        aside.push_str(after);
+    }
+    aside
 }
 
 /// An edition of an album, a single or whatever else was released.
@@ -363,10 +399,28 @@ fn list(said: &Value) -> impl Iterator<Item = &Value> {
     said.as_array().into_iter().flatten()
 }
 
+/// Whether `letter` is part of a name that is read: not a control, nor what
+/// is there without being seen or turns the way the rest is read. The
+/// joiners stay, which Persian words and emoji are written with.
+fn is_read(letter: &char) -> bool {
+    let hidden = matches!(
+        letter,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{200b}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}'
+    );
+    !letter.is_control() && !hidden
+}
+
 /// A name anyone may have written: on one line, without what is no part of
 /// a text, and no longer than a name is.
 fn text(said: &Value) -> Option<String> {
-    let kept = said.as_str()?.chars().filter(|letter| !letter.is_control());
+    let kept = said.as_str()?.chars().filter(is_read);
     let kept: String = kept.take(MOST_NAME).collect();
     let kept = kept.trim();
     (!kept.is_empty()).then(|| kept.to_owned())
@@ -402,7 +456,7 @@ fn credit(said: &Value) -> (String, Vec<String>) {
         whole.push_str(part["joinphrase"].as_str().unwrap_or_default());
         names.push(name);
     }
-    let whole: String = whole.chars().filter(|letter| !letter.is_control()).collect();
+    let whole: String = whole.chars().filter(is_read).collect();
     (whole.trim().chars().take(MOST_NAME).collect(), names)
 }
 
@@ -423,6 +477,11 @@ pub(crate) mod answers {
     /// mixed, and as a video.
     pub(crate) const ONE_MORE_TIME_SEARCH: &str =
         include_str!("answers/one-more-time-search.json");
+
+    /// The answer for [`MERGED_ID`], with the status 301: the release it was
+    /// merged into.
+    pub(crate) const MERGED: &str = include_str!("answers/merged.json");
+    pub(crate) const MERGED_ID: &str = "a82fd9b7-4129-4e44-8867-a1a21493ee8e";
 
     pub(crate) const DISCOVERY_CD_ID: &str = "d073287b-d1bd-4f11-a933-a4386f8cf701";
     pub(crate) const ALIVE_ID: &str = "d92ee9eb-569a-4b84-a7ec-3e805bb785b8";
@@ -507,7 +566,7 @@ mod tests {
         assert_eq!(question.answer(400, unknown), Ok(Vec::new()));
         let none = br#"{"count":0,"offset":0,"releases":[]}"#;
         assert_eq!(Question::Releases(String::new()).answer(200, none), Ok(Vec::new()));
-        for (status, body) in [(500, "{}"), (302, ""), (200, "<html>"), (200, "")] {
+        for (status, body) in [(500, "{}"), (302, ""), (301, ""), (200, "<html>"), (200, "")] {
             assert!(question.answer(status, body.as_bytes()).is_err(), "{status} {body}");
         }
         assert!(question.answer(200, &vec![b' '; MOST_ANSWER + 1]).is_err());
@@ -515,6 +574,46 @@ mod tests {
         for body in ["[]", "7", r#"{"id":"../x","title":"A"}"#, r#"{"releases":{"id":1}}"#] {
             assert_eq!(question.answer(200, body.as_bytes()), Ok(Vec::new()), "{body}");
         }
+    }
+
+    #[test]
+    fn a_release_that_was_merged_is_the_one_it_is_now() {
+        let question = Question::Release(MERGED_ID.to_owned());
+        let releases = question.answer(301, MERGED.as_bytes()).unwrap();
+        assert_eq!((releases.len(), releases[0].title.as_str()), (1, "Losing It"));
+        assert_eq!(releases[0].id, "114bdc29-02ca-45e8-83cb-9b2dae354e20");
+        assert_eq!(releases[0].tracks().count(), 3);
+        // A search is never sent elsewhere.
+        assert!(Question::Releases(String::new()).answer(301, MERGED.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_box_of_more_discs_than_a_hundred_is_read_whole() {
+        let disc = r#"{"track-count":1,"tracks":[{"title":"A"}]}"#;
+        let discs = vec![disc; 170].join(",");
+        let body = format!(r#"{{"id":"{DISCOVERY_CD_ID}","title":"Box","media":[{discs}]}}"#);
+        let release = whole(&body);
+        assert_eq!((release.discs.len(), release.track_count), (170, 170));
+        assert_eq!(release.tracks().last().unwrap().0.position, 170);
+    }
+
+    #[test]
+    fn what_is_not_seen_is_no_part_of_a_name() {
+        let body = format!(
+            r#"{{"id":"{DISCOVERY_CD_ID}","title":"\u202eA\u200bB\u2066C\ufeff\u200cD",
+                "artist-credit":[{{"name":"X\u200f","joinphrase":"\u202e & "}},{{"name":"Y"}}]}}"#
+        );
+        let release = whole(&body);
+        assert_eq!(release.title, "ABC\u{200c}D");
+        assert_eq!(release.artist, "X & Y");
+    }
+
+    #[test]
+    fn songs_with_guests_are_by_the_one_they_all_have() {
+        let by = |artists: &[&'static str]| first_artist(artists.iter().copied());
+        assert_eq!(by(&["Daft Punk", "Daft Punk feat. X", "Daft Punk; Y"]).as_deref(), Some("daft punk"));
+        assert_eq!(by(&["Daft Punk", "X feat. Daft Punk"]), None);
+        assert_eq!(by(&[]), None);
     }
 
     #[test]

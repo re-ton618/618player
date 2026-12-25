@@ -12,6 +12,8 @@ mod library;
 mod lists;
 #[cfg(not(target_os = "android"))]
 mod mornye;
+#[cfg(not(target_os = "android"))]
+mod output_device;
 mod playback;
 
 use nsh_base::{button, theme, ButtonElement};

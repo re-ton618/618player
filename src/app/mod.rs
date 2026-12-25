@@ -22,6 +22,11 @@ mod mixes_tab;
 mod mobile;
 mod mornye;
 mod musicbrainz;
+#[cfg_attr(
+    target_os = "android",
+    allow(dead_code, reason = "a phone's system switches its outputs")
+)]
+mod output_device;
 mod playback;
 mod playlists;
 mod queue;
@@ -128,6 +133,8 @@ pub(crate) struct Model {
     deletion: deletion::Mode,
     /// How the playback bar shows the volume (the Settings tab).
     volume_style: volume_style::Style,
+    /// The output device what plays is heard on (the Settings tab).
+    output_device: output_device::State,
     /// Whether the seek bar is drawn as the shape of the track's sound
     /// (the Settings tab).
     waveform: bool,
@@ -233,6 +240,7 @@ impl Default for Model {
             dates: dates::Format::default(),
             deletion: deletion::Mode::default(),
             volume_style: volume_style::Style::default(),
+            output_device: output_device::State::default(),
             waveform: false,
             keybinds: keybinds::Keybinds::default(),
             rebinding: None,
@@ -450,6 +458,13 @@ enum Message {
         allow(dead_code, reason = "a phone's bar has no volume")
     )]
     VolumeStyleChosen(volume_style::Style),
+    /// The output devices are looked at, or one is chosen (the Settings
+    /// tab).
+    #[cfg_attr(
+        target_os = "android",
+        allow(dead_code, reason = "a phone's system switches its outputs")
+    )]
+    OutputDevice(output_device::Message),
     /// Whether the seek bar is to be drawn as a waveform (the Settings tab).
     WaveformChosen(bool),
     /// The keys are to change (the Settings tab).
@@ -767,6 +782,11 @@ enum Effect {
     SaveDeletion(deletion::Mode),
     /// Keeps how the volume is shown for the next launch.
     SaveVolumeStyle(volume_style::Style),
+    /// Looks for the output devices there are; they come back as
+    /// [`output_device::Message::Listed`].
+    ListOutputDevices,
+    /// Keeps the chosen output device for the next launch.
+    SaveOutputDevice(Option<audio::Device>),
     /// Keeps how songs are evened out for the next launch.
     SaveLeveling(crate::library::Leveling),
     /// Keeps whether the seek bar is a waveform for the next launch.
@@ -1160,6 +1180,9 @@ impl Model {
                 | audio::Event::Failed { ticket, .. }
                 | audio::Event::Waiting { ticket, .. }),
             ) if room::State::owns(ticket) => return self.room.report(event),
+            Message::Player(audio::Event::Output(opened)) => {
+                return output_device::opened(self, opened);
+            }
             Message::Player(event) => match self.playback.report(event) {
                 playback::Report::Handled => {}
                 playback::Report::Advanced(key) => {
@@ -1405,6 +1428,7 @@ impl Model {
                     return vec![Effect::SaveVolumeStyle(style)];
                 }
             }
+            Message::OutputDevice(message) => return output_device::update(self, message),
             Message::WaveformChosen(shown) => {
                 if self.waveform != shown {
                     self.waveform = shown;
@@ -1842,6 +1866,7 @@ impl Model {
             dates: dates::saved(),
             deletion: deletion::saved(),
             volume_style: volume_style::saved(),
+            output_device: output_device::State::restored(),
             waveform: waveform::saved(),
             keybinds: keybinds::saved(),
             backup: backup::Status {
@@ -5346,7 +5371,8 @@ mod tests {
                     | audio::Command::Level { .. }
                     | audio::Command::Volume(_)
                     | audio::Command::Hush(_)
-                    | audio::Command::Equalizer(_) => {}
+                    | audio::Command::Equalizer(_)
+                    | audio::Command::Output(_) => {}
                 }
             }
         }
