@@ -112,7 +112,6 @@ pub(crate) fn root() -> impl IntoElement {
                 .gap(px(REGION_GAP))
                 .child(top_bar::top_bar())
                 .child(workspace::workspace())
-                .child(tag_saves::tag_saves())
                 .child(playback::playback_bar()),
         );
     let root = root.child(workspace::outlines());
@@ -135,4 +134,5 @@ pub(crate) fn root() -> impl IntoElement {
         .child(join_prompt::host_prompt())
         .child(join_prompt::join_prompt())
         .child(update_prompt::update_prompt())
+        .child(tag_saves::tag_saves())
 }

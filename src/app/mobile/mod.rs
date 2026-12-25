@@ -117,7 +117,6 @@ pub(crate) fn root() -> impl IntoElement {
                 .gap(px(REGION_GAP))
                 .child(top_bar::top_bar(split))
                 .child(workspace::workspace(split, pages))
-                .child(tag_saves())
                 .child(playback::playback_bar()),
         )
         .child(album_view())
@@ -134,4 +133,5 @@ pub(crate) fn root() -> impl IntoElement {
         .child(host_prompt())
         .child(join_prompt())
         .child(update_prompt())
+        .child(tag_saves())
 }
