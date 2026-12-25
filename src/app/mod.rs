@@ -4785,8 +4785,8 @@ mod tests {
             assert_eq!(room::added_by(app).as_deref(), Some(by));
             let details = view::current_details(app).unwrap();
             assert_eq!(details.added.as_deref(), Some(format!("Added by {by}").as_str()));
-            let (song, adder) = room::hosted(app).unwrap();
-            assert_eq!((song.title.as_str(), adder.as_deref()), ("Track 005", Some(by)));
+            let row = room::hosted(app).unwrap();
+            assert_eq!((row.song.title.as_str(), row.by.as_deref()), ("Track 005", Some(by)));
             told(&effects).unwrap()
         };
         let member = |id, name: &str| Some(Member { id: Some(id), name: name.to_owned() });

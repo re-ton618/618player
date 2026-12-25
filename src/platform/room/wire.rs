@@ -38,6 +38,12 @@
 //! they always were: a player from before reads those, and one with a
 //! host from before knows of no numbers.
 //!
+//! Two players that both say so as they ask and accept (`"reacts"`) tell
+//! each other what is made of what plays: a guest what it makes of a play
+//! ([`Frame::React`]), and the host what everybody does
+//! ([`Frame::Reactions`]), each time all of it. A reaction is a number, and
+//! one that is none a player knows is passed over.
+//!
 //! What comes in is another player's word: a frame is no longer than
 //! [`MOST_FRAME`], and one that does not read as a frame is none.
 
@@ -47,8 +53,8 @@ use image::{ImageFormat, ImageReader};
 use serde_json::{json, Value};
 
 use super::{
-    hex, unhex, unhex_all, Member, Programme, Recording, Reply, Requested, Song, HASH_LENGTH, MOST_COVER,
-    MOST_LISTED, SECRET_LENGTH,
+    hex, unhex, unhex_all, Member, Programme, Reacted, Reactions, Recording, Reply, Requested, Song,
+    HASH_LENGTH, MOST_COVER, MOST_LISTED, MOST_REACTED, SECRET_LENGTH,
 };
 use crate::library::TrackIdentity;
 
@@ -67,6 +73,8 @@ const SOUND: u64 = 1;
 const OWN: u64 = 1;
 /// The version of how a room's members and plays are spoken of by number.
 const PLAYS: u64 = 1;
+/// The version of how reactions to what plays are spoken of.
+const REACTS: u64 = 1;
 /// The bytes of a name a song is told by, at most: its title, its artist
 /// or its album. A song told by a longer one is not told.
 const MOST_NAMED: usize = 1024;
@@ -106,6 +114,8 @@ pub(super) enum Frame {
         own: bool,
         /// The guest's player knows members and plays by their numbers.
         plays: bool,
+        /// The guest's player shows reactions, and has its user react.
+        reacts: bool,
     },
     Accepted {
         host: String,
@@ -116,6 +126,8 @@ pub(super) enum Frame {
         /// The guest's own number, by a host that tells members and plays
         /// by theirs.
         me: Option<u64>,
+        /// The host takes reactions, and tells everybody's.
+        reacts: bool,
     },
     Declined,
     Told(Programme),
@@ -152,6 +164,16 @@ pub(super) enum Frame {
     State(Option<Stand>),
     /// The host lets its guests keep what plays, or no longer does.
     Keeping(bool),
+    /// What a guest makes of the play of this number: all of it.
+    React {
+        play: u64,
+        reactions: Reactions,
+    },
+    /// What everybody made of the play of this number: all of it.
+    Reactions {
+        play: u64,
+        by: Vec<Reacted>,
+    },
     /// A guest's clock, in microseconds, as it asks for the host's.
     Ping {
         sent: u64,
@@ -218,6 +240,7 @@ impl Frame {
                 sound,
                 own,
                 plays,
+                reacts,
             } => json!({
                 "is": "ask",
                 "secret": hex(secret),
@@ -225,12 +248,14 @@ impl Frame {
                 "sound": sound.then_some(SOUND),
                 "own": own.then_some(OWN),
                 "plays": plays.then_some(PLAYS),
+                "reacts": reacts.then_some(REACTS),
             }),
             Self::Accepted {
                 host,
                 sound,
                 keeping,
                 me,
+                reacts,
             } => json!({
                 "is": "accepted",
                 "host": host,
@@ -238,6 +263,17 @@ impl Frame {
                 "keeping": keeping,
                 "plays": me.map(|_| PLAYS),
                 "you": me,
+                "reacts": reacts.then_some(REACTS),
+            }),
+            Self::React { play, reactions } => json!({
+                "is": "react",
+                "play": play,
+                "reactions": reactions.numbers().collect::<Vec<_>>(),
+            }),
+            Self::Reactions { play, by } => json!({
+                "is": "reactions",
+                "play": play,
+                "by": by.iter().map(reacted).collect::<Vec<_>>(),
             }),
             Self::Offer { track, size, next } => {
                 json!({ "is": "offer", "track": track, "size": size, "next": next })
@@ -353,13 +389,27 @@ impl Frame {
                 // As of sound: said this way, or not at all.
                 own: number("own") == Some(OWN),
                 plays: number("plays") == Some(PLAYS),
+                reacts: number("reacts") == Some(REACTS),
             }),
             "accepted" => Some(Self::Accepted {
                 host: text("host")?,
                 sound,
                 keeping: flag("keeping").unwrap_or(false),
                 me: number("you").filter(|_| number("plays") == Some(PLAYS)),
+                reacts: number("reacts") == Some(REACTS),
             }),
+            "react" => Some(Self::React {
+                play: number("play")?,
+                reactions: read_reactions(&said)?,
+            }),
+            "reactions" => {
+                let by = said.get("by")?.as_array()?.iter();
+                Some(Self::Reactions {
+                    play: number("play")?,
+                    // One that does not read costs the others nothing.
+                    by: by.filter_map(read_reacted).take(MOST_REACTED).collect(),
+                })
+            }
             "offer" => Some(Self::Offer {
                 track: track()?,
                 size: number("size")?,
@@ -483,6 +533,34 @@ impl Frame {
             _ => None,
         }
     }
+}
+
+fn reacted(reacted: &Reacted) -> Value {
+    json!({
+        "id": reacted.member.id,
+        "name": reacted.member.name,
+        "reactions": reacted.reactions.numbers().collect::<Vec<_>>(),
+    })
+}
+
+/// Who reacted, and how. None for who has no number or no name, and for no
+/// reaction this player knows.
+fn read_reacted(said: &Value) -> Option<Reacted> {
+    let reacted = Reacted {
+        member: Member {
+            id: Some(said.get("id")?.as_u64()?),
+            name: said.get("name")?.as_str()?.to_owned(),
+        },
+        reactions: read_reactions(said)?,
+    };
+    (!reacted.reactions.is_empty()).then_some(reacted)
+}
+
+/// The reactions `said` tells that this player knows; what is no number is
+/// none.
+fn read_reactions(said: &Value) -> Option<Reactions> {
+    let numbers = said.get("reactions")?.as_array()?;
+    Some(Reactions::of(numbers.iter().filter_map(Value::as_u64)))
 }
 
 /// A name a song is told by, under `key`: none when it has none (the
@@ -759,6 +837,7 @@ mod tests {
                 sound: true,
                 own: true,
                 plays: true,
+                reacts: true,
             },
             Frame::Ask {
                 secret: [0xa5; SECRET_LENGTH],
@@ -766,6 +845,7 @@ mod tests {
                 sound: true,
                 own: false,
                 plays: false,
+                reacts: false,
             },
             Frame::Named {
                 track: 3,
@@ -784,12 +864,14 @@ mod tests {
                 sound: true,
                 keeping: true,
                 me: Some(3),
+                reacts: true,
             },
             Frame::Accepted {
                 host: "Studio".to_owned(),
                 sound: false,
                 keeping: false,
                 me: None,
+                reacts: false,
             },
             Frame::Declined,
             Frame::Offer {
@@ -810,6 +892,27 @@ mod tests {
                 at: 3_600_000_000,
             })),
             Frame::Keeping(false),
+            Frame::React {
+                play: 12,
+                reactions: Reactions::of([1, 3, 6].into_iter()),
+            },
+            Frame::React {
+                play: 12,
+                reactions: Reactions::default(),
+            },
+            Frame::Reactions {
+                play: 12,
+                by: vec![
+                    Reacted {
+                        member: member(Member::HOST, "Studio"),
+                        reactions: Reactions::of([2].into_iter()),
+                    },
+                    Reacted {
+                        member: member(4, "B\u{f6}"),
+                        reactions: Reactions::of(1..=6),
+                    },
+                ],
+            },
             Frame::Ping { sent: 12 },
             Frame::Pong { sent: 12, at: 99 },
             Frame::Want {
@@ -921,6 +1024,11 @@ mod tests {
             r#"{"is":"named","track":1,"title":"One","album":["Songs"]}"#,
             r#"{"is":"own"}"#,
             r#"{"is":"own","track":-1}"#,
+            r#"{"is":"react","play":1}"#,
+            r#"{"is":"react","reactions":[1]}"#,
+            r#"{"is":"react","play":-1,"reactions":[1]}"#,
+            r#"{"is":"react","play":1,"reactions":"1"}"#,
+            r#"{"is":"reactions","play":1}"#,
         ] {
             assert_eq!(Frame::read(said.as_bytes()), None, "{said}");
         }
@@ -1019,6 +1127,7 @@ mod tests {
             sound: false,
             keeping: false,
             me: None,
+            reacts: false,
         };
         assert_eq!(
             Frame::read(br#"{"is":"accepted","host":"Studio"}"#),
@@ -1037,6 +1146,7 @@ mod tests {
             sound: true,
             own: true,
             plays: true,
+            reacts: true,
         };
         let said: Value = serde_json::from_slice(body(&ask.written())).unwrap();
         assert_eq!(said["is"], "ask");
@@ -1104,12 +1214,14 @@ mod tests {
             sound,
             own: false,
             plays: false,
+            reacts: false,
         };
         let accepted = |sound| Frame::Accepted {
             host: "Studio".to_owned(),
             sound,
             keeping: sound,
             me: None,
+            reacts: false,
         };
         let reply = |reply| Frame::Reply { request: 5, reply };
         let two = Requested {
@@ -1282,9 +1394,9 @@ mod tests {
         let wrote = |wrote: &str| -> Value { serde_json::from_str(wrote).unwrap() };
         // What says nothing new is what 0.1.14 wrote, but for whether
         // own copies are played, which is said to be not, and for the
-        // numbers of members and plays and for who asked for what plays,
-        // of which there are none.
-        const BEYOND: [&str; 6] = ["own", "plays", "you", "play", "members", "by"];
+        // numbers of members and plays, for who asked for what plays and
+        // for reactions, of which there are none.
+        const BEYOND: [&str; 7] = ["own", "plays", "you", "play", "members", "by", "reacts"];
         let released = wrote_0_1_14();
         let (mut asked, mut requested) = (None, None);
         for (released, frame) in &released {
@@ -1304,6 +1416,7 @@ mod tests {
             sound: true,
             own,
             plays: true,
+            reacts: true,
         };
         for own in [false, true] {
             let said = said(&ask(own));
@@ -1331,7 +1444,17 @@ mod tests {
         // The frames that tell of own copies are of no kind it knows.
         let kinds: Vec<Value> = released.iter().map(|(released, _)| wrote(released)["is"].clone()).collect();
         let song = named();
-        for frame in [Frame::Named { track: 3, song }, Frame::Own { track: 3 }] {
+        let reacted = [
+            Frame::React {
+                play: 3,
+                reactions: Reactions::default(),
+            },
+            Frame::Reactions {
+                play: 3,
+                by: Vec::new(),
+            },
+        ];
+        for frame in [Frame::Named { track: 3, song }, Frame::Own { track: 3 }].into_iter().chain(reacted) {
             assert!(!kinds.contains(&said(&frame)["is"]), "{frame:?}");
         }
 
@@ -1412,6 +1535,55 @@ mod tests {
         assert_eq!(accepted(r#","plays":2,"you":3"#), None);
         assert_eq!(accepted(r#","you":3"#), None);
         assert_eq!(accepted(r#","plays":1,"you":"3""#), None);
+    }
+
+    #[test]
+    fn a_reaction_that_is_not_known_is_passed_over_and_costs_the_others_nothing() {
+        use super::super::Reaction;
+
+        // Of a later version, no number at all, or said twice: what is
+        // known of them counts, once.
+        let said = br#"{"is":"react","play":7,"reactions":[0,3,7,99,-1,"1",1.5,3,18446744073709551615]}"#;
+        let Some(Frame::React { play: 7, reactions }) = Frame::read(said) else {
+            panic!("not a reaction");
+        };
+        let known: Vec<Reaction> = Reaction::ALL.into_iter().filter(|&one| reactions.has(one)).collect();
+        assert_eq!(known, [Reaction::Fire]);
+        assert_eq!(reactions.numbers().collect::<Vec<_>>(), [3]);
+
+        // Who has no number, no name or no reaction that is known is left
+        // out, and no more people are read than react.
+        let said = br#"{"is":"reactions","play":7,"by":[
+            {"id":1,"name":"Ada","reactions":[1]},
+            {"name":"Bo","reactions":[1]},
+            {"id":2,"reactions":[1]},
+            {"id":3,"name":"Cy","reactions":[7]},
+            {"id":4,"name":"Di"},
+            7,
+            {"id":5,"name":"Ed","reactions":[7,2]}
+        ]}"#;
+        let Some(Frame::Reactions { play: 7, by }) = Frame::read(said) else {
+            panic!("not reactions");
+        };
+        let names: Vec<&str> = by.iter().map(|reacted| reacted.member.name.as_str()).collect();
+        assert_eq!(names, ["Ada", "Ed"]);
+
+        // As many as there may be, under names as long as the app tells
+        // them, are well within a frame.
+        let reacted = |id| Reacted {
+            member: member(id, &"\u{1f525}".repeat(40)),
+            reactions: Reactions::of(1..=6),
+        };
+        let many = Frame::Reactions {
+            play: u64::MAX,
+            by: (0..MOST_REACTED as u64 + 5).map(reacted).collect(),
+        };
+        let written = many.written();
+        assert!(body(&written).len() < MOST_FRAME / 8);
+        let Some(Frame::Reactions { by, .. }) = Frame::read(body(&written)) else {
+            panic!("not reactions");
+        };
+        assert_eq!(by.len(), MOST_REACTED);
     }
 
     #[test]
