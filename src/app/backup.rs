@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::{
-    albums, artists, dates, deletion, equalizer, keybinds, leveling, lists, tabs, volume_style,
+    albums, artists, crossfade, dates, deletion, equalizer, keybinds, leveling, lists, tabs, volume_style,
 };
 use crate::library::{Leveling, Moment};
 
@@ -69,7 +69,7 @@ struct File {
 /// whether debug information is collected, and whether lyrics are looked up
 /// online: only its own switch says that what plays may be sent, so that
 /// nothing taken up here turns it on.
-const FILES: [File; 20] = [
+const FILES: [File; 21] = [
     File {
         name: "theme-v1.txt",
         shared: true,
@@ -116,6 +116,10 @@ const FILES: [File; 20] = [
     },
     File {
         name: "leveling-v1.txt",
+        shared: true,
+    },
+    File {
+        name: "crossfade-v1.txt",
         shared: true,
     },
     File {
@@ -207,6 +211,7 @@ pub(super) struct Restored {
     pub(super) waveform: bool,
     pub(super) equalizer: equalizer::State,
     pub(super) leveling: Leveling,
+    pub(super) crossfade: u8,
     pub(super) listen_percent: u8,
     pub(super) albums: albums::Preferences,
     pub(super) artists: artists::Preferences,
@@ -361,6 +366,7 @@ pub(super) fn take_up(bundle: &Bundle) -> Result<Restored, String> {
         waveform: super::waveform::saved(),
         equalizer: equalizer::saved(),
         leveling: leveling::saved(),
+        crossfade: crossfade::saved(),
         listen_percent: super::listening::saved(),
         albums: albums::saved(),
         artists: artists::saved(),
