@@ -749,6 +749,8 @@ async fn host(
     // all that is news of it, which go with those.
     let mut told = Programme::default();
     let mut counted = false;
+    // The last that went on was the votes.
+    let mut counts = false;
     let mut looking = tokio::time::interval(STAND_TIME);
     looking.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -758,8 +760,12 @@ async fn host(
             break None;
         }
         // What waits goes on as the room looks where what plays is.
+        // The votes and the reactions take turns, so that neither holds the
+        // other back.
         while (counted || !relayed.is_empty()) && relaying.take(Instant::now()).is_none() {
-            if std::mem::take(&mut counted) {
+            counts = counted && (relayed.is_empty() || !counts);
+            if counts {
+                counted = false;
                 let frame = Frame::Told(told.clone()).written().into();
                 say.send_modify(|said| said.told = Some(frame));
             } else if let Some((play, frame)) = relayed.pop_last() {
@@ -3930,6 +3936,27 @@ mod tests {
             }
         }
         assert!(others <= 1 && told <= RELAYED_AT_ONCE + 8, "{told}");
+
+        // However the votes change, a reaction is told in its turn.
+        for has in (0..9).cycle().take(200) {
+            host.send(Command::Tell(counted(has)));
+        }
+        host.send(Command::Reacted { play: 9, by: by.clone() });
+        for has in (0..9).cycle().take(150) {
+            host.send(Command::Tell(counted(has)));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        host.send(Command::Tell(last.clone()));
+        let mut reacted_first = false;
+        loop {
+            match ada.heard().await {
+                Heard::Reactions { play: 9, .. } => reacted_first = true,
+                Heard::Told(programme) if programme == last => break,
+                Heard::Told(_) => {}
+                other => panic!("not of what plays: {other:?}"),
+            }
+        }
+        assert!(reacted_first);
 
         // So with a vote, which waits behind none of her reactions.
         for skip in [true, false].into_iter().cycle().take(40) {

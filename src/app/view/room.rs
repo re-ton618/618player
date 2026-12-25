@@ -990,30 +990,51 @@ fn song_row(store: Store, shown: Memo<Option<Row>>) -> View {
     view().w_full().flex_shrink_0().child(of_it).child(reactions(store, shown))
 }
 
-/// The reactions a track has: a cell each, with how many have it, tinted
-/// where the user is among them. Who they are shows on hover; a press adds
-/// the same reaction, or takes it back, while the room takes them. Nothing
-/// while there are none.
+/// What everybody makes of a track: its reactions, a cell each, with how
+/// many have it, tinted where the user is among them; and at the end how
+/// many want it skipped. Who reacted shows on hover; a press adds the same
+/// reaction, or takes it back, while the room takes them. Where they do not
+/// fit beside each other they go on below; there is nothing while there
+/// are none.
 fn reactions(store: Store, shown: Memo<Option<Row>>) -> impl IntoElement {
-    let badges = computed(move || {
-        shown.with(|row| row.as_ref().map(|row| (row.badges.clone(), row.reacts)).unwrap_or_default())
+    let made = computed(move || {
+        shown.with(|row| {
+            let row = row.as_ref()?;
+            let votes = to_skip(row);
+            (votes.is_some() || !row.badges.is_empty()).then(|| (row.badges.clone(), row.reacts, votes))
+        })
     });
-    let any = computed(move || badges.with(|(badges, _)| !badges.is_empty()));
-    when(any, move || {
-        row(BADGE_HEIGHT).child(dynamic(move || {
-            let (badges, reacts) = badges.get();
+    when(computed(move || made.with(Option::is_some)), move || {
+        dynamic(move || {
+            let (badges, reacts, votes) = made.get().unwrap_or_default();
             let badges = badges.into_iter().map(|badge| badge_cell(store, badge, reacts));
-            let cells = view().h_full().flex_row().children(badges.collect::<Vec<_>>());
-            cells.into_element()
-        }))
+            let line = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .border_t_1()
+                .border_color(move || theme().border)
+                .children(badges.collect::<Vec<_>>())
+                .when_some(votes, |line, votes| {
+                    let votes = label_cell(votes).h(px(BADGE_HEIGHT));
+                    line.child(view().flex_grow(1.0).flex_row().justify_end().child(votes))
+                });
+            line.into_element()
+        })
     })
+}
+
+/// How many want a track skipped, once anybody does.
+fn to_skip(row: &Row) -> Option<String> {
+    let Tally { has, needs } = row.votes.filter(|votes| votes.has > 0)?;
+    Some(format!("{has} of {needs} to skip"))
 }
 
 fn badge_cell(store: Store, badge: Badge, reacts: Option<u64>) -> impl IntoElement {
     let Badge { reaction, mine, .. } = badge;
     let count = badge.count();
     button()
-        .h_full()
+        .h(px(BADGE_HEIGHT))
         .flex_row()
         .items_center()
         .gap(px(BADGE_GAP))
@@ -1071,9 +1092,7 @@ fn standing(row: &Row) -> Vec<(String, Option<String>)> {
         Cell::Failed(_, why) => Some(("Not kept".to_owned(), Some(why.clone()))),
     };
     let plays = row.plays.and_then(says);
-    let votes = row.votes.filter(|votes| votes.has > 0);
-    let votes = votes.map(|Tally { has, needs }| (format!("{has} of {needs} to skip"), None));
-    votes.into_iter().chain(plays).chain(kept).chain(got).collect()
+    plays.into_iter().chain(kept).chain(got).collect()
 }
 
 /// The cell at the end of a track's row: pressed, the menu of what can be
@@ -1384,11 +1403,15 @@ mod tests {
             ..song("One", "Someone", "", None)
         };
         assert_eq!(standing(&playing), [said("Playing"), said("Kept")]);
+        // How many want it skipped is not among them, which would leave its
+        // name no room: it is with the reactions.
+        assert_eq!(to_skip(&playing), None);
         let voted = Row {
             votes: Some(Tally { has: 1, needs: 2 }),
             ..playing
         };
-        assert_eq!(standing(&voted), [said("1 of 2 to skip"), said("Playing"), said("Kept")]);
+        assert_eq!(standing(&voted), [said("Playing"), said("Kept")]);
+        assert_eq!(to_skip(&voted).as_deref(), Some("1 of 2 to skip"));
         // What was asked for says how far it is, and what was kept stays
         // said.
         let coming = || Some(Got::Coming("Getting 42%".to_owned()));

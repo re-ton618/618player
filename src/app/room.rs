@@ -3503,26 +3503,25 @@ pub(super) fn save_played(played: &[Song]) {
 }
 
 /// Whether the guests of the room this player hosts have voted what plays
-/// away: said once, and only while it sounds. Paused by its user or for a
-/// phone call, it is skipped once it plays on, and what is not the track
-/// they voted on never is.
-pub(super) fn voted_out(model: &mut Model) -> bool {
-    if model.playback.transport() != Transport::Playing {
-        return false;
-    }
-    let listen = model.playback.listen();
-    let threshold = model.room.threshold;
+/// away, and there is something to skip to: with nothing after it, as soon
+/// as there is, by the votes there are then. Only while it sounds: paused
+/// by its user or for a phone call, it is skipped once it plays on, and
+/// what is not the track they voted on never is.
+pub(super) fn voted_out(model: &Model) -> bool {
     let Place::Hosting {
         guests,
         play,
         votes,
         ..
-    } = &mut model.room.place
+    } = &model.room.place
     else {
         return false;
     };
-    let theirs = play.is_some_and(|(voted, _)| listen == Some(voted));
-    theirs && votes.pass(threshold, voters(guests))
+    let listen = model.playback.listen();
+    votes.pass(model.room.threshold, voters(guests))
+        && model.playback.transport() == Transport::Playing
+        && play.is_some_and(|(voted, _)| listen == Some(voted))
+        && model.queue.following(|id| model.can_play(id)).is_some()
 }
 
 /// How many of `guests` can vote.

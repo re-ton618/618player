@@ -69,7 +69,7 @@ struct File {
 /// whether debug information is collected, and whether lyrics are looked up
 /// online: only its own switch says that what plays may be sent, so that
 /// nothing taken up here turns it on.
-const FILES: [File; 22] = [
+const FILES: [File; 23] = [
     File {
         name: "theme-v1.txt",
         shared: true,

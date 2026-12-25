@@ -917,6 +917,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     let mut effects = model.handle(message);
     // What the guests of a room voted away is skipped as its host skips.
     if !closing && room::voted_out(model) {
+        model.playback.vote_away();
         effects.extend(model.handle(Message::NextPressed));
     }
     model.share_engine(held, tuned, &mut effects);
@@ -4048,27 +4049,85 @@ mod tests {
         let effects = update(&mut app, linked(Heard::Left(3)));
         assert_eq!((plays(&app), votes(&effects)), (Some(2), Some((0, 1))));
 
-        // With nothing after it, what plays plays on, as after Next.
+        // With nothing after it, what plays plays on, as after Next, until
+        // there is.
         let _ = update(&mut app, Message::RepeatChosen(queue::Repeat::Off));
         let _ = update(&mut app, Message::TrackPressed(Listing::Library, 4));
         let effects = update(&mut app, vote(1, 6));
         assert_eq!((plays(&app), votes(&effects)), (Some(4), Some((1, 1))));
         assert!(room::sounding(&app));
         assert!(!effects.iter().any(|effect| matches!(effect, Effect::Player(_))));
+        // By the votes there are then: not one that was taken back.
+        let back = Heard::Voted {
+            peer: 1,
+            play: 6,
+            skip: false,
+        };
+        let _ = update(&mut app, linked(back));
+        let _ = update(&mut app, Message::AddToQueuePressed(2));
+        assert_eq!(plays(&app), Some(4));
+        let _ = update(&mut app, Message::QueueClearPressed);
+        let _ = update(&mut app, Message::TrackPressed(Listing::Library, 4));
+        let _ = update(&mut app, vote(1, 7));
+        assert_eq!(plays(&app), Some(4));
+        let effects = update(&mut app, Message::AddToQueuePressed(2));
+        assert_eq!((plays(&app), votes(&effects)), (Some(2), Some((0, 1))));
 
         // Where guests do not vote, none counts, nor any from before.
         let _ = update(&mut app, Message::TrackPressed(Listing::Library, 1));
         let _ = update(&mut app, Message::PlayPausePressed);
-        let _ = update(&mut app, vote(1, 7));
+        let _ = update(&mut app, vote(1, 9));
         let chosen = |threshold| Message::Room(room::Message::VotesChosen(threshold));
         let effects = update(&mut app, chosen(room::Threshold::Off));
         assert!(effects.contains(&Effect::SaveRoomVotes(room::Threshold::Off)));
         assert_eq!(votes(&effects), None);
-        assert_eq!(update(&mut app, vote(1, 7)), []);
+        assert_eq!(update(&mut app, vote(1, 9)), []);
         let effects = update(&mut app, chosen(room::Threshold::One));
         assert_eq!(votes(&effects), Some((0, 1)));
         let _ = update(&mut app, Message::PlayPausePressed);
         assert_eq!(plays(&app), Some(1));
+    }
+
+    #[test]
+    fn a_song_a_room_voted_away_is_not_one_its_host_skipped() {
+        use crate::library::ListenEnd;
+        use crate::platform::room::{test_invite, Event, Heard};
+
+        let linked = |heard| Message::Room(room::Message::Linked(Event { session: 1, heard }));
+        // How what was heard of the last track ended, once `message` came.
+        let ended = |message| {
+            let mut app = app_with_tracks(2);
+            let effects = update(&mut app, Message::TrackPressed(Listing::Library, 1));
+            let (ticket, _) = loaded(&effects);
+            let _ = update(&mut app, Message::Room(room::Message::CreatePressed));
+            let _ = update(&mut app, linked(Heard::Opened(Ok(test_invite()))));
+            let ada = Heard::Asked {
+                peer: 1,
+                name: "Ada".to_owned(),
+                sound: true,
+                votes: true,
+            };
+            let _ = update(&mut app, linked(ada));
+            let _ = update(&mut app, Message::Room(room::Message::AcceptPressed(1)));
+            for second in 1..=2 {
+                let position = Duration::from_secs(second);
+                let _ = update(&mut app, Message::Player(audio::Event::Position { ticket, position }));
+            }
+            let effects = update(&mut app, message);
+            assert_eq!(app.current_track().map(|track| track.id), Some(2));
+            let ends = effects.into_iter().filter_map(|effect| match effect {
+                Effect::Library(LibraryCommand::RecordListen(listen)) => Some((listen.track_id, listen.end)),
+                _ => None,
+            });
+            ends.collect::<Vec<_>>()
+        };
+        let vote = Heard::Voted {
+            peer: 1,
+            play: 1,
+            skip: true,
+        };
+        assert_eq!(ended(linked(vote)), [(1, Some(ListenEnd::Stopped))]);
+        assert_eq!(ended(Message::NextPressed), [(1, Some(ListenEnd::Skipped))]);
     }
 
     /// What `effects` ask of a room's link.

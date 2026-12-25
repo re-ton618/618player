@@ -71,9 +71,6 @@ impl Threshold {
 pub(super) struct Votes {
     /// The guests who want it skipped, each once.
     by: Vec<u64>,
-    /// There were enough, and it was skipped, as far as there was anything
-    /// to skip to: not again, before there were too few.
-    passed: bool,
 }
 
 impl Votes {
@@ -96,11 +93,9 @@ impl Votes {
         })
     }
 
-    /// Whether the play is to be skipped now: once, when there are enough.
-    pub(super) fn pass(&mut self, threshold: Threshold, guests: usize) -> bool {
-        let enough = self.tally(threshold, guests).is_some_and(|tally| tally.has == tally.needs);
-        let passed = std::mem::replace(&mut self.passed, enough);
-        enough && !passed
+    /// Whether there are enough to skip the play.
+    pub(super) fn pass(&self, threshold: Threshold, guests: usize) -> bool {
+        self.tally(threshold, guests).is_some_and(|tally| tally.has == tally.needs)
     }
 }
 
@@ -181,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn enough_votes_pass_once_and_again_only_after_there_were_too_few() {
+    fn enough_votes_pass_each_given_once_by_who_can_and_is_there() {
         let mut votes = Votes::default();
         let half = Threshold::Half;
         votes.cast(1, true);
@@ -191,18 +186,13 @@ mod tests {
         votes.cast(3, true);
         assert_eq!(votes.tally(half, 4), Some(Tally { has: 2, needs: 2 }));
         assert!(votes.pass(half, 4));
-        assert!(!votes.pass(half, 4));
         votes.cast(1, false);
         votes.cast(2, false);
         assert!(!votes.pass(half, 4));
-        votes.cast(1, true);
-        assert!(votes.pass(half, 4));
         // Others leaving is enough; nobody left to vote is not.
-        let mut votes = Votes::default();
-        votes.cast(1, true);
         assert!(!votes.pass(half, 3));
         assert!(votes.pass(half, 2));
-        assert!(!Votes::default().pass(half, 0));
+        assert!(!votes.pass(half, 0));
         assert!(!Votes::default().pass(half, 1));
     }
 
