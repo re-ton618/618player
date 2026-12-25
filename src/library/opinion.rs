@@ -92,6 +92,21 @@ impl Opinion {
         }
     }
 
+    /// This, as said by a clock that is `by_ms` ahead of the one it was said
+    /// by.
+    pub(crate) fn shifted_by(self, by_ms: i64) -> Self {
+        fn shifted<T>(said: Said<T>, by_ms: i64) -> Said<T> {
+            Said {
+                changed_ms: said.changed_ms.map(|changed| changed.saturating_add(by_ms)),
+                ..said
+            }
+        }
+        Self {
+            favourite: shifted(self.favourite, by_ms),
+            rating: shifted(self.rating, by_ms),
+        }
+    }
+
     /// What is thought of a song once the copies `gone` are merged into
     /// the one of this opinion: a favourite if any copy was, and this
     /// one's rating, or without one the rating given last. What it takes
@@ -152,6 +167,13 @@ mod tests {
         assert_eq!(favourite(true, 9).held_to(5), favourite(true, 5));
         assert_eq!(rated(3, 4).held_to(5), rated(3, 4));
         assert_eq!(Opinion::default().held_to(5), Opinion::default());
+    }
+
+    #[test]
+    fn a_word_told_by_another_clock_keeps_what_it_says() {
+        assert_eq!(rated(3, 4).shifted_by(-9), rated(3, -5));
+        assert_eq!(favourite(true, i64::MAX).shifted_by(1), favourite(true, i64::MAX));
+        assert_eq!(Opinion::default().shifted_by(5), Opinion::default());
     }
 
     #[test]
