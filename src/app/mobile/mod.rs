@@ -48,11 +48,12 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::view::{
-    album_view, artist_view, genre_view, mix_view, pick_playlist, pick_song, playlist_notice,
+    album_view, artist_view, genre_view, join_prompt, mix_view, pick_playlist, pick_song, playlist_notice,
     playlist_prompt, tag_editor, tag_saves, update_prompt,
 };
 use pages::Pages;
 use split::Split;
+use super::tabs::Half;
 
 /// The top bar, border included; its cells are squares inside its lines.
 const TOP_BAR_HEIGHT: f32 = 52.0;
@@ -99,5 +100,8 @@ pub(crate) fn root() -> impl IntoElement {
         .child(tag_editor())
         .child(playlist_prompt())
         .child(playlist_notice())
+        .child(join_prompt(move || {
+            split.update(|split| *split = split.revealing(Half::Upper));
+        }))
         .child(update_prompt())
 }

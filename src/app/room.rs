@@ -65,6 +65,7 @@ use std::time::Instant;
 use nsh_core::prelude::SharedString;
 
 use super::lyrics::Shown;
+use super::links::JoinLink;
 use super::playback::{Transport, READY_MS};
 use super::{Effect, Model};
 use crate::audio::{self, Arriving};
@@ -925,6 +926,8 @@ impl Own {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct State {
     place: Place,
+    /// The invite of the room this player last asked to be let into.
+    joined: Option<Invite>,
     /// Why this player is outside: what kept the last room from being
     /// opened or joined, or ended it.
     said: Option<String>,
@@ -972,6 +975,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             place: Place::Outside,
+            joined: None,
             said: None,
             session: 0,
             name: String::new(),
@@ -1030,6 +1034,21 @@ impl State {
             Place::Asking => Stage::Asking,
             Place::Guest { .. } => Stage::Guest,
         }
+    }
+
+    /// Whether `invite` is to the room this player hosts, is in or waits to
+    /// be let into.
+    pub(super) fn is_in(&self, invite: &Invite) -> bool {
+        match &self.place {
+            Place::Hosting { invite: own, .. } => own == invite,
+            Place::Asking | Place::Guest { .. } => self.joined.as_ref() == Some(invite),
+            Place::Outside | Place::Opening => false,
+        }
+    }
+
+    /// The link a host shares its room by.
+    pub(super) fn link(&self) -> Option<JoinLink> {
+        self.invite().map(|invite| JoinLink::new(invite.clone(), &self.name))
     }
 
     /// Whether this player hosts a room or is a guest of one.
@@ -1458,6 +1477,7 @@ impl State {
             (Message::JoinPressed(pasted), Place::Outside) => match Invite::read(&pasted) {
                 Some(invite) => {
                     self.place = Place::Asking;
+                    self.joined = Some(invite.clone());
                     let own = self.own;
                     return self.enter(|session, name| Command::Join {
                         session,

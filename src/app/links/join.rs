@@ -75,10 +75,6 @@ impl fmt::Display for Refusal {
 impl JoinLink {
     /// The link to the room `invite` is to, whose host calls itself `host`
     /// (nothing, when it has no name).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "a room does not share its link yet")
-    )]
     pub(in crate::app) fn new(invite: Invite, host: &str) -> Self {
         Self {
             invite,

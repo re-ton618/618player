@@ -188,7 +188,7 @@ pub(crate) struct Model {
     /// The room friends are let into, or the one of a friend's this player
     /// is in (the Listen Together tab).
     room: room::State,
-    /// The link the system opened the app with last.
+    /// The links the system opens the app with.
     links: links::State,
     /// Tracks in a row the player failed on.
     playback_failures: u8,
@@ -946,6 +946,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
         model.playback.vote_away();
         effects.extend(model.handle(Message::NextPressed));
     }
+    effects.extend(links::settle(model));
     model.share_engine(held, tuned, &mut effects);
     effects.extend(interruption::settle(model, had_guests));
     // A room left as the app goes: its link is told first, and waited for
@@ -1782,7 +1783,7 @@ impl Model {
             Message::LyricsLookup(message) => return lyrics_lookup::update(self, message),
             Message::TagEditor(message) => return tag_editor::update(self, message),
             Message::TagSaves(message) => return tag_saves::update(self, message),
-            Message::Links(message) => self.links.update(message),
+            Message::Links(message) => return links::update(self, message),
             // The session is given out by `update`, which also waits for
             // the room to be left.
             Message::Closing => return self.room.close(),
