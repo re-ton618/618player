@@ -69,7 +69,7 @@ struct File {
 /// whether debug information is collected, and whether lyrics are looked up
 /// online: only its own switch says that what plays may be sent, so that
 /// nothing taken up here turns it on.
-const FILES: [File; 21] = [
+const FILES: [File; 22] = [
     File {
         name: "theme-v1.txt",
         shared: true,
@@ -152,6 +152,10 @@ const FILES: [File; 21] = [
     },
     File {
         name: "room-own-v1.txt",
+        shared: false,
+    },
+    File {
+        name: "room-votes-v1.txt",
         shared: false,
     },
 ];
@@ -564,6 +568,7 @@ mod tests {
             ("room-delay-v1.txt", "618player-room-delay-v1\nmilliseconds=150\n"),
             ("room-keeping-v1.txt", "618player-room-keeping-v1\nguests=listen\n"),
             ("room-own-v1.txt", "618player-room-own-v1\nplays=host\n"),
+            ("room-votes-v1.txt", "618player-room-votes-v1\nskip=one\n"),
         ];
         for (name, contents) in rooms {
             fs::write(home.path().join(name), contents).unwrap();

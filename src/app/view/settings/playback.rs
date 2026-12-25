@@ -10,7 +10,7 @@ use crate::app::leveling;
 use crate::app::queue::Repeat;
 use crate::app::store::Store;
 use crate::app::view::mixes::analyse_now;
-use crate::app::view::room::{guests_keep, GUESTS_KEEP};
+use crate::app::view::room::{guests_keep, votes_to_skip, GUESTS_KEEP, VOTES_TO_SKIP};
 use crate::app::Message;
 use crate::library::Leveling;
 use crate::theme::CHROME_BORDER_WIDTH;
@@ -216,6 +216,10 @@ pub(super) fn page(store: Store) -> View {
         .child(
             label_column_row(GUESTS_KEEP)
                 .children(guests_keep(store).map(|cell| cell.border_l_1().border_color(border))),
+        )
+        .child(
+            label_column_row(VOTES_TO_SKIP)
+                .children(votes_to_skip(store).map(|cell| cell.border_l_1().border_color(border))),
         )
         .child(
             label_column_row("Play my own copy of a room's track")

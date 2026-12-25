@@ -736,6 +736,7 @@ enum Effect {
     /// Keeps whether the guests of this player's rooms may keep what
     /// plays for the next launch.
     SaveRoomKeeping(bool),
+    SaveRoomVotes(room::Threshold),
     /// Keeps whether this player plays its own copy of what a room plays
     /// for the next launch.
     SaveRoomOwn(bool),
@@ -896,6 +897,10 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     let (held, tuned) = (model.room.holds_engine(), model.room.tuned());
     let had_guests = interruption::has_guests(model);
     let mut effects = model.handle(message);
+    // What the guests of a room voted away is skipped as its host skips.
+    if !closing && room::voted_out(model) {
+        effects.extend(model.handle(Message::NextPressed));
+    }
     model.share_engine(held, tuned, &mut effects);
     effects.extend(interruption::settle(model, had_guests));
     // A room left as the app goes: its link is told first, and waited for
@@ -3790,6 +3795,7 @@ mod tests {
             peer: 1,
             name: "Ada".to_owned(),
             sound: true,
+            votes: true,
         };
         let chimed = [Effect::Chime(audio::Chime::JoinRequest)];
         assert_eq!(update(&mut app, linked(asked)), chimed);
@@ -3841,6 +3847,7 @@ mod tests {
             peer: 7,
             name: "Ada".to_owned(),
             sound: true,
+            votes: true,
         };
         let _ = update(&mut app, linked(ada));
         let effects = update(&mut app, Message::Room(room::Message::AcceptPressed(7)));
@@ -3892,6 +3899,123 @@ mod tests {
         assert_eq!(told(&effects), two(None));
         let effects = update(&mut app, Message::PlayPausePressed);
         assert_eq!(told(&effects), two(Some(7)));
+    }
+
+    #[test]
+    fn what_a_rooms_guests_vote_away_is_skipped_once_and_nothing_else_is() {
+        use crate::platform::room::{test_invite, Command, Event, Heard, Tally};
+
+        let linked = |heard| Message::Room(room::Message::Linked(Event { session: 1, heard }));
+        let vote = |peer, play| linked(Heard::Voted { peer, play, skip: true });
+        // The votes the room was last told there are.
+        fn votes(effects: &[Effect]) -> Option<(u32, u32)> {
+            room_commands(effects).into_iter().rev().find_map(|command| match command {
+                Command::Tell(told) => told.votes.map(|Tally { has, needs }| (has, needs)),
+                _ => None,
+            })
+        }
+        let plays = |app: &Model| app.current_track().map(|track| track.id);
+        let mut app = app_with_tracks(4);
+        let _ = update(&mut app, Message::TrackPressed(Listing::Library, 1));
+        let _ = update(&mut app, Message::Room(room::Message::CreatePressed));
+        let _ = update(&mut app, linked(Heard::Opened(Ok(test_invite()))));
+        // Three who can vote, and one of an older player, who does not
+        // count.
+        for peer in 1..=4 {
+            let asked = Heard::Asked {
+                peer,
+                name: format!("P{peer}"),
+                sound: true,
+                votes: peer != 4,
+            };
+            let _ = update(&mut app, linked(asked));
+            let effects = update(&mut app, Message::Room(room::Message::AcceptPressed(peer)));
+            let needs = [1, 1, 2, 2][usize::try_from(peer).unwrap() - 1];
+            if peer != 4 {
+                assert_eq!(votes(&effects), Some((0, needs)));
+            }
+        }
+
+        // Once each, of who can, on what plays; and taken back.
+        assert_eq!(votes(&update(&mut app, vote(1, 1))), Some((1, 2)));
+        assert_eq!(update(&mut app, vote(1, 1)), []);
+        assert_eq!(update(&mut app, vote(4, 1)), []);
+        assert_eq!(update(&mut app, vote(9, 1)), []);
+        assert_eq!(update(&mut app, vote(2, 2)), []);
+        let back = Heard::Voted {
+            peer: 1,
+            play: 1,
+            skip: false,
+        };
+        assert_eq!(votes(&update(&mut app, linked(back))), Some((0, 2)));
+        assert_eq!(plays(&app), Some(1));
+
+        // Enough: the next track plays, with votes of its own. A vote that
+        // was on its way is on the one that is over.
+        let _ = update(&mut app, vote(1, 1));
+        let effects = update(&mut app, vote(2, 1));
+        assert_eq!((plays(&app), votes(&effects)), (Some(2), Some((0, 2))));
+        let (second, _) = loaded(&effects);
+        assert_eq!(update(&mut app, vote(3, 1)), []);
+        assert_eq!(plays(&app), Some(2));
+
+        // While the host pauses, votes are counted, and what they were on
+        // is skipped once it plays on: it starts nothing.
+        let _ = update(&mut app, Message::PlayPausePressed);
+        let _ = update(&mut app, vote(1, 2));
+        let effects = update(&mut app, vote(2, 2));
+        assert_eq!((plays(&app), votes(&effects)), (Some(2), Some((2, 2))));
+        assert!(!effects.iter().any(|effect| matches!(effect, Effect::Player(_))));
+        let effects = update(&mut app, Message::PlayPausePressed);
+        assert_eq!((plays(&app), votes(&effects)), (Some(3), Some((0, 2))));
+        // The one before was told to have ended meanwhile: that is nothing.
+        let over = audio::Event::Finished { ticket: second };
+        let _ = update(&mut app, Message::Player(over));
+        assert_eq!(plays(&app), Some(3));
+
+        // Paused with enough votes and another pressed, they are gone with
+        // what they were on.
+        let _ = update(&mut app, Message::PlayPausePressed);
+        let _ = update(&mut app, vote(1, 3));
+        let _ = update(&mut app, vote(2, 3));
+        let effects = update(&mut app, Message::TrackPressed(Listing::Library, 1));
+        assert_eq!((plays(&app), votes(&effects)), (Some(1), Some((0, 2))));
+
+        // Others leaving is enough; and it goes on past a track that
+        // repeats.
+        let _ = update(&mut app, Message::RepeatChosen(queue::Repeat::One));
+        let _ = update(&mut app, vote(3, 4));
+        assert_eq!(plays(&app), Some(1));
+        let _ = update(&mut app, linked(Heard::Left(2)));
+        assert_eq!(plays(&app), Some(2));
+
+        // A vote goes with who gave it.
+        let _ = update(&mut app, Message::Room(room::Message::VotesChosen(room::Threshold::ThreeQuarters)));
+        assert_eq!(votes(&update(&mut app, vote(3, 5))), Some((1, 2)));
+        let effects = update(&mut app, linked(Heard::Left(3)));
+        assert_eq!((plays(&app), votes(&effects)), (Some(2), Some((0, 1))));
+
+        // With nothing after it, what plays plays on, as after Next.
+        let _ = update(&mut app, Message::RepeatChosen(queue::Repeat::Off));
+        let _ = update(&mut app, Message::TrackPressed(Listing::Library, 4));
+        let effects = update(&mut app, vote(1, 6));
+        assert_eq!((plays(&app), votes(&effects)), (Some(4), Some((1, 1))));
+        assert!(room::sounding(&app));
+        assert!(!effects.iter().any(|effect| matches!(effect, Effect::Player(_))));
+
+        // Where guests do not vote, none counts, nor any from before.
+        let _ = update(&mut app, Message::TrackPressed(Listing::Library, 1));
+        let _ = update(&mut app, Message::PlayPausePressed);
+        let _ = update(&mut app, vote(1, 7));
+        let chosen = |threshold| Message::Room(room::Message::VotesChosen(threshold));
+        let effects = update(&mut app, chosen(room::Threshold::Off));
+        assert!(effects.contains(&Effect::SaveRoomVotes(room::Threshold::Off)));
+        assert_eq!(votes(&effects), None);
+        assert_eq!(update(&mut app, vote(1, 7)), []);
+        let effects = update(&mut app, chosen(room::Threshold::One));
+        assert_eq!(votes(&effects), Some((0, 1)));
+        let _ = update(&mut app, Message::PlayPausePressed);
+        assert_eq!(plays(&app), Some(1));
     }
 
     /// What `effects` ask of a room's link.
@@ -3958,6 +4082,7 @@ mod tests {
             peer: 1,
             name: "Ada".to_owned(),
             sound: true,
+            votes: true,
         };
         let _ = update(&mut app, linked(ada));
         let _ = update(&mut app, Message::Room(room::Message::AcceptPressed(1)));
@@ -4594,6 +4719,7 @@ mod tests {
             peer: 1,
             name: "Ada".to_owned(),
             sound: true,
+            votes: true,
         };
         let _ = update(&mut app, linked(ada));
         let _ = update(&mut app, Message::Room(room::Message::AcceptPressed(1)));
@@ -4722,6 +4848,7 @@ mod tests {
                 peer,
                 name: name.to_owned(),
                 sound: true,
+                votes: true,
             };
             let _ = update(&mut app, linked(asked));
             let _ = update(&mut app, Message::Room(room::Message::AcceptPressed(peer)));
