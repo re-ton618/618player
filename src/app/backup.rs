@@ -68,7 +68,9 @@ struct File {
 /// Mornye paired with (its key), the output device (this computer's),
 /// whether debug information is collected, and whether lyrics are looked up
 /// online: only its own switch says that what plays may be sent, so that
-/// nothing taken up here turns it on.
+/// nothing taken up here turns it on. Nor is what was chosen of trusted
+/// friends, for the same reason: it says whom this player's room is shown
+/// to and let into, and the friends themselves are this device's alone.
 const FILES: [File; 23] = [
     File {
         name: "theme-v1.txt",
@@ -635,6 +637,23 @@ mod tests {
                 write_files(to.path(), &bundle).unwrap();
                 assert!(!to.path().join(name).exists());
             }
+        }
+    }
+
+    #[test]
+    fn no_backup_and_no_share_carries_or_turns_on_what_was_chosen_of_friends() {
+        let home = tempdir().unwrap();
+        let name = "friends-v1.txt";
+        let shown = "618player-friends-choices-v1\nrooms=shown\njoining=let-in\n";
+        fs::write(home.path().join(name), shown).unwrap();
+        for kind in [Kind::Backup, Kind::Share] {
+            assert!(!collect_from(home.path(), kind, &[]).contains("friends"));
+            let made = format!(
+                "{HEADER}\nkind={}\nfile={name} {}\n{shown}\n",
+                kind.slug(),
+                shown.len()
+            );
+            assert_eq!(read(&made).unwrap().files, []);
         }
     }
 

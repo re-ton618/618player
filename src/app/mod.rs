@@ -9,6 +9,7 @@ mod deletion;
 mod duplicates;
 mod equalizer;
 mod folders;
+mod friends;
 mod genres;
 mod input;
 mod interruption;
@@ -200,6 +201,8 @@ pub(crate) struct Model {
     room: room::State,
     /// The links the system opens the app with.
     links: links::State,
+    /// The friends this player trusts, and which of them have a room open.
+    friends: friends::State,
     /// Tracks in a row the player failed on.
     playback_failures: u8,
     /// Where in the current track the last run was, until the library has
@@ -296,6 +299,7 @@ impl Default for Model {
             selection: selection::State::default(),
             room: room::State::default(),
             links: links::State::default(),
+            friends: friends::State::default(),
             playback_failures: 0,
             resume_at: None,
             saved: Saved::default(),
@@ -672,6 +676,8 @@ enum Message {
     },
     /// The sleep timer was set or called off, or is to look at the clock.
     SleepTimer(sleep_timer::Message),
+    /// What is told of trusted friends, or what was chosen of them.
+    Friends(friends::Message),
     /// Songs are to play as loud as each other (the Settings tab).
     Leveling(leveling::Message),
     /// Songs are to come in this many seconds over the end of the one
@@ -787,6 +793,11 @@ enum Effect {
     /// What a link asks takes a yes once this much time went by
     /// ([`links::Message::Ready`]).
     ReadyLink { turn: u64, after: std::time::Duration },
+    /// Asks for what is to be done about trusted friends; what is told of
+    /// them comes back as [`friends::Message::Told`].
+    Friends(crate::platform::room::friends::Command),
+    /// Keeps what was chosen of trusted friends for the next launch.
+    SaveFriendsChoices(friends::Choices),
     /// Keeps what this player calls itself in a room for the next launch.
     SaveRoomName(String),
     /// Keeps what played in the rooms this player was in for the next
@@ -994,6 +1005,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     effects.extend(lyrics_lookup::sync(model));
     effects.extend(model.sync_mornye());
     effects.extend(room::sync(model));
+    effects.extend(friends::sync(model));
     effects.extend(model.save_session(closing));
     if leaves_room {
         effects.push(Effect::AwaitRoomLeft);
@@ -1787,6 +1799,7 @@ impl Model {
             // the room to be left.
             Message::Closing => return self.room.close(),
             Message::SleepTimer(message) => return sleep_timer::update(self, message),
+            Message::Friends(message) => return self.friends.update(message),
             Message::Leveling(message) => return leveling::update(self, message),
             Message::CrossfadeChosen(seconds) => return crossfade::choose(self, seconds),
             Message::Interruption(message) => return interruption::update(self, message),
@@ -1973,6 +1986,7 @@ impl Model {
             mornye: mornye::State::restored(),
             lyrics_lookup: lyrics_lookup::State::restored(),
             room: room::State::restored(),
+            friends: friends::State::restored(),
             list_preferences: lists::saved(),
             dates: dates::saved(),
             deletion: deletion::saved(),

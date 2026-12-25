@@ -44,6 +44,9 @@ pub(crate) mod presence {
 /// what a search found.
 pub(crate) mod mornye;
 
+/// The keys this install is known by, and keeps for good.
+pub(crate) mod keys;
+
 /// The key two devices agree on over a code one shows and the other is
 /// typed.
 pub(crate) mod pake;

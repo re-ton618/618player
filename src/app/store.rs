@@ -23,6 +23,7 @@ use crate::audio;
 use crate::audio::waveform::Shape;
 use crate::library::{self, Library, m3u, tag_writer};
 use crate::platform::mornye;
+use crate::platform::room::friends::Friends;
 use crate::platform::room::Link;
 
 /// How many deleted files are told at a time.
@@ -71,6 +72,8 @@ pub(crate) struct Store {
     session: Stored<session::Writer>,
     /// What carries the room this player hosts or is in.
     room: Stored<Link>,
+    /// What shows the room to trusted friends, and looks for theirs.
+    friends: Stored<Friends>,
     /// The covers the lists show beside their tracks.
     thumbnails: Thumbnails,
     /// The covers of the Albums tab's tiles.
@@ -93,6 +96,7 @@ impl Store {
         let (events, mut reports) = unbounded_channel();
         let (library_events, mut library_reports) = unbounded_channel();
         let (room_events, mut room_reports) = unbounded_channel();
+        let (friend_events, mut friend_reports) = unbounded_channel();
         let model = Model::restored();
         // The theme the last run was in, before anything is drawn; a
         // cover's, if it follows the album art, once one is read.
@@ -129,6 +133,7 @@ impl Store {
             room: stored(Link::spawn(heard, move |event| {
                 room_events.send(event).is_ok()
             })),
+            friends: stored(Friends::spawn(move |event| friend_events.send(event).is_ok())),
             thumbnails: Thumbnails::new(Limits::ROWS),
             album_covers: Thumbnails::new(Limits::TILES),
             waveforms: Waveforms::new(),
@@ -149,6 +154,11 @@ impl Store {
                 store.dispatch(Message::Room(RoomMessage::Linked(event)));
             }
         });
+        spawn(async move {
+            while let Some(event) = friend_reports.recv().await {
+                store.dispatch(Message::Friends(super::friends::Message::Told(event)));
+            }
+        });
         // What a run that was killed left of its rooms' files.
         let _ = std::thread::Builder::new()
             .name("room-files".to_owned())
@@ -157,6 +167,7 @@ impl Store {
         super::selection::bind(store);
         super::media_session::bind(store, player_for_media);
         super::sleep_timer::bind(store);
+        super::friends::bind(store);
         super::tag_saves::bind(store);
         super::links::bind(store);
         store.request_audio_access();
@@ -594,7 +605,12 @@ impl Store {
                     self.room.with(|room| room.send(command));
                 }
                 Effect::LoadRoomCover { track, path } => self.load_room_cover(track, path),
-                Effect::AwaitRoomLeft => self.room.with(|room| room.wait_until_left()),
+                Effect::AwaitRoomLeft => {
+                    self.room.with(|room| room.wait_until_left());
+                    self.friends.with(|friends| friends.wait_until_hidden());
+                }
+                Effect::Friends(command) => self.friends.with(|friends| friends.send(command)),
+                Effect::SaveFriendsChoices(choices) => super::friends::save(choices),
                 Effect::SaveRoomName(name) => super::room::save_name(&name),
                 Effect::SaveRoomPlayed(played) => super::room::save_played(&played),
                 Effect::SaveRoomKeeping(keeping) => super::room::save_keeping(keeping),
