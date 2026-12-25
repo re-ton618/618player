@@ -3,12 +3,15 @@ use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
 use super::quality::{quality_box, QUALITY_WIDTH};
+use super::track_menu::song_menu;
 use super::waveform::wave;
 use super::{volume_control, BAR_CELL_WIDTH, BAR_ICON_SIZE, PLAYBACK_BAR_HEIGHT};
 use crate::app::playback::Transport;
+use crate::app::quality;
 use crate::app::queue::Repeat;
 use crate::app::room;
 use crate::app::store::{store, Store};
+use crate::app::tabs;
 use crate::app::Message;
 use crate::theme::CHROME_BORDER_WIDTH;
 use crate::ui::{caption, chrome_button, hint, Icon, Tone};
@@ -24,13 +27,12 @@ const TRACK_ARTIST_TEXT_SIZE: f32 = 11.0;
 /// What is over the name of the guest who asked for the track: it fits the
 /// room beside the queue's modes.
 const ADDED_BY_TEXT_SIZE: f32 = 10.0;
-/// Its width beside the quality box: room for a name, and in a narrow bar
-/// for "Added by".
+/// Room for a name, and in a narrow bar at least for "Added by".
 const ADDED_BY_WIDTH: f32 = 84.0;
 const ADDED_BY_MIN_WIDTH: f32 = 56.0;
 const ADDED_BY_PADDING: f32 = 6.0;
-/// The leading group, and the trailing group sized to match so the
-/// progress stays centered: artwork, its edge, the track's name and
+/// The leading group, which the trailing one is sized to match so the
+/// progress stays centered ([`sides`]): artwork, its edge, the track's name and
 /// artist, three transport cells.
 const SIDE_REGION_WIDTH: f32 =
     ARTWORK_SIZE + CHROME_BORDER_WIDTH + TRACK_INFO_WIDTH + 3.0 * BAR_CELL_WIDTH;
@@ -80,10 +82,10 @@ pub(in crate::app) fn skip_cell(
 
 /// The bar under the workspace: artwork, the track's name and artist and
 /// the transport on the left, the
-/// progress in the middle, shuffle, repeat and the volume on the right,
-/// after the guest who asked for what plays in a room and how fine it is.
-/// Leading cells own their right edge, trailing ones their left, and the
-/// progress, set apart from both, its two.
+/// progress in the middle, how fine what plays is at its end, and shuffle,
+/// repeat and the volume on the right, after the guest who asked for what
+/// plays in a room. Leading cells own their right edge, trailing ones their
+/// left, and the progress, set apart from both, its two.
 pub(super) fn playback_bar() -> impl IntoElement {
     let store = store();
     let border = move || theme().border;
@@ -110,12 +112,13 @@ pub(super) fn playback_bar() -> impl IntoElement {
     let shuffled = store.select(|model| model.queue.shuffled());
     let repeat = store.select(|model| model.queue.repeat());
 
-    // Both groups are as wide, so that the progress stays in the middle, and
-    // stay so as long as a room is open, whoever asked for what plays.
-    let side = store.select(|model| {
-        side_width(
+    // As wide as long as a room is open, whoever asked for what plays.
+    let sides = store.select(|model| {
+        let told = quality::lines(model).is_some();
+        sides(
             volume_control::width(model.volume_style),
-            model.quality.shown && model.room.in_a_room(),
+            model.room.in_a_room(),
+            if told { QUALITY_WIDTH } else { 0.0 },
         )
     });
     let skip = move |icon, label, message| {
@@ -125,13 +128,12 @@ pub(super) fn playback_bar() -> impl IntoElement {
             .border_color(border)
     };
     let left = view()
-        .w(move || px(side.get().0))
-        .min_w(move || px(side.get().1))
+        .w(move || px(sides.get().0.wide))
+        .min_w(move || px(sides.get().0.narrow))
         .h_full()
         .flex_shrink_1()
         .flex_row()
-        .child(artwork_cell())
-        .child(track_info())
+        .child(song(store))
         .child(skip(Icon::Previous, "Previous", Message::PreviousPressed))
         .child(
             when(playing, move || {
@@ -149,14 +151,13 @@ pub(super) fn playback_bar() -> impl IntoElement {
         .child(skip(Icon::Next, "Next", Message::NextPressed));
 
     let right = view()
-        .w(move || px(side.get().0))
-        .min_w(move || px(side.get().1))
+        .w(move || px(sides.get().1.wide))
+        .min_w(move || px(sides.get().1.narrow))
         .h_full()
         .flex_shrink_1()
         .flex_row()
         .justify_end()
         .child(added_by())
-        .child(quality_box())
         .child(
             when(shuffled, move || {
                 mode(
@@ -196,7 +197,7 @@ pub(super) fn playback_bar() -> impl IntoElement {
         .child(
             view()
                 .flex_1()
-                .min_w(px(PROGRESS_MIN_WIDTH + 2.0 * PROGRESS_MIN_INSET))
+                .min_w(px(PROGRESS_MIN_WIDTH + QUALITY_WIDTH + 2.0 * PROGRESS_MIN_INSET))
                 .h_full()
                 .flex_row()
                 .child(inset())
@@ -211,24 +212,64 @@ pub(super) fn playback_bar() -> impl IntoElement {
                         .border_color(border)
                         .child(progress(store, PROGRESS_HIT_HEIGHT, TIME_TEXT_SIZE)),
                 )
+                .child(quality_box())
                 .child(inset()),
         )
         .child(right)
 }
 
-/// How wide the groups at the bar's ends are, and at least are in a narrow
-/// bar, beside a volume that is `volume` wide: wider when the trailing one
-/// has to have room for `both` the quality box and the guest who asked for
-/// what plays.
-fn side_width(volume: f32, both: bool) -> (f32, f32) {
-    if !both {
-        return (SIDE_REGION_WIDTH, SIDE_REGION_WIDTH);
-    }
-    let rest = QUALITY_WIDTH + 2.0 * BAR_CELL_WIDTH + volume;
-    (
-        (rest + ADDED_BY_WIDTH).max(SIDE_REGION_WIDTH),
-        (rest + ADDED_BY_MIN_WIDTH).max(SIDE_REGION_WIDTH),
-    )
+/// How wide a group at the bar's end is, and at least is in a narrow bar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Side {
+    wide: f32,
+    narrow: f32,
+}
+
+/// The leading and the trailing group, beside a volume that is `volume`
+/// wide. The trailing one is narrower by what is at the end of the
+/// progress, which so stays in the middle itself; in a room it has space
+/// for the guest who asked for what plays.
+fn sides(volume: f32, in_a_room: bool, at_the_end: f32) -> (Side, Side) {
+    let guest = |width: f32| if in_a_room { width } else { 0.0 };
+    let trailing = |guest: f32| {
+        (guest + 2.0 * BAR_CELL_WIDTH + volume).max(SIDE_REGION_WIDTH - at_the_end)
+    };
+    let trailing = Side {
+        wide: trailing(guest(ADDED_BY_WIDTH)),
+        narrow: trailing(guest(ADDED_BY_MIN_WIDTH)),
+    };
+    let leading = Side {
+        wide: trailing.wide + at_the_end,
+        narrow: SIDE_REGION_WIDTH,
+    };
+    (leading, trailing)
+}
+
+/// What plays, at the bar's start: its artwork and its name over its
+/// artist. A press shows Now Playing, in its tab or in a new one, and the
+/// secondary button opens the menu every list has for a song: about the
+/// user's own, as what a room's host plays is not in their library.
+fn song(store: Store) -> impl IntoElement {
+    let own = store.select(|model| {
+        model.current_track().filter(|_| room::shows_own(model)).map(|track| track.id)
+    });
+    let open = move |_: &PressEvent| {
+        store.dispatch(Message::Tabs(tabs::Message::Open(tabs::Kind::NowPlaying)));
+    };
+    let shown = view()
+        .group()
+        .role(AccessibilityRole::Button)
+        .label("Show Now Playing")
+        .h_full()
+        .flex_row()
+        .on_press(open)
+        .child(artwork_cell())
+        .child(track_info());
+    view()
+        .flex_1()
+        .min_w(px(ARTWORK_SIZE + CHROME_BORDER_WIDTH + TRACK_INFO_WIDTH))
+        .h_full()
+        .child(song_menu(shown, store, move || own.get()))
 }
 
 /// The room beside the progress's cell.
@@ -439,7 +480,8 @@ fn track_info() -> impl IntoElement {
         .px(px(TRACK_INFO_PADDING))
         .border_r_1()
         .border_color(move || theme().border)
-        .role(AccessibilityRole::Text)
+        .transition_colors()
+        .group_hover(|s| s.bg(move || theme().background))
         .child(line(
             title,
             TRACK_TITLE_TEXT_SIZE,
@@ -519,23 +561,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_ends_of_the_bar_grow_only_for_what_does_not_fit_beside_the_volume() {
+    fn the_progress_is_in_the_middle_and_nothing_beside_it_is_cut() {
         use crate::app::volume_style::Style;
+        // The smallest window, less its padding and the bar's own edges.
+        let smallest = 840.0 - 2.0 * 8.0 - 2.0 * CHROME_BORDER_WIDTH;
         for style in Style::ALL {
             let volume = volume_control::width(style);
-            assert_eq!(side_width(volume, false), (SIDE_REGION_WIDTH, SIDE_REGION_WIDTH));
-            let free = |side: f32| side - 2.0 * BAR_CELL_WIDTH - volume;
-            // Alone the quality box fits; with a guest's name both do.
-            assert!(free(SIDE_REGION_WIDTH) >= QUALITY_WIDTH, "{style:?}");
-            let (wide, narrow) = side_width(volume, true);
-            assert!(free(wide) >= QUALITY_WIDTH + ADDED_BY_WIDTH - 0.01);
-            assert!(free(narrow) >= QUALITY_WIDTH + ADDED_BY_MIN_WIDTH - 0.01);
+            for (in_a_room, at_the_end) in
+                [(false, 0.0), (false, QUALITY_WIDTH), (true, 0.0), (true, QUALITY_WIDTH)]
+            {
+                let (leading, trailing) = sides(volume, in_a_room, at_the_end);
+                assert!((leading.wide - trailing.wide - at_the_end).abs() < 0.01);
+                assert!(leading.narrow >= SIDE_REGION_WIDTH && leading.wide >= SIDE_REGION_WIDTH);
+
+                let free = |side: f32| side - 2.0 * BAR_CELL_WIDTH - volume + 0.01;
+                let guest = |width: f32| if in_a_room { width } else { 0.0 };
+                assert!(free(trailing.wide) >= guest(ADDED_BY_WIDTH), "{style:?}");
+                assert!(free(trailing.narrow) >= guest(ADDED_BY_MIN_WIDTH), "{style:?}");
+
+                let left = smallest - leading.narrow - trailing.narrow;
+                let needed = PROGRESS_MIN_WIDTH + at_the_end + 2.0 * PROGRESS_MIN_INSET;
+                assert!(left >= needed, "{style:?}: {left}");
+            }
         }
-        // In the smallest window the progress still has its room.
-        let (_, widest) = side_width(volume_control::width(Style::Traditional), true);
-        let (padding, edges) = (2.0 * 8.0, 2.0 * CHROME_BORDER_WIDTH);
-        let left = 840.0 - padding - edges - 2.0 * widest;
-        assert!(left >= PROGRESS_MIN_WIDTH + 2.0 * PROGRESS_MIN_INSET, "{left}");
     }
 
     #[test]

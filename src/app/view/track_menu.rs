@@ -34,11 +34,27 @@ pub(super) fn track_menu(
     subject_menu(subject, move |menu| match item() {
         Some(item) => {
             let about = store.peek(|model| About::of(model, item));
-            rows(menu, store, item, &about)
+            rows(menu, store, Some(item), &about)
         }
         None => menu,
     })
     .disabled(move || item().is_none())
+}
+
+/// The same menu about one song that no list shows, whatever is selected.
+pub(super) fn song_menu(
+    subject: impl IntoElement,
+    store: Store,
+    song: impl Fn() -> Option<i64> + Copy + 'static,
+) -> impl IntoElement {
+    subject_menu(subject, move |menu| match song() {
+        Some(song) => {
+            let about = store.peek(|model| About::of_tracks(model, vec![song]));
+            rows(menu, store, None, &about)
+        }
+        None => menu,
+    })
+    .disabled(move || song().is_none())
 }
 
 /// Sends what `message` makes of `songs` when it is run.
@@ -47,10 +63,11 @@ fn send(store: Store, songs: &Rc<[i64]>, message: fn(Vec<i64>) -> Message) -> im
     move || store.dispatch(message(songs.to_vec()))
 }
 
-fn rows(menu: MenuRows, store: Store, item: Item, about: &About) -> MenuRows {
+/// `item` is the row the menu is about, where it is a list's.
+fn rows(menu: MenuRows, store: Store, item: Option<Item>, about: &About) -> MenuRows {
     let one = about.songs.first().copied().filter(|_| about.rows == 1);
     // Out of one that fills itself no song is taken by hand.
-    let in_playlist = matches!(item, Item::Listed(Listing::Playlist, _))
+    let in_playlist = matches!(item, Some(Item::Listed(Listing::Playlist, _)))
         && store.peek(|model| {
             model.playlists.chosen().is_some_and(|playlist| playlist.smart.is_none())
         });
@@ -58,9 +75,11 @@ fn rows(menu: MenuRows, store: Store, item: Item, about: &About) -> MenuRows {
     // and kept in a playlist, but not played or shown.
     let present = !about.files.is_empty();
     // On a phone, where nothing is held while a row is pressed.
-    let selects = Layout::current() == Layout::Mobile
-        && one.is_some()
-        && !store.peek(|model| model.selection.picking(item.place()));
+    let selects = item.filter(|item| {
+        Layout::current() == Layout::Mobile
+            && one.is_some()
+            && !store.peek(|model| model.selection.picking(item.place()))
+    });
 
     menu.when(one.is_none(), |menu| {
         menu.child(menu_line(format!("{} songs", about.rows), "Selected"))
@@ -81,7 +100,7 @@ fn rows(menu: MenuRows, store: Store, item: Item, about: &About) -> MenuRows {
     .child(menu_divider())
     .child(favourite(store, about))
     .child(rating(store, about))
-    .when(selects, |menu| {
+    .when_some(selects, |menu, item| {
         menu.child(menu_divider()).child(menu_row("Select", move || {
             store.dispatch(Message::Selection(selection::Message::SelectPressed(item)))
         }))
