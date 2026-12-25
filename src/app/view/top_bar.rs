@@ -9,18 +9,19 @@ use super::search_offers::{search_offers, Look};
 use super::{BAR_CELL_WIDTH, BAR_ICON_SIZE, TOP_BAR_HEIGHT};
 use crate::app::bar;
 use crate::app::room::Sync;
-use crate::app::room_shade::waits_for_answer;
-use crate::app::store::store;
+use crate::app::room_shade::{questions, Question};
+use crate::app::store::{store, Store};
 use crate::app::tabs::{Kind, Message as TabMessage};
 use crate::app::Message;
+use crate::platform::room::HOST_PEER;
 #[cfg(target_os = "macos")]
 use crate::settings::TRAFFIC_LIGHTS_CELL_WIDTH;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 #[cfg(not(target_os = "macos"))]
 use crate::ui::chrome_glyph;
 use crate::ui::{
-    bar_menu, chrome_button, chrome_text_glyph, menu_divider, menu_line, menu_row, selection,
-    Icon, Tone,
+    bar_menu, chrome_button, chrome_text_glyph, chrome_tinted_glyph, menu_divider, menu_line, menu_row,
+    menu_text_size, selection, Icon, Tone,
 };
 
 /// The search cell, its edges included.
@@ -38,10 +39,13 @@ const OFFERS: Look = Look {
     text_size: 11.0,
 };
 /// The cell beside the search that shows while this player is in a room.
-const ROOM_WIDTH: f32 = 68.0;
-/// The mark in it that says whether the room is heard where its host is.
-const SYNC_MARK_SIZE: f32 = 6.0;
-const SYNC_MARK_GAP: f32 = 6.0;
+const ROOM_WIDTH: f32 = 56.0;
+/// The inset of a question in its menu, and what is between its lines.
+const QUESTION_PADDING: f32 = 10.0;
+const QUESTION_PADDING_Y: f32 = 8.0;
+const QUESTION_GAP: f32 = 4.0;
+/// A cell that answers it, until it takes a press.
+const UNREADY_OPACITY: f32 = 0.35;
 
 /// The window's title bar: quick access on the left, the search centered,
 /// Settings and the window buttons on the right (macOS: the system's
@@ -192,10 +196,10 @@ pub(super) fn top_bar() -> impl IntoElement {
 /// host first, over how the room is heard here when that is not simply
 /// the room, and the row that opens the Listen Together tab (`opened` is told),
 /// where the rest of the room is. The room goes on whether that tab is
-/// open or not. A guest that is to hear the room sees by a mark in the cell
+/// open or not. A guest that is to hear the room sees by the color of the word
 /// whether it does where the host is, and the menu says it in words. What
-/// waits for the user's answer has a mark of its own in place of that, and is
-/// what the menu says first.
+/// waits for the user's answer has a color of its own in place of that; the
+/// menu says it first, over the cells that answer it.
 pub(in crate::app) fn room_cell(opened: impl Fn() + 'static) -> nsh_base::MenuElement {
     let store = store();
     let people = store.select(|model| model.room.people());
@@ -204,14 +208,13 @@ pub(in crate::app) fn room_cell(opened: impl Fn() + 'static) -> nsh_base::MenuEl
         let note = model.room.note().or_else(|| model.room.host_note());
         note.or_else(|| model.room.sync().map(|sync| sync.label().to_owned()))
     });
-    let waits = store.select(waits_for_answer);
+    let waits = store.select(questions);
     let rows = dynamic(move || {
         let people = people.get().into_iter();
         let list = view().w_full();
-        let list = match waits.get() {
-            Some(asked) => list.child(menu_line(asked, "")).child(menu_divider()),
-            None => list,
-        };
+        let list = waits.get().into_iter().fold(list, |list, asked| {
+            list.child(question(store, asked))
+        });
         let list = people.fold(list, |list, (name, said)| {
             list.child(menu_line(name, said))
         });
@@ -221,24 +224,63 @@ pub(in crate::app) fn room_cell(opened: impl Fn() + 'static) -> nsh_base::MenuEl
         }
         .into_element()
     });
-    let mark = when(computed(move || sync.get().is_some() || waits.with(Option::is_some)), move || {
-        view()
-            .w(px(SYNC_MARK_SIZE))
-            .h(px(SYNC_MARK_SIZE))
-            .ml(px(SYNC_MARK_GAP))
-            .bg(move || match sync.get() {
-                _ if waits.with(Option::is_some) => theme().primary,
-                Some(Sync::With) => tokens::success(),
-                _ => tokens::warning(),
-            })
-    });
-    bar_menu(chrome_text_glyph("Room").child(mark))
+    let tint = move || match sync.get() {
+        _ if waits.with(|waits| !waits.is_empty()) => Some(tokens::waiting()),
+        Some(Sync::With) => Some(tokens::success()),
+        Some(Sync::Behind) => Some(tokens::warning()),
+        None => None,
+    };
+    bar_menu(chrome_tinted_glyph("Room", tint))
         .child(rows)
         .child(menu_divider())
         .child(menu_row("Open Listen Together", move || {
             store.dispatch(Message::Tabs(TabMessage::Open(Kind::Room)));
             opened();
         }))
+}
+
+/// What waits for the user's answer, in the menu: who asks what, all that is
+/// to be known of it, and the cells that say no and yes. They take no press
+/// for a moment after they came or moved, as those in the tab.
+fn question(store: Store, asked: Question) -> View {
+    let who = asked.who;
+    let settled = store.select(move |model| model.room.is_settled(who));
+    let answer = |says, yes: bool| {
+        let answer = asked.answered(yes);
+        menu_row(says, move || store.dispatch(Message::Room(answer.clone())))
+            .flex_1()
+            .justify_center()
+            .disabled(move || !settled.get())
+            .opacity(move || if settled.get() { 1.0 } else { UNREADY_OPACITY })
+    };
+    let said = |said: String, color: fn() -> AdaptiveColor| {
+        text(said).text_size(px(menu_text_size())).text_color(color)
+    };
+    view()
+        .w_full()
+        .child(
+            view()
+                .w_full()
+                .px(px(QUESTION_PADDING))
+                .py(px(QUESTION_PADDING_Y))
+                .gap(px(QUESTION_GAP))
+                .child(said(asked.title.clone(), || theme().popover_foreground))
+                .when(!asked.text.is_empty(), |lines| {
+                    // Of one who asks to be let in it is a warning.
+                    let color = if who == HOST_PEER { || theme().muted_foreground } else { tokens::warning };
+                    lines.child(said(asked.text.clone(), color))
+                }),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .border_t_1()
+                .border_b_1()
+                .border_color(move || theme().border)
+                .child(answer("No", false))
+                .child(answer(asked.yes, true).border_l_1().border_color(move || theme().border)),
+        )
 }
 
 /// The cell macOS draws its traffic lights centered in

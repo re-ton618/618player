@@ -270,6 +270,34 @@ mod tests {
         apart.min(TAU - apart)
     }
 
+    /// How far two colors are from each other, as drawn in a theme that is
+    /// light or not.
+    fn apart(light: bool, one: nsh_core::element::AdaptiveColor, other: nsh_core::element::AdaptiveColor) -> f32 {
+        let lab = |color: nsh_core::element::AdaptiveColor| {
+            Lab::from_hsla(if light { color.light } else { color.dark })
+        };
+        let (one, other) = (lab(one), lab(other));
+        ((one.l - other.l).powi(2) + (one.a - other.a).powi(2) + (one.b - other.b).powi(2)).sqrt()
+    }
+
+    #[test]
+    fn what_the_word_room_says_by_its_color_is_told_apart_in_every_theme() {
+        for id in Id::ALL {
+            let theme = nsh_base::Theme::from_json(id.json()).unwrap();
+            // As `success`, `warning` and `waiting` are, and the word at rest.
+            let [with, behind, waiting] =
+                [theme.color("success").unwrap(), theme.color("warning").unwrap(), theme.destructive];
+            for (one, other) in [(with, behind), (with, waiting), (behind, waiting)] {
+                let apart = apart(id.is_light(), one, other);
+                assert!(apart > 0.06, "{}: {apart}", id.slug());
+            }
+            for one in [with, behind, waiting] {
+                let apart = apart(id.is_light(), one, theme.muted_foreground);
+                assert!(apart > 0.04, "{}: {apart}", id.slug());
+            }
+        }
+    }
+
     #[test]
     fn every_theme_has_a_look() {
         assert_eq!(LOOKS.len(), Id::ALL.len());

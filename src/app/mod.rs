@@ -5538,7 +5538,7 @@ mod tests {
             let row = |row: room::Row| (row.song.title, row.plays);
             room::rows(app).into_iter().map(row).collect::<Vec<_>>()
         };
-        let both = [("Next".to_owned(), Some("Playing")), ("Track 003".to_owned(), None)];
+        let both = [("Next".to_owned(), true), ("Track 003".to_owned(), false)];
         assert_eq!(rows(&app), both);
         let next = app.room.playing().cloned();
         let _ = update(&mut app, in_room(Heard::Hands(Hands::Back)));
@@ -5553,7 +5553,7 @@ mod tests {
         let _ = update(&mut app, in_room(timed(true)));
         assert_eq!(rows(&app), both);
         let _ = update(&mut app, in_room(timed(false)));
-        assert_eq!(rows(&app)[0].1, Some("Paused"));
+        assert!(!rows(&app)[0].1);
         let _ = update(&mut app, in_room(Heard::Hands(Hands::Waiting)));
         // It ended, and nobody says what is next.
         let _ = update(&mut app, Message::Player(audio::Event::Finished { ticket: queued }));
@@ -5623,7 +5623,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let mut app = hears_a_room(folder.path());
         let shown = |app: &Model| room::handing::asks_in_front(app).map(|(question, _)| question);
-        assert_eq!((shown(&app), room_shade::waits_for_answer(&app)), (None, None));
+        assert_eq!((shown(&app), room_shade::questions(&app)), (None, Vec::new()));
         for (asks, says, no_more) in [
             (Hands::OfferedMe, "Alex asks you to host this room.", Hands::OfferedNoMore),
             (Hands::AskMe, "Alex is gone. Do you want to host this room?", Hands::AskedNoMore),
@@ -5640,9 +5640,9 @@ mod tests {
             // Put away, it still waits.
             let _ = update(&mut app, Message::Room(room::Message::HostPutAway));
             assert_eq!(shown(&app), None);
-            assert_eq!(room_shade::waits_for_answer(&app).as_deref(), Some(says));
+            assert_eq!(room_shade::questions(&app)[0].title, says);
             let _ = update(&mut app, in_room(Heard::Hands(no_more)));
-            assert_eq!(room_shade::waits_for_answer(&app), None);
+            assert_eq!(room_shade::questions(&app), []);
         }
     }
 

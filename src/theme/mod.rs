@@ -288,6 +288,12 @@ pub(crate) fn success() -> AdaptiveColor {
     theme.color("success").unwrap_or(theme.foreground)
 }
 
+/// Somebody waits for the user. Not the accent, which in some themes is one of
+/// the two above.
+pub(crate) fn waiting() -> AdaptiveColor {
+    theme().destructive
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::tempdir;
