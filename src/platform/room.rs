@@ -37,7 +37,10 @@
 //! nothing of it is said, and every file is sent.
 
 mod link;
+mod reactions;
 mod wire;
+
+pub(crate) use reactions::{Reacted, Reaction, Reactions, MOST_PLAYS, MOST_REACTED};
 
 use std::fmt;
 use std::io;
@@ -159,9 +162,14 @@ pub(crate) struct Song {
 pub(crate) struct Member {
     /// The room's number for them, which nobody else in it gets, not after
     /// they left either: a guest's is the link's own for it, from 1 on, and
-    /// 0 is the host's. None by a host from before its members had one.
+    /// [`Self::HOST`] the host's. None by a host from before its members had one.
     pub(crate) id: Option<u64>,
     pub(crate) name: String,
+}
+
+impl Member {
+    /// The host's number.
+    pub(crate) const HOST: u64 = 0;
 }
 
 #[cfg(test)]
@@ -190,6 +198,16 @@ pub(crate) struct Programme {
     pub(crate) by: Option<Member>,
     /// The guests, the first let in first.
     pub(crate) people: Vec<Member>,
+    /// How many of them want what plays skipped; none while nobody can
+    /// vote on it, and by a host from before votes.
+    pub(crate) votes: Option<Tally>,
+}
+
+/// The votes to skip what plays: how many there are, and how many it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Tally {
+    pub(crate) has: u32,
+    pub(crate) needs: u32,
 }
 
 /// A track of its own a guest asks its host to queue: what it is called,
@@ -316,6 +334,15 @@ pub(crate) enum Command {
     /// arrives as any other does, in the middle of the track too. What
     /// came of it comes back as [`Heard::Owned`].
     Own { track: u32, mine: Option<Mine> },
+    /// What everybody in this player's room made of the play of this
+    /// number, all of it, for the guests whose players know of reactions.
+    Reacted { play: u64, by: Vec<Reacted> },
+    /// What this player's user makes of the play of this number in the room
+    /// it is in, all of it.
+    React { play: u64, reactions: Reactions },
+    /// As a guest: whether this player wants the play of this number
+    /// skipped.
+    Vote { play: u64, skip: bool },
     /// Whether this player's guests may keep what plays, from now on.
     Keeping(bool),
     /// Whether the guest `peer` of this player's room may ask for tracks of
@@ -363,13 +390,32 @@ pub(crate) enum Heard {
     /// The host let this player in. Or why this player is not in.
     Joined(Result<Entered, String>),
     /// To the host: `peer` showed the room's invite and asks to be let in;
-    /// whether its player plays a room's sound.
-    Asked { peer: u64, name: String, sound: bool },
+    /// whether its player plays a room's sound, and has its user vote on
+    /// what plays.
+    Asked {
+        peer: u64,
+        name: String,
+        sound: bool,
+        votes: bool,
+    },
     /// To the host: the file of what plays now is this long, and whether
     /// its guests are sent it (one longer than [`MOST_TRACK`] is not).
     Carrying { size: u64, sent: bool },
     /// To the host: someone asking, or a guest, is gone.
     Left(u64),
+    /// To the host: what its guest `peer` makes of the play of this number,
+    /// all of it.
+    Reacted {
+        peer: u64,
+        play: u64,
+        reactions: Reactions,
+    },
+    /// To the host: whether its guest `peer` wants the play of this number
+    /// skipped.
+    Voted { peer: u64, play: u64, skip: bool },
+    /// To a guest: what everybody in the room made of the play of this
+    /// number, all of it.
+    Reactions { play: u64, by: Vec<Reacted> },
     /// To a guest: what plays in the room now, and who is in it.
     Told(Programme),
     /// To a guest: the cover of what plays in the room now, or that what
@@ -453,6 +499,8 @@ pub(crate) struct Entered {
     /// This player's own number in the room ([`Member::id`]). None by a
     /// host from before its members had one.
     pub(crate) me: Option<u64>,
+    /// The host takes reactions to what plays.
+    pub(crate) reacts: bool,
 }
 
 #[cfg(test)]
@@ -465,6 +513,7 @@ impl Entered {
             sound: true,
             keeping: true,
             me: Some(1),
+            reacts: true,
         }
     }
 }
@@ -662,6 +711,7 @@ mod tests {
                 id: Some(1),
                 name: "Ada".to_owned(),
             }],
+            votes: Some(Tally { has: 0, needs: 1 }),
         };
         host.send(Command::Tell(programme.clone()));
         host.send(Command::Carry {
@@ -687,6 +737,7 @@ mod tests {
                 peer,
                 name,
                 sound: true,
+                votes: true,
             } if name == "Ada" => peer,
             other => panic!("Ada did not ask: {other:?}"),
         };

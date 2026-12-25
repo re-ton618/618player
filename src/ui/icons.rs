@@ -40,6 +40,14 @@ pub(crate) enum Icon {
     Check,
     /// A crescent: the sign that the sleep timer is armed.
     Moon,
+    /// A heart, filled: the mark of a favourite.
+    Favourite,
+    /// A short line: some of several are, and some are not.
+    Mixed,
+    /// A star the user gave.
+    Star,
+    /// A star of the five that was not given.
+    StarEmpty,
     /// A folder of the library.
     Folder,
 }
@@ -84,6 +92,16 @@ impl Icon {
             }
             Self::Check => r#"<path d="M20 6 9 17l-5-5"/>"#,
             Self::Moon => r#"<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z"/>"#,
+            Self::Favourite => {
+                r#"<path fill="currentColor" d="M12 20 4 12a5 5 0 0 1 8-6 5 5 0 0 1 8 6z"/>"#
+            }
+            Self::Mixed => r#"<path d="M6 12h12"/>"#,
+            Self::Star => {
+                r#"<path fill="currentColor" d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z"/>"#
+            }
+            Self::StarEmpty => {
+                r#"<path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z"/>"#
+            }
             Self::Folder => r#"<path d="M3 5h6l2 3h10v11H3z"/>"#,
         }
     }

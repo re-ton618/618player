@@ -8,18 +8,19 @@ use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
 use super::columns;
+use super::selected;
+use super::track_menu::track_menu;
 use super::track_rows::{cover, cover_room, has_covers, row_height, Layout};
 use crate::app::dates;
-use crate::app::folders::{self, Message as FoldersMessage};
+use crate::app::folders;
 use crate::app::listing::Listing;
 use crate::app::lists::{Column, Density, List};
 use crate::app::store::{store, Store};
 use crate::app::thumbnails::Source;
-use crate::app::{musicbrainz, tag_editor, Message};
-use crate::library::{SortDirection, Track};
-use crate::ui::{
-    caption, menu_divider, menu_row, menu_submenu, subject_menu, Icon, SHOW_IN_FOLDER,
-};
+use crate::app::selection::{Item, Message as SelectionMessage, Place, Press};
+use crate::app::Message;
+use crate::library::{Opinion, SortDirection, Track};
+use crate::ui::{caption, Icon};
 
 /// The column titles: 28 and their bottom line.
 pub(super) const HEADER_HEIGHT: f32 = 29.0;
@@ -29,12 +30,15 @@ const SORT_ICON_SIZE: f32 = 8.0;
 const CELL_TEXT_SIZE: f32 = 12.0;
 const CELL_GAP: f32 = 12.0;
 const HORIZONTAL_PADDING: f32 = 10.0;
+/// Between a column's title and how many rows are selected.
+pub(super) const COUNT_GAP: f32 = 8.0;
 
 /// What a row shows of its track: a cell a column.
 #[derive(Debug, Clone, PartialEq, Default)]
 struct Row {
     id: i64,
     cells: Vec<SharedString>,
+    opinion: Opinion,
 }
 
 impl Row {
@@ -45,6 +49,7 @@ impl Row {
                 .iter()
                 .map(|&column| columns::cell(column, track, dates).into())
                 .collect(),
+            opinion: track.opinion,
         }
     }
 }
@@ -134,7 +139,9 @@ fn folder_or_track(store: Store, folder: FolderRow, layout: Layout, at: Position
 fn header(store: Store, listing: Listing, layout: &Layout) -> View {
     let sort = store.select(move |model| model.sort_of(listing));
     let dates = layout.dates;
-    let column = move |&column: &Column| {
+    let place = Place::Listing(listing);
+    let counted = selected::beside(&layout.columns, dates);
+    let column = move |(index, &column): (usize, &Column)| {
         let (title, by) = (columns::title(column), columns::sort(column));
         let width = columns::width(column, dates);
         let marker = move |direction, icon: Icon| {
@@ -172,7 +179,17 @@ fn header(store: Store, listing: Listing, layout: &Layout) -> View {
         } else {
             content.into_element()
         };
-        width.apply(view().h_full().justify_center().child(title))
+        // How many are selected is said beside it, and is no part of what
+        // sorts.
+        let titled = view().h_full().flex_row().items_center().gap(px(COUNT_GAP));
+        let titled = titled.child(title).when(index == counted, |titled| {
+            // Cut where the column ends, not written over the next.
+            titled
+                .w_full()
+                .overflow_hidden()
+                .children(selected::count(store, place))
+        });
+        width.apply(view().h_full().justify_center().child(titled))
     };
 
     view()
@@ -193,16 +210,17 @@ fn header(store: Store, listing: Listing, layout: &Layout) -> View {
                 .flex_row()
                 .gap(px(CELL_GAP))
                 .px(px(HORIZONTAL_PADDING))
-                .children(layout.columns.iter().map(column).collect::<Vec<_>>()),
+                .children(layout.columns.iter().enumerate().map(column).collect::<Vec<_>>()),
         )
+        .children(selected::done(store, place))
 }
 
 /// A cell of the list: it shows whichever row it is given. A line with
 /// its bottom edge, a detailed one behind its track's cover; the current
-/// track is `card` with accent text. A press plays it; the secondary
-/// button opens the menu that queues it, puts it in a playlist, takes it
-/// out of the one listed, or shows its file in its folder. What a room's
-/// guest picks a track from has no menu: a press there picks.
+/// track is `card` with accent text, a selected one tinted in the accent. A
+/// press plays it, or selects it ([`crate::app::selection`]); the secondary
+/// button opens its menu ([`track_menu`]). What a room's guest picks a
+/// track from has no menu and no selection: a press there picks.
 fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> AnyElement {
     let Layout {
         density,
@@ -218,47 +236,61 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
         })
     };
     let current_id = store.select(|model| model.current_track().map(|track| track.id));
-    let current = move || {
-        let id = row.with(|row| row.as_ref().map(|row| row.id));
-        id.is_some() && id == current_id.get()
+    let id = move || row.with(|row| row.as_ref().map(|row| row.id));
+    let current = move || id().is_some_and(|id| current_id.get() == Some(id));
+    let opinion = move || {
+        row.with(|row| row.as_ref().map(|row| row.opinion))
+            .unwrap_or_default()
     };
-    let cell = move |index: usize, width: columns::Width| {
-        width.apply(
-            view().h_full().justify_center().child(
-                text(move || {
-                    row.with(|row| {
-                        row.as_ref()
-                            .and_then(|row| row.cells.get(index).cloned())
-                            .unwrap_or_default()
-                    })
+    let cell = move |index: usize, column: Column| {
+        let color = move || {
+            if current() {
+                theme().primary
+            } else if index == 0 {
+                theme().foreground
+            } else {
+                theme().muted_foreground
+            }
+        };
+        let said = columns::drawn(column, opinion, color).unwrap_or_else(|| {
+            text(move || {
+                row.with(|row| {
+                    row.as_ref()
+                        .and_then(|row| row.cells.get(index).cloned())
+                        .unwrap_or_default()
                 })
-                .text_size(px(CELL_TEXT_SIZE))
-                .number_of_lines(1)
-                .tabular_nums()
-                .text_color(move || {
-                    if current() {
-                        theme().primary
-                    } else if index == 0 {
-                        theme().foreground
-                    } else {
-                        theme().muted_foreground
-                    }
-                }),
-            ),
-        )
+            })
+            .text_size(px(CELL_TEXT_SIZE))
+            .number_of_lines(1)
+            .tabular_nums()
+            .text_color(color)
+            .into_element()
+        });
+        columns::width(column, dates).apply(view().h_full().justify_center().child(said))
     };
 
-    // The track the cell shows when it is asked about, not when it was made.
-    let ask = move |message: &dyn Fn(i64) -> Message| {
-        if let Some(id) = row.with_untracked(|row| row.as_ref().map(|row| row.id)) {
-            store.dispatch(message(id));
+    let item = move || id().map(|id| Item::Listed(listing, id));
+    let is_selected = selected::is_selected(store, item);
+    // The track the cell shows when it is pressed, not when it was made.
+    let pressed = move |event: &PressEvent| {
+        if let Some(item) = untracked(item) {
+            store.dispatch(match item {
+                Item::Listed(Listing::Request, track) => {
+                    Message::TrackPressed(Listing::Request, track)
+                }
+                _ => Message::Selection(SelectionMessage::Pressed(
+                    item,
+                    Press::with(event),
+                )),
+            });
         }
     };
 
     let cover = cover(store, density, move |model| {
         model.listed_track(listing, at.index()).map(Source::of)
     });
-    // A view rather than a button, whose press does not tell its clicks.
+    // A view rather than a button, whose press tells neither its clicks nor
+    // what is held with it.
     let line = view()
         .role(AccessibilityRole::Button)
         .h(px(row_height(density)))
@@ -267,18 +299,22 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
         .border_color(move || theme().border)
         .transition_colors()
         .style_when(current, |s| s.bg(move || theme().card))
-        .hover(|s| s.bg(move || theme().card))
-        .active(|s| s.bg(move || theme().border))
-        .on_press(move |event: &PressEvent| {
-            let clicks = event.clicks;
-            ask(&|id| match listing {
-                // It may have come up under a folder's double click.
-                Listing::Folder => {
-                    Message::Folders(FoldersMessage::SongPressed { track: id, clicks })
+        .style_when(move || is_selected.get(), |s| s.bg(move || selected::ground(false)))
+        .hover(move |s| {
+            s.bg(move || {
+                if is_selected.get() {
+                    selected::ground(true)
+                } else {
+                    theme().card
                 }
-                _ => Message::TrackPressed(listing, id),
-            });
+            })
         })
+        .accessibility_state(move || AccessibilityState {
+            selected: is_selected.get(),
+            ..AccessibilityState::default()
+        })
+        .active(|s| s.bg(move || theme().border))
+        .on_press(pressed)
         .when_some(cover, |line, cover| line.child(cover))
         .child(
             view()
@@ -292,7 +328,7 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
                     shown
                         .iter()
                         .enumerate()
-                        .map(|(index, &column)| cell(index, columns::width(column, dates)))
+                        .map(|(index, &column)| cell(index, column))
                         .collect::<Vec<_>>(),
                 ),
         );
@@ -301,85 +337,5 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
         return line.into_element();
     }
 
-    subject_menu(line, move |menu| {
-        let playlists = store.select(|model| {
-            model
-                .playlists
-                .list()
-                .iter()
-                .map(|playlist| (playlist.id, SharedString::from(playlist.name.clone())))
-                .collect::<Vec<_>>()
-        });
-        let add_to_playlist = menu_submenu("Add to Playlist")
-            .child(menu_row("New Playlist\u{2026}", move || {
-                ask(&|id| Message::NewPlaylistPressed(vec![id]))
-            }))
-            .child(when(
-                move || playlists.with(|list| !list.is_empty()),
-                menu_divider,
-            ))
-            .child(each(
-                playlists,
-                |entry: &(i64, SharedString)| entry.clone(),
-                move |entry, _| {
-                    let (playlist, name) = entry.get_untracked();
-                    menu_row(name, move || {
-                        ask(&|track| Message::AddToPlaylistPressed { playlist, track })
-                    })
-                },
-            ));
-
-        let menu = menu
-            .child(menu_row("Play Next", move || {
-                ask(&Message::PlayNextPressed)
-            }))
-            .child(menu_row("Add to Queue", move || {
-                ask(&Message::AddToQueuePressed)
-            }))
-            .child(menu_divider())
-            .child(add_to_playlist)
-            .when(listing == Listing::Playlist, |menu| {
-                menu.child(menu_row("Remove from Playlist", move || {
-                    ask(&Message::RemoveFromPlaylistPressed)
-                }))
-            })
-            .when_some(SHOW_IN_FOLDER, |menu, label| {
-                menu.child(menu_divider()).child(menu_row(label, move || {
-                    ask(&Message::ShowTrackInFolderPressed)
-                }))
-            });
-        // Not for a file that is gone or one a room put here, and not on a
-        // phone, whose music this player cannot write.
-        let menu = menu.when(tag_editor::OFFERED, |menu| {
-            let editable = store.select(move |model| {
-                model
-                    .listed_track(listing, at.index())
-                    .is_some_and(tag_editor::offered)
-            });
-            menu.child(when(editable, move || {
-                menu_row("Edit Tags\u{2026}", move || {
-                    ask(&|id| Message::TagEditor(tag_editor::Message::TrackPressed(id)))
-                })
-            }))
-            .child(when(editable, move || {
-                menu_row("Look Up on MusicBrainz\u{2026}", move || {
-                    ask(&|id| Message::MusicBrainz(musicbrainz::Message::TrackPressed(id)))
-                })
-            }))
-        });
-        // Last, as it is the one that cannot be taken back; a phone deletes
-        // no files. Its label follows the choice in Settings.
-        #[cfg(not(target_os = "android"))]
-        let menu = {
-            let deletion = store.select(|model| model.deletion);
-            menu.child(dynamic(move || {
-                menu_row(deletion.get().action(), move || {
-                    ask(&Message::DeleteFilePressed)
-                })
-                .into_element()
-            }))
-        };
-        menu
-    })
-    .into_element()
+    track_menu(line, store, item).into_element()
 }

@@ -15,13 +15,14 @@ use super::track_rows::row_height;
 use super::BAR_ICON_SIZE;
 use crate::app::albums::{Size, Summary, Tile};
 use crate::app::listing::Listing;
+use crate::app::selection::leave_or;
 use crate::app::store::{store, Store};
 use crate::app::thumbnails::Source;
 use crate::app::{musicbrainz, tag_editor, Layout, Message};
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
-    caption, chrome_button, menu_divider, menu_row, strip, subject_menu, window_panel, Icon,
-    PanelFit, Tone, SHOW_IN_FOLDER,
+    caption, chrome_button, menu_divider, menu_row, strip, subject_menu,
+    window_panel_leaving, Icon, PanelFit, Tone, SHOW_IN_FOLDER,
 };
 
 /// The block under a tile's cover: the album's name over who is on it,
@@ -247,8 +248,7 @@ fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl
                     ask(&Message::ShowAlbumInFolderPressed)
                 }))
             })
-            // The tags its tracks share: no list selects several tracks, so
-            // an album or a playlist is what several are edited by.
+            // The tags its tracks share.
             .when(tag_editor::OFFERED, |menu| {
                 menu.child(menu_row("Edit Tags\u{2026}", move || {
                     ask(&|album| Message::TagEditor(tag_editor::Message::AlbumPressed(album)))
@@ -313,7 +313,9 @@ pub(super) fn overlay(
             .child(header)
             .child(track_list(listing))
     };
-    window_panel(labels, close, most, panel)
+    // Escape and a phone's Back let go of what is selected first.
+    let cancel = move || leave_or(store, listing, close);
+    window_panel_leaving(labels, cancel, close, most, panel)
 }
 
 /// What the open album tells of itself, on `card` with its bottom line:

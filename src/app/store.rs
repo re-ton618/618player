@@ -25,6 +25,14 @@ use crate::library::{self, Library, m3u, tag_writer};
 use crate::platform::mornye;
 use crate::platform::room::Link;
 
+/// How many deleted files are told at a time.
+const DELETED_AT_ONCE: usize = 64;
+
+/// How long closing the app waits for the library to write what the user
+/// did last, at most. It is done at once but behind a batch of tags that is
+/// being read, which a slow drive takes its time for.
+const CLOSING_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The bytes of decoded pictures kept, the ones on screen (which always
 /// are) among them; a picture costs its pixels and their copy on the GPU.
 const MOST_PICTURES: usize = 64 << 20;
@@ -146,6 +154,7 @@ impl Store {
             .name("room-files".to_owned())
             .spawn(super::room::sweep_files);
         super::input::bind(store);
+        super::selection::bind(store);
         super::media_session::bind(store, player_for_media);
         super::sleep_timer::bind(store);
         super::tag_saves::bind(store);
@@ -589,6 +598,7 @@ impl Store {
                 Effect::SaveRoomName(name) => super::room::save_name(&name),
                 Effect::SaveRoomPlayed(played) => super::room::save_played(&played),
                 Effect::SaveRoomKeeping(keeping) => super::room::save_keeping(keeping),
+                Effect::SaveRoomVotes(threshold) => super::room::save_votes(threshold),
                 Effect::SaveRoomOwn(own) => super::room::save_own(own),
                 Effect::SaveRoomDelay(delay) => super::room::save_delay(delay),
                 Effect::ConfirmRoomLeave { unkept } => self.confirm_room_leave(unkept),
@@ -681,6 +691,7 @@ impl Store {
                 Effect::ListOutputDevices => self.list_output_devices(),
                 Effect::SaveOutputDevice(device) => super::output_device::save(device.as_ref()),
                 Effect::SaveLeveling(leveling) => super::leveling::save(leveling),
+                Effect::SaveCrossfade(seconds) => super::crossfade::save(seconds),
                 Effect::SaveWaveform(shown) => super::waveform::save(shown),
                 Effect::SaveQualityBox(shown) => super::quality::save(shown),
                 Effect::SaveKeybinds(keybinds) => super::keybinds::save(&keybinds),
@@ -713,12 +724,7 @@ impl Store {
                         }
                     });
                 }
-                Effect::DeleteFile {
-                    track,
-                    path,
-                    title,
-                    mode,
-                } => self.delete_file(track, path, title, mode),
+                Effect::DeleteFiles { files, mode } => self.delete_files(files, mode),
                 Effect::ConfirmDuplicates {
                     merges,
                     copies,
@@ -739,30 +745,26 @@ impl Store {
                 }
                 Effect::SyncLibrary => self
                     .library
-                    .with(|library| library.sync(std::time::Duration::from_secs(1))),
+                    .with(|library| library.sync(CLOSING_PATIENCE)),
             }
         }
     }
 
-    /// Deletes the file of the track titled `title` as `mode` says: to the
-    /// trash at once, or for good, off the UI thread, once the user is sure
-    /// in the system's alert. Once it is gone the track goes; what kept it
-    /// is told the user in another alert.
-    fn delete_file(
-        &self,
-        track: i64,
-        path: std::path::PathBuf,
-        title: String,
-        mode: deletion::Mode,
-    ) {
+    /// Deletes `files` as `mode` says, one after another and off the UI
+    /// thread: one goes to the trash at once; one that goes for good, and
+    /// several wherever they go, once the user is sure in the system's
+    /// alert, which is asked once for them all. The tracks of those that
+    /// are gone go as they do; what kept the others is told the user in
+    /// another alert at the end.
+    fn delete_files(&self, files: Vec<deletion::File>, mode: deletion::Mode) {
         let store = *self;
         spawn(async move {
-            if matches!(mode, deletion::Mode::Permanent) {
+            if let Some((title, description)) = deletion::question(&files, mode) {
                 let answer = alert_dialog()
-                    .title(format!("Delete \u{201c}{title}\u{201d} from disk?"))
-                    .description("The file is deleted for good; it cannot be taken back.")
+                    .title(title)
+                    .description(description)
                     .cancel("cancel", "Cancel")
-                    .destructive("delete", "Delete")
+                    .destructive("delete", mode.verb())
                     .show();
                 let sure = answer
                     .await
@@ -771,18 +773,44 @@ impl Store {
                     return;
                 }
             }
-            match remove_file(path, mode).await {
-                Ok(()) => store.dispatch(Message::FileDeleted(track)),
-                Err(error) => {
-                    eprintln!("Deleting {title} failed: {error}");
-                    let _ = alert_dialog()
-                        .title(format!("\u{201c}{title}\u{201d} could not be deleted"))
-                        .description(error)
-                        .action("ok", "OK")
-                        .close_on_escape(true)
-                        .show()
-                        .await;
+            let asked = files.len();
+            // None of them is played next from here on: the one that plays
+            // may be told gone long before the last of them is.
+            let all: Vec<i64> = files.iter().map(|file| file.track).collect();
+            store.dispatch(Message::DeletionStarted(all.clone()));
+            let mut gone = Vec::new();
+            let mut left: Vec<(String, String)> = Vec::new();
+            for deletion::File { track, path, title } in files {
+                match remove_file(path, mode).await {
+                    Ok(()) => gone.push(track),
+                    Err(error) => {
+                        eprintln!("Deleting {title} failed: {error}");
+                        left.push((title, error));
+                    }
                 }
+                // The lists are made again for each that is told: not for
+                // every one of thousands.
+                if gone.len() == DELETED_AT_ONCE {
+                    store.dispatch(Message::FilesDeleted(std::mem::take(&mut gone)));
+                }
+            }
+            if !gone.is_empty() {
+                store.dispatch(Message::FilesDeleted(gone));
+            }
+            store.dispatch(Message::DeletionEnded(all));
+            if let Some((title, error)) = left.first() {
+                let title = if asked == 1 {
+                    format!("\u{201c}{title}\u{201d} could not be deleted")
+                } else {
+                    format!("{} of {asked} files could not be deleted", left.len())
+                };
+                let _ = alert_dialog()
+                    .title(title)
+                    .description(error.clone())
+                    .action("ok", "OK")
+                    .close_on_escape(true)
+                    .show()
+                    .await;
             }
         });
     }
@@ -1122,7 +1150,7 @@ impl Store {
     fn list_output_devices(&self) {
         let store = *self;
         spawn(async move {
-            let devices = blocking(audio::output_devices).await.unwrap_or_default();
+            let devices = blocking(audio::output_devices).await.ok().flatten();
             store.dispatch(Message::OutputDevice(
                 super::output_device::Message::Listed(devices),
             ));

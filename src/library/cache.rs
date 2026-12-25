@@ -8,12 +8,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Statement, Transaction, TransactionBehavior, params};
 
 use super::duplicates::{Dismissed, merged_playlist};
 use super::listens::{Listen, ListenEnd, Moment};
 use super::metadata::MetadataJob;
 use super::migrations;
+use super::opinion::{Opinion, Rating, Said};
 use super::scanner::{DiscoveredTrack, is_within, path_key, supports_embedded_metadata};
 use super::Playlist;
 use super::track::{FileRecord, Metadata, MetadataState, ReplayGain, Track, TrackUpdate};
@@ -305,10 +306,11 @@ impl Cache {
         Ok(())
     }
 
-    pub(super) fn remove_from_playlist(&mut self, id: i64, track: i64) -> CacheResult<()> {
+    pub(super) fn remove_from_playlist(&mut self, id: i64, tracks: &[i64]) -> CacheResult<()> {
+        let gone: HashSet<i64> = tracks.iter().copied().collect();
         let mut order = self.playlist_tracks(id)?;
         let before = order.len();
-        order.retain(|&held| held != track);
+        order.retain(|held| !gone.contains(held));
         if order.len() == before {
             return Ok(());
         }
@@ -384,6 +386,48 @@ impl Cache {
             *counted += u32::from(newly_counted);
         }
         Ok(())
+    }
+
+    /// Keeps what was said of these tracks where it is the later word. What
+    /// is said of a copy that was merged in this run is said of the copy
+    /// that has its listens too; the tracks that changed though nobody
+    /// named them are given back.
+    pub(super) fn keep_opinions(&mut self, said: &[(i64, Opinion)]) -> CacheResult<Vec<i64>> {
+        let mut changed: HashMap<i64, Opinion> = HashMap::new();
+        let mut unnamed = Vec::new();
+        for &(id, opinion) in said {
+            let into = self.merged(id);
+            for of in [Some(id), (into != id).then_some(into)].into_iter().flatten() {
+                let Some(track) = self.tracks.get(&of) else {
+                    continue;
+                };
+                let known = changed.get(&of).copied().unwrap_or(track.opinion);
+                let latest = known.latest(opinion);
+                if latest != known {
+                    changed.insert(of, latest);
+                    if of != id && !unnamed.contains(&of) {
+                        unnamed.push(of);
+                    }
+                }
+            }
+        }
+        if changed.is_empty() {
+            return Ok(unnamed);
+        }
+        let transaction = self.connection.transaction()?;
+        write_opinions(&transaction, &changed)?;
+        transaction.commit()?;
+        self.take_opinions(&changed);
+        Ok(unnamed)
+    }
+
+    /// Has the picture hold the opinions that were written.
+    fn take_opinions(&mut self, written: &HashMap<i64, Opinion>) {
+        for (id, &opinion) in written {
+            if let Some(track) = self.tracks.get_mut(id) {
+                track.opinion = opinion;
+            }
+        }
     }
 
     /// The listens that started at or after `from_utc_ms`, oldest first.
@@ -463,7 +507,9 @@ impl Cache {
     /// - its listens become the other's, and its plays are added to the
     ///   other's. Listens are kept by track and moment, so one that the
     ///   copy that stays has at the same moment cannot be moved: it stays
-    ///   where it is, with its play.
+    ///   where it is, with its play;
+    /// - the copy that stays is a favourite if any copy was, and has a
+    ///   rating if any copy had one ([`Opinion::merged`]).
     ///
     /// The tracks keep their rows. Of each whose plays changed, how many
     /// it has now.
@@ -479,6 +525,18 @@ impl Cache {
             })
             .collect();
         let into: HashMap<i64, i64> = pairs.iter().copied().collect();
+        let mut gone: HashMap<i64, Vec<Opinion>> = HashMap::new();
+        for (from, into) in &pairs {
+            gone.entry(*into).or_default().push(self.tracks[from].opinion);
+        }
+        let opinions: HashMap<i64, Opinion> = gone
+            .into_iter()
+            .filter_map(|(into, gone)| {
+                let kept = self.tracks[&into].opinion;
+                let merged = kept.merged(&gone);
+                (merged != kept).then_some((into, merged))
+            })
+            .collect();
         let playlists = self.playlists()?;
         let mut plays: HashMap<i64, u32> = HashMap::new();
         let transaction = self.connection.transaction()?;
@@ -510,7 +568,9 @@ impl Cache {
                 set_plays.execute(params![id, count])?;
             }
         }
+        write_opinions(&transaction, &opinions)?;
         transaction.commit()?;
+        self.take_opinions(&opinions);
         let mut changed = Vec::new();
         for (id, count) in plays {
             if let Some(track) = self.tracks.get_mut(&id)
@@ -843,6 +903,11 @@ impl Cache {
                 self.by_path.insert(path_key(&file.path), id);
                 track.relocate(file.path, file.relative_path);
             }
+            if !track.present {
+                // A copy that was merged, and whose file is back, is a track
+                // of its own again.
+                self.merged_into.remove(&id);
+            }
             track.folder_id = Some(folder_id);
             track.present = true;
             track.size = file.size;
@@ -950,63 +1015,65 @@ impl Cache {
 
     /// Reads the picture from the database.
     fn load(&mut self) -> CacheResult<()> {
-        let mut statement = self.connection.prepare(
-            "SELECT id, folder_id, path, relative_path, size, modified_ns, file_identity,
-                    present, title, artist, album, album_artist, genre, composer, year,
-                    duration_ms, track_number, track_total, disc_number, disc_total,
-                    compilation, release_id, sample_rate, bit_depth, channels, codec,
-                    bitrate_kbps, track_gain_db, track_peak, album_gain_db, album_peak,
-                    metadata_state, metadata_error, play_count, isrc, recording_id, artists,
-                    album_artists
-             FROM tracks",
-        )?;
+        let mut statement = self.connection.prepare("SELECT * FROM tracks")?;
+        let at = TrackColumns::of(&statement)?;
         let rows = statement.query_map([], |row| {
             let mut track = Track::new(
                 FileRecord {
-                    id: row.get(0)?,
-                    folder_id: row.get(1)?,
-                    path: read_path(row, 2)?,
-                    relative_path: read_path(row, 3)?,
-                    size: from_i64(row.get(4)?),
-                    modified_ns: row.get(5)?,
-                    file_identity: row.get(6)?,
-                    present: row.get(7)?,
+                    id: row.get(at.id)?,
+                    folder_id: row.get(at.folder_id)?,
+                    path: read_path(row, at.path)?,
+                    relative_path: read_path(row, at.relative_path)?,
+                    size: from_i64(row.get(at.size)?),
+                    modified_ns: row.get(at.modified_ns)?,
+                    file_identity: row.get(at.file_identity)?,
+                    present: row.get(at.present)?,
                 },
                 Metadata {
-                    title: row.get(8)?,
-                    artist: row.get(9)?,
-                    artists: row.get(36)?,
-                    album: row.get(10)?,
-                    album_artist: row.get(11)?,
-                    album_artists: row.get(37)?,
-                    genre: row.get(12)?,
-                    composer: row.get(13)?,
-                    year: row.get(14)?,
-                    duration_ms: row.get::<_, Option<i64>>(15)?.map(from_i64),
-                    track_number: row.get(16)?,
-                    track_total: row.get(17)?,
-                    disc_number: row.get(18)?,
-                    disc_total: row.get(19)?,
-                    compilation: row.get(20)?,
-                    release_id: row.get(21)?,
-                    isrc: row.get(34)?,
-                    recording_id: row.get(35)?,
-                    sample_rate: row.get(22)?,
-                    bit_depth: row.get(23)?,
-                    channels: row.get(24)?,
-                    codec: row.get(25)?,
-                    bitrate_kbps: row.get(26)?,
+                    title: row.get(at.title)?,
+                    artist: row.get(at.artist)?,
+                    artists: row.get(at.artists)?,
+                    album: row.get(at.album)?,
+                    album_artist: row.get(at.album_artist)?,
+                    album_artists: row.get(at.album_artists)?,
+                    genre: row.get(at.genre)?,
+                    composer: row.get(at.composer)?,
+                    year: row.get(at.year)?,
+                    duration_ms: row.get::<_, Option<i64>>(at.duration_ms)?.map(from_i64),
+                    track_number: row.get(at.track_number)?,
+                    track_total: row.get(at.track_total)?,
+                    disc_number: row.get(at.disc_number)?,
+                    disc_total: row.get(at.disc_total)?,
+                    compilation: row.get(at.compilation)?,
+                    release_id: row.get(at.release_id)?,
+                    isrc: row.get(at.isrc)?,
+                    recording_id: row.get(at.recording_id)?,
+                    sample_rate: row.get(at.sample_rate)?,
+                    bit_depth: row.get(at.bit_depth)?,
+                    channels: row.get(at.channels)?,
+                    codec: row.get(at.codec)?,
+                    bitrate_kbps: row.get(at.bitrate_kbps)?,
                     replay_gain: ReplayGain {
-                        track_gain_db: row.get(27)?,
-                        track_peak: row.get(28)?,
-                        album_gain_db: row.get(29)?,
-                        album_peak: row.get(30)?,
+                        track_gain_db: row.get(at.track_gain_db)?,
+                        track_peak: row.get(at.track_peak)?,
+                        album_gain_db: row.get(at.album_gain_db)?,
+                        album_peak: row.get(at.album_peak)?,
                     },
                 },
-                MetadataState::from_i64(row.get(31)?),
-                row.get(32)?,
+                MetadataState::from_i64(row.get(at.metadata_state)?),
+                row.get(at.metadata_error)?,
             );
-            track.play_count = row.get(33)?;
+            track.play_count = row.get(at.play_count)?;
+            track.opinion = Opinion {
+                favourite: Said {
+                    value: row.get(at.favourite)?,
+                    changed_ms: row.get(at.favourite_changed_ms)?,
+                },
+                rating: Said {
+                    value: row.get::<_, Option<i64>>(at.rating)?.and_then(Rating::of),
+                    changed_ms: row.get(at.rating_changed_ms)?,
+                },
+            };
             Ok(track)
         })?;
 
@@ -1027,6 +1094,73 @@ impl Cache {
         (self.tracks, self.by_path, self.by_identity) = (tracks, by_path, by_identity);
         Ok(())
     }
+}
+
+/// Declares [`TrackColumns`] of the columns it is given.
+macro_rules! track_columns {
+    ($($column:ident,)+) => {
+        /// Where the columns of `tracks` are in the rows of a statement,
+        /// looked up by their names once for all of its rows. A column is
+        /// never read by a number: two changes that each add one would both
+        /// take the next, and one would be read as the other.
+        struct TrackColumns {
+            $($column: usize,)+
+        }
+
+        impl TrackColumns {
+            /// Fails when the statement lacks one.
+            fn of(statement: &Statement<'_>) -> rusqlite::Result<Self> {
+                Ok(Self {
+                    $($column: statement.column_index(stringify!($column))?,)+
+                })
+            }
+        }
+    };
+}
+
+track_columns! {
+    id,
+    folder_id,
+    path,
+    relative_path,
+    size,
+    modified_ns,
+    file_identity,
+    present,
+    title,
+    artist,
+    album,
+    album_artist,
+    genre,
+    composer,
+    year,
+    duration_ms,
+    track_number,
+    track_total,
+    disc_number,
+    disc_total,
+    compilation,
+    release_id,
+    sample_rate,
+    bit_depth,
+    channels,
+    codec,
+    bitrate_kbps,
+    track_gain_db,
+    track_peak,
+    album_gain_db,
+    album_peak,
+    metadata_state,
+    metadata_error,
+    play_count,
+    isrc,
+    recording_id,
+    artists,
+    album_artists,
+    favourite,
+    favourite_changed_ms,
+    rating,
+    rating_changed_ms,
 }
 
 /// The one item of `items`, when there is exactly one.
@@ -1094,6 +1228,28 @@ fn write_records(
         }
     }
     transaction.commit()
+}
+
+/// Writes what is thought of each of these tracks.
+fn write_opinions(
+    transaction: &Transaction<'_>,
+    opinions: &HashMap<i64, Opinion>,
+) -> rusqlite::Result<()> {
+    let mut update = transaction.prepare(
+        "UPDATE tracks SET
+            favourite = ?2, favourite_changed_ms = ?3, rating = ?4, rating_changed_ms = ?5
+         WHERE id = ?1",
+    )?;
+    for (id, Opinion { favourite, rating }) in opinions {
+        update.execute(params![
+            id,
+            favourite.value,
+            favourite.changed_ms,
+            rating.value.map(Rating::stars),
+            rating.changed_ms,
+        ])?;
+    }
+    Ok(())
 }
 
 /// Makes `tracks` the whole of the playlist of `id`, in their order; a
@@ -2086,7 +2242,7 @@ mod tests {
             ]
         );
 
-        cache.remove_from_playlist(road, a)?;
+        cache.remove_from_playlist(road, &[a])?;
         cache.rename_playlist(road, "Road Trip")?;
         cache.delete_playlist(chill)?;
         // A playlist that is gone takes nothing.
@@ -2189,6 +2345,120 @@ mod tests {
         assert_eq!(cache.track(keep).unwrap().play_count, 5);
         assert_eq!(cache.playlist_tracks(both)?, [other, keep]);
         assert!(cache.track(copy).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_merged_copy_gives_its_heart_and_stars_and_what_is_said_of_it_late(
+    ) -> CacheResult<()> {
+        let (directory, mut cache, folder) = library()?;
+        let root = directory.path();
+        let files = ["keep.flac", "copy.mp3", "other.mp3"];
+        let scanned = scan(
+            &mut cache,
+            folder,
+            root,
+            (0u64..).zip(files).map(|(at, name)| file(root, name, 10 + at, None)).collect(),
+        );
+        let id = |name: &str| {
+            scanned.changed.iter().find(|track| track.path.ends_with(name)).unwrap().id
+        };
+        let (keep, copy, other) = (id(files[0]), id(files[1]), id(files[2]));
+        let favourite = |value, at| Opinion {
+            favourite: Said {
+                value,
+                changed_ms: Some(at),
+            },
+            ..Opinion::default()
+        };
+        let rated = |stars, at| Opinion {
+            rating: Said {
+                value: Rating::of(stars),
+                changed_ms: Some(at),
+            },
+            ..Opinion::default()
+        };
+        // Nobody but the named changed.
+        assert!(cache
+            .keep_opinions(&[(copy, favourite(true, 100)), (copy, rated(2, 100)), (keep, rated(4, 50))])?
+            .is_empty());
+        cache.merge_duplicates(&[(copy, keep)])?;
+        let merged = favourite(true, 100).latest(rated(4, 50));
+        assert_eq!(cache.track(keep).unwrap().opinion, merged);
+        // The copy keeps its own, should its file be left after all.
+        let of_copy = favourite(true, 100).latest(rated(2, 100));
+        assert_eq!(cache.track(copy).unwrap().opinion, of_copy);
+
+        // Said of the copy before the app knew: the song is told of too,
+        // and nothing that was not said comes along.
+        assert_eq!(cache.keep_opinions(&[(copy, favourite(false, 200))])?, [keep]);
+        let taken_back = favourite(false, 200).latest(rated(4, 50));
+        assert_eq!(cache.track(keep).unwrap().opinion, taken_back);
+        assert_eq!(cache.track(other).unwrap().opinion, Opinion::default());
+
+        cache.duplicates_left(&[copy]);
+        assert!(cache.keep_opinions(&[(copy, rated(1, 300))])?.is_empty());
+        assert_eq!(cache.track(keep).unwrap().opinion, taken_back);
+
+        drop(cache);
+        let cache = Cache::open_at(&root.join("library.sqlite3"))?;
+        assert_eq!(cache.track(keep).unwrap().opinion, taken_back);
+        assert_eq!(
+            cache.track(copy).unwrap().opinion,
+            favourite(false, 200).latest(rated(1, 300))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_merged_copy_whose_file_comes_back_is_a_track_of_its_own_again() -> CacheResult<()> {
+        let (directory, mut cache, folder) = library()?;
+        let root = directory.path();
+        let files = |names: &[&str]| -> Vec<DiscoveredTrack> {
+            names
+                .iter()
+                .map(|name| file(root, name, 10 + name.len() as u64, None))
+                .collect()
+        };
+        let both = ["keep.flac", "copy.mp3"];
+        let scanned = scan(&mut cache, folder, root, files(&both));
+        let id = |name: &str| {
+            scanned.changed.iter().find(|track| track.path.ends_with(name)).unwrap().id
+        };
+        let (keep, copy) = (id("keep.flac"), id("copy.mp3"));
+        let loved = Opinion {
+            favourite: Opinion::default().favourite.changed(true, 100).unwrap(),
+            rating: Opinion::default().rating.changed(Rating::of(5), 100).unwrap(),
+        };
+        cache.keep_opinions(&[(keep, loved)])?;
+        cache.merge_duplicates(&[(copy, keep)])?;
+
+        // Its file goes to the trash, and is taken back from there.
+        scan(&mut cache, folder, root, files(&["keep.flac"]));
+        assert!(!cache.track(copy).unwrap().present);
+        scan(&mut cache, folder, root, files(&both));
+        assert!(cache.track(copy).unwrap().present);
+
+        // What is said and heard of it now is its own.
+        let one_star = Opinion {
+            rating: Opinion::default().rating.changed(Rating::of(1), 200).unwrap(),
+            ..Opinion::default()
+        };
+        assert!(cache.keep_opinions(&[(copy, one_star)])?.is_empty());
+        cache.record_listen(&Listen {
+            track_id: copy,
+            started: Moment {
+                utc_ms: 300,
+                offset_min: 0,
+            },
+            heard_ms: 30_000,
+            counted: true,
+            end: None,
+        })?;
+        assert_eq!(cache.track(keep).unwrap().opinion, loved);
+        assert_eq!(cache.track(keep).unwrap().play_count, 0);
+        assert_eq!(cache.track(copy).unwrap().opinion.rating, one_star.rating);
+        assert_eq!(cache.track(copy).unwrap().play_count, 1);
         Ok(())
     }
 

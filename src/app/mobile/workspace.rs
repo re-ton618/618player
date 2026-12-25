@@ -11,6 +11,7 @@ use super::playlists::playlists;
 use super::settings::settings;
 use super::split::Split;
 use super::{BAR_ICON_SIZE, REGION_GAP};
+use crate::app::selection;
 use crate::app::store::{store, Store};
 use crate::app::tabs::{Half, Kind, Message as TabMessage};
 use crate::app::view::content;
@@ -299,6 +300,12 @@ fn add_menu(deck: Deck, tabs: Memo<Vec<Kind>>) -> impl IntoElement {
 /// (`super::pages`).
 fn body(deck: Deck, kind: Kind) -> impl IntoElement {
     let shown = deck.store.select(move |model| model.tabs.shows(kind));
+    // Back lets go of what is selected in the list that shows.
+    on_back_press(move || {
+        deck.split.get_untracked() == Split::Upper
+            && shown.get_untracked()
+            && selection::leave(deck.store, kind)
+    });
     let body = view()
         .flex_1()
         .min_w(px(0.0))

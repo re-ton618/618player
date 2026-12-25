@@ -305,6 +305,11 @@ impl State {
         self.shown = Vec::new();
     }
 
+    /// The folder that shows; none while those the library is made of do.
+    pub(super) fn opened(&self) -> Option<&Arc<Path>> {
+        self.open.as_ref()
+    }
+
     /// How many folders are shown, over the songs.
     pub(super) fn shown(&self) -> usize {
         self.shown.len()
@@ -565,6 +570,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::app::selection::{self, About, Item, Press};
     use crate::app::{update as app_update, Message as AppMessage};
     use crate::library::{test_library, test_track, LibraryEvent};
 
@@ -934,6 +940,51 @@ mod tests {
         let mut app = app(&["/music"], &[&deep]);
         let _ = press(&mut app, Message::PlayPressed(Path::new("/music").into()));
         assert_eq!(queued(&app), [1]);
+    }
+
+    /// A menu is about the songs it was opened on ([`About`]), though the
+    /// rows moved since, and rows are counted without the folders over them.
+    #[test]
+    fn a_songs_menu_deletes_the_songs_it_was_opened_on_though_a_scan_moved_the_rows() {
+        let mut app = app(&["/m"], &["/m/a/1.flac", "/m/k.flac", "/m/l.flac", "/m/n.flac"]);
+        go(&mut app, "/m");
+        let at_row = |app: &Model, row| app.listed_track(Listing::Folder, row).cloned();
+        assert!(at_row(&app, 0).is_none(), "a folder is no song");
+        let item = |row| Item::Listed(Listing::Folder, at_row(&app, row).unwrap().id);
+        let (first, second, last) = (item(1), item(2), item(3));
+        let pressed = |app: &mut Model, item, press| {
+            let message = selection::Message::Pressed(item, press);
+            let _ = app_update(app, AppMessage::Selection(message));
+        };
+        let one = About::of(&app, first);
+        pressed(&mut app, second, Press::Toggle);
+        pressed(&mut app, last, Press::Extend { add: false });
+        assert_eq!(app.selection.shown(first.place()), 2);
+        let both = About::of(&app, last);
+
+        // A scan finds a folder and a song that come before them.
+        let mut found = songs_at(&["", "", "", "", "/m/b/2.flac", "/m/c.flac"]);
+        told(&mut app, LibraryEvent::Changed(found.split_off(4)));
+        assert_eq!(at_row(&app, 2).unwrap().path, Path::new("/m/c.flac"));
+        assert_eq!(app.selection.shown(first.place()), 2);
+
+        let deleted = |app: &mut Model, about: &About| -> Vec<PathBuf> {
+            let message = AppMessage::DeleteFilesPressed(about.files.to_vec());
+            match &app_update(app, message)[..] {
+                [Effect::DeleteFiles { files, .. }] => {
+                    files.iter().map(|file| file.path.clone()).collect()
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(deleted(&mut app, &one), [Path::new("/m/k.flac")]);
+        assert_eq!(deleted(&mut app, &both), [Path::new("/m/l.flac"), Path::new("/m/n.flac")]);
+
+        // Another folder starts with nothing selected.
+        go(&mut app, "/m/a");
+        assert_eq!(app.selection.shown(first.place()), 0);
+        go(&mut app, "/m");
+        assert_eq!(app.selection.shown(first.place()), 0);
     }
 
     #[test]
