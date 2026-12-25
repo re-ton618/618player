@@ -171,10 +171,10 @@ pub(crate) enum Event {
 /// An output as it was really opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Opened {
-    /// What the device calls itself. The system's default is one of its own
-    /// on some systems, whose sound goes wherever the system has it go.
+    /// What the chosen device calls itself, when it could be asked: none for
+    /// the system's default, which goes wherever the system has it go.
     #[allow(dead_code, reason = "told for what shows the output's format")]
-    pub(crate) device: String,
+    pub(crate) device: Option<String>,
     /// The chosen device this is ([`Device::id`]): none for the system's
     /// default, which also plays while the chosen one is not there.
     pub(crate) chosen: Option<String>,

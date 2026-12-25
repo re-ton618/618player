@@ -17,6 +17,7 @@ use super::arriving::Arriving;
 use super::convert::Converter;
 use super::decoder::{Decoder, Lack};
 use super::equalizer::Curve;
+use super::device::Look;
 use super::output::{Feed, Output};
 use super::{Clock, Command, Event, Format, Heard, Hush, Timeline};
 
@@ -96,28 +97,9 @@ pub(super) fn run(commands: Receiver<Command>, emit: impl FnMut(Event) -> bool, 
             },
         };
 
-        // Everything asked so far. A seek that another seek or a load
-        // follows is skipped: dragging the position asks for many.
+        // Everything asked so far.
         let pending: Vec<Command> = command.into_iter().chain(commands.try_iter()).collect();
-        let last_move = pending.iter().rposition(|command| {
-            matches!(
-                command,
-                Command::Seek { .. }
-                    | Command::Load { .. }
-                    | Command::Cue { .. }
-                    | Command::Stream { .. }
-            )
-        });
-        for (index, command) in pending.into_iter().enumerate() {
-            let superseded = matches!(command, Command::Seek { .. })
-                && last_move.is_some_and(|last| index < last);
-            if !superseded {
-                engine.handle(command);
-            } else if let Command::Seek { ticket, .. } = command {
-                // What follows it names the file by it all the same.
-                engine.rename(ticket);
-            }
-        }
+        engine.handle_all(pending);
 
         engine.advance();
     }
@@ -136,6 +118,8 @@ struct Engine<E> {
     open_output: fn(Option<&str>) -> Result<Output, String>,
     /// When the chosen device was last looked for.
     looked_at: Option<Instant>,
+    /// That look did not find it.
+    missed: bool,
     session: Option<Session>,
     /// The room's track that is followed, while one is: the session is
     /// then of it.
@@ -333,6 +317,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             device: None,
             open_output: Output::open,
             looked_at: None,
+            missed: false,
             session: None,
             stream: None,
             playing: false,
@@ -370,6 +355,39 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             Some(FILL_INTERVAL)
         } else {
             rest
+        }
+    }
+
+    /// Handles all that was asked, in order. A seek that another seek or a
+    /// load follows is skipped: dragging the position asks for many.
+    fn handle_all(&mut self, pending: Vec<Command>) {
+        let last_move = pending.iter().rposition(|command| {
+            matches!(
+                command,
+                Command::Seek { .. }
+                    | Command::Load { .. }
+                    | Command::Cue { .. }
+                    | Command::Stream { .. }
+            )
+        });
+        // As is an output that another is chosen after: each takes a moment
+        // to open.
+        let last_output = pending
+            .iter()
+            .rposition(|command| matches!(command, Command::Output(_)));
+        for (index, command) in pending.into_iter().enumerate() {
+            let last = match command {
+                Command::Seek { .. } => last_move,
+                Command::Output(_) => last_output,
+                _ => None,
+            };
+            let superseded = last.is_some_and(|last| index < last);
+            if !superseded {
+                self.handle(command);
+            } else if let Command::Seek { ticket, .. } = command {
+                // What follows it names the file by it all the same.
+                self.rename(ticket);
+            }
         }
     }
 
@@ -452,7 +470,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             Command::Follow { ticket, timeline } => self.told(ticket, timeline),
             Command::Play => {
                 // The chosen device may be back, or have gone in the pause.
-                if !self.playing {
+                if !self.playing && !self.leave_lost_device() {
                     self.settle_output();
                 }
                 if let Some(stream) = &mut self.stream {
@@ -471,9 +489,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                 self.set_playing(false);
                 // A desktop pauses what plays when its device goes: nothing
                 // looks for that in the pause.
-                if self.output.as_ref().is_some_and(Output::is_lost) {
-                    self.reopen_output();
-                }
+                self.leave_lost_device();
             }
             Command::Seek { ticket, position } => {
                 // A room's track is where its host has it.
@@ -1057,6 +1073,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
         let now = Instant::now();
         self.opened_at = Some(now);
         self.looked_at = Some(now);
+        self.missed = false;
         let opened = output.opened().clone();
         self.output = Some(output);
         self.emit(Event::Output(opened));
@@ -1069,7 +1086,10 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
     }
 
     /// The chosen device is gone and the output was not told: looked for
-    /// now and then while it plays.
+    /// now and then while it plays. It is left once two looks in a row do
+    /// not find it, as a headset that changes its profile is gone for a
+    /// moment: the sound server has the sound play elsewhere meanwhile, and
+    /// a desktop that pauses for a device that goes has done so by then.
     fn device_left(&mut self) -> bool {
         let Some(output) = &self.output else {
             return false;
@@ -1081,7 +1101,28 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             return false;
         }
         self.looked_at = Some(Instant::now());
-        output.is_lost()
+        match output.look() {
+            Look::There => {
+                self.missed = false;
+                false
+            }
+            Look::Back => true,
+            Look::Gone => std::mem::replace(&mut self.missed, true),
+        }
+    }
+
+    /// Goes to another output when the chosen device is not found, at one
+    /// look: nothing sounds meanwhile, and what plays next is to be heard.
+    /// True when it did.
+    fn leave_lost_device(&mut self) -> bool {
+        let lost = self
+            .output
+            .as_ref()
+            .is_some_and(|output| output.look() != Look::There);
+        if lost {
+            self.reopen_output();
+        }
+        lost
     }
 
     /// Has the output, once there is one, on the device it is to be on, and
@@ -1091,7 +1132,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
         let Some(output) = &self.output else {
             return;
         };
-        if output.failed() || output.is_lost() {
+        if output.failed() {
             self.reopen_output();
             return;
         }
@@ -1754,6 +1795,9 @@ pub(super) mod tests {
         /// them, as [`DEFAULT`].
         static CONNECTED: std::cell::RefCell<Vec<&'static str>> =
             const { std::cell::RefCell::new(Vec::new()) };
+        /// Those that were opened.
+        static OPENED: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
     const DEFAULT: &str = "default";
     const HEADPHONES: &str = "headphones";
@@ -1769,8 +1813,9 @@ pub(super) mod tests {
         if !CONNECTED.with_borrow(|connected| connected.contains(&device)) {
             return Err(format!("no {device}"));
         }
+        OPENED.with_borrow_mut(|opened| opened.push(device.to_owned()));
         Ok(Output::unheard(Opened {
-            device: device.to_owned(),
+            device: chosen.map(str::to_owned),
             chosen: chosen.map(str::to_owned),
             rate: if chosen.is_some() { 48_000 } else { RATE },
             sample: cpal::SampleFormat::F32,
@@ -1809,7 +1854,8 @@ pub(super) mod tests {
     }
 
     fn playing_on<E>(engine: &Engine<E>) -> &str {
-        &engine.output.as_ref().expect("an output is open").opened().device
+        let opened = engine.output.as_ref().expect("an output is open").opened();
+        opened.chosen.as_deref().unwrap_or(DEFAULT)
     }
 
     fn output_breaks<E: FnMut(Event) -> bool>(engine: &mut Engine<E>) {
@@ -1822,7 +1868,7 @@ pub(super) mod tests {
         events
             .try_iter()
             .filter_map(|event| match event {
-                Event::Output(opened) => Some(opened.device),
+                Event::Output(opened) => Some(opened.chosen.unwrap_or(DEFAULT.to_owned())),
                 Event::Failed { error, .. } => panic!("a file failed: {error}"),
                 _ => None,
             })
@@ -1982,7 +2028,7 @@ pub(super) mod tests {
 
         // The sound server moved the stream, then the desktop paused.
         connect(&[DEFAULT]);
-        engine.output.as_ref().unwrap().lose_device();
+        engine.output.as_ref().unwrap().have_found(Look::Gone);
         engine.handle(Command::Pause);
         assert_eq!(playing_on(&engine), DEFAULT);
         assert_eq!(hear(&mut engine, 0.5), 0.0);
@@ -2002,6 +2048,77 @@ pub(super) mod tests {
         let told = devices_told(&events);
         assert_eq!(told.first().map(String::as_str), Some(HEADPHONES));
         assert_eq!(told.last().map(String::as_str), Some(HEADPHONES));
+    }
+
+    /// Has the engine look for the chosen device now, and find this.
+    fn look<E: FnMut(Event) -> bool>(engine: &mut Engine<E>, finds: Look) {
+        engine.output.as_ref().unwrap().have_found(finds);
+        engine.looked_at = None;
+        engine.advance();
+    }
+
+    #[test]
+    fn a_device_that_one_look_does_not_find_is_kept_and_left_after_two_in_a_row() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT, HEADPHONES]);
+        let (mut engine, events) = engine_on_devices();
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        load_tone(&mut engine, folder.path(), 1);
+        hear(&mut engine, 0.5);
+        connect(&[DEFAULT]);
+
+        // Missed, found, missed: never two in a row.
+        for finds in [Look::Gone, Look::There, Look::Gone] {
+            look(&mut engine, finds);
+            assert_eq!(playing_on(&engine), HEADPHONES);
+        }
+        assert_eq!(devices_told(&events), [HEADPHONES]);
+
+        look(&mut engine, Look::Gone);
+        assert_eq!(playing_on(&engine), DEFAULT);
+        assert_at(&engine, 0.5);
+        assert!(hear(&mut engine, 0.5) > 0.4);
+        assert_eq!(devices_told(&events), [DEFAULT]);
+    }
+
+    #[test]
+    fn a_device_that_is_back_as_another_one_is_opened_again_at_the_first_look() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT, HEADPHONES]);
+        let (mut engine, events) = engine_on_devices();
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        load_tone(&mut engine, folder.path(), 1);
+        hear(&mut engine, 0.5);
+        // Opened a while ago, as a device that changes its profile was.
+        engine.opened_at = Instant::now().checked_sub(REOPEN_INTERVAL);
+
+        look(&mut engine, Look::Gone);
+        look(&mut engine, Look::Back);
+        assert_eq!(playing_on(&engine), HEADPHONES);
+        assert_at(&engine, 0.5);
+        assert!(hear(&mut engine, 0.5) > 0.4);
+        assert_eq!(devices_told(&events), [HEADPHONES, HEADPHONES]);
+    }
+
+    #[test]
+    fn of_the_outputs_chosen_in_a_row_only_the_last_is_opened() {
+        const SPEAKERS: &str = "speakers";
+        connect(&[DEFAULT, HEADPHONES, SPEAKERS]);
+        let folder = tempfile::tempdir().unwrap();
+        let (mut engine, _events) = engine_on_devices();
+        load_tone(&mut engine, folder.path(), 1);
+        OPENED.set(Vec::new());
+
+        let chosen = |device: &str| Command::Output(Some(device.to_owned()));
+        engine.handle_all(vec![
+            chosen(HEADPHONES),
+            Command::Volume(50),
+            Command::Output(None),
+            chosen(SPEAKERS),
+        ]);
+        assert_eq!(playing_on(&engine), SPEAKERS);
+        assert_eq!(OPENED.take(), [SPEAKERS]);
+        assert!((engine.gain - crate::audio::gain(50)).abs() < 1e-6);
     }
 
     #[test]

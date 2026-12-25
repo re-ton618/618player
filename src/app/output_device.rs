@@ -229,7 +229,7 @@ mod tests {
 
     fn told(chosen: Option<&str>) -> AppMessage {
         AppMessage::Player(audio::Event::Output(Opened {
-            device: "whatever it is called".to_owned(),
+            device: chosen.map(|_| "whatever it is called".to_owned()),
             chosen: chosen.map(str::to_owned),
             rate: 48_000,
             sample: cpal::SampleFormat::F32,

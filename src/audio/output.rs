@@ -43,7 +43,7 @@ pub(super) struct Output {
     #[cfg(test)]
     renderer: std::cell::RefCell<Renderer>,
     #[cfg(test)]
-    lost: Cell<bool>,
+    finds: Cell<Option<device::Look>>,
 }
 
 /// What the engine and the callback both touch, without waiting.
@@ -311,7 +311,7 @@ impl Output {
             #[cfg(test)]
             renderer: std::cell::RefCell::new(renderer),
             #[cfg(test)]
-            lost: Cell::new(false),
+            finds: Cell::new(None),
         })
     }
 
@@ -320,15 +320,17 @@ impl Output {
         &self.opened
     }
 
-    /// The chosen device went away, or went and came back, and the system
-    /// has the sound play elsewhere without the stream being told. This
-    /// asks the sound server.
-    pub(super) fn is_lost(&self) -> bool {
+    /// Looks for the chosen device: it may go, or go and come back, and the
+    /// system have the sound play elsewhere without the stream being told.
+    /// This asks the sound server.
+    pub(super) fn look(&self) -> device::Look {
         #[cfg(test)]
-        if self.lost.get() {
-            return true;
+        if let Some(look) = self.finds.get() {
+            return look;
         }
-        self.place.as_ref().is_some_and(device::Place::is_gone)
+        self.place
+            .as_ref()
+            .map_or(device::Look::There, device::Place::look)
     }
 
     /// Lets go of the device.
@@ -419,7 +421,7 @@ impl Output {
         Self {
             stream: None,
             renderer: std::cell::RefCell::new(Renderer::new(shared.clone(), format)),
-            lost: Cell::new(false),
+            finds: Cell::new(None),
             shared,
             format,
             opened,
@@ -435,9 +437,9 @@ impl Output {
         renderer.render(data);
     }
 
-    /// The device goes, and only a question tells.
-    pub(super) fn lose_device(&self) {
-        self.lost.set(true);
+    /// What a look for the device finds from now on.
+    pub(super) fn have_found(&self, look: device::Look) {
+        self.finds.set(Some(look));
     }
 
     /// The device breaks.

@@ -35,8 +35,9 @@ pub(crate) struct Device {
 /// A device that is there, and what it is best opened with.
 pub(super) struct Found {
     pub(super) device: cpal::Device,
-    /// What it calls itself.
-    pub(super) name: String,
+    /// What it calls itself, when it could be asked. The system's default is
+    /// not: it goes wherever the system has it go.
+    pub(super) name: Option<String>,
     pub(super) config: cpal::StreamConfig,
     pub(super) sample_format: cpal::SampleFormat,
     /// How long opening it may take, where that has to be bounded.
@@ -46,14 +47,10 @@ pub(super) struct Found {
 }
 
 impl Found {
-    fn of(device: cpal::Device) -> Result<Self, String> {
+    fn of(device: cpal::Device, name: Option<String>) -> Result<Self, String> {
         let supported = device
             .default_output_config()
             .map_err(|error| format!("audio output: {error}"))?;
-        let name = device
-            .description()
-            .map(|description| description.name().to_owned())
-            .unwrap_or_default();
         Ok(Self {
             name,
             sample_format: supported.sample_format(),
@@ -65,13 +62,22 @@ impl Found {
     }
 }
 
+/// What a device calls itself, as `described`. One that goes as it is asked
+/// panics in CPAL on Windows, which would end the thread that plays.
+fn name_of(
+    described: impl FnOnce() -> Result<cpal::DeviceDescription, cpal::Error>,
+) -> Option<String> {
+    let described = std::panic::catch_unwind(std::panic::AssertUnwindSafe(described));
+    Some(described.ok()?.ok()?.name().to_owned())
+}
+
 /// The device of the id `chosen` or, with none, the system's default.
 pub(super) fn find(chosen: Option<&str>) -> Result<Found, String> {
     let Some(id) = chosen else {
         let device = host(SYSTEM)?
             .default_output_device()
             .ok_or_else(|| "no audio output device".to_owned())?;
-        return Found::of(device);
+        return Found::of(device, None);
     };
     let id: cpal::DeviceId = id.parse().map_err(|error| format!("audio output: {error}"))?;
     #[cfg(target_os = "linux")]
@@ -85,7 +91,8 @@ fn by_id(id: &cpal::DeviceId) -> Result<Found, String> {
     let device = host(id.host())?
         .device_by_id(id)
         .ok_or_else(|| "the audio output device is not connected".to_owned())?;
-    Found::of(device)
+    let name = name_of(|| device.description());
+    Found::of(device, name)
 }
 
 fn host(id: HostId) -> Result<cpal::Host, String> {
@@ -106,7 +113,7 @@ pub(crate) fn list() -> Vec<Device> {
             .filter_map(|device| {
                 Some(Device {
                     id: device.id().ok()?.to_string(),
-                    name: device.description().ok()?.name().to_owned(),
+                    name: name_of(|| device.description())?,
                 })
             })
             .collect())
@@ -134,13 +141,37 @@ fn told_apart(mut devices: Vec<Device>) -> Vec<Device> {
     devices
 }
 
+/// Tries `play` on the chosen device and, when that comes to nothing, on
+/// the system's default.
+pub(super) fn or_default<T>(
+    chosen: Option<&str>,
+    mut play: impl FnMut(Option<&str>) -> Result<T, String>,
+) -> Result<T, String> {
+    match play(chosen) {
+        Err(_) if chosen.is_some() => play(None),
+        played => played,
+    }
+}
+
+/// What one look for a chosen device finds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Look {
+    There,
+    /// It went and came back, and is another one to the system: what
+    /// played on it does not any more.
+    Back,
+    /// Not there now. A headset that changes its profile is gone for a
+    /// moment too.
+    Gone,
+}
+
 /// Only Linux's sound servers move a stream without a word.
 #[cfg(not(target_os = "linux"))]
 pub(super) enum Place {}
 
 #[cfg(not(target_os = "linux"))]
 impl Place {
-    pub(super) fn is_gone(&self) -> bool {
+    pub(super) fn look(&self) -> Look {
         match *self {}
     }
 }
@@ -162,7 +193,7 @@ mod server {
 
     use pulseaudio::{Client, ClientError, protocol::PulseError};
 
-    use super::{Device, Found};
+    use super::{Device, Found, Look};
 
     /// How long the server may take to answer, and to take a stream.
     const PATIENCE: Duration = Duration::from_secs(2);
@@ -187,10 +218,15 @@ mod server {
         /// The server moves the streams of a sink that goes to another one,
         /// and CPAL passes over its word on that. A server that does not
         /// answer tells nothing: the stream itself breaks then.
-        pub(in crate::audio) fn is_gone(&self) -> bool {
-            match index_of(&self.name) {
-                Ok(index) => index != self.index,
-                Err(error) => is_missing(&error),
+        pub(in crate::audio) fn look(&self) -> Look {
+            self.found(&index_of(&self.name))
+        }
+
+        fn found(&self, index: &Result<u32, ClientError>) -> Look {
+            match index {
+                Ok(index) if *index != self.index => Look::Back,
+                Err(error) if is_missing(error) => Look::Gone,
+                _ => Look::There,
             }
         }
     }
@@ -310,6 +346,19 @@ mod server {
         use super::*;
 
         #[test]
+        fn a_look_tells_a_sink_that_is_gone_from_one_that_is_back_and_no_answer_from_both() {
+            let place = Place {
+                name: c"headset".to_owned(),
+                index: 7,
+            };
+            assert_eq!(place.found(&Ok(7)), Look::There);
+            assert_eq!(place.found(&Ok(9)), Look::Back);
+            let missing = ClientError::ServerError(PulseError::NoEntity);
+            assert_eq!(place.found(&Err(missing)), Look::Gone);
+            assert_eq!(place.found(&Err(ClientError::Disconnected)), Look::There);
+        }
+
+        #[test]
         fn an_answer_from_another_thread_is_waited_for() {
             let (sender, receiver) = tokio::sync::oneshot::channel();
             let asked = std::thread::spawn(move || {
@@ -341,6 +390,29 @@ mod tests {
         let names: Vec<_> = listed.iter().map(|device| device.name.as_str()).collect();
         assert_eq!(names, ["USB Audio", "Headphones", "USB Audio (2)"]);
         assert_eq!(listed[2].id, "c");
+    }
+
+    #[test]
+    fn a_device_that_panics_as_it_is_asked_its_name_has_none() {
+        let named = cpal::DeviceDescriptionBuilder::new("Headphones").build();
+        assert_eq!(name_of(|| Ok(named)).as_deref(), Some("Headphones"));
+        assert_eq!(name_of(|| panic!("could not open property store")), None);
+        let gone = cpal::ErrorKind::DeviceNotAvailable;
+        assert_eq!(name_of(|| Err(gone.into())), None);
+    }
+
+    #[test]
+    fn what_does_not_play_on_the_chosen_device_plays_on_the_default_once() {
+        let mut tried = Vec::new();
+        let mut play = |device: Option<&str>| {
+            tried.push(device.map(str::to_owned));
+            // There, and yet no stream opens on it.
+            device.is_none().then_some(()).ok_or("busy".to_owned())
+        };
+        assert_eq!(or_default(Some("usb"), &mut play), Ok(()));
+        assert_eq!(or_default(None, &mut play), Ok(()));
+        assert_eq!(tried, [Some("usb".to_owned()), None, None]);
+        assert_eq!(or_default(None, |_| Err::<(), _>("none".to_owned())), Err("none".to_owned()));
     }
 
     #[test]

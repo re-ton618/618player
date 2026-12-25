@@ -69,7 +69,10 @@ pub(crate) fn play(chime: Chime, volume: u8, output: Option<String>) {
     let spawned = std::thread::Builder::new()
         .name("chime".to_owned())
         .spawn(move || {
-            if let Err(error) = play_now(chime, gain, output.as_deref()) {
+            let played = device::or_default(output.as_deref(), |output| {
+                play_now(chime, gain, output)
+            });
+            if let Err(error) = played {
                 crate::platform::report_error(&format!("A sound failed to play: {error}"));
             }
         });
@@ -78,9 +81,9 @@ pub(crate) fn play(chime: Chime, volume: u8, output: Option<String>) {
     }
 }
 
-/// Plays `chime` on the chosen output device or, when it is not there, on
-/// the system's default, its samples scaled by `gain`, and returns once it
-/// was heard.
+/// Plays `chime` on the chosen output device or, with none chosen, on the
+/// system's default, its samples scaled by `gain`, and returns once it was
+/// heard.
 fn play_now(chime: Chime, gain: f32, output: Option<&str>) -> Result<(), String> {
     let device::Found {
         device,
@@ -88,10 +91,7 @@ fn play_now(chime: Chime, gain: f32, output: Option<&str>) -> Result<(), String>
         sample_format,
         patience,
         ..
-    } = device::find(output).or_else(|error| match output {
-        Some(_) => device::find(None),
-        None => Err(error),
-    })?;
+    } = device::find(output)?;
     let format = Format {
         rate: config.sample_rate,
         channels: usize::from(config.channels),
