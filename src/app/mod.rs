@@ -12,6 +12,7 @@ mod input;
 mod interruption;
 mod keybinds;
 mod layout;
+mod leveling;
 mod listening;
 mod listing;
 mod lists;
@@ -468,6 +469,8 @@ enum Message {
     ViewPickClosed,
     /// The user asked for a newer version of the app (the Settings tab).
     CheckForUpdatesPressed,
+    /// A playlist file was asked for, or what was asked of one came back.
+    Playlists(playlists::Message),
     /// The Playlists tab is to show the playlist of this id.
     PlaylistChosen(i64),
     /// The naming prompt is to ask for a new playlist's name; the
@@ -589,6 +592,8 @@ enum Message {
     },
     /// The sleep timer was set or called off, or is to look at the clock.
     SleepTimer(sleep_timer::Message),
+    /// Songs are to play as loud as each other (the Settings tab).
+    Leveling(leveling::Message),
     /// The sound was taken from outside the app, or is its own again.
     Interruption(interruption::Message),
     /// The tag editor was asked for or used, or what it asked for came
@@ -604,6 +609,9 @@ enum Effect {
     LoadArtwork(playback::ArtworkRequest),
     /// Reads the artwork the Playlists tab shows.
     LoadPlaylistArtwork(playlists::ArtworkRequest),
+    /// Reads or writes a playlist file; what came of it comes back as a
+    /// [`playlists::Message`].
+    PlaylistFile(playlists::FileRequest),
     /// Reads the current track's lyrics.
     LoadLyrics(lyrics::Request),
     /// What looking up lyrics asks for.
@@ -758,6 +766,8 @@ enum Effect {
     SaveDeletion(deletion::Mode),
     /// Keeps how the volume is shown for the next launch.
     SaveVolumeStyle(volume_style::Style),
+    /// Keeps how songs are evened out for the next launch.
+    SaveLeveling(crate::library::Leveling),
     /// Keeps whether the seek bar is a waveform for the next launch.
     SaveWaveform(bool),
     /// Keeps the user's keys for the next launch.
@@ -873,6 +883,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     effects.extend(model.sync_duplicates());
     effects.extend(mixes_tab::sync(model));
     effects.extend(model.sync_queued());
+    effects.extend(leveling::sync(model));
     effects.extend(model.sync_playlist_artwork());
     effects.extend(model.sync_lyrics());
     effects.extend(lyrics_lookup::sync(model));
@@ -941,6 +952,10 @@ impl Model {
                     // The open mix may be another than it was, or gone.
                     self.mark_stale(Listing::Mix);
                 }
+                LibraryEvent::Loudness { whole, gains } => {
+                    self.playback.leveling.take(whole, gains);
+                }
+                LibraryEvent::Scan(scan) => self.playback.leveling.scanned(scan),
                 LibraryEvent::Exported(done) => {
                     if let Err(error) = &done {
                         eprintln!("Listening history export failed: {error}");
@@ -954,6 +969,9 @@ impl Model {
                     if self.playlists.chosen().map(|playlist| playlist.id) != shown {
                         return vec![Effect::ScrollToTop(Listing::Playlist)];
                     }
+                }
+                LibraryEvent::PlaylistImported { ticket, made } => {
+                    self.playlists.imported(ticket, made);
                 }
                 LibraryEvent::Duplicates(found) => duplicates::found(self, found),
                 LibraryEvent::DuplicatesMerged(merged) => {
@@ -1431,6 +1449,7 @@ impl Model {
                 Err(why) => self.backup.said = Some(backup::Said::Failed(kind, why)),
             },
             Message::CheckForUpdatesPressed => return vec![Effect::CheckForUpdates],
+            Message::Playlists(message) => return playlists::update(self, message),
             Message::PlaylistChosen(id) => {
                 if self.playlists.choose(id) {
                     self.mark_stale(Listing::Playlist);
@@ -1642,6 +1661,7 @@ impl Model {
             // the room to be left.
             Message::Closing => return self.room.close(),
             Message::SleepTimer(message) => return sleep_timer::update(self, message),
+            Message::Leveling(message) => return leveling::update(self, message),
             Message::Interruption(message) => return interruption::update(self, message),
         }
 
@@ -1742,6 +1762,7 @@ impl Model {
             volume_style,
             waveform,
             equalizer,
+            leveling,
             listen_percent,
             albums,
             artists,
@@ -1764,6 +1785,7 @@ impl Model {
         self.waveform = waveform;
         self.keybinds = keybinds;
         self.playback.set_listen_percent(listen_percent);
+        effects.extend(leveling::choose(self, leveling));
         self.albums.preferences = albums;
         self.albums.mark_stale();
         self.artists.preferences = artists;
@@ -1834,6 +1856,7 @@ impl Model {
             ..Self::default()
         };
         model.playback.set_listen_percent(listening::saved());
+        model.playback.leveling.restore(leveling::saved());
         model.albums.preferences = albums::saved();
         model.artists.preferences = artists::saved();
         match tab_store::load() {
@@ -2631,7 +2654,7 @@ mod tests {
         effects
             .iter()
             .find_map(|effect| match effect {
-                Effect::Player(audio::Command::Load { ticket, path }) => {
+                Effect::Player(audio::Command::Load { ticket, path, .. }) => {
                     Some((*ticket, path.clone()))
                 }
                 _ => None,
@@ -3206,7 +3229,7 @@ mod tests {
     /// The ticket and the path of the file queued among `effects`.
     fn queued(effects: &[Effect]) -> Option<(u64, PathBuf)> {
         effects.iter().find_map(|effect| match effect {
-            Effect::Player(audio::Command::Queue { ticket, path }) => Some((*ticket, path.clone())),
+            Effect::Player(audio::Command::Queue { ticket, path, .. }) => Some((*ticket, path.clone())),
             _ => None,
         })
     }
@@ -5305,7 +5328,7 @@ mod tests {
                     continue;
                 };
                 match command {
-                    audio::Command::Load { ticket, path }
+                    audio::Command::Load { ticket, path, .. }
                     | audio::Command::Cue { ticket, path, .. } => {
                         self.queued = None;
                         if self.broken.contains(path) {
@@ -5318,7 +5341,7 @@ mod tests {
                             self.loaded = Some((*ticket, path.clone()));
                         }
                     }
-                    audio::Command::Queue { ticket, path } => {
+                    audio::Command::Queue { ticket, path, .. } => {
                         self.go_on_if_racing();
                         if self.loaded.is_some() {
                             self.queued = Some((*ticket, path.clone()));
@@ -5342,6 +5365,7 @@ mod tests {
                     | audio::Command::Stream { .. }
                     | audio::Command::QueueStream { .. }
                     | audio::Command::Follow { .. }
+                    | audio::Command::Level { .. }
                     | audio::Command::Volume(_)
                     | audio::Command::Hush(_)
                     | audio::Command::Equalizer(_) => {}
@@ -5582,6 +5606,7 @@ mod tests {
             volume_style: volume_style::Style::default(),
             waveform: true,
             equalizer: equalizer::State::default(),
+            leveling: crate::library::Leveling::Album,
             listen_percent: app.playback.listen_percent(),
             albums: albums::Preferences::default(),
             artists: artists::Preferences::default(),
@@ -5605,6 +5630,8 @@ mod tests {
             })
             .collect();
         assert_eq!(added, [PathBuf::from("/more music")]);
+        assert_eq!(app.playback.leveling.chosen(), crate::library::Leveling::Album);
+        assert!(effects.contains(&Effect::Library(LibraryCommand::ScanLoudness(true))));
         assert_eq!(
             app.backup.said,
             Some(backup::Said::Imported(backup::Kind::Share))
