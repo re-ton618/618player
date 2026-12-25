@@ -38,6 +38,7 @@
 
 mod link;
 mod reactions;
+pub(crate) mod succession;
 mod wire;
 
 pub(crate) use reactions::{Reacted, Reaction, Reactions, MOST_PLAYS, MOST_REACTED};
