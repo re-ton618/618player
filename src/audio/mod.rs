@@ -1,5 +1,5 @@
 //! Playback: decodes one file at a time and plays it on the system's
-//! default output. UI-free; the app drives it with [`Command`]s and learns
+//! default output, or on the device the user chose. UI-free; the app drives it with [`Command`]s and learns
 //! what happened from [`Event`]s. The file is one of the user's own or,
 //! for a guest of a room, one its host sends, played as it arrives
 //! ([`Arriving`]) and kept where the host is in it ([`Timeline`]).
@@ -17,6 +17,7 @@ pub(crate) mod arriving;
 mod chime;
 mod convert;
 mod decoder;
+mod device;
 mod engine;
 pub(crate) mod equalizer;
 /// How loud a whole file is, for playing songs as loud as each other.
@@ -31,6 +32,11 @@ use std::time::{Duration, Instant};
 
 pub(crate) use arriving::Arriving;
 pub(crate) use chime::{Chime, play as play_chime};
+#[cfg_attr(
+    target_os = "android",
+    allow(unused_imports, reason = "a phone's system switches its outputs")
+)]
+pub(crate) use device::{Device, list as output_devices};
 
 /// What the app asks of the engine. A `ticket` names the load, the queued
 /// file or the seek it comes with; every [`Event`] carries the latest one
@@ -107,6 +113,11 @@ pub(crate) enum Command {
     Hush(Hush),
     /// What the equalizer plays from now on.
     Equalizer(equalizer::Curve),
+    /// The output device to play on ([`Device::id`]), or the system's
+    /// default. What plays goes on there from where it is. While a chosen
+    /// device is not there the system's default plays, and the device is
+    /// tried again at the next track and at [`Command::Play`].
+    Output(Option<String>),
     /// Drops the loaded file.
     Stop,
 }
@@ -133,8 +144,8 @@ impl Hush {
     }
 }
 
-/// What the engine reports of the file that is heard: the one loaded or
-/// queued with `ticket`, or sought in with it.
+/// What the engine reports of the file that is heard, the one loaded or
+/// queued with `ticket` or sought in with it, and of the output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Event {
     /// The file opened or, queued, began to be heard as the one before it
@@ -152,6 +163,27 @@ pub(crate) enum Event {
     /// A room's track is not heard for now, as what it takes has not
     /// arrived; or is heard again.
     Waiting { ticket: u64, waiting: bool },
+    /// This output plays from now on; or still does, as the chosen device
+    /// is not there.
+    Output(Opened),
+}
+
+/// An output as it was really opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Opened {
+    /// What the chosen device calls itself, when it could be asked: none for
+    /// the system's default, which goes wherever the system has it go.
+    #[allow(dead_code, reason = "told for what shows the output's format")]
+    pub(crate) device: Option<String>,
+    /// The chosen device this is ([`Device::id`]): none for the system's
+    /// default, which also plays while the chosen one is not there.
+    pub(crate) chosen: Option<String>,
+    /// The frames a second it is given.
+    #[allow(dead_code, reason = "told for what shows the output's format")]
+    pub(crate) rate: u32,
+    /// What it is given its samples as.
+    #[allow(dead_code, reason = "told for what shows the output's format")]
+    pub(crate) sample: cpal::SampleFormat,
 }
 
 /// Where a room's track is: `position` of it is heard at `at`, and what
