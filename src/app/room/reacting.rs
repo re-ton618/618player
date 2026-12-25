@@ -1,0 +1,155 @@
+//! The reactions to what plays in a room, as the app has them: the host's
+//! record of its last plays, which every guest is told the whole of, and
+//! what a song's row shows of a play's ([`Badge`]).
+
+use crate::platform::room::{Member, Reacted, Reaction, Reactions, MOST_PLAYS, MOST_REACTED};
+
+/// What the user is called among them, where a line begins with it.
+const YOU: &str = "You";
+/// The most names a badge tells one by one.
+const MOST_NAMED: usize = 12;
+
+/// The last plays of the room this player hosts, the last one last, each
+/// with what the people of the room made of it, the first to react first.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct Plays(Vec<(u64, Vec<Reacted>)>);
+
+impl Plays {
+    /// The play of this number begins: nobody reacted to it yet, and the
+    /// first of too many is reacted to no more.
+    pub(super) fn begins(&mut self, play: u64) {
+        if self.0.len() >= MOST_PLAYS {
+            self.0.remove(0);
+        }
+        self.0.push((play, Vec::new()));
+    }
+
+    pub(super) fn of(&self, play: u64) -> Option<&Vec<Reacted>> {
+        self.0.iter().find(|(number, _)| *number == play).map(|(_, by)| by)
+    }
+
+    /// What `member` made of `play` is `reactions` now: the whole of what
+    /// everybody did, when that is news. None for a play that is reacted
+    /// to no more, or never was.
+    pub(super) fn react(
+        &mut self,
+        play: u64,
+        member: Member,
+        reactions: Reactions,
+    ) -> Option<Vec<Reacted>> {
+        let (_, by) = self.0.iter_mut().find(|(number, _)| *number == play)?;
+        let known = by.iter().position(|reacted| reacted.member.id == member.id);
+        match known {
+            Some(index) if by[index].reactions == reactions => return None,
+            Some(index) if reactions.is_empty() => drop(by.remove(index)),
+            Some(index) => by[index].reactions = reactions,
+            None if reactions.is_empty() || by.len() >= MOST_REACTED => return None,
+            None => by.push(Reacted { member, reactions }),
+        }
+        Some(by.clone())
+    }
+}
+
+/// What `me` made of a play.
+pub(super) fn of(by: &[Reacted], me: Option<u64>) -> Reactions {
+    let mine = by.iter().find(|reacted| me.is_some() && reacted.member.id == me);
+    mine.map(|reacted| reacted.reactions).unwrap_or_default()
+}
+
+/// A reaction a play has, as its song's row shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::app) struct Badge {
+    pub(in crate::app) reaction: Reaction,
+    /// What those are called who have it: the user, and then the first to
+    /// react first.
+    who: Vec<String>,
+    /// This player's user is among them.
+    pub(in crate::app) mine: bool,
+}
+
+impl Badge {
+    pub(in crate::app) fn count(&self) -> usize {
+        self.who.len()
+    }
+
+    /// Who has it, in words.
+    pub(in crate::app) fn says(&self) -> String {
+        let (named, more) = self.who.split_at(self.who.len().min(MOST_NAMED));
+        match (named, more.len()) {
+            ([], _) => String::new(),
+            ([one], 0) => one.clone(),
+            ([rest @ .., last], 0) => format!("{} and {last}", rest.join(", ")),
+            (named, 1) => format!("{} and 1 other", named.join(", ")),
+            (named, more) => format!("{} and {more} others", named.join(", ")),
+        }
+    }
+}
+
+/// The badges of a play that `by` reacted to, in the reactions' order.
+/// `me` is this player's own number, and `mine` what it said last, which
+/// may not have come back from the host yet.
+pub(super) fn badges(by: &[Reacted], me: Option<u64>, mine: Option<Reactions>) -> Vec<Badge> {
+    let mine = mine.unwrap_or_else(|| of(by, me));
+    let others = |reacted: &&Reacted| me.is_none() || reacted.member.id != me;
+    let badge = |reaction| {
+        let you = mine.has(reaction).then(|| YOU.to_owned());
+        let has = by.iter().filter(others).filter(|reacted| reacted.reactions.has(reaction));
+        let who = you.into_iter().chain(has.map(|reacted| reacted.member.name.clone()));
+        let who: Vec<String> = who.collect();
+        (!who.is_empty()).then(|| Badge {
+            reaction,
+            who,
+            mine: mine.has(reaction),
+        })
+    };
+    Reaction::ALL.into_iter().filter_map(badge).collect()
+}
+
+/// One badge, of one guest.
+#[cfg(test)]
+pub(in crate::app) fn test_badges() -> Vec<Badge> {
+    badges(&[], None, Some(Reactions::default().toggled(Reaction::Fire)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_badge_says_who_has_it_and_how_many_more() {
+        let says = |people: usize| {
+            let by: Vec<Reacted> = (1..=people)
+                .map(|id| Reacted {
+                    member: Member {
+                        id: Some(id as u64),
+                        name: format!("P{id}"),
+                    },
+                    reactions: Reactions::default().toggled(Reaction::Wow),
+                })
+                .collect();
+            let [badge] = &badges(&by, None, None)[..] else {
+                panic!("not one badge");
+            };
+            assert_eq!((badge.count(), badge.mine), (people, false));
+            badge.says()
+        };
+        assert_eq!(says(1), "P1");
+        assert_eq!(says(2), "P1 and P2");
+        assert_eq!(says(3), "P1, P2 and P3");
+        assert!(says(MOST_NAMED).ends_with("P11 and P12"));
+        assert!(says(MOST_NAMED + 1).ends_with("P12 and 1 other"));
+        assert!(says(MOST_NAMED + 5).ends_with("P12 and 5 others"));
+        assert_eq!(badges(&[], None, None), []);
+        // Taken back before the host said so, it is there no more.
+        let mine = Some(Reactions::default());
+        let fire = Reactions::default().toggled(Reaction::Fire);
+        let told = Reacted {
+            member: Member {
+                id: Some(1),
+                name: "Ada".to_owned(),
+            },
+            reactions: fire,
+        };
+        assert_eq!(badges(&[told], Some(1), mine), []);
+    }
+}

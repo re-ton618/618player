@@ -15,25 +15,17 @@ use std::path::PathBuf;
 
 use nsh_core::prelude::SharedString;
 
-use super::playback::Transport;
+use super::tag_saves::{self, OPEN_FILES_ARE_HELD, Save, refusal};
 use super::view::file_name;
-use super::{Effect, Model, room, thumbnails};
+use super::{Effect, Model, room};
 use crate::library::tag_writer::{
     Change, Cover, CoverKind, Date, Edit, Inspected, Outcome, Tags, WriteError,
 };
-use crate::library::{LibraryCommand, TagEdit, TagsWritten, Track};
+use crate::library::{TagEdit, TagsWritten, Track};
 
 /// Whether this build edits tags at all. A phone's music is not this
 /// player's to write: Android hands it the files to read only.
 pub(super) const OFFERED: bool = !cfg!(target_os = "android");
-/// Whether a file that is open cannot be replaced: Windows', which is how
-/// a save puts the new file in the old one's place.
-const OPEN_FILES_ARE_HELD: bool = cfg!(target_os = "windows");
-
-const HELD: &str = "It is loaded to play, and Windows replaces no file that is open. Stop it or \
-                    play something else, then save.";
-const ROOM_FILE: &str = "It is a file of the room, which goes when the room does.";
-const ABSENT: &str = "Its file is not there.";
 /// The files a notice or a report names, at most; the rest are counted.
 const MOST_NAMED: usize = 4;
 
@@ -246,7 +238,8 @@ pub(super) struct Editor {
     cover_refused: Option<String>,
     /// The files that were not sent to be written, and why.
     skipped: Vec<Line>,
-    /// How far the save is, while there is one.
+    /// The save that is being written, and how far it is.
+    save: Option<u64>,
     progress: Progress,
     report: Vec<Line>,
     /// How many of the files are written, as of when they were last
@@ -309,25 +302,6 @@ pub(crate) enum Message {
     SavePressed,
     /// Cancel, Escape, a press outside, or Close once it is done.
     Closed,
-}
-
-/// Why the tags of `track` are not edited at all, when they are not:
-/// what the library and the player know of it without reading its file.
-/// `held` is whether a file that is open cannot be replaced.
-fn refusal(model: &Model, track: &Track, held: bool) -> Option<&'static str> {
-    if !track.present {
-        return Some(ABSENT);
-    }
-    if room::holds_file(&track.path) {
-        return Some(ROOM_FILE);
-    }
-    let loaded = model.playback.transport() != Transport::Stopped
-        && model.current_track().is_some_and(|current| current.id == track.id);
-    let queued = model
-        .playback
-        .queued()
-        .is_some_and(|(_, path)| path == track.path);
-    (held && (loaded || queued)).then_some(HELD)
 }
 
 /// Whether a menu offers to edit the tags of `track`: not on a phone, not
@@ -497,6 +471,7 @@ fn open(model: &mut Model, heading: Option<String>, tracks: Vec<i64>, several: b
         cover: CoverChange::Keep,
         cover_refused: None,
         skipped: Vec::new(),
+        save: None,
         progress: Progress { done: 0, total: 0 },
         report: Vec::new(),
         writable: 0,
@@ -523,113 +498,89 @@ fn save(model: &mut Model) -> Vec<Effect> {
         model.tag_editor.editor = None;
         return Vec::new();
     }
-    // A track may have come to play since the editor opened.
-    let refused: Vec<Option<String>> = editor
+    let edits = editor
         .targets
         .iter()
-        .map(|target| {
-            let known = model.track_positions.get(&target.track);
-            let track = known.map(|&position| &model.tracks[position]);
-            match track {
-                Some(track) => refusal(model, track, OPEN_FILES_ARE_HELD).map(str::to_owned),
-                None => Some(ABSENT.to_owned()),
-            }
-            .or_else(|| target.unwritable.clone())
+        .filter(|target| target.unwritable.is_none())
+        .map(|target| TagEdit {
+            track: target.track,
+            edit: edit.clone(),
         })
         .collect();
+    // A track may have come to play since the editor opened.
+    let Save {
+        ticket,
+        refused,
+        effects,
+    } = tag_saves::save(model, edits);
+    let refused: HashMap<i64, &str> = refused.into_iter().collect();
     let editor = model.tag_editor.editor.as_mut().expect("the editor is open");
-    let mut edits = Vec::new();
-    editor.skipped.clear();
-    for (target, refused) in editor.targets.iter().zip(refused) {
-        match refused {
-            Some(why) => editor.skipped.push(Line {
+    editor.skipped = editor
+        .targets
+        .iter()
+        .filter_map(|target| {
+            let why = target.unwritable.as_deref().or_else(|| refused.get(&target.track).copied())?;
+            Some(Line {
                 name: target.name().into(),
                 written: false,
-                said: why.into(),
-            }),
-            None => edits.push(TagEdit {
-                track: target.track,
-                edit: edit.clone(),
-            }),
-        }
-    }
-    if edits.is_empty() {
+                said: why.to_owned().into(),
+            })
+        })
+        .collect();
+    if ticket.is_none() {
         let report = std::mem::take(&mut editor.skipped);
         editor.done(report);
-        return Vec::new();
+        return effects;
     }
     editor.stage = Stage::Saving;
+    editor.save = ticket;
     editor.progress = Progress {
         done: 0,
-        total: edits.len(),
+        total: editor.targets.len() - editor.skipped.len(),
     };
-    vec![Effect::Library(LibraryCommand::WriteTags(edits))]
+    effects
 }
 
-/// The library is `done` files into a write of `total`: the editor says
-/// so while it saves, as every write is its own then; nothing else has
-/// tags written, and it does not close before its save has ended.
-pub(super) fn writing(model: &mut Model, done: usize, total: usize) {
+/// The library is `done` files into the write `ticket` of `total`: the
+/// editor says so while that one is its own.
+pub(super) fn writing(model: &mut Model, ticket: u64, done: usize, total: usize) {
     if let Some(editor) = model.tag_editor.editor.as_mut()
-        && editor.stage == Stage::Saving
+        && editor.save == Some(ticket)
     {
         editor.progress = Progress { done, total };
     }
 }
 
-/// The library wrote tags, for the editor or for whoever else asked: the
-/// covers that are kept of the files a cover was written into are read
-/// again, and the editor closes when all it sent was written, else says
-/// what was not. The tracks themselves come as every change of the
-/// library does.
-pub(super) fn written(model: &mut Model, written: Vec<TagsWritten>) -> Vec<Effect> {
-    let mut covers = thumbnails::Written::default();
-    for file in &written {
-        if file.cover_changed && file.result == Ok(Outcome::Written) {
-            covers.note(file.track, &file.album);
-            // Its tags may have been read again already, and say another
-            // album: its cover is asked for under that one now.
-            if let Some(&position) = model.track_positions.get(&file.track) {
-                covers.note(file.track, model.tracks[position].album_identity());
-            }
-        }
-    }
-    let mut effects = Vec::new();
-    if !covers.is_empty() {
-        model.playlists.forget_art();
-        effects.push(Effect::ForgetCovers(covers));
-    }
+/// The library ended the write `ticket`: where it is the editor's, that
+/// closes when all it sent was written, else says what was not.
+pub(super) fn written(model: &mut Model, ticket: u64, written: &[TagsWritten]) {
     let Some(editor) = model.tag_editor.editor.as_mut() else {
-        return effects;
+        return;
     };
-    if editor.stage != Stage::Saving {
-        return effects;
+    if editor.save != Some(ticket) {
+        return;
     }
+    editor.save = None;
     let mut targets: HashMap<i64, &Target> = HashMap::with_capacity(editor.targets.len());
     for target in &editor.targets {
         // A track that is there twice is named as it is first.
         targets.entry(target.track).or_insert(target);
     }
-    // A write of files that are not all its own is another's.
-    let lines = written.iter().map(|file| {
+    let mut report = std::mem::take(&mut editor.skipped);
+    report.extend(written.iter().filter_map(|file| {
         let name = targets.get(&file.track)?.name();
         let (written, said) = match &file.result {
             Ok(Outcome::Written) => (true, "Written.".to_owned()),
             Ok(Outcome::Unchanged) => (true, "It said all of it already.".to_owned()),
-            Err(WriteError::Unwritable(why) | WriteError::Invalid(why)) => (false, why.clone()),
             Err(WriteError::Failed(why)) => (false, format!("The write failed: {why}")),
+            Err(error) => (false, error.to_string()),
         };
         Some(Line {
             name: name.into(),
             written,
             said: said.into(),
         })
-    });
-    let Some(lines) = lines.collect::<Option<Vec<_>>>() else {
-        return effects;
-    };
-    let mut report = std::mem::take(&mut editor.skipped);
-    report.extend(lines);
+    }));
     if report.iter().all(|line| line.written) {
         model.tag_editor.editor = None;
     } else {
@@ -637,7 +588,6 @@ pub(super) fn written(model: &mut Model, written: Vec<TagsWritten>) -> Vec<Effec
         report.sort_by_key(|line| line.written);
         editor.done(report);
     }
-    effects
 }
 
 impl Editor {
@@ -880,6 +830,9 @@ impl Editor {
             track_total: number(Field::TrackTotal)?,
             disc_number: number(Field::DiscNumber)?,
             disc_total: number(Field::DiscTotal)?,
+            // Looked up, not typed: the editor has no field of them.
+            recording_id: Change::Keep,
+            release_id: Change::Keep,
             cover: match &self.cover {
                 CoverChange::Keep => Change::Keep,
                 CoverChange::Set { cover, .. } => Change::Set(cover.clone()),
@@ -976,8 +929,9 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::app::{Message as AppMessage, update as update_app};
-    use crate::library::{LibraryEvent, Playlist, test_track};
+    use crate::app::tag_saves::{ABSENT, HELD, ROOM_FILE};
+    use crate::app::{Message as AppMessage, thumbnails, update as update_app};
+    use crate::library::{LibraryCommand, LibraryEvent, Playlist, test_track};
 
     fn app(count: i64) -> Model {
         let mut app = Model::default();
@@ -1030,7 +984,7 @@ mod tests {
         effects
             .iter()
             .find_map(|effect| match effect {
-                Effect::Library(LibraryCommand::WriteTags(edits)) => Some(edits.clone()),
+                Effect::Library(LibraryCommand::WriteTags { edits, .. }) => Some(edits.clone()),
                 _ => None,
             })
             .unwrap_or_default()
@@ -1089,12 +1043,26 @@ mod tests {
         })
     }
 
+    /// The save the editor waits for; another's once it waits for none.
+    fn ticket(app: &Model) -> u64 {
+        app.tag_editor.editor().and_then(|editor| editor.save).unwrap_or(u64::MAX)
+    }
+
     fn told(app: &mut Model, files: Vec<TagsWritten>) -> Vec<Effect> {
-        update_app(app, AppMessage::LibraryEvent(LibraryEvent::TagsWritten(files)))
+        let event = LibraryEvent::TagsWritten {
+            ticket: ticket(app),
+            written: files,
+            undoable: false,
+        };
+        update_app(app, AppMessage::LibraryEvent(event))
     }
 
     fn told_writing(app: &mut Model, done: usize, total: usize) {
-        let event = LibraryEvent::TagsWriting { done, total };
+        let event = LibraryEvent::TagsWriting {
+            ticket: ticket(app),
+            done,
+            total,
+        };
         let _ = update_app(app, AppMessage::LibraryEvent(event));
     }
 

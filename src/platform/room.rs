@@ -37,7 +37,10 @@
 //! nothing of it is said, and every file is sent.
 
 mod link;
+mod reactions;
 mod wire;
+
+pub(crate) use reactions::{Reacted, Reaction, Reactions, MOST_PLAYS, MOST_REACTED};
 
 use std::fmt;
 use std::io;
@@ -159,9 +162,14 @@ pub(crate) struct Song {
 pub(crate) struct Member {
     /// The room's number for them, which nobody else in it gets, not after
     /// they left either: a guest's is the link's own for it, from 1 on, and
-    /// 0 is the host's. None by a host from before its members had one.
+    /// [`Self::HOST`] the host's. None by a host from before its members had one.
     pub(crate) id: Option<u64>,
     pub(crate) name: String,
+}
+
+impl Member {
+    /// The host's number.
+    pub(crate) const HOST: u64 = 0;
 }
 
 #[cfg(test)]
@@ -316,6 +324,12 @@ pub(crate) enum Command {
     /// arrives as any other does, in the middle of the track too. What
     /// came of it comes back as [`Heard::Owned`].
     Own { track: u32, mine: Option<Mine> },
+    /// What everybody in this player's room made of the play of this
+    /// number, all of it, for the guests whose players know of reactions.
+    Reacted { play: u64, by: Vec<Reacted> },
+    /// What this player's user makes of the play of this number in the room
+    /// it is in, all of it.
+    React { play: u64, reactions: Reactions },
     /// Whether this player's guests may keep what plays, from now on.
     Keeping(bool),
     /// Whether the guest `peer` of this player's room may ask for tracks of
@@ -370,6 +384,16 @@ pub(crate) enum Heard {
     Carrying { size: u64, sent: bool },
     /// To the host: someone asking, or a guest, is gone.
     Left(u64),
+    /// To the host: what its guest `peer` makes of the play of this number,
+    /// all of it.
+    Reacted {
+        peer: u64,
+        play: u64,
+        reactions: Reactions,
+    },
+    /// To a guest: what everybody in the room made of the play of this
+    /// number, all of it.
+    Reactions { play: u64, by: Vec<Reacted> },
     /// To a guest: what plays in the room now, and who is in it.
     Told(Programme),
     /// To a guest: the cover of what plays in the room now, or that what
@@ -453,6 +477,8 @@ pub(crate) struct Entered {
     /// This player's own number in the room ([`Member::id`]). None by a
     /// host from before its members had one.
     pub(crate) me: Option<u64>,
+    /// The host takes reactions to what plays.
+    pub(crate) reacts: bool,
 }
 
 #[cfg(test)]
@@ -465,6 +491,7 @@ impl Entered {
             sound: true,
             keeping: true,
             me: Some(1),
+            reacts: true,
         }
     }
 }

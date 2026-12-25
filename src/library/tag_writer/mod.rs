@@ -7,7 +7,7 @@
 //! or is cleared ([`Change`]): a field nobody named cannot be written by
 //! mistake, and clearing one is not leaving it alone.
 //!
-//! [`write`] never writes into the file it is given. It reads the tags
+//! A write ([`Undo::write`]) never writes into the file it is given. It reads the tags
 //! from the file, then reads the file whole, once, for the copy and the
 //! comparison: what it read is written beside the file with its new tags
 //! (the copy, written once), the copy is read back (its tags are to be
@@ -25,20 +25,28 @@
 //! nothing of is written back as it was read. A file whose tags cannot be
 //! written back whole is not written at all ([`WriteError::Unwritable`]),
 //! and [`inspect_all`] says so before anyone types.
+//!
+//! What a batch of edits changed can be taken back while its [`Undo`] is
+//! kept.
 
 mod audio;
 mod formats;
 mod replace;
 #[cfg(test)]
 mod tests;
+mod undo;
 
 use std::collections::HashMap;
 use std::fmt;
+use std::fs::Metadata;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 pub(crate) use replace::remove_abandoned_copy;
+pub(crate) use undo::Undo;
+use undo::{Kept, Left, Shelf};
 
 /// The bytes of a cover that is embedded, at most: what a FLAC picture
 /// block holds, less what else is in one.
@@ -224,6 +232,11 @@ pub(crate) struct Edit {
     pub(crate) track_total: Change<u32>,
     pub(crate) disc_number: Change<u32>,
     pub(crate) disc_total: Change<u32>,
+    /// The MusicBrainz ids of the recording and of the release, a UUID
+    /// each, as the player reads them. The id of the track on its release,
+    /// which other programs write beside them, is neither.
+    pub(crate) recording_id: Change<String>,
+    pub(crate) release_id: Change<String>,
     pub(crate) cover: Change<Cover>,
 }
 
@@ -258,6 +271,8 @@ impl Edit {
             album_artist: several(&self.album_artist),
             genre: several(&self.genre),
             composer: several(&self.composer),
+            recording_id: tidy(&self.recording_id),
+            release_id: tidy(&self.release_id),
             ..self.clone()
         }
     }
@@ -313,12 +328,16 @@ pub(crate) enum WriteError {
     Invalid(String),
     /// The write was tried and did not come through.
     Failed(String),
+    /// The file is not as the save that is taken back left it: it is not
+    /// that save's any more.
+    Changed,
 }
 
 impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unwritable(why) | Self::Invalid(why) | Self::Failed(why) => f.write_str(why),
+            Self::Changed => f.write_str("The file changed since its tags were saved."),
         }
     }
 }
@@ -387,12 +406,6 @@ pub(crate) fn is_copy(path: &Path) -> bool {
         .is_some()
 }
 
-/// Changes the tags of the file at `path` as `edit` says, and nothing
-/// else of it. The file is replaced whole or not at all.
-pub(crate) fn write(path: &Path, edit: &Edit) -> Result<Outcome, WriteError> {
-    write_with(path, edit, &Hooks::default())
-}
-
 /// What a test has happen or fail in the middle of a write. By default
 /// nothing happens, and the copy is put in the file's place by a rename.
 struct Hooks<'a> {
@@ -415,34 +428,62 @@ impl Default for Hooks<'_> {
     }
 }
 
-/// [`write`], with what a test has happen or fail given.
-fn write_with(path: &Path, edit: &Edit, hooks: &Hooks) -> Result<Outcome, WriteError> {
-    guarded(|| written(path, edit, hooks)).unwrap_or_else(|| {
-        Err(WriteError::Failed(
-            "Its tags could not be worked out.".to_owned(),
-        ))
-    })
+/// Changes the tags of the file at `path` as `edit` says, and nothing
+/// else of it. The file is replaced whole or not at all. With `shelf`,
+/// what takes the edit back is kept, its pictures there: none of a file
+/// that was not written, nor where it could not be kept.
+fn write(
+    path: &Path,
+    edit: &Edit,
+    shelf: Option<&mut Shelf>,
+    hooks: &Hooks,
+) -> Result<(Outcome, Option<Kept>), WriteError> {
+    guarded(|| written(path, edit, shelf, hooks)).unwrap_or_else(|| Err(gave_up()))
 }
 
-fn written(path: &Path, edit: &Edit, hooks: &Hooks) -> Result<Outcome, WriteError> {
-    let failed = |error: std::io::Error| WriteError::Failed(error.to_string());
-    let edit = edit.tidied();
+/// Gives the file at `path` back the tags it had before the edit `kept`
+/// is of, unless something else was done to it since.
+fn take_back(path: &Path, kept: &Kept, shelf: &mut Shelf, hooks: &Hooks) -> Result<(), WriteError> {
+    guarded(|| taken_back(path, kept, shelf, hooks)).unwrap_or_else(|| Err(gave_up()))
+}
+
+fn gave_up() -> WriteError {
+    WriteError::Failed("Its tags could not be worked out.".to_owned())
+}
+
+fn failed(error: std::io::Error) -> WriteError {
+    WriteError::Failed(error.to_string())
+}
+
+fn written(
+    path: &Path,
+    edit: &Edit,
+    shelf: Option<&mut Shelf>,
+    hooks: &Hooks,
+) -> Result<(Outcome, Option<Kept>), WriteError> {
+    let mut edit = edit.tidied();
     if edit.is_empty() {
-        return Ok(Outcome::Unchanged);
+        return Ok((Outcome::Unchanged, None));
     }
-    // A link is followed: the file it names is the one replaced.
-    let real = std::fs::canonicalize(path).map_err(failed)?;
-    let before = std::fs::metadata(&real).map_err(failed)?;
-    let kind = formats::kind(&real).map_err(WriteError::Unwritable)?;
-    let (mut loaded, lossy) = formats::load(&real, kind).map_err(WriteError::Unwritable)?;
-    if let Some(why) = lossy {
-        return Err(WriteError::Unwritable(why));
+    for id in [&mut edit.recording_id, &mut edit.release_id] {
+        if let Change::Set(id) = id {
+            *id = musicbrainz_id(id).ok_or_else(|| {
+                WriteError::Invalid(format!("\u{201c}{id}\u{201d} is no MusicBrainz id."))
+            })?;
+        }
     }
-    let was = loaded.snapshot();
-    loaded.apply(&edit).map_err(WriteError::Invalid)?;
-    let wanted = loaded.snapshot();
+    let mut file = Opened::at(path)?;
+    let was = file.loaded.snapshot();
+    // What cannot be kept, for want of room on the disk, is no reason not
+    // to write: what is kept already leaves that room to the file.
+    let before = shelf.and_then(|shelf| {
+        let before = file.loaded.before(&edit, shelf);
+        before.inspect_err(|_| shelf.clear()).ok()
+    });
+    file.loaded.apply(&edit).map_err(WriteError::Invalid)?;
+    let wanted = file.loaded.snapshot();
     if wanted == was {
-        return Ok(Outcome::Unchanged);
+        return Ok((Outcome::Unchanged, None));
     }
     // Both are sorted: what the edit does not name is to be in the second
     // as it was read, before any of it was put in another form.
@@ -452,54 +493,132 @@ fn written(path: &Path, edit: &Edit, hooks: &Hooks) -> Result<Outcome, WriteErro
     if was.iter().any(lost) {
         return Err(WriteError::Unwritable(CHANGES_OTHERS.to_owned()));
     }
-    if let Some(why) = replace::unwritable(&real) {
-        return Err(WriteError::Unwritable(why));
-    }
+    let modified = file.metadata.modified().ok();
+    let real = file.path.clone();
+    file.replace(|read_back| read_back == wanted, None, hooks)?;
+    let kept = before.and_then(|before| {
+        Some(Kept {
+            before,
+            said: undo::whole(&was),
+            modified,
+            left: Left::of(&std::fs::metadata(&real).ok()?, undo::whole(&wanted)),
+        })
+    });
+    Ok((Outcome::Written, kept))
+}
 
-    // Whether the folder takes a copy is told by making it there.
-    let mut scratch = replace::Scratch::empty(&real).map_err(|error| {
-        match replace::refused_by_folder(&error) {
-            Some(why) => WriteError::Unwritable(why),
-            None => failed(error),
+fn taken_back(
+    path: &Path,
+    kept: &Kept,
+    shelf: &mut Shelf,
+    hooks: &Hooks,
+) -> Result<(), WriteError> {
+    let mut file = Opened::at(path)?;
+    if !kept.left.is(&file.metadata) || undo::whole(&file.loaded.snapshot()) != kept.left.said {
+        return Err(WriteError::Changed);
+    }
+    file.loaded.put_back(&kept.before, shelf).map_err(failed)?;
+    file.replace(
+        |read_back| undo::whole(read_back) == kept.said,
+        kept.modified,
+        hooks,
+    )
+}
+
+/// The MusicBrainz id `text` is, a UUID in small letters; none when it is
+/// anything else, as a list of them. The library tells albums apart by a
+/// release's, whatever it says.
+fn musicbrainz_id(text: &str) -> Option<String> {
+    super::identity::recording_id(text).filter(|id| id.eq_ignore_ascii_case(text))
+}
+
+/// A file whose tags are read, to be written with others.
+struct Opened {
+    /// Where it is itself, not a link to it.
+    path: PathBuf,
+    /// Of before it was read.
+    metadata: Metadata,
+    kind: formats::Kind,
+    loaded: formats::Loaded,
+}
+
+impl Opened {
+    fn at(path: &Path) -> Result<Self, WriteError> {
+        // A link is followed: the file it names is the one replaced.
+        let path = std::fs::canonicalize(path).map_err(failed)?;
+        let metadata = std::fs::metadata(&path).map_err(failed)?;
+        let kind = formats::kind(&path).map_err(WriteError::Unwritable)?;
+        let (loaded, lossy) = formats::load(&path, kind).map_err(WriteError::Unwritable)?;
+        if let Some(why) = lossy {
+            return Err(WriteError::Unwritable(why));
         }
-    })?;
-    // The tags were read from the file above. Here it is read whole,
-    // once: the copy is written from what was read, and is to sound as
-    // what was read does.
-    let original = std::fs::read(&real).map_err(failed)?;
-    let mut copy = scratch.holding(&original);
-    loaded
-        .save(&mut copy)
-        .map_err(|error| WriteError::Failed(error.to_string()))?;
-    copy.end().map_err(failed)?;
-    scratch.settle().map_err(failed)?;
-    (hooks.copied)(scratch.path());
+        Ok(Self {
+            path,
+            metadata,
+            kind,
+            loaded,
+        })
+    }
 
-    // The copy is read as any file is: it is to say what was meant, and
-    // sound as the file does.
-    let (read_back, lossy) = formats::load(scratch.path(), kind).map_err(|error| {
-        WriteError::Failed(format!("What was written does not read back: {error}"))
-    })?;
-    if lossy.is_some() || read_back.snapshot() != wanted {
-        return Err(WriteError::Unwritable(CHANGES_OTHERS.to_owned()));
+    /// Puts a copy with the tags as they are here in the file's place,
+    /// once what it says, read back, is what was `meant`. It is as old as
+    /// `modified` says, else new.
+    fn replace(
+        mut self,
+        meant: impl FnOnce(&[formats::Said]) -> bool,
+        modified: Option<SystemTime>,
+        hooks: &Hooks,
+    ) -> Result<(), WriteError> {
+        let real = &self.path;
+        if let Some(why) = replace::unwritable(real) {
+            return Err(WriteError::Unwritable(why));
+        }
+
+        // Whether the folder takes a copy is told by making it there.
+        let mut scratch = replace::Scratch::empty(real).map_err(|error| {
+            match replace::refused_by_folder(&error) {
+                Some(why) => WriteError::Unwritable(why),
+                None => failed(error),
+            }
+        })?;
+        // The tags were read from the file above. Here it is read whole,
+        // once: the copy is written from what was read, and is to sound as
+        // what was read does.
+        let original = std::fs::read(real).map_err(failed)?;
+        let mut copy = scratch.holding(&original);
+        self.loaded
+            .save(&mut copy)
+            .map_err(|error| WriteError::Failed(error.to_string()))?;
+        copy.end().map_err(failed)?;
+        scratch.settle().map_err(failed)?;
+        (hooks.copied)(scratch.path());
+
+        // The copy is read as any file is: it is to say what was meant, and
+        // sound as the file does.
+        let (read_back, lossy) = formats::load(scratch.path(), self.kind).map_err(|error| {
+            WriteError::Failed(format!("What was written does not read back: {error}"))
+        })?;
+        if lossy.is_some() || !meant(&read_back.snapshot()) {
+            return Err(WriteError::Unwritable(CHANGES_OTHERS.to_owned()));
+        }
+        let extension = real.extension().and_then(|extension| extension.to_str());
+        if !audio::same(&original, scratch.path(), extension) {
+            return Err(WriteError::Failed(
+                "What was written does not sound as the file does.".to_owned(),
+            ));
+        }
+        (hooks.meanwhile)();
+        // Another program may have written the file since it was read: what
+        // it wrote is not this copy's to replace.
+        let now = std::fs::metadata(real).map_err(failed)?;
+        let before = &self.metadata;
+        if now.len() != before.len() || now.modified().ok() != before.modified().ok() {
+            return Err(WriteError::Failed(
+                "The file changed while its tags were written.".to_owned(),
+            ));
+        }
+        scratch.replace(real, before, modified, hooks.put).map_err(failed)
     }
-    let extension = real.extension().and_then(|extension| extension.to_str());
-    if !audio::same(&original, scratch.path(), extension) {
-        return Err(WriteError::Failed(
-            "What was written does not sound as the file does.".to_owned(),
-        ));
-    }
-    (hooks.meanwhile)();
-    // Another program may have written the file since it was read: what
-    // it wrote is not this copy's to replace.
-    let now = std::fs::metadata(&real).map_err(failed)?;
-    if now.len() != before.len() || now.modified().ok() != before.modified().ok() {
-        return Err(WriteError::Failed(
-            "The file changed while its tags were written.".to_owned(),
-        ));
-    }
-    scratch.replace(&real, &before, hooks.put).map_err(failed)?;
-    Ok(Outcome::Written)
 }
 
 /// Runs `doing`; none when it gave up (a panic of a reader): a file that
