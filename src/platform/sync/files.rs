@@ -12,6 +12,7 @@
 //! only then goes into the library ([`Spot::put`]).
 
 use std::collections::hash_map::{Entry, HashMap};
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
@@ -408,9 +409,16 @@ impl Shelf {
         for folder in devices {
             for file in fs::read_dir(folder.path()).into_iter().flatten().flatten() {
                 let path = file.path();
-                if path.extension().is_some_and(|extension| extension == place::COPYING) {
-                    place::clear_copy(&path);
-                    continue;
+                match path.extension().and_then(OsStr::to_str) {
+                    Some(place::COPYING) => {
+                        place::clear_copy(&path);
+                        continue;
+                    }
+                    Some(place::NAMING) => {
+                        place::clear_name(&path);
+                        continue;
+                    }
+                    _ => {}
                 }
                 let age = file
                     .metadata()

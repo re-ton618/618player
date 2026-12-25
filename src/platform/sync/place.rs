@@ -24,6 +24,8 @@ const MOST_ALIKE: u32 = 99;
 const COPY: &str = "618part";
 /// What the note of where a copy is written ends with, beside what arrived.
 pub(super) const COPYING: &str = "copying";
+/// And that of a name an empty file has taken for one that arrived.
+pub(super) const NAMING: &str = "naming";
 
 /// A place in the library: a folder and a name nothing may have yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,7 +107,8 @@ impl Spot {
         let mut paths = self.paths();
         let mut path = paths.next();
         while let Some(to) = path {
-            match name_anew(copy.as_ref().map_or(partial, |copy| &copy.path), &to) {
+            let from = copy.as_ref().map_or(partial, |copy| &copy.path);
+            match name_anew(from, &to, &partial.with_extension(NAMING)) {
                 Ok(()) => {
                     settle(&self.folder);
                     let _ = fs::remove_file(partial);
@@ -128,8 +131,8 @@ impl Spot {
 /// Gives the file at `from` the name `to`, when nothing has it: in one step
 /// where a file may have two names, as nothing is ever written over then.
 /// Elsewhere (a FAT drive, a phone's shared folders) an empty file takes the
-/// name first, and `from` then the place of that one.
-fn name_anew(from: &Path, to: &Path) -> io::Result<()> {
+/// name first, and `from` then the place of that one ([`take_name`]).
+fn name_anew(from: &Path, to: &Path, note: &Path) -> io::Result<()> {
     match fs::hard_link(from, to) {
         Ok(()) => return fs::remove_file(from),
         Err(error)
@@ -140,10 +143,44 @@ fn name_anew(from: &Path, to: &Path) -> io::Result<()> {
         {
             return Err(error);
         }
-        Err(_) => {}
+        Err(_) => take_name(from, to, note),
     }
-    OpenOptions::new().write(true).create_new(true).open(to)?;
-    fs::rename(from, to).inspect_err(|_| drop(fs::remove_file(to)))
+}
+
+/// [`name_anew`], where a file has one name only. A run that ends between
+/// the two steps leaves an empty file there: which one is said in `note`
+/// first, for the next run to take away ([`clear_name`]).
+fn take_name(from: &Path, to: &Path, note: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    write_note(note, to)?;
+    let made = OpenOptions::new().write(true).create_new(true).open(to);
+    let named = made.and_then(|_| {
+        fs::rename(from, to).inspect_err(|_| drop(fs::remove_file(to)))
+    });
+    let _ = fs::remove_file(note);
+    named
+}
+
+/// Says in `note` that something of this run's is at `path`.
+fn write_note(note: &Path, path: &Path) -> io::Result<()> {
+    fs::write(note, path.as_os_str().as_encoded_bytes())
+}
+
+/// What a note says, which was written here, by this system's own rule for
+/// paths.
+fn read_note(note: &Path) -> Option<PathBuf> {
+    let path = fs::read(note).ok()?;
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        std::ffi::OsString::from_vec(path)
+    };
+    #[cfg(not(unix))]
+    let path = String::from_utf8(path).ok()?;
+    Some(path.into())
 }
 
 /// Has the folder's own word of a new name reach the disk, where a folder
@@ -171,7 +208,7 @@ impl Copy {
             path: copy_path(partial, folder),
             note: partial.with_extension(COPYING),
         };
-        fs::write(&copy.note, copy.path.as_os_str().as_encoded_bytes())?;
+        write_note(&copy.note, &copy.path)?;
         let _ = fs::remove_file(&copy.path);
         let mut to = OpenOptions::new().write(true).create_new(true).open(&copy.path)?;
         io::copy(&mut File::open(partial)?, &mut to)?;
@@ -214,13 +251,23 @@ fn volume(folder: &Path) -> Option<PathBuf> {
 /// note: only a file named as [`copy_path`] names one.
 pub(super) fn clear_copy(note: &Path) {
     let mark = note.file_stem().and_then(OsStr::to_str).unwrap_or_default();
-    if let Ok(path) = fs::read(note) {
-        // It was written here, by this system's own rule.
-        let path = PathBuf::from(String::from_utf8_lossy(&path).into_owned());
+    if let Some(path) = read_note(note) {
         let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
         if !mark.is_empty() && name.ends_with(&format!("{mark}.{COPY}")) {
             let _ = fs::remove_file(&path);
         }
+    }
+    let _ = fs::remove_file(note);
+}
+
+/// Takes away the empty file a run that ended left under a name it was
+/// giving, which `note` is of, and the note: only one with nothing in it.
+pub(super) fn clear_name(note: &Path) {
+    if let Some(path) = read_note(note)
+        && is_supported_audio(&path)
+        && fs::symlink_metadata(&path).is_ok_and(|there| there.is_file() && there.len() == 0)
+    {
+        let _ = fs::remove_file(&path);
     }
     let _ = fs::remove_file(note);
 }
@@ -364,8 +411,9 @@ mod tests {
         assert!(copy.path.starts_with(&library) && !is_supported_audio(&copy.path));
         let note = copy.note.clone();
         let path = copy.path.clone();
-        name_anew(&copy.path, &library.join("One.mp3")).unwrap();
-        assert!(name_anew(&partial, &library.join("One.mp3")).is_err());
+        let naming = partial.with_extension(NAMING);
+        name_anew(&copy.path, &library.join("One.mp3"), &naming).unwrap();
+        assert!(name_anew(&partial, &library.join("One.mp3"), &naming).is_err());
         drop(copy);
         assert!(!note.exists() && !path.exists() && partial.exists());
 
@@ -378,6 +426,42 @@ mod tests {
         fs::write(&note, library.join("One.mp3").as_os_str().as_encoded_bytes()).unwrap();
         clear_copy(&note);
         assert!(!note.exists() && library.join("One.mp3").exists());
+    }
+
+    #[test]
+    fn where_files_have_one_name_only_no_empty_song_is_left_behind() {
+        let folder = tempfile::tempdir().unwrap();
+        let (partial, song) = (folder.path().join("ab-cd.part"), folder.path().join("One.mp3"));
+        let note = partial.with_extension(NAMING);
+        fs::write(&partial, b"sent").unwrap();
+        take_name(&partial, &song, &note).unwrap();
+        assert_eq!(fs::read(&song).unwrap(), b"sent");
+        assert!(!partial.exists() && !note.exists());
+        // One that is there stays, and so does an empty one of the user's.
+        let empty = folder.path().join("Two.mp3");
+        fs::write(&empty, b"").unwrap();
+        fs::write(&partial, b"sent").unwrap();
+        for there in [&song, &empty] {
+            let error = take_name(&partial, there, &note).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            assert!(!note.exists() && partial.exists());
+        }
+        // Nor is one left where the last step fails.
+        let gone = folder.path().join("Three.mp3");
+        assert!(take_name(&folder.path().join("none"), &gone, &note).is_err());
+        assert!(!gone.exists() && !note.exists());
+        // And nothing is begun that could not be told of first.
+        assert!(take_name(&partial, &gone, &folder.path().join("none/note")).is_err());
+        assert!(!gone.exists() && partial.exists());
+
+        // The run ended before that step: the next takes the empty one away.
+        // It ended after it: the song is whole, and stays.
+        write_note(&note, &empty).unwrap();
+        clear_name(&note);
+        assert!(!empty.exists() && !note.exists());
+        write_note(&note, &song).unwrap();
+        clear_name(&note);
+        assert!(song.exists() && !note.exists());
     }
 
     #[test]
