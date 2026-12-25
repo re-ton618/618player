@@ -464,7 +464,7 @@ pub(super) fn refresh(model: &mut Model) {
     }
     let folders = tree.folders_in(state.open.as_deref());
     let search = Search::of(&model.search_query);
-    state.shown = if matches!(search, Search::Everything) {
+    state.shown = if search.finds_everything() {
         folders.to_vec()
     } else {
         let found = |song: usize| search.finds(&model.tracks[song]);
@@ -878,6 +878,13 @@ mod tests {
         assert_eq!(listed(&app), ["one.flac"]);
         let _ = press(&mut app, Message::Opened(None));
         assert_eq!(listed(&app), ["empty/ 0", "music/ 7"]);
+        // A filter is of the songs, once it says something.
+        search(&mut app, "title:");
+        assert_eq!(listed(&app), ["empty/ 0", "music/ 7"]);
+        search(&mut app, "title:middle plays:0");
+        assert_eq!(listed(&app), ["music/ 7"]);
+        search(&mut app, "title:middle plays:1");
+        assert_eq!(notice(&app), Some("Nothing in here matches the search."));
     }
 
     #[test]

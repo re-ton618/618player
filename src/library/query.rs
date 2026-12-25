@@ -249,6 +249,13 @@ impl Search {
         }
     }
 
+    /// Whether nothing was typed that holds anything back.
+    pub(crate) fn finds_everything(&self) -> bool {
+        self.filters.is_none()
+            && self.without.is_empty()
+            && self.words.iter().all(|words| matches!(words, Words::Everything))
+    }
+
     /// Whether `track` is what was typed, be its file there or not.
     pub(crate) fn finds(&self, track: &Track) -> bool {
         self.words.iter().all(|words| words.finds(track))
