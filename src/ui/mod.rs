@@ -30,6 +30,7 @@ mod icons;
 mod menus;
 mod panel;
 mod progress;
+mod question;
 mod rows;
 mod scrollbar;
 mod scrolling;
@@ -47,6 +48,7 @@ pub(crate) use menus::{
 };
 pub(crate) use panel::{window_panel, window_view, PanelFit};
 pub(crate) use progress::{progress_fill, progress_line};
+pub(crate) use question::{ask, asking, questions, tell, Question};
 pub(crate) use rows::{
     accent_button, asked_row, button, choice, choices_row, field, label_column_row, section_title,
     select_once_open, select_text, wrap, Field,
@@ -120,12 +122,13 @@ pub(crate) fn chrome_glyph(icon: Icon, icon_size: f32, label: &'static str, tone
 
 /// A fitted label cell of a bar: 12pt muted text, inset 12.
 pub(crate) fn chrome_text_button(
-    label: &'static str,
+    label: impl Into<SharedString>,
     on_press: impl Fn() + 'static,
 ) -> ButtonElement {
+    let label = label.into();
     chrome_states!(nsh_base::button())
         .px(px(LABEL_CELL_PADDING))
-        .accessibility_label(label)
+        .accessibility_label(label.clone())
         .on_press(on_press)
         .child(cell_label(label))
 }
@@ -136,16 +139,33 @@ pub(crate) fn chrome_accent_button(
     label: &'static str,
     on_press: impl Fn() + 'static,
 ) -> ButtonElement {
+    answer_button(label.into(), || theme().primary, on_press)
+}
+
+/// A [`chrome_accent_button`] in the destructive color: what it does is
+/// not to happen by accident.
+pub(crate) fn chrome_danger_button(
+    label: SharedString,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
+    answer_button(label, || theme().destructive, on_press)
+}
+
+fn answer_button(
+    label: SharedString,
+    color: fn() -> AdaptiveColor,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
     chrome_states!(nsh_base::button())
         .px(px(LABEL_CELL_PADDING))
-        .accessibility_label(label)
+        .accessibility_label(label.clone())
         .on_press(on_press)
         .child(
             text(label)
                 .text_size(px(12.0))
                 .number_of_lines(1)
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().primary),
+                .text_color(color),
         )
 }
 
@@ -159,8 +179,8 @@ pub(crate) fn chrome_text_glyph(label: &'static str) -> View {
         .child(cell_label(label))
 }
 
-fn cell_label(label: &'static str) -> Text {
-    text(label)
+fn cell_label(label: impl Into<SharedString>) -> Text {
+    text(label.into())
         .text_size(px(12.0))
         .number_of_lines(1)
         .text_color(move || theme().muted_foreground)
