@@ -66,7 +66,7 @@ fn seek_bars(store: Store) -> View {
 #[cfg(not(target_os = "android"))]
 fn quality_box(store: Store) -> View {
     let border = move || theme().border;
-    let shown = store.select(|model| model.quality_box);
+    let shown = store.select(|model| model.quality.shown);
     let choice = move |label, on: bool| {
         ui::choice(
             label,

@@ -142,8 +142,8 @@ pub(crate) struct Model {
     /// Whether the seek bar is drawn as the shape of the track's sound
     /// (the Settings tab).
     waveform: bool,
-    /// Whether the playback bar has the quality box (the Settings tab).
-    quality_box: bool,
+    /// The quality box of the playback bar (the Settings tab).
+    quality: quality::State,
     /// The keys that work the workspace and the playback (the Settings
     /// tab).
     keybinds: keybinds::Keybinds,
@@ -246,7 +246,7 @@ impl Default for Model {
             volume_style: volume_style::Style::default(),
             output_device: output_device::State::default(),
             waveform: false,
-            quality_box: true,
+            quality: quality::State::default(),
             keybinds: keybinds::Keybinds::default(),
             rebinding: None,
             opening: None,
@@ -918,6 +918,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     effects.extend(lyrics_lookup::sync(model));
     effects.extend(model.sync_mornye());
     effects.extend(room::sync(model));
+    model.quality.follow(&effects);
     effects.extend(model.save_session(closing));
     if leaves_room {
         effects.push(Effect::AwaitRoomLeft);
@@ -1444,8 +1445,8 @@ impl Model {
                 }
             }
             Message::QualityBoxChosen(shown) => {
-                if self.quality_box != shown {
-                    self.quality_box = shown;
+                if self.quality.shown != shown {
+                    self.quality.shown = shown;
                     return vec![Effect::SaveQualityBox(shown)];
                 }
             }
@@ -1817,7 +1818,7 @@ impl Model {
         self.deletion = deletion;
         self.volume_style = volume_style;
         self.waveform = waveform;
-        self.quality_box = quality_box;
+        self.quality.shown = quality_box;
         self.keybinds = keybinds;
         self.playback.set_listen_percent(listen_percent);
         effects.extend(leveling::choose(self, leveling));
@@ -1883,7 +1884,7 @@ impl Model {
             volume_style: volume_style::saved(),
             output_device: output_device::State::restored(),
             waveform: waveform::saved(),
-            quality_box: quality::saved(),
+            quality: quality::State::restored(quality::saved()),
             keybinds: keybinds::saved(),
             backup: backup::Status {
                 last: backup::last_backup(),
@@ -4829,7 +4830,7 @@ mod tests {
         let _ = update(&mut app, linked(received));
         assert_eq!(details(&app).field("ROOM", "File"), Some("Received"));
         // Not told of its own track's in its place.
-        assert_eq!(quality::shown(&app), None);
+        assert_eq!(quality::lines(&app), None);
         assert_eq!(lyrics::current_lyrics(&app), lyrics::Shown::Reading);
 
         // Read, it tells the rest of itself, as another player's word.
@@ -4869,8 +4870,8 @@ mod tests {
         assert_eq!(shown.field("TRACK", "Track"), Some("3 of 12"));
         assert_eq!(shown.field("TRACK", "Length"), Some("3:05"));
         assert_eq!(shown.field("AUDIO", "Bitrate"), Some("900 kbps"));
-        let fine = quality::shown(&app).expect("its file was read");
-        assert_eq!(fine.lines, ["FLAC", "16-BIT"]);
+        assert_eq!(quality::lines(&app).expect("its file was read"), ["FLAC", "16-BIT"]);
+        let fine = quality::told(&app).expect("its file was read");
         assert!(fine.changed.iter().any(|(name, _)| *name == "Speed"));
         assert_eq!(shown.field("ROOM", "Size"), Some("2.0 KB"));
         assert_eq!(shown.field("FILE", "Name"), None);
@@ -4891,6 +4892,7 @@ mod tests {
         let _ = update(&mut app, Message::TrackPressed(Listing::Library, 2));
         let shown = details(&app);
         assert_ne!(&*shown.title, "One");
+        assert_eq!(quality::told(&app).map(|told| told.changed), Some(Vec::new()));
         assert_eq!(shown.field("ROOM", "Host"), None);
         assert_eq!(lyrics::current_line(&app), None);
     }

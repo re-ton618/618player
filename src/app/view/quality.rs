@@ -7,7 +7,7 @@ use nsh_base::{popover, theme, OpenChangeReason, PopoverEvent};
 use nsh_core::prelude::*;
 
 use crate::app::quality::{self, Line, Quality};
-use crate::app::store::store;
+use crate::app::store::{store, Store};
 use crate::ui::caption;
 
 /// Room for "320 KBPS" and "176.4 KHZ".
@@ -27,13 +27,14 @@ const ROW_TEXT_SIZE: f32 = 11.0;
 
 /// The box, with its left edge; nothing while there is nothing to say.
 pub(super) fn quality_box() -> impl IntoElement {
-    let quality = store().select(quality::shown);
-    when(computed(move || quality.with(Option::is_some)), move || {
-        shown_box(quality)
+    let store = store();
+    let lines = store.select(quality::lines);
+    when(computed(move || lines.with(Option::is_some)), move || {
+        shown_box(store, lines)
     })
 }
 
-fn shown_box(quality: Memo<Option<Quality>>) -> impl IntoElement {
+fn shown_box(store: Store, lines: Memo<Option<[String; 2]>>) -> impl IntoElement {
     let open = signal(false);
     // A press opened it, not the pointer: it stays until it is dismissed.
     let held = signal(false);
@@ -43,8 +44,8 @@ fn shown_box(quality: Memo<Option<Quality>>) -> impl IntoElement {
     };
     let line = move |at: usize| {
         move || {
-            quality.with(|quality| {
-                let line = quality.as_ref().map(|quality| quality.lines[at].clone());
+            lines.with(|lines| {
+                let line = lines.as_ref().map(|lines| lines[at].clone());
                 SharedString::from(line.unwrap_or_default())
             })
         }
@@ -102,13 +103,20 @@ fn shown_box(quality: Memo<Option<Quality>>) -> impl IntoElement {
                 .border_1()
                 .border_color(move || theme().border)
         })
-        .child(dynamic(move || {
-            quality.with(|quality| {
-                quality
-                    .as_ref()
-                    .map(|quality| told(quality).into_element())
-            })
-        }))
+        // Followed only while it is seen.
+        .child(dynamic(move || open.get().then(|| panel(store).into_element())))
+}
+
+/// What is told of what plays, as it changes.
+fn panel(store: Store) -> View {
+    let quality = store.select(quality::told);
+    view().w_full().child(dynamic(move || {
+        quality.with(|quality| {
+            quality
+                .as_ref()
+                .map(|quality| told(quality).into_element())
+        })
+    }))
 }
 
 /// All that is told of it, a section each; one with nothing to say is left

@@ -91,7 +91,7 @@ pub(super) fn playback_bar() -> impl IntoElement {
     let side = store.select(|model| {
         side_width(
             volume_control::width(model.volume_style),
-            model.quality_box && model.room.in_a_room(),
+            model.quality.shown && model.room.in_a_room(),
         )
     });
     let left = view()
