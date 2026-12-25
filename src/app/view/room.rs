@@ -835,7 +835,8 @@ fn person_menu(store: Store, peer: u64, trust: &Trust, offer: Option<HostingOffe
             });
         }))
     });
-    Some(view().self_stretch().flex_shrink_0().child(menu))
+    // A row, for the trigger to be as tall as it.
+    Some(view().self_stretch().flex_row().flex_shrink_0().child(menu))
 }
 
 /// A person's row: what is said of them, on one line and whole on hover;
@@ -1554,7 +1555,8 @@ fn song_menu(store: Store, shown: Memo<Option<Row>>) -> impl IntoElement {
                     view().children(lines.collect::<Vec<_>>()).into_element()
                 }))
             }));
-        view().h_full().flex_shrink_0().child(menu)
+        // A row, for the trigger to be as tall as it.
+        view().h_full().flex_row().flex_shrink_0().child(menu)
     })
 }
 
