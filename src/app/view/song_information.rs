@@ -277,7 +277,7 @@ impl Details {
             .iter()
             .chain(&quality)
             .cloned()
-            .chain(lead.channels.map(channels).map(tag))
+            .chain(lead.channels.map(channel_layout).map(tag))
             .collect();
         let format = tags
             .iter()
@@ -347,7 +347,7 @@ impl Section {
                     lead.bit_depth.map(|bits| format!("{bits}-bit")),
                     false,
                 ),
-                ("Channels", lead.channels.map(channels), false),
+                ("Channels", lead.channels.map(channel_layout), false),
                 (
                     "Bitrate",
                     bitrate_kbps.map(|kbps| format!("{kbps} kbps")),
@@ -367,7 +367,8 @@ fn of_total(number: Option<u32>, total: Option<u32>) -> Option<String> {
     })
 }
 
-fn channels(count: u8) -> String {
+/// How many channels, as a listener names them.
+pub(in crate::app) fn channel_layout(count: u8) -> String {
     match count {
         1 => "Mono".to_owned(),
         2 => "Stereo".to_owned(),
@@ -774,6 +775,6 @@ mod tests {
         assert_eq!(sample_rate(44_100), "44.1 kHz");
         assert_eq!(sample_rate(48_000), "48 kHz");
         assert_eq!(sample_rate(22_050), "22.05 kHz");
-        assert_eq!(channels(6), "6 channels");
+        assert_eq!(channel_layout(6), "6 channels");
     }
 }

@@ -25,7 +25,7 @@ const LIST_MAX_HEIGHT: f32 = 360.0;
 const LIST_OFFSET: f32 = 1.0;
 
 /// Appearance: the theme, and how the playback bar shows the position
-/// and (a computer's) the volume.
+/// and (a computer's) the volume and the quality.
 pub(super) fn page(store: Store) -> View {
     let page = view()
         .w_full()
@@ -36,7 +36,9 @@ pub(super) fn page(store: Store) -> View {
         .child(section_title("Playback bar"))
         .child(seek_bars(store));
     #[cfg(not(target_os = "android"))]
-    let page = page.child(volume_styles(store));
+    let page = page
+        .child(volume_styles(store))
+        .child(quality_box(store));
     page
 }
 
@@ -57,6 +59,26 @@ fn seek_bars(store: Store) -> View {
     label_column_row("Seek bar")
         .child(bar("Line", false))
         .child(bar("Waveform", true))
+}
+
+/// Whether the playback bar has the box that tells how fine what plays is.
+/// A computer's: a phone's bar has badges for that.
+#[cfg(not(target_os = "android"))]
+fn quality_box(store: Store) -> View {
+    let border = move || theme().border;
+    let shown = store.select(|model| model.quality_box);
+    let choice = move |label, on: bool| {
+        ui::choice(
+            label,
+            move || shown.get() == on,
+            move || store.dispatch(Message::QualityBoxChosen(on)),
+        )
+        .border_l_1()
+        .border_color(border)
+    };
+    label_column_row("Quality box")
+        .child(choice("Off", false))
+        .child(choice("On", true))
 }
 
 /// "Theme", then at the right end, fixed in size: the previous theme, the

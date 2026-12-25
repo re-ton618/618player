@@ -1818,6 +1818,7 @@ pub(super) mod tests {
             device: chosen.map(str::to_owned),
             chosen: chosen.map(str::to_owned),
             rate: if chosen.is_some() { 48_000 } else { RATE },
+            channels: 1,
             sample: cpal::SampleFormat::F32,
         }))
     }

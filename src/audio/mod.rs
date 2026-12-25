@@ -173,16 +173,14 @@ pub(crate) enum Event {
 pub(crate) struct Opened {
     /// What the chosen device calls itself, when it could be asked: none for
     /// the system's default, which goes wherever the system has it go.
-    #[allow(dead_code, reason = "told for what shows the output's format")]
     pub(crate) device: Option<String>,
     /// The chosen device this is ([`Device::id`]): none for the system's
     /// default, which also plays while the chosen one is not there.
     pub(crate) chosen: Option<String>,
-    /// The frames a second it is given.
-    #[allow(dead_code, reason = "told for what shows the output's format")]
+    /// The frames a second it is given, and the samples of a frame.
     pub(crate) rate: u32,
+    pub(crate) channels: u8,
     /// What it is given its samples as.
-    #[allow(dead_code, reason = "told for what shows the output's format")]
     pub(crate) sample: cpal::SampleFormat,
 }
 
