@@ -6,6 +6,7 @@ mod dates;
 mod deletion;
 mod duplicates;
 mod equalizer;
+mod genres;
 mod input;
 mod interruption;
 mod keybinds;
@@ -169,6 +170,8 @@ pub(crate) struct Model {
     albums: albums::State,
     /// What the Artists tab shows, and the artist open over the window.
     artists: artists::State,
+    /// What the Genres tab shows, and the genre open over the window.
+    genres: genres::State,
     /// The current track's lyrics, which the Now Playing tab shows.
     lyrics: lyrics::State,
     /// Looking them up online for a track that has none (the Settings
@@ -244,6 +247,7 @@ impl Default for Model {
             tag_editor: tag_editor::State::default(),
             albums: albums::State::default(),
             artists: artists::State::default(),
+            genres: genres::State::default(),
             lyrics: lyrics::State::default(),
             lyrics_lookup: lyrics_lookup::State::default(),
             stats: stats_tab::State::default(),
@@ -509,6 +513,8 @@ enum Message {
     ArtistClosed,
     /// The Mixes tab was used, or the mix open over the window.
     Mixes(mixes_tab::Message),
+    /// The Genres tab was used, or the genre open over the window.
+    Genres(genres::Message),
     /// The artist's songs are to play from the first, as the queue.
     ArtistPlayPressed(SharedString),
     /// The artist's songs are to play right after the current one
@@ -770,6 +776,8 @@ enum Effect {
     SaveArtistPreferences(artists::Preferences),
     /// Scrolls the Artists tab's grid to its top.
     ScrollArtistsToTop,
+    /// Scrolls the Genres tab's grid to its top.
+    ScrollGenresToTop,
     /// Shows the file or folder at the path selected in the system's file
     /// manager.
     ShowInFolder(PathBuf),
@@ -856,6 +864,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     model.sync_catalog();
     model.sync_albums();
     model.sync_artists();
+    genres::sync(model);
     model.sync_listings();
     effects.extend(model.sync_stats());
     effects.extend(model.sync_duplicates());
@@ -980,10 +989,15 @@ impl Model {
                 self.mark_all_stale();
                 self.albums.mark_stale();
                 self.artists.mark_stale();
+                self.genres.mark_stale();
                 return Listing::ALL
                     .map(Effect::ScrollToTop)
                     .into_iter()
-                    .chain([Effect::ScrollAlbumsToTop, Effect::ScrollArtistsToTop])
+                    .chain([
+                        Effect::ScrollAlbumsToTop,
+                        Effect::ScrollArtistsToTop,
+                        Effect::ScrollGenresToTop,
+                    ])
                     .collect();
             }
             Message::SortChanged(column) => {
@@ -1516,6 +1530,7 @@ impl Model {
                 }
             }
             Message::Mixes(message) => return mixes_tab::update(self, message),
+            Message::Genres(message) => return genres::update(self, message),
             Message::ArtistPlayPressed(artist) => {
                 let listed = self.artist_tracks(&artist);
                 if let Some(&first) = listed.first() {
@@ -1536,8 +1551,10 @@ impl Model {
                 if self.artists.preferences.order != order {
                     self.artists.preferences.order = order;
                     self.artists.mark_stale();
+                    self.genres.mark_stale();
                     let mut effects = self.save_artist_preferences();
                     effects.push(Effect::ScrollArtistsToTop);
+                    effects.push(Effect::ScrollGenresToTop);
                     return effects;
                 }
             }
@@ -1557,8 +1574,10 @@ impl Model {
                 if self.artists.preferences.songs != order {
                     self.artists.preferences.songs = order;
                     self.mark_stale(Listing::Artist);
+                    self.mark_stale(Listing::Genre);
                     let mut effects = self.save_artist_preferences();
                     effects.push(Effect::ScrollToTop(Listing::Artist));
+                    effects.push(Effect::ScrollToTop(Listing::Genre));
                     return effects;
                 }
             }
@@ -1748,6 +1767,7 @@ impl Model {
         self.albums.mark_stale();
         self.artists.preferences = artists;
         self.artists.tracks_changed();
+        self.genres.mark_stale();
         if let Some(tabs) = tabs {
             self.tabs = match Layout::current() {
                 Layout::Mobile => tabs.stacked(),
@@ -2329,7 +2349,11 @@ impl Model {
             Listing::Library | Listing::Request => Some((self.sort_column, self.sort_direction)),
             Listing::RecentlyAdded => Some((SortColumn::Added, SortDirection::Descending)),
             Listing::MostPlayed => Some((SortColumn::Plays, SortDirection::Descending)),
-            Listing::Playlist | Listing::Album | Listing::Artist | Listing::Mix => None,
+            Listing::Playlist
+            | Listing::Album
+            | Listing::Artist
+            | Listing::Mix
+            | Listing::Genre => None,
         }
     }
 
@@ -2352,6 +2376,7 @@ impl Model {
         self.stale_catalog = true;
         self.albums.tracks_changed();
         self.artists.tracks_changed();
+        self.genres.tracks_changed();
         self.retagged = false;
     }
 
@@ -2380,6 +2405,7 @@ impl Model {
             Listing::Album => self.albums.opened().is_some(),
             Listing::Artist => self.artists.opened().is_some(),
             Listing::Mix => self.mixes.opened().is_some(),
+            Listing::Genre => self.genres.opened().is_some(),
             Listing::Request => self.room.picking() == Some(room::Picking::Song),
         }
     }
@@ -2498,6 +2524,9 @@ impl Model {
         }
         if listing == Listing::Mix {
             return mixes_tab::rows(self);
+        }
+        if listing == Listing::Genre {
+            return genres::rows(self);
         }
         if listing == Listing::Request {
             // The library as it is sorted, searched for what the guest

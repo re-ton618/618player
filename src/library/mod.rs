@@ -33,6 +33,7 @@ mod service;
 mod stats;
 pub(crate) mod tag_writer;
 mod track;
+pub(crate) mod values;
 mod watcher;
 
 use chrono::NaiveDate;
@@ -163,10 +164,10 @@ pub(crate) enum LibraryCommand {
     ScanLoudness(bool),
     /// These few tracks are to be measured before anything else, in their
     /// order, whether the library is scanned or not and though the analysis
-    /// is paused or waits: they play now or next, here or for a room's guests. They
-    /// stand in for the ones named before. What is known of them is told
-    /// back as [`LibraryEvent::Loudness`] at once, and the rest once it is
-    /// measured, about a second a song later.
+    /// is paused or waits: they play now or next, here or for a room's
+    /// guests. They stand in for the ones named before. What is known of
+    /// them is told back as [`LibraryEvent::Loudness`] at once, and the
+    /// rest once it is measured, about a second a song later.
     MeasureFirst(Vec<i64>),
     /// Writes tags into the files of these tracks, one after another, each
     /// whatever became of the one before, between whatever else is asked

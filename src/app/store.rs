@@ -43,6 +43,8 @@ pub(crate) struct Store {
     album_grid: ElementRef,
     /// The Artists tab's grid, which an update may scroll.
     artist_grid: ElementRef,
+    /// The Genres tab's grid, which an update may scroll.
+    genre_grid: ElementRef,
     /// The workspace's dock area, each tab's body in it and how large it is
     /// laid out: what a key acts on.
     dock: ComponentRef<DockArea>,
@@ -102,6 +104,7 @@ impl Store {
             lists: Listing::ALL.map(|_| element_ref()),
             album_grid: element_ref(),
             artist_grid: element_ref(),
+            genre_grid: element_ref(),
             dock: component_ref(),
             panes: stored(Kind::ALL.map(|_| element_ref())),
             area: stored(Size::default()),
@@ -278,6 +281,11 @@ impl Store {
     /// The handle of the Artists tab's grid, which an update may scroll.
     pub(super) fn artist_grid(&self) -> ElementRef {
         self.artist_grid
+    }
+
+    /// The handle of the Genres tab's grid, which an update may scroll.
+    pub(super) fn genre_grid(&self) -> ElementRef {
+        self.genre_grid
     }
 
     /// The handle of the workspace's dock area.
@@ -674,6 +682,9 @@ impl Store {
                 Effect::SaveArtistPreferences(preferences) => artists::save(preferences),
                 Effect::ScrollArtistsToTop => {
                     self.artist_grid.scroll_to_offset(px(0.0), false);
+                }
+                Effect::ScrollGenresToTop => {
+                    self.genre_grid.scroll_to_offset(px(0.0), false);
                 }
                 Effect::ShowInFolder(path) => {
                     let shown = reveal_path(path);
