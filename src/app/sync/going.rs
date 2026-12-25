@@ -184,6 +184,12 @@ impl Flow {
         (self.done, self.done_bytes, self.already)
     }
 
+    /// Nothing moves any more: how fast it did says nothing of what is left,
+    /// nor of how it goes on.
+    pub(super) fn halt(&mut self) {
+        self.speed = Speed::default();
+    }
+
     /// The bytes that are across.
     fn there(&self) -> u64 {
         let moving = self.moving.values().fold(0u64, |sum, moving| sum.saturating_add(moving.moved));
