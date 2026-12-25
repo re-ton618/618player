@@ -24,15 +24,18 @@ pub(super) fn library() -> impl IntoElement {
 pub(super) fn notice(store: Store) -> impl IntoElement {
     let music = store.select(|model| model.access.music());
     dynamic(move || {
-        let said = match music.get() {
+        let said: SharedString = match music.get() {
             Music::Readable => return view().into_element(),
-            Music::Refused => {
+            Music::Refused => format!(
                 "Android does not let 618 Player read the music on this phone, so the library stays empty. \
-                 Allow \u{201c}Music and audio\u{201d} (\u{201c}Storage\u{201d} on older phones) under Permissions."
-            }
+                 Allow \u{201c}{}\u{201d} under Permissions.",
+                crate::platform::music_access_name()
+            )
+            .into(),
             Music::Closed => {
                 "Android 10 does not let this version of 618 Player read the music on the phone, so the \
                  library stays empty. Older and newer Android versions do."
+                    .into()
             }
         };
         let settings = (music.get() == Music::Refused).then(|| {

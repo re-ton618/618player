@@ -226,6 +226,9 @@ impl Store {
             if refused.get_untracked() {
                 if crate::platform::holds_audio_access() {
                     refused.set(false);
+                    // Nothing more is asked for in the middle of what the
+                    // user does next.
+                    asking.set(true);
                     told(readable());
                     store.library.with(|library| library.send(library::LibraryCommand::Rescan));
                 }
@@ -1176,6 +1179,8 @@ impl Store {
             };
             let answer = alert_dialog()
                 .title("Delete the copy\u{2019}s files too?")
+                // Back keeps them, as any answer but the one does.
+                .close_on_escape(true)
                 .description(
                     "This folder is a copy the app made. Songs you kept from rooms or synced may be \
                      only here.",
