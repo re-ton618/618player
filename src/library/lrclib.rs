@@ -12,6 +12,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
+use super::web::{encode, retry_after as rest};
 use super::{lyrics, Track};
 
 const ADDRESS: &str = "https://lrclib.net/api/get";
@@ -224,35 +225,11 @@ pub(super) fn kept(connection: &Connection, track: i64) -> rusqlite::Result<Opti
         .optional()
 }
 
-/// How long a `Retry-After` says to wait: seconds, or until a date.
-fn rest(after: &str, now: DateTime<Utc>) -> Option<Duration> {
-    let after = after.trim();
-    if let Ok(seconds) = after.parse() {
-        return Some(Duration::from_secs(seconds));
-    }
-    let until = DateTime::parse_from_rfc2822(after).ok()?;
-    Some((until.to_utc() - now).to_std().unwrap_or_default())
-}
-
 /// Words anyone may have written, without the characters that are no part
 /// of a text, and with line feeds alone.
 fn clean(words: &str) -> String {
     let kept = |c: &char| !c.is_control() || matches!(c, '\n' | '\t');
     words.trim_end().chars().filter(kept).chain(['\n']).collect()
-}
-
-/// Writes `value` behind `query` as a value of a URL's query.
-fn encode(value: &str, query: &mut String) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-            query.push(char::from(byte));
-        } else {
-            query.push('%');
-            query.push(char::from(HEX[usize::from(byte >> 4)]));
-            query.push(char::from(HEX[usize::from(byte & 15)]));
-        }
-    }
 }
 
 #[cfg(test)]

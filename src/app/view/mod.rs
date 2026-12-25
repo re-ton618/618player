@@ -7,6 +7,7 @@ mod equalizer;
 mod format;
 mod mixes;
 mod mornye;
+mod musicbrainz;
 mod now_playing;
 mod open_view;
 mod playback;
@@ -36,6 +37,7 @@ pub(super) use albums::album_view;
 pub(super) use artists::{artist_view, genre_view};
 pub(super) use format::{file_name, file_size, time_left, total_duration};
 pub(super) use mixes::mix_view;
+pub(super) use musicbrainz::musicbrainz;
 pub(super) use playback::progress;
 pub(super) use playlist_prompt::playlist_prompt;
 pub(super) use update_prompt::update_prompt;
@@ -99,6 +101,7 @@ pub(crate) fn root() -> impl IntoElement {
         .child(room_pick::pick_playlist())
         .child(open_view::open_view())
         .child(tag_editor::tag_editor())
+        .child(musicbrainz::musicbrainz())
         .child(playlist_prompt::playlist_prompt())
         .child(update_prompt::update_prompt())
 }

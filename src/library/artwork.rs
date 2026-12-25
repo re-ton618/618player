@@ -16,9 +16,7 @@ pub(crate) fn load_embedded_data_uri(path: &Path) -> lofty::error::Result<Option
     }))
 }
 
-/// The embedded cover of `path`, its bytes as the file holds them (the
-/// system's media controls read them).
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+/// The embedded cover of `path`, its bytes as the file holds them.
 pub(crate) fn load_embedded_picture(path: &Path) -> lofty::error::Result<Option<Vec<u8>>> {
     Ok(embedded(path)?.map(Picture::into_data))
 }
@@ -47,6 +45,24 @@ pub(crate) fn load_embedded_cover(path: &Path, side: u32) -> Result<Option<Strin
     load_embedded_thumbnail(path, side)?
         .map(encoded_cover)
         .transpose()
+}
+
+/// The picture `bytes` are, scaled to a square of `side` pixels, as
+/// [`load_embedded_cover`] gives one, and how large it is itself: its
+/// width and height. One larger than any cover is not decoded.
+pub(crate) fn picture_cover(bytes: &[u8], side: u32) -> Result<(String, (u32, u32)), String> {
+    /// The most pixels along a side of a picture that is decoded.
+    const MOST_SIDE: u32 = 10_000;
+
+    let size = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| error.to_string())?
+        .into_dimensions()
+        .map_err(|error| error.to_string())?;
+    if size.0 > MOST_SIDE || size.1 > MOST_SIDE {
+        return Err("The picture is too large to show.".to_owned());
+    }
+    Ok((encoded_cover(thumbnail(bytes, side)?)?, size))
 }
 
 /// `cover` as a `data:` URI: a JPEG, or a PNG when some of it is

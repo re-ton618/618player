@@ -1,0 +1,733 @@
+//! What MusicBrainz knows of a song or an album: a panel over the window,
+//! as the tag editor is. Under its title it says what is sent where, and
+//! how far the lookup is; then come the release the songs are compared
+//! with, the others that were found while they are asked for, and what the
+//! release would change, a line a change: what the file says, and what
+//! MusicBrainz does. Every change is taken until a press leaves it out.
+//! Escape, a press outside it and the closing cell close it, and nothing
+//! more is asked then.
+
+use nsh_base::{ButtonElement, button, theme};
+use nsh_core::element::ImageSrc;
+use nsh_core::prelude::*;
+
+use super::BAR_ICON_SIZE;
+use super::format::{file_size, length};
+use crate::app::musicbrainz::{Candidate, Line, Look, Message as LookMessage, Status};
+use crate::app::store::{Store, store};
+use crate::app::{Message, Model};
+use crate::library::musicbrainz::changes::{Field, Line as Changed, Stays};
+use crate::library::musicbrainz::cover::Picture;
+use crate::library::musicbrainz::matching::Sureness;
+use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
+use crate::ui::{
+    self, Icon, PanelFit, Tone, caption, chrome_button, hint, strip, warning_strip, window_panel,
+};
+
+const LABEL: &str = "Look up on MusicBrainz";
+/// What is sent, said for as long as the panel is open.
+const SENT: &str = "The title, artist, album, length and MusicBrainz ids of what is looked up are \
+                    sent to musicbrainz.org, and the id of the release that fits to \
+                    coverartarchive.org for its cover.";
+/// The panel: as wide and as tall as this, where the window has room.
+const PANEL_WIDTH: f32 = 860.0;
+const PANEL_HEIGHT: f32 = 720.0;
+/// The title and the titles over the parts, 28 and the bottom line.
+const TITLE_CELL: f32 = 28.0;
+const TITLE_HEIGHT: f32 = TITLE_CELL + CHROME_BORDER_WIDTH;
+const TITLE_TEXT_SIZE: f32 = 10.0;
+const TITLE_LETTER_SPACING: f32 = 0.8;
+/// A release, two lines of text; a song; a change; the cover. Each and its
+/// bottom line.
+const RELEASE_HEIGHT: f32 = 44.0 + CHROME_BORDER_WIDTH;
+const SONG_HEIGHT: f32 = 32.0 + CHROME_BORDER_WIDTH;
+const CHANGE_HEIGHT: f32 = 28.0 + CHROME_BORDER_WIDTH;
+const COVER_HEIGHT: f32 = 56.0 + CHROME_BORDER_WIDTH;
+const PICTURE_SIDE: f32 = 40.0;
+const PADDING: f32 = 10.0;
+const TEXT_SIZE: f32 = 11.0;
+const NAME_TEXT_SIZE: f32 = 12.0;
+const TAG_TEXT_SIZE: f32 = 10.0;
+const NAMES_GAP: f32 = 2.0;
+/// The cell with the tick of what is taken, and the name of the field.
+const TICK_WIDTH: f32 = 32.0;
+const TICK_SIZE: f32 = 11.0;
+const LABEL_WIDTH: f32 = 96.0;
+/// The cell at the end of a change that shows it under each song: every
+/// row leaves its room, so that what is there now and what would be stand
+/// under their titles.
+const SPLIT_WIDTH: f32 = 76.0;
+/// What is left out is drawn this faint.
+const LEFT_OPACITY: f32 = 0.45;
+/// The row that says how much is taken.
+const SUMMARY_HEIGHT: f32 = 32.0 + CHROME_BORDER_WIDTH;
+
+/// The lookup, while the model has one.
+pub(in crate::app) fn musicbrainz() -> impl IntoElement {
+    let store = store();
+    let open = store.select(|model| model.musicbrainz.look().is_some());
+    when(open, move || panel(store))
+}
+
+fn send(store: Store, message: LookMessage) {
+    store.dispatch(Message::MusicBrainz(message));
+}
+
+/// Something of the lookup, or `otherwise` once it is closed.
+fn of<T: Clone + PartialEq + 'static>(
+    store: Store,
+    otherwise: T,
+    read: impl Fn(&Look) -> T + 'static,
+) -> Memo<T> {
+    store.select(move |model| {
+        let look = model.musicbrainz.look();
+        look.map_or_else(|| otherwise.clone(), &read)
+    })
+}
+
+fn panel(store: Store) -> impl IntoElement {
+    let border = move || theme().border;
+    let close = move || send(store, LookMessage::Closed);
+    let title = store.peek(|model| model.musicbrainz.look().map(Look::title).unwrap_or_default());
+    let status = of(store, None, |look| Some(look.status()));
+    let cover = of(store, None, Look::cover_said);
+    let count = of(store, 0, |look| look.lines().len());
+    let taken = of(store, None, |look| {
+        look.comparison().map(|_| {
+            let accepted = look.accepted();
+            let changes: usize = accepted.iter().map(|song| song.count()).sum();
+            (changes, accepted.len())
+        })
+    });
+    let summary = computed(move || {
+        SharedString::from(match taken.get() {
+            None => String::new(),
+            Some((0, _)) => "Nothing to change".to_owned(),
+            Some((changes, songs)) => format!(
+                "{} in {}",
+                counted(changes, "change", "changes"),
+                counted(songs, "song", "songs")
+            ),
+        })
+    });
+    let compared = computed(move || taken.with(Option::is_some));
+
+    let content = move |PanelFit { width, height, .. }: PanelFit| {
+        view()
+            .w(move || px(width.get()))
+            .h(move || px(height.get()))
+            .bg(move || theme().popover)
+            .border_1()
+            .border_color(border)
+            .child(
+                view()
+                    .h(px(TITLE_HEIGHT))
+                    .flex_shrink_0()
+                    .flex_row()
+                    .bg(move || theme().card)
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .justify_center()
+                            .px(px(PADDING))
+                            .role(AccessibilityRole::Header)
+                            .tooltip(hint(SharedString::from(title.clone())))
+                            .child(heading(title.to_uppercase())),
+                    )
+                    .child(
+                        chrome_button(Icon::Close, BAR_ICON_SIZE, "Close", Tone::Danger, close)
+                            .w(px(TITLE_CELL))
+                            .h_full()
+                            .flex_shrink_0()
+                            .border_l_1()
+                            .border_color(border),
+                    ),
+            )
+            .child(strip(SENT).border_b_1().border_color(border))
+            .child(dynamic(move || status.get().map(|status| said(store, status))))
+            .child(dynamic(move || {
+                cover.get().map(|said| {
+                    strip(SharedString::from(said)).border_b_1().border_color(border)
+                })
+            }))
+            .child(
+                list(move || count.get(), move |at| line(store, at))
+                    .estimated_item_size(px(CHANGE_HEIGHT))
+                    .flex_1(),
+            )
+            .child(when(compared, move || {
+                view()
+                    .w_full()
+                    .h(px(SUMMARY_HEIGHT))
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .bg(move || theme().card)
+                    .border_t_1()
+                    .border_color(border)
+                    .px(px(PADDING))
+                    .role(AccessibilityRole::Text)
+                    .child(
+                        text(summary)
+                            .text_size(px(TEXT_SIZE))
+                            .number_of_lines(1)
+                            .tabular_nums()
+                            .text_color(move || theme().muted_foreground),
+                    )
+            }))
+    };
+    window_panel((LABEL, "Close"), close, (PANEL_WIDTH, PANEL_HEIGHT), content)
+}
+
+/// "1 change", "3 changes".
+fn counted(count: usize, one: &str, more: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { more })
+}
+
+fn heading(says: impl Into<SharedString>) -> Text {
+    let says: SharedString = says.into();
+    caption(says, TITLE_TEXT_SIZE)
+        .letter_spacing(AbsoluteLength::from(px(TITLE_LETTER_SPACING)))
+        .text_color(move || theme().muted_foreground)
+}
+
+/// How far the lookup is; with the cell that asks again when a question
+/// failed.
+fn said(store: Store, Status { said, warning, failed }: Status) -> View {
+    let border = move || theme().border;
+    let said = SharedString::from(said);
+    let line = if warning { warning_strip(said) } else { strip(said) };
+    let row = view().w_full().flex_shrink_0().flex_row().border_b_1().border_color(border);
+    row.child(line.flex_1().min_w(px(0.0))).when_some(failed.then_some(()), |row, ()| {
+        row.child(
+            ui::button("Try again", move || send(store, LookMessage::RetryPressed))
+                .border_l_1()
+                .border_color(border),
+        )
+    })
+}
+
+/// What a line of the list shows.
+#[derive(Debug, Clone, PartialEq, Default)]
+enum Row {
+    #[default]
+    Nothing,
+    Releases {
+        /// How many beside the one that is picked.
+        others: usize,
+        /// They are listed; and whether the user can have them listed or
+        /// not.
+        listed: bool,
+        foldable: bool,
+        /// More can be looked for.
+        more: bool,
+    },
+    Release {
+        id: String,
+        name: String,
+        details: String,
+        /// How sure it is, or what speaks against it.
+        said: String,
+        doubt: bool,
+        picked: bool,
+    },
+    Changes,
+    Cover {
+        was: Option<Picture>,
+        now: Picture,
+        taken: bool,
+    },
+    Song {
+        line: Changed,
+        title: String,
+        /// The track it is and both lengths, or why it stays as it is.
+        said: String,
+        /// Whether it is taken; none when it cannot be.
+        taken: Option<bool>,
+    },
+    Change {
+        line: Changed,
+        label: &'static str,
+        was: String,
+        now: String,
+        taken: bool,
+        /// It is every song's, and can be shown under each.
+        split: Option<Field>,
+        /// Why it is not written though it is taken.
+        withheld: Option<&'static str>,
+    },
+}
+
+impl Row {
+    fn of(model: &Model, index: usize) -> Self {
+        let look = model.musicbrainz.look();
+        let Some((look, line)) = look.and_then(|look| Some((look, look.lines().get(index)?)))
+        else {
+            return Self::Nothing;
+        };
+        match line {
+            Line::Releases => Self::Releases {
+                others: look.others(),
+                listed: look.others_listed(),
+                foldable: look.comparison().is_some() && look.others() > 0,
+                more: look.offers_more(),
+            },
+            Line::Release(place) => {
+                let candidate = look.candidate(*place);
+                candidate.map_or(Self::Nothing, |found| release_row(look, found))
+            }
+            Line::Changes => Self::Changes,
+            Line::Changed(line) => changed_row(look, *line).unwrap_or_default(),
+        }
+    }
+}
+
+fn release_row(look: &Look, candidate: &Candidate) -> Row {
+    let Candidate { release, matched } = candidate;
+    let formats: Vec<&str> = {
+        let mut formats: Vec<&str> =
+            release.discs.iter().filter_map(|disc| disc.format.as_deref()).collect();
+        formats.dedup();
+        formats
+    };
+    let discs = release.discs.len();
+    let format = match (discs, formats.join(" + ")) {
+        (_, formats) if formats.is_empty() => None,
+        (0 | 1, formats) => Some(formats),
+        (discs, formats) => Some(format!("{discs} \u{d7} {formats}")),
+    };
+    let kind = release.kind.iter().chain(&release.also).cloned().collect::<Vec<_>>().join(", ");
+    let details = [
+        release.date.clone(),
+        release.country.clone(),
+        format,
+        Some(counted(release.track_count as usize, "track", "tracks")),
+        Some(kind).filter(|kind| !kind.is_empty()),
+        // What is official goes without saying.
+        release.status.clone().filter(|status| status != "Official"),
+        Some(release.note.clone()).filter(|note| !note.is_empty()),
+    ];
+    let name = match release.artist.as_str() {
+        "" => release.title.clone(),
+        artist => format!("{} \u{2014} {artist}", release.title),
+    };
+    let doubt = !matched.against.is_empty();
+    let said = if doubt {
+        matched.against.join(", ")
+    } else if !release.whole {
+        String::new()
+    } else {
+        match matched.sureness {
+            Sureness::Sure => "Fits",
+            Sureness::Likely => "Probably fits",
+            Sureness::Unsure => "May not fit",
+        }
+        .to_owned()
+    };
+    Row::Release {
+        id: release.id.clone(),
+        name,
+        details: details.into_iter().flatten().collect::<Vec<_>>().join(" \u{b7} "),
+        said,
+        doubt,
+        picked: look.is_picked(candidate),
+    }
+}
+
+fn changed_row(look: &Look, line: Changed) -> Option<Row> {
+    let comparison = look.comparison()?;
+    Some(match line {
+        Changed::Cover => {
+            let cover = comparison.cover()?;
+            Row::Cover {
+                was: cover.was.clone(),
+                now: cover.picture.clone(),
+                taken: comparison.cover_taken,
+            }
+        }
+        Changed::Shared(field) => {
+            let shared = comparison.shared(field)?;
+            Row::Change {
+                line,
+                label: field.label(),
+                was: shared.was.to_owned(),
+                now: shared.now.to_owned(),
+                taken: shared.taken,
+                split: Some(field),
+                withheld: None,
+            }
+        }
+        Changed::Release => {
+            let (was, now) = comparison.release_change()?;
+            Row::Change {
+                line,
+                label: "Release ID",
+                was: was.unwrap_or_default().to_owned(),
+                now: now.to_owned(),
+                taken: comparison.release_taken,
+                split: None,
+                withheld: comparison.release_withheld(),
+            }
+        }
+        Changed::Song(index) => {
+            let song = comparison.songs.get(index)?;
+            let said = match (&song.stays, &song.counterpart) {
+                (Some(Stays::Unwritable(why)), _) => format!("Stays as it is. {why}"),
+                (Some(Stays::NoCounterpart), _) | (None, None) => {
+                    "Stays as it is: the release has no such track".to_owned()
+                }
+                (None, Some((name, theirs))) => {
+                    let lengths = [look.length(index), *theirs];
+                    let lengths: Vec<_> = lengths.into_iter().flatten().map(length).collect();
+                    let same = song.changes.is_empty().then_some("nothing to change");
+                    [Some(name.clone()), Some(lengths.join(" / ")), same.map(str::to_owned)]
+                        .into_iter()
+                        .flatten()
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" \u{b7} ")
+                }
+            };
+            Row::Song {
+                line,
+                title: song.title.clone(),
+                said,
+                taken: song.stays.is_none().then_some(!song.left),
+            }
+        }
+        Changed::Change(index, field) => {
+            let song = comparison.songs.get(index)?;
+            let change = song.changes.iter().find(|change| change.field == field)?;
+            Row::Change {
+                line,
+                label: field.label(),
+                was: change.was.clone(),
+                now: change.now.clone(),
+                taken: change.taken && !song.left,
+                split: None,
+                withheld: None,
+            }
+        }
+    })
+}
+
+/// A cell of the list: it shows whichever line it is given, made again
+/// when that is another.
+fn line(store: Store, at: Position) -> impl IntoElement {
+    let row = store.select(move |model| Row::of(model, at.index()));
+    view().w_full().child(dynamic(move || {
+        let row = row.get();
+        untracked(move || match row {
+            Row::Nothing => view().into_element(),
+            Row::Releases {
+                others,
+                listed,
+                foldable,
+                more,
+            } => releases(store, others, listed, foldable, more).into_element(),
+            Row::Release {
+                id,
+                name,
+                details,
+                said,
+                doubt,
+                picked,
+            } => release(store, id, [name, details, said], doubt, picked).into_element(),
+            Row::Changes => changes().into_element(),
+            Row::Cover { was, now, taken } => cover(store, was, now, taken).into_element(),
+            Row::Song {
+                line,
+                title,
+                said,
+                taken,
+            } => song(store, line, title, said, taken).into_element(),
+            Row::Change {
+                line,
+                label,
+                was,
+                now,
+                taken,
+                split,
+                withheld,
+            } => {
+                let pressed = change(store, line, label, [was, now], taken, withheld);
+                framed(CHANGE_HEIGHT)
+                    .child(pressed)
+                    .child(match split {
+                        Some(field) => ui::button("Each song", move || {
+                            send(store, LookMessage::SplitPressed(field));
+                        })
+                        .w(px(SPLIT_WIDTH))
+                        .justify_center()
+                        .tooltip(hint("Shows this change under each song"))
+                        .border_l_1()
+                        .border_color(move || theme().border)
+                        .into_element(),
+                        None => no_split().into_element(),
+                    })
+                    .into_element()
+            }
+        })
+    }))
+}
+
+/// The room of [`SPLIT_WIDTH`] in a row that has no such cell.
+fn no_split() -> View {
+    view().w(px(SPLIT_WIDTH)).flex_shrink_0()
+}
+
+/// The half of a row that says what is there now, after its name.
+fn now_half(label: impl IntoElement, was: View) -> View {
+    view().flex_1().min_w(px(0.0)).h_full().flex_row().items_center().child(label).child(was)
+}
+
+/// A row of the list, `height` tall with the line under it.
+fn framed(height: f32) -> View {
+    view()
+        .w_full()
+        .h(px(height))
+        .flex_row()
+        .border_b_1()
+        .border_color(move || theme().border)
+}
+
+/// The title over the releases, with the cells that list the others and
+/// that look for more.
+fn releases(store: Store, others: usize, listed: bool, foldable: bool, more: bool) -> View {
+    let border = move || theme().border;
+    let title = match (foldable, others) {
+        (true, 1) => "RELEASE \u{b7} 1 OTHER".to_owned(),
+        (true, others) => format!("RELEASE \u{b7} {others} OTHERS"),
+        (false, 0) => "RELEASE".to_owned(),
+        (false, _) => "RELEASES".to_owned(),
+    };
+    let says = if listed { "Hide others" } else { "Show others" };
+    framed(TITLE_HEIGHT)
+        .bg(move || theme().card)
+        .items_center()
+        .child(view().flex_1().min_w(px(0.0)).px(px(PADDING)).child(heading(title)))
+        .when_some(more.then_some(()), |row, ()| {
+            row.child(
+                ui::button("Look for more", move || send(store, LookMessage::MorePressed))
+                    .border_l_1()
+                    .border_color(border),
+            )
+        })
+        .when_some(foldable.then_some(()), |row, ()| {
+            row.child(
+                ui::button(says, move || send(store, LookMessage::OthersShown(!listed)))
+                    .border_l_1()
+                    .border_color(border),
+            )
+        })
+}
+
+/// A pressable row, `card` on hover.
+fn pressable(label: String, on_press: impl Fn() + 'static) -> ButtonElement {
+    button()
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .flex_row()
+        .items_center()
+        .transition_colors()
+        .hover(|s| s.bg(move || theme().card))
+        .active(|s| s.bg(move || theme().border))
+        .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
+        .accessibility_label(SharedString::from(label))
+        .on_press(on_press)
+}
+
+/// The cell at the start of a row, with a tick when it is taken.
+fn tick(taken: bool) -> View {
+    view()
+        .w(px(TICK_WIDTH))
+        .h_full()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .border_r_1()
+        .border_color(move || theme().border)
+        .when_some(taken.then_some(()), |cell, ()| {
+            cell.child(Icon::Check.view(TICK_SIZE).text_color(move || theme().primary))
+        })
+}
+
+/// One line of text that fills what its row leaves it, told whole on
+/// hover.
+fn cell(says: String, size: f32, tone: impl Fn() -> AdaptiveColor + 'static) -> View {
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .px(px(PADDING))
+        .tooltip(hint(says.clone()))
+        .child(text(says).text_size(px(size)).number_of_lines(1).text_color(tone))
+}
+
+/// A release: a press compares the songs with it.
+fn release(
+    store: Store,
+    id: String,
+    [name, details, said]: [String; 3],
+    doubt: bool,
+    picked: bool,
+) -> View {
+    let whole = format!("{name}\n{details}");
+    let label = if picked {
+        format!("{name}, compared")
+    } else {
+        format!("Compare with {name}, {details}")
+    };
+    let names = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .px(px(PADDING))
+        .gap(px(NAMES_GAP))
+        .tooltip(hint(whole))
+        .child(
+            text(name)
+                .text_size(px(NAME_TEXT_SIZE))
+                .number_of_lines(1)
+                .text_color(move || if picked { theme().primary } else { theme().foreground }),
+        )
+        .child(
+            text(details)
+                .text_size(px(TEXT_SIZE))
+                .number_of_lines(1)
+                .tabular_nums()
+                .text_color(move || theme().muted_foreground),
+        );
+    let tone = move || if doubt { color(tokens::warning()) } else { color(theme().muted_foreground) };
+    let said = view().flex_shrink_0().px(px(PADDING)).child(
+        text(said).text_size(px(TAG_TEXT_SIZE)).number_of_lines(1).text_color(tone),
+    );
+    let row = pressable(label, move || {
+        send(store, LookMessage::ReleasePressed(id.clone()));
+    });
+    framed(RELEASE_HEIGHT).child(row.child(tick(picked)).child(names).child(said))
+}
+
+/// The titles over the changes: what the files say, and what MusicBrainz
+/// does.
+fn changes() -> View {
+    let title = |says: &'static str| view().flex_1().min_w(px(0.0)).px(px(PADDING)).child(heading(says));
+    framed(TITLE_HEIGHT)
+        .bg(move || theme().card)
+        .items_center()
+        .child(view().w(px(TICK_WIDTH)).flex_shrink_0())
+        .child(now_half(
+            view().w(px(LABEL_WIDTH)).flex_shrink_0().px(px(PADDING)).child(heading("CHANGES")),
+            title("NOW"),
+        ))
+        .child(title("MUSICBRAINZ"))
+        .child(no_split())
+}
+
+fn label_cell(says: &'static str) -> View {
+    view().w(px(LABEL_WIDTH)).flex_shrink_0().px(px(PADDING)).child(
+        text(says)
+            .text_size(px(TEXT_SIZE))
+            .number_of_lines(1)
+            .text_color(move || theme().muted_foreground),
+    )
+}
+
+/// How strongly what would be there is drawn: faint once it is left out.
+fn strength(taken: bool) -> f32 {
+    if taken { 1.0 } else { LEFT_OPACITY }
+}
+
+/// A change: a press leaves it out, or takes it again.
+fn change(
+    store: Store,
+    line: Changed,
+    label: &'static str,
+    [was, now]: [String; 2],
+    taken: bool,
+    withheld: Option<&'static str>,
+) -> ButtonElement {
+    let was = if was.is_empty() { "None".to_owned() } else { was };
+    let does = if taken { "taken; press to leave it out" } else { "left out; press to take it" };
+    let said = format!("{label}: {was}, to {now}: {does}");
+    let row = pressable(said, move || send(store, LookMessage::ChangePressed(line)));
+    let now = match withheld {
+        Some(why) if taken => cell(why.to_owned(), TEXT_SIZE, move || theme().muted_foreground),
+        _ => cell(now, TEXT_SIZE, move || theme().foreground),
+    };
+    row.child(tick(taken && withheld.is_none()))
+        .child(now_half(
+            label_cell(label),
+            cell(was, TEXT_SIZE, move || theme().muted_foreground),
+        ))
+        .child(now.opacity(strength(taken)))
+}
+
+/// A song, over its changes: a press leaves all of it as it is.
+fn song(store: Store, line: Changed, title: String, said: String, taken: Option<bool>) -> View {
+    let row = framed(SONG_HEIGHT).bg(move || theme().card.opacity(0.5));
+    let name = now_half(
+        view(),
+        cell(title.clone(), NAME_TEXT_SIZE, move || theme().foreground),
+    );
+    let about = cell(said, TEXT_SIZE, move || theme().muted_foreground);
+    let Some(taken) = taken else {
+        return row.items_center().child(tick(false)).child(name).child(about).child(no_split());
+    };
+    let does = if taken { "press to leave it as it is" } else { "left as it is; press to change it" };
+    row.child(
+        pressable(format!("{title}: {does}"), move || {
+            send(store, LookMessage::ChangePressed(line));
+        })
+        .child(tick(taken))
+        .child(name.opacity(strength(taken)))
+        .child(about)
+        .child(no_split()),
+    )
+}
+
+/// The cover: the one the songs have, and the release's.
+fn cover(store: Store, was: Option<Picture>, now: Picture, taken: bool) -> View {
+    let shown = |picture: Option<Picture>| {
+        let said = picture.as_ref().map_or_else(
+            || "None".to_owned(),
+            |of| format!("{} \u{d7} {} \u{b7} {}", of.width, of.height, file_size(of.bytes as u64)),
+        );
+        view()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex_row()
+            .items_center()
+            .px(px(PADDING))
+            .gap(px(PADDING))
+            .when_some(picture, |cell, picture| {
+                cell.child(
+                    image(move || ImageSrc::from(picture.uri.clone()))
+                        .w(px(PICTURE_SIDE))
+                        .h(px(PICTURE_SIDE))
+                        .flex_shrink_0()
+                        .object_fit(ResizeMode::Cover),
+                )
+            })
+            .child(
+                text(said)
+                    .text_size(px(TEXT_SIZE))
+                    .number_of_lines(1)
+                    .tabular_nums()
+                    .text_color(move || theme().muted_foreground),
+            )
+    };
+    let does = if taken { "taken; press to leave it out" } else { "left out; press to take it" };
+    let row = pressable(format!("Cover: {does}"), move || {
+        send(store, LookMessage::ChangePressed(Changed::Cover));
+    });
+    framed(COVER_HEIGHT).child(
+        row.child(tick(taken))
+            .child(now_half(label_cell("Cover"), shown(was)))
+            .child(shown(Some(now)).opacity(strength(taken)))
+            .child(no_split()),
+    )
+}

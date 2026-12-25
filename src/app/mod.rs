@@ -20,6 +20,7 @@ mod media_session;
 mod mixes_tab;
 mod mobile;
 mod mornye;
+mod musicbrainz;
 mod playback;
 mod playlists;
 mod queue;
@@ -165,6 +166,8 @@ pub(crate) struct Model {
     playlists: playlists::State,
     /// The tag editor, while it is open.
     tag_editor: tag_editor::State,
+    /// What is looked up on MusicBrainz, while that is open.
+    musicbrainz: musicbrainz::State,
     /// What the Albums tab shows, and the album open over the window.
     albums: albums::State,
     /// What the Artists tab shows, and the artist open over the window.
@@ -244,6 +247,7 @@ impl Default for Model {
             saved: Saved::default(),
             playlists: playlists::State::default(),
             tag_editor: tag_editor::State::default(),
+            musicbrainz: musicbrainz::State::default(),
             albums: albums::State::default(),
             artists: artists::State::default(),
             genres: genres::State::default(),
@@ -588,6 +592,9 @@ enum Message {
     /// The tag editor was asked for or used, or what it asked for came
     /// back.
     TagEditor(tag_editor::Message),
+    /// A song or an album is to be looked up on MusicBrainz, or what that
+    /// asked for came back.
+    MusicBrainz(musicbrainz::Message),
     /// The window is about to close.
     Closing,
 }
@@ -602,6 +609,8 @@ enum Effect {
     LoadLyrics(lyrics::Request),
     /// What looking up lyrics asks for.
     LyricsLookup(lyrics_lookup::Work),
+    /// What looking a song or an album up asks for.
+    MusicBrainz(musicbrainz::Work),
     ScrollToTop(Listing),
     Player(audio::Command),
     /// Plays a short sound that tells the user something happened.
@@ -1625,6 +1634,7 @@ impl Model {
             Message::Duplicates(message) => return duplicates::update(self, message),
             Message::LyricsLookup(message) => return lyrics_lookup::update(self, message),
             Message::TagEditor(message) => return tag_editor::update(self, message),
+            Message::MusicBrainz(message) => return musicbrainz::update(self, message),
             // The session is given out by `update`, which also waits for
             // the room to be left.
             Message::Closing => return self.room.close(),

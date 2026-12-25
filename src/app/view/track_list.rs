@@ -14,7 +14,7 @@ use crate::app::listing::Listing;
 use crate::app::lists::{Column, List};
 use crate::app::store::{store, Store};
 use crate::app::thumbnails::Source;
-use crate::app::{tag_editor, Message};
+use crate::app::{musicbrainz, tag_editor, Message};
 use crate::library::{SortDirection, Track};
 use crate::ui::{
     caption, menu_divider, menu_row, menu_submenu, subject_menu, Icon, SHOW_IN_FOLDER,
@@ -311,6 +311,11 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
             menu.child(when(editable, move || {
                 menu_row("Edit Tags\u{2026}", move || {
                     ask(&|id| Message::TagEditor(tag_editor::Message::TrackPressed(id)))
+                })
+            }))
+            .child(when(editable, move || {
+                menu_row("Look Up on MusicBrainz\u{2026}", move || {
+                    ask(&|id| Message::MusicBrainz(musicbrainz::Message::TrackPressed(id)))
                 })
             }))
         });

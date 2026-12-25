@@ -20,6 +20,8 @@ pub(crate) mod lrclib;
 mod lyrics;
 mod metadata;
 mod migrations;
+/// What MusicBrainz knows of songs and albums, and what it would change.
+pub(crate) mod musicbrainz;
 /// The day's mixes, made of the library, the listens and the analysis.
 pub(crate) mod mixes;
 pub(crate) mod received;
@@ -33,13 +35,13 @@ pub(crate) mod tag_writer;
 mod track;
 pub(crate) mod values;
 mod watcher;
+pub(crate) mod web;
 
 use chrono::NaiveDate;
 use std::path::PathBuf;
 
 pub(crate) use analyser::{Activity, Progress};
 pub(crate) use artwork::{data_uri_thumbnail, load_embedded_cover, load_embedded_data_uri};
-#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) use artwork::load_embedded_picture;
 pub(crate) use artwork::{jpeg_data_uri, load_embedded_jpeg};
 pub(crate) use catalog::{Album, Catalog};
