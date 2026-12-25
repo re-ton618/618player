@@ -185,6 +185,8 @@ impl List {
             Listing::Mix => Self::Playlists,
             // Picked from as the library is listed.
             Listing::Request => Self::Library,
+            // The library, a folder at a time.
+            Listing::Folder => Self::Library,
         }
     }
 

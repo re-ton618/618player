@@ -1,6 +1,6 @@
-//! Playback: what the queue does (shuffle, repeat), the volume, whether
-//! songs play as loud as each other, when a track counts as listened to,
-//! and whether it shows on Discord.
+//! Playback: what the queue does (shuffle, repeat), the output device (a
+//! computer's), the volume, whether songs play as loud as each other, when
+//! a track counts as listened to, and whether it shows on Discord.
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
@@ -169,7 +169,10 @@ pub(super) fn page(store: Store) -> View {
                 .child(mode("All", Repeat::All))
                 .child(mode("One", Repeat::One)),
         )
-        .child(section_title("Output"))
+        .child(section_title("Output"));
+    #[cfg(not(target_os = "android"))]
+    let page = page.child(super::output_device::device(store));
+    let page = page
         .child(
             label_column_row("Volume")
                 .child(value(shown_volume))

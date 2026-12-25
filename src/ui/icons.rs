@@ -23,11 +23,12 @@ pub(crate) enum Icon {
     SortAscending,
     SortDescending,
     Search,
-    /// A page's way back to the index it was opened from (a phone's).
+    /// A page's way back to the index it was opened from (a phone's), and
+    /// a folder's to the one it is in.
     Back,
-    /// An index's row that opens a page (a phone's).
+    /// An index's row that opens a page (a phone's), and a folder's row.
     Open,
-    /// The menu of what a page shows (a phone's).
+    /// The menu of what a page shows.
     More,
     /// A speaker, loud: the volume's (a computer's playback bar).
     Volume,
@@ -45,6 +46,8 @@ pub(crate) enum Icon {
     Star,
     /// A star of the five that was not given.
     StarEmpty,
+    /// A folder of the library.
+    Folder,
 }
 
 impl Icon {
@@ -96,6 +99,7 @@ impl Icon {
             Self::StarEmpty => {
                 r#"<path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z"/>"#
             }
+            Self::Folder => r#"<path d="M3 5h6l2 3h10v11H3z"/>"#,
         }
     }
 

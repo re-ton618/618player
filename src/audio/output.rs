@@ -1,16 +1,17 @@
-//! The system's default output (CPAL): a stream whose callback drains the
-//! ring the engine feeds, through the equalizer, at the engine's volume.
+//! An output (CPAL), the system's default or the device the user chose: a
+//! stream whose callback drains the ring the engine feeds, through the
+//! equalizer, at the engine's volume.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, Sample, SampleFormat, SizedSample};
 
 use super::equalizer::{self, Curve};
-use super::{tap, Format};
+use super::{device, tap, Format, Opened};
 
 /// What the ring holds, in seconds: the room decoding has to fall behind.
 const RING_SECONDS: usize = 2;
@@ -28,12 +29,21 @@ const DELAY_SHARE: f64 = 0.1;
 const TOLD_FOR: Duration = Duration::from_millis(250);
 
 pub(super) struct Output {
-    stream: cpal::Stream,
+    /// Taken as the output is closed.
+    stream: Option<cpal::Stream>,
     shared: Arc<Shared>,
     format: Format,
+    opened: Opened,
+    /// Where the chosen device is, when its going has to be looked for.
+    place: Option<device::Place>,
     /// The stream was started and not paused since: started again, some
     /// systems (Android's) say it failed.
     running: Cell<bool>,
+    /// What stands in for the device's callback in a test.
+    #[cfg(test)]
+    renderer: std::cell::RefCell<Renderer>,
+    #[cfg(test)]
+    finds: Cell<Option<device::Look>>,
 }
 
 /// What the engine and the callback both touch, without waiting.
@@ -242,17 +252,18 @@ impl Feed {
 }
 
 impl Output {
-    /// Opens the default output device with the configuration it prefers.
-    /// The stream waits, silent, until [`Output::set_playing`].
-    pub(super) fn open() -> Result<Self, String> {
-        let device = cpal::default_host()
-            .default_output_device()
-            .ok_or_else(|| "no audio output device".to_owned())?;
-        let supported = device
-            .default_output_config()
-            .map_err(|error| format!("audio output: {error}"))?;
-        let sample_format = supported.sample_format();
-        let config: cpal::StreamConfig = supported.into();
+    /// Opens the chosen device or, with none chosen, the system's default,
+    /// with the configuration it prefers. The stream waits, silent, until
+    /// [`Output::set_playing`].
+    pub(super) fn open(chosen: Option<&str>) -> Result<Self, String> {
+        let device::Found {
+            device,
+            name,
+            config,
+            sample_format,
+            patience,
+            place,
+        } = device::find(chosen)?;
         let format = Format {
             rate: config.sample_rate,
             channels: usize::from(config.channels),
@@ -261,34 +272,86 @@ impl Output {
             return Err("audio output has no channels".to_owned());
         }
 
-        tap::set_rate(format.rate);
-
         let shared = Arc::new(Shared::new());
         let stream = match sample_format {
-            SampleFormat::F32 => build::<f32>(&device, config, format, &shared),
-            SampleFormat::F64 => build::<f64>(&device, config, format, &shared),
-            SampleFormat::I8 => build::<i8>(&device, config, format, &shared),
-            SampleFormat::I16 => build::<i16>(&device, config, format, &shared),
-            SampleFormat::I24 => build::<cpal::I24>(&device, config, format, &shared),
-            SampleFormat::I32 => build::<i32>(&device, config, format, &shared),
-            SampleFormat::I64 => build::<i64>(&device, config, format, &shared),
-            SampleFormat::U8 => build::<u8>(&device, config, format, &shared),
-            SampleFormat::U16 => build::<u16>(&device, config, format, &shared),
-            SampleFormat::U32 => build::<u32>(&device, config, format, &shared),
-            SampleFormat::U64 => build::<u64>(&device, config, format, &shared),
+            SampleFormat::F32 => build::<f32>(&device, config, format, &shared, patience),
+            SampleFormat::F64 => build::<f64>(&device, config, format, &shared, patience),
+            SampleFormat::I8 => build::<i8>(&device, config, format, &shared, patience),
+            SampleFormat::I16 => build::<i16>(&device, config, format, &shared, patience),
+            SampleFormat::I24 => build::<cpal::I24>(&device, config, format, &shared, patience),
+            SampleFormat::I32 => build::<i32>(&device, config, format, &shared, patience),
+            SampleFormat::I64 => build::<i64>(&device, config, format, &shared, patience),
+            SampleFormat::U8 => build::<u8>(&device, config, format, &shared, patience),
+            SampleFormat::U16 => build::<u16>(&device, config, format, &shared, patience),
+            SampleFormat::U32 => build::<u32>(&device, config, format, &shared, patience),
+            SampleFormat::U64 => build::<u64>(&device, config, format, &shared, patience),
             other => return Err(format!("audio output: unsupported sample format {other}")),
         }
         .map_err(|error| format!("audio output: {error}"))?;
+        // Only now: the output there was plays on when this one fails to open.
+        tap::set_rate(format.rate);
         crate::diagnostics::output_opened(format.rate, format.channels, &sample_format.to_string());
+        #[cfg(test)]
+        let renderer = Renderer::new(shared.clone(), format);
         // Some hosts start a stream as it is built.
         let _ = stream.pause();
 
         Ok(Self {
-            stream,
+            stream: Some(stream),
             shared,
             format,
+            opened: Opened {
+                device: name,
+                chosen: chosen.map(str::to_owned),
+                rate: format.rate,
+                channels: u8::try_from(format.channels).unwrap_or(u8::MAX),
+                sample: sample_format,
+            },
+            place,
             running: Cell::new(false),
+            #[cfg(test)]
+            renderer: std::cell::RefCell::new(renderer),
+            #[cfg(test)]
+            finds: Cell::new(None),
         })
+    }
+
+    /// What was opened, and in which format.
+    pub(super) fn opened(&self) -> &Opened {
+        &self.opened
+    }
+
+    /// Looks for the chosen device: it may go, or go and come back, and the
+    /// system have the sound play elsewhere without the stream being told.
+    /// This asks the sound server.
+    pub(super) fn look(&self) -> device::Look {
+        #[cfg(test)]
+        if let Some(look) = self.finds.get() {
+            return look;
+        }
+        self.place
+            .as_ref()
+            .map_or(device::Look::There, device::Place::look)
+    }
+
+    /// Lets go of the device.
+    pub(super) fn close(mut self) {
+        self.shared.playing.store(false, Ordering::Relaxed);
+        let Some(stream) = self.stream.take() else {
+            return;
+        };
+        if self.place.is_none() {
+            return;
+        }
+        // CPAL waits for the threads of such a stream as it is dropped, and
+        // they never end when it was the sound server that ended the
+        // stream: they are waited for where nobody else waits.
+        let closing = std::thread::Builder::new()
+            .name("output-closing".to_owned())
+            .spawn(move || drop(stream));
+        if let Err(error) = closing {
+            crate::platform::report_error(&format!("Audio output failed to close: {error}"));
+        }
     }
 
     /// The layout of the frames a feed takes.
@@ -317,7 +380,7 @@ impl Output {
             return;
         }
         self.shared.fresh.store(true, Ordering::Relaxed);
-        match self.stream.play() {
+        match self.stream.as_ref().map_or(Ok(()), StreamTrait::play) {
             Ok(()) => self.running.set(true),
             Err(error) => {
                 crate::platform::report_error(&format!("Audio output failed to start: {error}"));
@@ -330,7 +393,9 @@ impl Output {
     /// the processor nor keeps the system awake.
     pub(super) fn rest(&self) {
         if !self.shared.playing.load(Ordering::Relaxed) {
-            let _ = self.stream.pause();
+            if let Some(stream) = &self.stream {
+                let _ = stream.pause();
+            }
             self.running.set(false);
         }
     }
@@ -345,11 +410,51 @@ impl Output {
     }
 }
 
+#[cfg(test)]
+impl Output {
+    /// An output with no device behind it: a test takes from it.
+    pub(super) fn unheard(opened: Opened) -> Self {
+        let shared = Arc::new(Shared::new());
+        let format = Format {
+            rate: opened.rate,
+            channels: usize::from(opened.channels),
+        };
+        Self {
+            stream: None,
+            renderer: std::cell::RefCell::new(Renderer::new(shared.clone(), format)),
+            finds: Cell::new(None),
+            shared,
+            format,
+            opened,
+            place: None,
+            running: Cell::new(false),
+        }
+    }
+
+    /// What the device would do: takes the next samples to be heard.
+    pub(super) fn take(&self, data: &mut [f32]) {
+        let mut renderer = self.renderer.borrow_mut();
+        renderer.stamp(Duration::ZERO);
+        renderer.render(data);
+    }
+
+    /// What a look for the device finds from now on.
+    pub(super) fn have_found(&self, look: device::Look) {
+        self.finds.set(Some(look));
+    }
+
+    /// The device breaks.
+    pub(super) fn break_off(&self) {
+        self.shared.failed.store(true, Ordering::Relaxed);
+    }
+}
+
 fn build<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     format: Format,
     shared: &Arc<Shared>,
+    patience: Option<Duration>,
 ) -> Result<cpal::Stream, cpal::Error>
 where
     T: SizedSample + FromSample<f32>,
@@ -373,7 +478,7 @@ where
                 shared.failed.store(true, Ordering::Relaxed);
             }
         },
-        None,
+        patience,
     )
 }
 

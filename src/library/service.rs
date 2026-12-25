@@ -282,6 +282,7 @@ struct Writing {
 fn only_writes(command: &LibraryCommand) -> bool {
     match command {
         LibraryCommand::CreatePlaylist { .. }
+        | LibraryCommand::ImportPlaylist { .. }
         | LibraryCommand::RenamePlaylist { .. }
         | LibraryCommand::DeletePlaylist(_)
         | LibraryCommand::AddToPlaylist { .. }
@@ -367,6 +368,12 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<'_, E> {
             LibraryCommand::CreatePlaylist { name, tracks } => {
                 let done = self.cache.create_playlist(&name, &tracks).map(drop);
                 self.playlists_changed(done);
+            }
+            LibraryCommand::ImportPlaylist { ticket, name, tracks } => {
+                let made = self.cache.create_playlist(&name, &tracks).map(drop);
+                let made = made.map_err(|error| error.to_string());
+                self.emit(LibraryEvent::PlaylistImported { ticket, made });
+                self.refresh_playlists();
             }
             LibraryCommand::RenamePlaylist { playlist, name } => {
                 let done = self.cache.rename_playlist(playlist, &name);
@@ -1067,6 +1074,8 @@ mod tests {
         gains: HashMap<i64, ReplayGain>,
         /// What it last told it kept of looking up a track's lyrics.
         lookup: Option<Option<Lookup>>,
+        /// Which playlist files it told it made playlists of, or not.
+        imported: Vec<(u64, bool)>,
     }
 
     impl Following {
@@ -1113,6 +1122,7 @@ mod tests {
                 writing: Vec::new(),
                 gains: HashMap::new(),
                 lookup: None,
+                imported: Vec::new(),
             }
         }
 
@@ -1185,6 +1195,9 @@ mod tests {
                     self.gains.extend(gains);
                 }
                 LibraryEvent::LyricsLookup { lookup, .. } => self.lookup = Some(lookup),
+                LibraryEvent::PlaylistImported { ticket, made } => {
+                    self.imported.push((ticket, made.is_ok()));
+                }
                 LibraryEvent::Complete
                 | LibraryEvent::Stats(_)
                 | LibraryEvent::Exported(_)
@@ -2171,6 +2184,35 @@ mod tests {
         library.until_playlists("the next run", &[("Kept", vec![ids[0]])]);
         library.send(LibraryCommand::DeletePlaylist(id));
         library.until_playlists("deleted", &[]);
+    }
+
+    #[test]
+    fn an_imported_playlist_is_told_made_only_when_it_was() {
+        let (home, music) = music();
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| library.present().len() == 4);
+        let id = library.present()[0].id;
+        let import = |ticket| LibraryCommand::ImportPlaylist {
+            ticket,
+            name: "Mix".into(),
+            tracks: vec![id],
+        };
+        library.send(import(1));
+        library.until_told("made", |library| library.imported == [(1, true)]);
+        library.until_playlists("told", &[("Mix", vec![id])]);
+
+        // The database takes no more playlists.
+        rusqlite::Connection::open(home.path().join("library.sqlite3"))
+            .and_then(|other| {
+                other.execute_batch(
+                    "CREATE TRIGGER full BEFORE INSERT ON playlists
+                     BEGIN SELECT RAISE(ABORT, 'full'); END;",
+                )
+            })
+            .unwrap();
+        library.send(import(2));
+        library.until_told("not made", |library| library.imported.contains(&(2, false)));
+        assert_eq!(library.playlists.len(), 1);
     }
 
     #[test]

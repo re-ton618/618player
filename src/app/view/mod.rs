@@ -4,15 +4,18 @@ mod artists;
 mod columns;
 mod duplicates;
 mod equalizer;
+mod folders;
 mod format;
 mod mixes;
 mod mornye;
 mod now_playing;
 mod open_view;
 mod playback;
+mod playlist_notice;
 mod playlist_prompt;
 mod update_prompt;
 mod playlists;
+mod quality;
 mod queue_list;
 mod room;
 mod room_pick;
@@ -35,19 +38,23 @@ mod workspace;
 
 pub(super) use albums::album_view;
 pub(super) use artists::{artist_view, genre_view};
-pub(super) use format::{count, file_name, file_size, time_left, total_duration};
+pub(super) use folders::{folder_menu, folder_notice, with_folder_menu};
+pub(super) use format::{
+    count, file_name, file_size, sample_rate, time_left, total_duration,
+};
 pub(super) use mixes::mix_view;
 pub(super) use playback::progress;
+pub(super) use playlist_notice::playlist_notice;
 pub(super) use playlist_prompt::playlist_prompt;
 pub(super) use update_prompt::update_prompt;
-pub(super) use playlists::{confirm_delete, track_count, year_span};
+pub(super) use playlists::{add_menu, confirm_delete, track_count, year_span, EXPORT};
 pub(super) use room_pick::{pick_playlist, pick_song};
 pub(super) use settings::category_page;
 pub(super) use sleep_timer::{sleep_timer_armed, sleep_timer_cell};
 pub(super) use tag_editor::tag_editor;
-pub(super) use song_information::{current_artwork, current_details, Details};
+pub(super) use song_information::{channel_layout, current_artwork, current_details, Details};
 pub(super) use top_bar::room_cell;
-pub(super) use track_list::track_list;
+pub(super) use track_list::{folder_list, track_list};
 pub(super) use track_menu::{favourite, rating};
 pub(super) use workspace::content;
 
@@ -102,5 +109,6 @@ pub(crate) fn root() -> impl IntoElement {
         .child(open_view::open_view())
         .child(tag_editor::tag_editor())
         .child(playlist_prompt::playlist_prompt())
+        .child(playlist_notice::playlist_notice())
         .child(update_prompt::update_prompt())
 }

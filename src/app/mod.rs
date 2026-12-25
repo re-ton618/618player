@@ -6,6 +6,7 @@ mod dates;
 mod deletion;
 mod duplicates;
 mod equalizer;
+mod folders;
 mod genres;
 mod input;
 mod interruption;
@@ -22,8 +23,18 @@ mod mixes_tab;
 mod mobile;
 mod mornye;
 mod opinions;
+#[cfg_attr(
+    target_os = "android",
+    allow(dead_code, reason = "a phone's system switches its outputs")
+)]
+mod output_device;
 mod playback;
 mod playlists;
+#[cfg_attr(
+    target_os = "android",
+    allow(dead_code, reason = "a phone's bar has badges of its own")
+)]
+mod quality;
 mod queue;
 mod room;
 mod session;
@@ -128,9 +139,13 @@ pub(crate) struct Model {
     deletion: deletion::Mode,
     /// How the playback bar shows the volume (the Settings tab).
     volume_style: volume_style::Style,
+    /// The output device what plays is heard on (the Settings tab).
+    output_device: output_device::State,
     /// Whether the seek bar is drawn as the shape of the track's sound
     /// (the Settings tab).
     waveform: bool,
+    /// The quality box of the playback bar (the Settings tab).
+    quality: quality::State,
     /// The keys that work the workspace and the playback (the Settings
     /// tab).
     keybinds: keybinds::Keybinds,
@@ -189,6 +204,8 @@ pub(crate) struct Model {
     interruption: interruption::State,
     /// What the Mixes tab shows, and the mix open over the window.
     mixes: mixes_tab::State,
+    /// Where the Folders tab is among the library's folders.
+    folder_tab: folders::State,
     /// When each listen under way started, by its serial: what names it
     /// in the library.
     listens: HashMap<u64, Moment>,
@@ -231,7 +248,9 @@ impl Default for Model {
             dates: dates::Format::default(),
             deletion: deletion::Mode::default(),
             volume_style: volume_style::Style::default(),
+            output_device: output_device::State::default(),
             waveform: false,
+            quality: quality::State::default(),
             keybinds: keybinds::Keybinds::default(),
             rebinding: None,
             opening: None,
@@ -256,6 +275,7 @@ impl Default for Model {
             sleep_timer: sleep_timer::State::default(),
             interruption: interruption::State::default(),
             mixes: mixes_tab::State::default(),
+            folder_tab: folders::State::default(),
             listens: HashMap::new(),
             clock: Moment::now,
         };
@@ -447,8 +467,22 @@ enum Message {
         allow(dead_code, reason = "a phone's bar has no volume")
     )]
     VolumeStyleChosen(volume_style::Style),
+    /// The output devices are looked at, or one is chosen (the Settings
+    /// tab).
+    #[cfg_attr(
+        target_os = "android",
+        allow(dead_code, reason = "a phone's system switches its outputs")
+    )]
+    OutputDevice(output_device::Message),
     /// Whether the seek bar is to be drawn as a waveform (the Settings tab).
     WaveformChosen(bool),
+    /// Whether the playback bar is to have the quality box (the Settings
+    /// tab).
+    #[cfg_attr(
+        target_os = "android",
+        allow(dead_code, reason = "a phone's bar has badges of its own")
+    )]
+    QualityBoxChosen(bool),
     /// The keys are to change (the Settings tab).
     Keybinds(keybinds::Message),
     /// A key of this action was pressed, the workspace laid out as large
@@ -466,6 +500,8 @@ enum Message {
     ViewPickClosed,
     /// The user asked for a newer version of the app (the Settings tab).
     CheckForUpdatesPressed,
+    /// A playlist file was asked for, or what was asked of one came back.
+    Playlists(playlists::Message),
     /// The Playlists tab is to show the playlist of this id.
     PlaylistChosen(i64),
     /// The naming prompt is to ask for a new playlist's name; the
@@ -514,6 +550,8 @@ enum Message {
     ArtistClosed,
     /// The Mixes tab was used, or the mix open over the window.
     Mixes(mixes_tab::Message),
+    /// The Folders tab was used.
+    Folders(folders::Message),
     /// The Genres tab was used, or the genre open over the window.
     Genres(genres::Message),
     /// The artist's songs are to play from the first, as the queue.
@@ -604,11 +642,16 @@ enum Effect {
     LoadArtwork(playback::ArtworkRequest),
     /// Reads the artwork the Playlists tab shows.
     LoadPlaylistArtwork(playlists::ArtworkRequest),
+    /// Reads or writes a playlist file; what came of it comes back as a
+    /// [`playlists::Message`].
+    PlaylistFile(playlists::FileRequest),
     /// Reads the current track's lyrics.
     LoadLyrics(lyrics::Request),
     /// What looking up lyrics asks for.
     LyricsLookup(lyrics_lookup::Work),
     ScrollToTop(Listing),
+    /// Scrolls the listing's list to have this row in its middle.
+    ScrollToRow(Listing, usize),
     Player(audio::Command),
     /// Plays a short sound that tells the user something happened.
     Chime(audio::Chime),
@@ -756,10 +799,17 @@ enum Effect {
     SaveDeletion(deletion::Mode),
     /// Keeps how the volume is shown for the next launch.
     SaveVolumeStyle(volume_style::Style),
+    /// Looks for the output devices there are; they come back as
+    /// [`output_device::Message::Listed`].
+    ListOutputDevices,
+    /// Keeps the chosen output device for the next launch.
+    SaveOutputDevice(Option<audio::Device>),
     /// Keeps how songs are evened out for the next launch.
     SaveLeveling(crate::library::Leveling),
     /// Keeps whether the seek bar is a waveform for the next launch.
     SaveWaveform(bool),
+    /// Keeps whether the quality box shows for the next launch.
+    SaveQualityBox(bool),
     /// Keeps the user's keys for the next launch.
     SaveKeybinds(keybinds::Keybinds),
     /// Gives the pane that shows the tab the keyboard.
@@ -879,6 +929,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     effects.extend(lyrics_lookup::sync(model));
     effects.extend(model.sync_mornye());
     effects.extend(room::sync(model));
+    model.quality.follow(&effects);
     effects.extend(model.save_session(closing));
     if leaves_room {
         effects.push(Effect::AwaitRoomLeft);
@@ -903,7 +954,11 @@ impl Model {
                     return effects;
                 }
                 LibraryEvent::Opinions(told) => opinions::take(self, &told),
-                LibraryEvent::Folders(folders) => self.folders = folders,
+                LibraryEvent::Folders(folders) => {
+                    self.folders = folders;
+                    self.folder_tab.library_changed();
+                    self.mark_stale(Listing::Folder);
+                }
                 LibraryEvent::MetadataBatch(tracks) => {
                     let current = self.queue.current().map(|entry| entry.track_id);
                     let mut current_track_updated = false;
@@ -956,6 +1011,9 @@ impl Model {
                     if self.playlists.chosen().map(|playlist| playlist.id) != shown {
                         return vec![Effect::ScrollToTop(Listing::Playlist)];
                     }
+                }
+                LibraryEvent::PlaylistImported { ticket, made } => {
+                    self.playlists.imported(ticket, made);
                 }
                 LibraryEvent::Duplicates(found) => duplicates::found(self, found),
                 LibraryEvent::DuplicatesMerged(merged) => {
@@ -1147,6 +1205,9 @@ impl Model {
                 | audio::Event::Failed { ticket, .. }
                 | audio::Event::Waiting { ticket, .. }),
             ) if room::State::owns(ticket) => return self.room.report(event),
+            Message::Player(audio::Event::Output(opened)) => {
+                return output_device::opened(self, opened);
+            }
             Message::Player(event) => match self.playback.report(event) {
                 playback::Report::Handled => {}
                 playback::Report::Advanced(key) => {
@@ -1392,10 +1453,17 @@ impl Model {
                     return vec![Effect::SaveVolumeStyle(style)];
                 }
             }
+            Message::OutputDevice(message) => return output_device::update(self, message),
             Message::WaveformChosen(shown) => {
                 if self.waveform != shown {
                     self.waveform = shown;
                     return vec![Effect::SaveWaveform(shown)];
+                }
+            }
+            Message::QualityBoxChosen(shown) => {
+                if self.quality.shown != shown {
+                    self.quality.shown = shown;
+                    return vec![Effect::SaveQualityBox(shown)];
                 }
             }
             Message::BackUpPressed => {
@@ -1433,6 +1501,7 @@ impl Model {
                 Err(why) => self.backup.said = Some(backup::Said::Failed(kind, why)),
             },
             Message::CheckForUpdatesPressed => return vec![Effect::CheckForUpdates],
+            Message::Playlists(message) => return playlists::update(self, message),
             Message::PlaylistChosen(id) => {
                 if self.playlists.choose(id) {
                     self.mark_stale(Listing::Playlist);
@@ -1534,6 +1603,7 @@ impl Model {
                 }
             }
             Message::Mixes(message) => return mixes_tab::update(self, message),
+            Message::Folders(message) => return folders::update(self, message),
             Message::Genres(message) => return genres::update(self, message),
             Message::ArtistPlayPressed(artist) => {
                 let listed = self.artist_tracks(&artist);
@@ -1715,6 +1785,7 @@ impl Model {
         if self.tabs.zoomed() != zoomed {
             effects.push(Effect::ZoomPane(self.tabs.zoomed()));
         }
+        folders::tabs_changed(self);
         effects
     }
 
@@ -1743,6 +1814,7 @@ impl Model {
             deletion,
             volume_style,
             waveform,
+            quality_box,
             equalizer,
             leveling,
             listen_percent,
@@ -1765,6 +1837,7 @@ impl Model {
         self.deletion = deletion;
         self.volume_style = volume_style;
         self.waveform = waveform;
+        self.quality.shown = quality_box;
         self.keybinds = keybinds;
         self.playback.set_listen_percent(listen_percent);
         effects.extend(leveling::choose(self, leveling));
@@ -1828,7 +1901,9 @@ impl Model {
             dates: dates::saved(),
             deletion: deletion::saved(),
             volume_style: volume_style::saved(),
+            output_device: output_device::State::restored(),
             waveform: waveform::saved(),
+            quality: quality::State::restored(quality::saved()),
             keybinds: keybinds::saved(),
             backup: backup::Status {
                 last: backup::last_backup(),
@@ -2352,10 +2427,19 @@ impl Model {
         &self.listed[listing.index()]
     }
 
-    /// The track shown in row `row` of `listing`.
+    /// How many rows the list of `listing` has over those of its tracks:
+    /// the folders in the one the Folders tab shows.
+    fn rows_above(&self, listing: Listing) -> usize {
+        match listing {
+            Listing::Folder => self.folder_tab.shown(),
+            _ => 0,
+        }
+    }
+
+    /// The track shown in row `row` of `listing`; none in a folder's row.
     fn listed_track(&self, listing: Listing, row: usize) -> Option<&Track> {
         self.rows(listing)
-            .get(row)
+            .get(row.checked_sub(self.rows_above(listing))?)
             .map(|&position| &self.tracks[position])
     }
 
@@ -2366,6 +2450,7 @@ impl Model {
             Listing::Library | Listing::Request => Some((self.sort_column, self.sort_direction)),
             Listing::RecentlyAdded => Some((SortColumn::Added, SortDirection::Descending)),
             Listing::MostPlayed => Some((SortColumn::Plays, SortDirection::Descending)),
+            Listing::Folder => None,
             Listing::Playlist
             | Listing::Album
             | Listing::Artist
@@ -2393,6 +2478,7 @@ impl Model {
         self.stale_catalog = true;
         self.albums.tracks_changed();
         self.artists.tracks_changed();
+        self.folder_tab.library_changed();
         self.genres.tracks_changed();
         self.retagged = false;
     }
@@ -2422,6 +2508,7 @@ impl Model {
             Listing::Album => self.albums.opened().is_some(),
             Listing::Artist => self.artists.opened().is_some(),
             Listing::Mix => self.mixes.opened().is_some(),
+            Listing::Folder => self.tabs.shows(tabs::Kind::Folders),
             Listing::Genre => self.genres.opened().is_some(),
             Listing::Request => self.room.picking() == Some(room::Picking::Song),
         }
@@ -2521,6 +2608,9 @@ impl Model {
     }
 
     fn rebuild_listing(&mut self, listing: Listing) {
+        if listing == Listing::Folder {
+            folders::refresh(self);
+        }
         self.listed[listing.index()] = self.listing_rows(listing);
         self.stale[listing.index()] = false;
     }
@@ -2541,6 +2631,9 @@ impl Model {
         }
         if listing == Listing::Mix {
             return mixes_tab::rows(self);
+        }
+        if listing == Listing::Folder {
+            return folders::rows(self);
         }
         if listing == Listing::Genre {
             return genres::rows(self);
@@ -4785,6 +4878,8 @@ mod tests {
         };
         let _ = update(&mut app, linked(received));
         assert_eq!(details(&app).field("ROOM", "File"), Some("Received"));
+        // Not told of its own track's in its place.
+        assert_eq!(quality::lines(&app), None);
         assert_eq!(lyrics::current_lyrics(&app), lyrics::Shown::Reading);
 
         // Read, it tells the rest of itself, as another player's word.
@@ -4824,6 +4919,9 @@ mod tests {
         assert_eq!(shown.field("TRACK", "Track"), Some("3 of 12"));
         assert_eq!(shown.field("TRACK", "Length"), Some("3:05"));
         assert_eq!(shown.field("AUDIO", "Bitrate"), Some("900 kbps"));
+        assert_eq!(quality::lines(&app).expect("its file was read"), ["FLAC", "16-BIT"]);
+        let fine = quality::told(&app).expect("its file was read");
+        assert!(fine.changed.iter().any(|(name, _)| *name == "Speed"));
         assert_eq!(shown.field("ROOM", "Size"), Some("2.0 KB"));
         assert_eq!(shown.field("FILE", "Name"), None);
         let lyrics::Shown::Ready(words) = lyrics::current_lyrics(&app) else {
@@ -4843,6 +4941,7 @@ mod tests {
         let _ = update(&mut app, Message::TrackPressed(Listing::Library, 2));
         let shown = details(&app);
         assert_ne!(&*shown.title, "One");
+        assert_eq!(quality::told(&app).map(|told| told.changed), Some(Vec::new()));
         assert_eq!(shown.field("ROOM", "Host"), None);
         assert_eq!(lyrics::current_line(&app), None);
     }
@@ -5344,7 +5443,8 @@ mod tests {
                     | audio::Command::Level { .. }
                     | audio::Command::Volume(_)
                     | audio::Command::Hush(_)
-                    | audio::Command::Equalizer(_) => {}
+                    | audio::Command::Equalizer(_)
+                    | audio::Command::Output(_) => {}
                 }
             }
         }
@@ -5581,6 +5681,7 @@ mod tests {
             deletion: deletion::Mode::default(),
             volume_style: volume_style::Style::default(),
             waveform: true,
+            quality_box: false,
             equalizer: equalizer::State::default(),
             leveling: crate::library::Leveling::Album,
             listen_percent: app.playback.listen_percent(),
