@@ -13,12 +13,12 @@ The biggest update so far: sync between your PC and phone, much more to do in ro
 - Make host: hand your room to somebody else. If the host disappears, the room waits a minute, then asks the next person, and the music goes on
 - Trusted friends: when you both say yes, they join your rooms without asking. If you turn it on, they also see when you have a room open
 - Join links: share a link that opens the app and asks before joining. The join code still works, and both can be pasted into Join a room
-- Reactions: 👍 ❤️ 🔥 😂 😮 👎 on any song in the room
+- Reactions: 👍 ❤️ 🔥 😂 😮 👎 on any song in the room, in squares over its row
 - Vote to skip: guests can vote a song away. The host picks how many votes it takes: Off, 1 person, 25%, 50% or 75%
 - See who added a song, and get a song from the room with Mornye (Windows and Linux)
-- A mark beside Room shows whether you hear the same moment as the host
+- The word Room at the top takes a colour: green when you hear the same moment as the host, yellow while catching up, red when somebody waits for your answer. You can answer right in its menu
 - Android: a room stays open when you switch to another app, and questions such as "Let in?" pop up as notifications
-- Guests keep tracks is now off until the host turns it on
+- Guests keep tracks is now off until the host turns it on. Rooms and trusted friends have their own page in Settings, Listen Together
 
 ## Library and playlists
 
@@ -41,13 +41,25 @@ The biggest update so far: sync between your PC and phone, much more to do in ro
 - ReplayGain: songs play equally loud, by track or by album. Songs without the tags are measured in the background, on Android only while charging. In a room everybody hears it at their own setting
 - Crossfade: 1 to 12 seconds, never within an album and never in a room
 - Output device: choose where the sound goes in Settings > Playback (Windows and Linux)
-- Quality box: the playback bar shows the format and quality of what plays, and what is sent to your system
+- Quality box: the format and quality of what plays, at the end of the progress bar. Point at it to see what is sent to your system and what the player changes (Windows and Linux; Android keeps its badges)
 
 ## Tags and lyrics (tags on Windows and Linux)
 
 - MusicBrainz: look up a song or an album, see what would change, and save only what you tick
-- Undo: after saving tags, Undo puts everything back, covers included
+- Undo: after saving tags, a box over the playback bar offers Undo, which puts everything back, covers included
 - Lyrics: missing lyrics can be looked up on LRCLIB. This is off until you turn it on in Settings > Library
+
+## Look and feel
+
+- Settings are lined up in one column, and longer explanations wait behind a ? beside the setting
+- Checkboxes, arrows and other signs are full squares now, which are easier to see and to hit
+- Questions, such as the one before a playlist is deleted, are asked in the app's own window
+- The tag editor and the smart playlist editor no longer lose your changes when you click beside them
+- The queue opens at the song that plays
+- Click the song at the bottom left to open Now Playing, right-click it for its menu (Windows and Linux)
+- The search box stays lit while something is typed in it, and has a × to clear it
+- Move to Trash stands apart at the bottom of the menu
+- An empty library says so and lets you add a folder
 
 ## Android
 
