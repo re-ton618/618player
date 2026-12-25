@@ -341,8 +341,8 @@ impl Peer {
     /// Sends the first `length` bytes of what a file's stream is.
     fn streams(&self, talks: &Talks, file: u32, from: u64, sent: &[u8]) -> SendStream {
         let mut stream = self.wait(talks.connection.open_uni()).unwrap();
-        self.writes(&mut stream, &Head::File { file, from }.written());
-        self.writes(&mut stream, sent);
+        // In one go: a stream of no use may be stopped after its first bytes.
+        self.writes(&mut stream, &[&Head::File { file, from }.written()[..], sent].concat());
         stream
     }
 }
