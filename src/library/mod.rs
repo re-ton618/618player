@@ -26,7 +26,13 @@ mod migrations;
 mod opinion;
 /// The day's mixes, made of the library, the listens and the analysis.
 pub(crate) mod mixes;
+mod query;
 pub(crate) mod received;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "how rules are kept is for playlists that fill themselves")
+)]
+pub(crate) mod rules;
 #[cfg(test)]
 mod scale;
 mod scanner;
@@ -62,7 +68,8 @@ pub(crate) use mixes::{Awaited, Mix, Mixes, Rule};
 pub(crate) use opinion::{Opinion, Rating};
 #[cfg(test)]
 pub(crate) use opinion::Said;
-pub(crate) use search::Search;
+pub(crate) use query::{FILTERS, Search, Typing, quoted, unfinished, unread};
+pub(crate) use search::Words;
 pub(crate) use service::Library;
 pub(crate) use stats::{Bar, Entry, Period, Report};
 pub(crate) use track::{MetadataState, ReplayGain, Track, TrackUpdate, VARIOUS_ARTISTS};

@@ -3,8 +3,10 @@ use nsh_core::prelude::*;
 
 use super::split::Split;
 use super::{BAR_ICON_SIZE, TOP_BAR_HEIGHT};
+use crate::app::bar;
 use crate::app::store::store;
 use crate::app::tabs::{Half, Kind, Message as TabMessage};
+use crate::app::view::{search_offers, OffersLook};
 use crate::app::Message;
 use crate::theme as tokens;
 use crate::ui::{chrome_button, selection, Icon, Tone};
@@ -13,6 +15,11 @@ use crate::ui::{chrome_button, selection, Icon, Tone};
 const SEARCH_PADDING: f32 = 14.0;
 const SEARCH_ICON_GAP: f32 = 10.0;
 const SEARCH_TEXT_SIZE: f32 = 15.0;
+/// What the search offers, in rows as tall as a finger presses.
+const OFFERS: OffersLook = OffersLook {
+    row_height: 44.0,
+    text_size: 14.0,
+};
 /// The settings cell: a square inside the bar's lines, and its right line.
 const SETTINGS_WIDTH: f32 = TOP_BAR_HEIGHT - 2.0 + 1.0;
 
@@ -47,14 +54,22 @@ pub(super) fn top_bar(split: Signal<Split>) -> impl IntoElement {
     .border_r_1()
     .border_color(border);
 
-    let query = store.select(|model| model.search_query.clone());
+    let query = store.select(|model| bar::text(model).to_owned());
+    let focused = signal(false);
+    let (cell, input_field) = (element_ref(), element_ref());
+    // The offers are as wide as the search is.
+    let width = signal(0.0f32);
     let field = input()
+        .element_ref(&input_field)
         .value(query)
         .on_change(move |text: &str| {
             store.dispatch(Message::SearchChanged(text.to_owned()));
             reveal(Half::Upper);
         })
-        .placeholder("Search tracks, artists, albums")
+        .on_focus(move |_: &()| focused.set(true))
+        .on_blur(move |_: &()| focused.set(false))
+        .placeholder("Search, or > for commands")
+        .label("Search")
         .placeholder_color(|| color(tokens::text_faint()))
         .caret_color(|| color(theme().primary))
         .selection_color(|| selection(theme().popover))
@@ -63,7 +78,25 @@ pub(super) fn top_bar(split: Signal<Split>) -> impl IntoElement {
         .text_size(px(SEARCH_TEXT_SIZE))
         .text_color(move || theme().foreground);
 
+    let offers = search_offers(
+        cell,
+        move || width.get(),
+        focused,
+        OFFERS,
+        // A command has nothing more to be typed for, and the tab it opened
+        // is to be seen.
+        move |opened| {
+            if store.peek(|model| model.bar.offers().is_empty()) {
+                input_field.blur();
+            }
+            if let Some(half) = opened.and_then(|kind| store.peek(|model| model.tabs.half_of(kind))) {
+                reveal(half);
+            }
+        },
+    );
     let search = view()
+        .element_ref(&cell)
+        .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))
         .flex_1()
         .min_w(px(0.0))
         .h_full()
@@ -77,7 +110,8 @@ pub(super) fn top_bar(split: Signal<Split>) -> impl IntoElement {
                 .view(BAR_ICON_SIZE)
                 .text_color(tokens::text_faint),
         )
-        .child(field);
+        .child(field)
+        .child(offers);
 
     // In a room, the cell that says so, at the bar's end: its menu opens
     // the Listen Together tab above.

@@ -2,6 +2,7 @@ mod albums;
 mod artists;
 mod asking;
 mod backup;
+mod bar;
 mod crossfade;
 mod dates;
 mod deletion;
@@ -61,6 +62,7 @@ use nsh_core::geometry::{Points, Size};
 use nsh_core::prelude::SharedString;
 
 use crate::audio;
+use crate::library::rules::Field;
 use crate::library::{
     Catalog, Folder, LibraryCommand, LibraryEvent, Listen, Moment, Period, SortColumn,
     SortDirection, Track,
@@ -117,6 +119,8 @@ pub(crate) struct Model {
     /// The catalog is behind the tracks ([`Self::sync_catalog`]).
     stale_catalog: bool,
     search_query: String,
+    /// What the search offers as one types, and the command typed in it.
+    bar: bar::State,
     sort_column: SortColumn,
     sort_direction: SortDirection,
     tabs: tabs::State,
@@ -248,6 +252,7 @@ impl Default for Model {
             catalog: Catalog::default(),
             stale_catalog: false,
             search_query: String::new(),
+            bar: bar::State::default(),
             // The newest first: what was just added is what is looked for.
             sort_column: SortColumn::Added,
             sort_direction: SortDirection::Descending,
@@ -306,6 +311,8 @@ impl Default for Model {
 enum Message {
     LibraryEvent(LibraryEvent),
     SearchChanged(String),
+    /// What the search offers was gone through, taken or dismissed.
+    Bar(bar::Message),
     SortChanged(SortColumn),
     /// A row of a listing was pressed: its track plays, with the list as
     /// it is shown as the queue.
@@ -1093,25 +1100,8 @@ impl Model {
                     self.duplicates.asking.failed();
                 }
             },
-            Message::SearchChanged(query) => {
-                if self.search_query == query {
-                    return Vec::new();
-                }
-                self.search_query = query;
-                self.mark_all_stale();
-                self.albums.mark_stale();
-                self.artists.mark_stale();
-                self.genres.mark_stale();
-                return Listing::ALL
-                    .map(Effect::ScrollToTop)
-                    .into_iter()
-                    .chain([
-                        Effect::ScrollAlbumsToTop,
-                        Effect::ScrollArtistsToTop,
-                        Effect::ScrollGenresToTop,
-                    ])
-                    .collect();
-            }
+            Message::SearchChanged(text) => return bar::typed(self, text),
+            Message::Bar(message) => return bar::update(self, message),
             Message::SortChanged(column) => {
                 if self.sort_column == column {
                     self.sort_direction = self.sort_direction.toggled();
@@ -2098,6 +2088,7 @@ impl Model {
                 if let Some(&position) = self.track_positions.get(&heard.track_id) {
                     let track = &mut self.tracks[position];
                     track.play_count = track.play_count.saturating_add(1);
+                    track.last_played_ms = track.last_played_ms.max(Some(started.utc_ms));
                 }
             }
             effects.push(Effect::Library(LibraryCommand::RecordListen(Listen {
@@ -2109,7 +2100,7 @@ impl Model {
             })));
         }
         if counted {
-            self.mark_stale(Listing::MostPlayed);
+            self.plays_changed();
         }
         if told {
             self.stats.stale();
@@ -2319,9 +2310,12 @@ impl Model {
     fn take_track(&mut self, position: usize, mut track: Track) {
         // Counts only grow: a change told before a listen reached the
         // library does not take it back.
-        let counted = self.tracks[position].play_count;
-        if counted > track.play_count {
-            track.play_count = counted;
+        let known = &self.tracks[position];
+        if known.play_count > track.play_count {
+            track.play_count = known.play_count;
+        }
+        if known.last_played_ms > track.last_played_ms {
+            track.last_played_ms = known.last_played_ms;
         }
         // Nor does it take back what was said of the track since.
         let latest = track.opinion.latest(self.tracks[position].opinion);
@@ -2573,6 +2567,47 @@ impl Model {
     fn mark_all_stale(&mut self) {
         for listing in Listing::ALL {
             self.mark_stale(listing);
+        }
+    }
+
+    /// Has every list be of what `query` finds, from its top.
+    fn search(&mut self, query: String) -> Vec<Effect> {
+        if self.search_query == query {
+            return Vec::new();
+        }
+        self.search_query = query;
+        self.mark_searched_stale();
+        Listing::ALL
+            .map(Effect::ScrollToTop)
+            .into_iter()
+            .chain([
+                Effect::ScrollAlbumsToTop,
+                Effect::ScrollArtistsToTop,
+                Effect::ScrollGenresToTop,
+            ])
+            .collect()
+    }
+
+    /// Everything the search goes through is behind.
+    fn mark_searched_stale(&mut self) {
+        self.mark_all_stale();
+        self.albums.mark_stale();
+        self.artists.mark_stale();
+        self.genres.mark_stale();
+    }
+
+    /// Tracks were listened to: what is listed by that is behind, and all
+    /// that is searched when the search asks for it.
+    fn plays_changed(&mut self) {
+        self.mark_stale(Listing::MostPlayed);
+        self.search_follows(&[Field::Plays, Field::LastPlayed]);
+    }
+
+    /// Something of `fields` changed: all that is searched is behind when
+    /// the search asks for it.
+    fn search_follows(&mut self, fields: &[Field]) {
+        if crate::library::Search::of(&self.search_query).follows(fields) {
+            self.mark_searched_stale();
         }
     }
 
@@ -3752,6 +3787,7 @@ mod tests {
             )))]
         );
         assert_eq!(app.tracks[app.track_positions[&1]].play_count, 1);
+        assert_eq!(app.tracks[app.track_positions[&1]].last_played_ms, Some(995_000));
         assert_eq!(app.tracks[app.track_positions[&2]].play_count, 0);
 
         // Closing tells what was heard since, and waits for the library;
