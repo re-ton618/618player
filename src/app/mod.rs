@@ -943,6 +943,8 @@ enum Effect {
     SaveCrossfade(u8),
     /// Keeps whether the seek bar is a waveform for the next launch.
     SaveWaveform(bool),
+    /// Keeps the folder the songs of a sync are put in for the next launch.
+    SaveSyncFolder(PathBuf),
     /// Keeps whether the quality box shows for the next launch.
     SaveQualityBox(bool),
     /// Keeps the user's keys for the next launch.

@@ -20,7 +20,7 @@
 //! time.
 
 mod choice;
-mod folder;
+pub(super) mod folder;
 mod going;
 mod letters;
 #[cfg_attr(not(target_os = "android"), allow(dead_code, reason = "a computer shows no notification"))]
@@ -124,7 +124,6 @@ pub(super) enum Work {
     Index(Vec<PathBuf>),
     /// Tells of it after a while ([`Message::Waited`]).
     Wait { turn: u64, after: Duration },
-    SaveFolder(PathBuf),
     /// Closes the link and waits until the other device was told: the app
     /// is closing. The next word to the link makes another.
     Finish,
@@ -608,7 +607,7 @@ fn take(model: &mut Model, message: Message) -> Vec<Effect> {
         Message::ForgetPressed(device) => return vec![link(Command::Forget(device))],
         Message::FolderChosen(folder) => {
             state.into = Some(folder.clone());
-            return vec![Effect::Sync(Work::SaveFolder(folder))];
+            return vec![Effect::SaveSyncFolder(folder)];
         }
         Message::SyncPressed(device) => return ask(model, device),
         Message::Written { run, pages } => {
@@ -1563,10 +1562,6 @@ pub(super) fn work(work: Work) -> Option<Message> {
         }
         Work::Index(files) => {
             crate::platform::index(&files);
-            None
-        }
-        Work::SaveFolder(folder) => {
-            folder::save(&folder);
             None
         }
         Work::Link(_) | Work::Wait { .. } | Work::Finish => None,

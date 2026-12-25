@@ -853,6 +853,7 @@ impl Store {
                 Effect::SaveLeveling(leveling) => super::leveling::save(leveling),
                 Effect::SaveCrossfade(seconds) => super::crossfade::save(seconds),
                 Effect::SaveWaveform(shown) => super::waveform::save(shown),
+                Effect::SaveSyncFolder(folder) => super::sync::folder::save(&folder),
                 Effect::SaveQualityBox(shown) => super::quality::save(shown),
                 Effect::SaveKeybinds(keybinds) => super::keybinds::save(&keybinds),
                 Effect::FocusPane(kind) => self.focus_pane(kind),
