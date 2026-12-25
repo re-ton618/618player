@@ -45,7 +45,17 @@ impl Purpose {
 pub(crate) struct Held {
     key: SecretKey,
     /// None on a file system that locks nothing.
-    _lock: Option<File>,
+    lock: Option<File>,
+}
+
+/// Said, and not left to the file's closing: a process that is started at
+/// that very moment has the file open too until it runs its own program.
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(lock) = &self.lock {
+            let _ = lock.unlock();
+        }
+    }
 }
 
 impl Held {
@@ -103,7 +113,7 @@ pub(crate) fn hold(folder: &Path, purpose: Purpose) -> Result<Held, Unheld> {
     };
     Ok(Held {
         key: SecretKey::from_bytes(&key),
-        _lock: lock,
+        lock,
     })
 }
 
