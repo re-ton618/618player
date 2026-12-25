@@ -25,7 +25,7 @@ use super::mixes::{self, Mixes};
 use super::scanner::{self, DiscoveredTrack, is_within};
 use super::stats::{self, Period, Report};
 use super::watcher::{Change, Dirty, Pending, Watcher};
-use super::tag_writer::{self, Outcome, WriteError};
+use super::tag_writer::{Outcome, Undo, WriteError};
 use super::{
     Folder, LibraryCommand, LibraryEvent, ReplayGain, TagEdit, TagsWritten, Track, TrackUpdate,
 };
@@ -133,6 +133,7 @@ fn run(
         pending: Pending::default(),
         jobs: VecDeque::new(),
         writes: VecDeque::new(),
+        tag_undo: None,
         identity: None,
         unsettled: true,
         emit,
@@ -220,6 +221,9 @@ struct Service<E> {
     /// else is asked: what each [`LibraryCommand::WriteTags`] asked, in
     /// the order they came.
     writes: VecDeque<Writing>,
+    /// What takes back the last write of tags, while it may be asked for,
+    /// and that write's ticket.
+    tag_undo: Option<(u64, Undo)>,
     /// What tells the songs of the library apart, from when it is first
     /// asked by them (for its duplicates, or for what it holds of the
     /// songs a room's guest names), and kept true from then on: made
@@ -249,13 +253,25 @@ struct Service<E> {
     heard: Option<mixes::HeardBefore>,
 }
 
-/// The edits of one [`LibraryCommand::WriteTags`], while they are written.
+/// One [`LibraryCommand::WriteTags`] or [`LibraryCommand::UndoTags`], while
+/// its files are written.
 struct Writing {
-    left: std::vec::IntoIter<TagEdit>,
-    /// What became of those that are done, in the order they were asked.
+    ticket: u64,
+    work: Work,
+    /// How many files it is of.
+    total: usize,
+    /// What became of those that are done, in the order they were written.
     written: Vec<TagsWritten>,
     /// The tracks whose files were written, to take up as they are now.
     taken_up: Vec<i64>,
+}
+
+/// What is left to write.
+enum Work {
+    /// These edits; and what takes back those that are written.
+    Edits(std::vec::IntoIter<TagEdit>, Undo),
+    /// The tags the files of an earlier write had.
+    Undo(Undo),
 }
 
 impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
@@ -379,6 +395,48 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
                     analyser.force();
                 }
             }
+            LibraryCommand::WriteTags { ticket, edits } => {
+                self.tag_undo = None;
+                // Beside the database: what is kept may be more than a
+                // temporary folder in memory has room for.
+                let folder = self
+                    .cache
+                    .connection()
+                    .path()
+                    .and_then(|database| Path::new(database).parent())
+                    .filter(|folder| folder.is_dir())
+                    .map_or_else(std::env::temp_dir, Path::to_path_buf);
+                self.writes.push_back(Writing {
+                    ticket,
+                    total: edits.len(),
+                    written: Vec::with_capacity(edits.len()),
+                    work: Work::Edits(edits.into_iter(), Undo::new(folder)),
+                    taken_up: Vec::new(),
+                });
+            }
+            LibraryCommand::UndoTags { ticket, of, leave } => {
+                let undo = self.tag_undo.take_if(|(write, _)| *write == of);
+                match undo {
+                    Some((_, mut undo)) => {
+                        undo.leave(&leave);
+                        self.writes.push_back(Writing {
+                            ticket,
+                            total: undo.len(),
+                            written: Vec::with_capacity(undo.len()),
+                            work: Work::Undo(undo),
+                            taken_up: Vec::new(),
+                        });
+                    }
+                    None => self.emit(LibraryEvent::TagsWritten {
+                        ticket,
+                        written: Vec::new(),
+                        undoable: false,
+                    }),
+                }
+            }
+            LibraryCommand::ForgetTagUndo(of) => {
+                self.tag_undo.take_if(|(write, _)| *write == of);
+            }
             LibraryCommand::ScanLoudness(scans) => {
                 self.scans = scans;
                 if let Some(analyser) = &self.analyser {
@@ -387,11 +445,6 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
                 self.tell_loudness();
             }
             LibraryCommand::MeasureFirst(tracks) => self.measure_first(tracks),
-            LibraryCommand::WriteTags(edits) => self.writes.push_back(Writing {
-                written: Vec::with_capacity(edits.len()),
-                left: edits.into_iter(),
-                taken_up: Vec::new(),
-            }),
             LibraryCommand::FindLyricsLookup(track) => match self.lyrics_lookup(track) {
                 Ok(lookup) => self.emit(LibraryEvent::LyricsLookup { track, lookup }),
                 Err(error) => self.fail(error),
@@ -588,10 +641,11 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
         }
     }
 
-    /// Writes the next edit that waits into its track's file and tells
-    /// how far its command is. With the last of a command, takes the
-    /// files that were written as they are now (the tracks they were,
-    /// their tags due to be read) and tells what became of every edit.
+    /// Writes the next edit that waits into its track's file, or takes the
+    /// next one back, and tells how far its command is. With the last of a
+    /// command, takes the files that were written as they are now (the
+    /// tracks they were, their tags due to be read) and tells what became
+    /// of every one.
     /// One file a pass, so that whatever else is asked is not kept
     /// waiting; on this thread, so that no scan sees a file half done.
     /// No folder is walked for it: what the watcher saw meanwhile waits
@@ -602,33 +656,67 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
         let Some(writing) = self.writes.front_mut() else {
             return;
         };
-        if let Some(TagEdit { track, edit }) = writing.left.next() {
-            let known = self.cache.track(track).filter(|track| track.present);
-            let album = known.map_or_else(String::new, |track| track.album_identity().to_owned());
-            let result = match known {
-                Some(known) => tag_writer::write(&known.path, &edit),
-                None => Err(WriteError::Failed(
-                    "The library has no such file any more.".to_owned(),
-                )),
-            };
+        let known = |track| self.cache.track(track).filter(|track| track.present);
+        let gone = || WriteError::Failed("The library has no such file any more.".to_owned());
+        let done = match &mut writing.work {
+            Work::Edits(left, undo) => left.next().map(|TagEdit { track, edit }| {
+                let known = known(track);
+                let result = known
+                    .ok_or_else(gone)
+                    .and_then(|known| undo.write(track, &known.path, &edit));
+                (track, known, result, edit.changes_cover())
+            }),
+            Work::Undo(undo) => undo.next().map(|(track, kept)| {
+                let known = known(track);
+                let result = known
+                    .ok_or_else(gone)
+                    .and_then(|known| undo.take_back(track, &known.path, &kept))
+                    .map(|()| Outcome::Written);
+                let cover_changed = kept.changes_cover();
+                // Whatever kept it from being written may pass: a disk that
+                // is full, a folder that is read-only, a drive not there.
+                if result.as_ref().is_err_and(|error| *error != WriteError::Changed) {
+                    undo.put_off(track, kept);
+                }
+                (track, known, result, cover_changed)
+            }),
+        };
+        if let Some((track, known, result, cover_changed)) = done {
             if result == Ok(Outcome::Written) {
                 writing.taken_up.push(track);
             }
             writing.written.push(TagsWritten {
                 track,
-                album,
+                album: known.map_or_else(String::new, |track| track.album_identity().to_owned()),
                 result,
-                cover_changed: edit.changes_cover(),
+                cover_changed,
             });
-            let done = writing.written.len();
-            let total = done + writing.left.len();
-            self.emit(LibraryEvent::TagsWriting { done, total });
+            let event = LibraryEvent::TagsWriting {
+                ticket: writing.ticket,
+                done: writing.written.len(),
+                total: writing.total,
+            };
+            self.emit(event);
         }
-        if self.writes.front().is_some_and(|writing| writing.left.len() == 0)
-            && let Some(Writing { written, taken_up, .. }) = self.writes.pop_front()
-        {
-            self.take_up(taken_up);
-            self.emit(LibraryEvent::TagsWritten(written));
+        if let Some(writing) = self.writes.pop_front_if(|writing| match &writing.work {
+            Work::Edits(left, _) => left.len() == 0,
+            Work::Undo(undo) => undo.len() == 0,
+        }) {
+            self.take_up(writing.taken_up);
+            let undo = match writing.work {
+                // One write is taken back at a time, the last.
+                _ if !self.writes.is_empty() => None,
+                Work::Edits(_, undo) => Some(undo),
+                Work::Undo(undo) => Some(undo.again()),
+            };
+            self.tag_undo = undo
+                .filter(Undo::is_offered)
+                .map(|undo| (writing.ticket, undo));
+            self.emit(LibraryEvent::TagsWritten {
+                ticket: writing.ticket,
+                written: writing.written,
+                undoable: self.tag_undo.is_some(),
+            });
         }
     }
 
@@ -986,6 +1074,8 @@ mod tests {
         held: Option<(u64, Vec<Option<i64>>)>,
         /// What it told of the tags it was asked to write.
         written: Vec<TagsWritten>,
+        /// Whether it can take back what it wrote last.
+        undoable: bool,
         /// How far it told the writing was: how many done, of how many.
         writing: Vec<(usize, usize)>,
         /// What it told of how loud the tracks are.
@@ -1037,6 +1127,7 @@ mod tests {
                 merged: None,
                 held: None,
                 written: Vec::new(),
+                undoable: false,
                 writing: Vec::new(),
                 gains: HashMap::new(),
                 lookup: None,
@@ -1099,8 +1190,13 @@ mod tests {
                 LibraryEvent::Duplicates(found) => self.duplicates = Some(*found),
                 LibraryEvent::DuplicatesMerged(merged) => self.merged = Some(*merged),
                 LibraryEvent::Held { ticket, tracks } => self.held = Some((ticket, tracks)),
-                LibraryEvent::TagsWritten(written) => self.written.extend(written),
-                LibraryEvent::TagsWriting { done, total } => self.writing.push((done, total)),
+                LibraryEvent::TagsWritten { written, undoable, .. } => {
+                    self.written.extend(written);
+                    self.undoable = undoable;
+                }
+                LibraryEvent::TagsWriting { done, total, .. } => {
+                    self.writing.push((done, total));
+                }
                 LibraryEvent::Loudness { whole, gains } => {
                     if whole {
                         self.gains.clear();
@@ -1494,7 +1590,7 @@ mod tests {
             album_artist: Change::Clear,
             ..Edit::default()
         };
-        library.send(LibraryCommand::WriteTags(vec![TagEdit { track: id, edit }]));
+        library.send(write_tags(vec![TagEdit { track: id, edit }]));
         // No rescan is asked for, and none is waited for: the library
         // tells the new tags with its answer.
         library.until("the tags written", |library| {
@@ -1568,7 +1664,7 @@ mod tests {
             title: Change::Set("New Title".into()),
             ..Edit::default()
         };
-        library.send(LibraryCommand::WriteTags(vec![TagEdit {
+        library.send(write_tags(vec![TagEdit {
             track: track.id,
             edit,
         }]));
@@ -1615,7 +1711,7 @@ mod tests {
                 edit: edit.clone(),
             })
             .collect();
-        library.send(LibraryCommand::WriteTags(edits));
+        library.send(write_tags(edits));
         library.until("the tags written", |library| {
             !library.written.is_empty()
                 && library
@@ -1693,11 +1789,104 @@ mod tests {
         let mut missing = edits[0].clone();
         missing.track = i64::MAX;
         edits.push(missing);
-        library.send(LibraryCommand::WriteTags(edits));
+        library.send(write_tags(edits));
         library.until_told("the tags written", |library| !library.written.is_empty());
 
         assert_eq!(library.writing, [(1, 4), (2, 4), (3, 4), (4, 4)]);
         assert_eq!(library.written.len(), 4);
+        library.stop();
+    }
+
+    fn write_tags(edits: Vec<TagEdit>) -> LibraryCommand {
+        LibraryCommand::WriteTags { ticket: 1, edits }
+    }
+
+    #[test]
+    fn a_write_is_taken_back_once_until_the_next_and_names_what_it_leaves() {
+        let (home, music) = music();
+        let paths = batch(&music, 4);
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| library.present().len() == 8);
+        let mut edits = another_album(&library, &paths);
+        // The library has no such file: the others are taken back.
+        edits.push(TagEdit {
+            track: i64::MAX,
+            edit: edits[0].edit.clone(),
+        });
+        let ids: Vec<i64> = edits.iter().map(|edit| edit.track).collect();
+        let albums = |library: &Following| -> Vec<String> {
+            ids[..4].iter().map(|id| library.tracks[id].album.clone().unwrap()).collect()
+        };
+        library.send(write_tags(edits));
+        library.until("the tags written", |library| {
+            !library.written.is_empty() && albums(library) == ["New Album"; 4]
+        });
+        assert!(library.undoable);
+        library.written.clear();
+        library.writing.clear();
+
+        // One is to be left, and one changed since. One cannot be written
+        // now.
+        let read_only = |path: &Path, read_only: bool| {
+            let mut permissions = fs::metadata(path).unwrap().permissions();
+            permissions.set_readonly(read_only);
+            fs::set_permissions(path, permissions).unwrap();
+        };
+        read_only(&paths[3], true);
+        let mut other = fs::read(&paths[1]).unwrap();
+        other.extend(b"more");
+        fs::write(&paths[1], other).unwrap();
+        let undo = |ticket| LibraryCommand::UndoTags {
+            ticket,
+            of: 1,
+            leave: vec![ids[2]],
+        };
+        library.send(undo(2));
+        library.until("the tags taken back", |library| {
+            !library.written.is_empty() && albums(library).contains(&"Old Album".to_owned())
+        });
+        assert_eq!(albums(&library), ["Old Album", "New Album", "New Album", "New Album"]);
+        assert_eq!(library.writing, [(1, 3), (2, 3), (3, 3)]);
+        // The last that was written first.
+        let results: Vec<_> =
+            library.written.iter().map(|file| (file.track, file.result.is_ok())).collect();
+        assert_eq!(results, [(ids[3], false), (ids[1], false), (ids[0], true)]);
+        assert_eq!(library.written[1].result, Err(WriteError::Changed));
+
+        // The two that may be taken back yet are, once they can be.
+        assert!(library.undoable);
+        read_only(&paths[3], false);
+        library.written.clear();
+        library.writing.clear();
+        library.send(LibraryCommand::UndoTags {
+            ticket: 9,
+            of: 2,
+            leave: Vec::new(),
+        });
+        library.until("the rest taken back", |library| {
+            !library.written.is_empty()
+                && albums(library) == ["Old Album", "New Album", "Old Album", "Old Album"]
+        });
+        assert_eq!(library.writing, [(1, 2), (2, 2)]);
+        assert!(!library.undoable);
+
+        // Only once.
+        library.written.clear();
+        library.writing.clear();
+        library.send(undo(3));
+        library.send(write_tags(another_album(&library, &paths[..1])));
+        library.until_told("another write", |library| !library.written.is_empty());
+        assert_eq!(library.writing, [(1, 1)]);
+        assert!(library.undoable);
+
+        // Nor once it is forgotten.
+        library.written.clear();
+        library.writing.clear();
+        library.send(LibraryCommand::ForgetTagUndo(1));
+        library.send(undo(4));
+        library.send(write_tags(another_album(&library, &paths[3..])));
+        library.until_told("a third write", |library| !library.written.is_empty());
+        assert_eq!(library.writing, [(1, 1)]);
         library.stop();
     }
 
@@ -1728,7 +1917,7 @@ mod tests {
         let mut missing = edits[0].clone();
         missing.track = i64::MAX;
         edits.splice(1..1, [missing.clone(), missing]);
-        library.send(LibraryCommand::WriteTags(edits));
+        library.send(write_tags(edits));
         library.until_told("the tags written", |library| !library.written.is_empty());
 
         // Nothing was scanned between the files: only the written ones
@@ -1760,7 +1949,7 @@ mod tests {
         });
         library.until("the first scan", |library| library.present().len() == 7);
 
-        library.send(LibraryCommand::WriteTags(another_album(&library, &paths)));
+        library.send(write_tags(another_album(&library, &paths)));
         at_first.recv_timeout(PATIENCE).expect("the first file is written");
         library.send(LibraryCommand::Stats(Period::Week));
         go_on.send(()).unwrap();
@@ -1791,7 +1980,7 @@ mod tests {
         let mut library = Following::start(home.path(), &music);
         library.until("the first scan", |library| library.present().len() == 52);
 
-        library.send(LibraryCommand::WriteTags(another_album(&library, &paths)));
+        library.send(write_tags(another_album(&library, &paths)));
         library.stop();
         while let Ok(event) = library.events.try_recv() {
             library.take("the stop", event);
