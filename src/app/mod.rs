@@ -45,6 +45,7 @@ mod store;
 mod tab_store;
 mod tabs;
 mod tag_editor;
+mod tag_saves;
 mod thumbnails;
 mod view;
 mod visualizer;
@@ -182,6 +183,8 @@ pub(crate) struct Model {
     playlists: playlists::State,
     /// The tag editor, while it is open.
     tag_editor: tag_editor::State,
+    /// The last save of tags, while it can be undone.
+    tag_saves: tag_saves::State,
     /// What the Albums tab shows, and the album open over the window.
     albums: albums::State,
     /// What the Artists tab shows, and the artist open over the window.
@@ -265,6 +268,7 @@ impl Default for Model {
             saved: Saved::default(),
             playlists: playlists::State::default(),
             tag_editor: tag_editor::State::default(),
+            tag_saves: tag_saves::State::default(),
             albums: albums::State::default(),
             artists: artists::State::default(),
             genres: genres::State::default(),
@@ -632,6 +636,7 @@ enum Message {
     /// The tag editor was asked for or used, or what it asked for came
     /// back.
     TagEditor(tag_editor::Message),
+    TagSaves(tag_saves::Message),
     /// The window is about to close.
     Closing,
 }
@@ -962,6 +967,7 @@ impl Model {
                 LibraryEvent::MetadataBatch(tracks) => {
                     let current = self.queue.current().map(|entry| entry.track_id);
                     let mut current_track_updated = false;
+                    let read: Vec<i64> = tracks.iter().map(|track| track.id).collect();
 
                     for track in tracks {
                         let id = track.id;
@@ -972,9 +978,11 @@ impl Model {
                         }
                     }
 
+                    let mut effects = tag_saves::read(self, read.into_iter());
                     if current_track_updated {
-                        return self.reconcile_current_track();
+                        effects.extend(self.reconcile_current_track());
                     }
+                    return effects;
                 }
                 LibraryEvent::Complete => {
                     // Tags that came in batches sorted nothing again: the
@@ -1026,11 +1034,21 @@ impl Model {
                     effects.extend(room::take_in(self));
                     return effects;
                 }
-                LibraryEvent::TagsWriting { done, total } => {
-                    tag_editor::writing(self, done, total);
+                LibraryEvent::TagsWriting {
+                    ticket,
+                    done,
+                    total,
+                } => {
+                    tag_editor::writing(self, ticket, done, total);
+                    tag_saves::writing(self, ticket, done, total);
                 }
-                LibraryEvent::TagsWritten(written) => {
-                    return tag_editor::written(self, written);
+                LibraryEvent::TagsWritten {
+                    ticket,
+                    written,
+                    undoable,
+                } => {
+                    tag_editor::written(self, ticket, &written);
+                    return tag_saves::written(self, ticket, &written, undoable);
                 }
                 LibraryEvent::LyricsLookup { track, lookup } => {
                     lyrics_lookup::told(self, track, lookup);
@@ -1710,6 +1728,7 @@ impl Model {
             Message::Opinions(message) => return opinions::update(self, message),
             Message::LyricsLookup(message) => return lyrics_lookup::update(self, message),
             Message::TagEditor(message) => return tag_editor::update(self, message),
+            Message::TagSaves(message) => return tag_saves::update(self, message),
             // The session is given out by `update`, which also waits for
             // the room to be left.
             Message::Closing => return self.room.close(),
