@@ -22,9 +22,9 @@ const USER_AGENT: &str = concat!(
 /// The least time from one question, and from its answer, to the next: a
 /// second, and a little for the clocks and the way there.
 const SPACING: Duration = Duration::from_millis(1_100);
-/// How often a question is asked that MusicBrainz is too busy for. It
-/// often says so for a few seconds.
-const MOST_TRIES: u32 = 5;
+/// How often a question is asked that MusicBrainz is too busy for. It says
+/// so of every other question at times, and to come back in a second.
+const MOST_TRIES: u32 = 8;
 /// The longest that is waited for it to be less busy, while the user
 /// looks on.
 const LONGEST_REST: Duration = Duration::from_secs(60);
@@ -69,10 +69,9 @@ fn pace<T>(with: impl FnOnce(&mut Pace) -> T) -> T {
 }
 
 /// How long to wait after the `tries`th time MusicBrainz was too busy: as
-/// long as it says, and longer each time, as it says a second while it
-/// stays busy for ten.
+/// long as it says, and a second longer each time.
 fn patience(tries: u32, said: Option<Duration>) -> Duration {
-    let ours = Duration::from_secs(1 << tries.min(6));
+    let ours = Duration::from_secs(u64::from(tries) + 1);
     said.map_or(ours, |said| said.max(ours))
 }
 
@@ -169,7 +168,7 @@ mod tests {
         assert_eq!(patience(1, Some(seconds(1))), seconds(2));
         assert_eq!(patience(1, Some(seconds(9))), seconds(9));
         let waits: Vec<_> = (1..MOST_TRIES).map(|tries| patience(tries, None)).collect();
-        assert_eq!(waits, [2, 4, 8, 16].map(seconds));
+        assert_eq!(waits, [2, 3, 4, 5, 6, 7, 8].map(seconds));
         assert_eq!(patience(1, Some(seconds(3_600))), seconds(3_600));
     }
 
