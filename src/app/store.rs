@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use nsh_base::dock::DockAreaApi;
-use nsh_base::{alert_dialog, DockArea};
+use nsh_base::DockArea;
 use nsh_core::desktop::QuitMode;
 use nsh_core::element::desktop;
 use nsh_core::file_dialog::{FileDialog, FileFilter};
@@ -27,6 +27,7 @@ use crate::library::{self, Library, m3u, tag_writer};
 use crate::platform::mornye;
 use crate::platform::room::friends::Friends;
 use crate::platform::room::Link;
+use crate::ui::{ask, tell, Question};
 
 /// How many deleted files are told at a time.
 const DELETED_AT_ONCE: usize = 64;
@@ -957,24 +958,20 @@ impl Store {
 
     /// Deletes `files` as `mode` says, one after another and off the UI
     /// thread: one goes to the trash at once; one that goes for good, and
-    /// several wherever they go, once the user is sure in the system's
-    /// alert, which is asked once for them all. The tracks of those that
-    /// are gone go as they do; what kept the others is told the user in
-    /// another alert at the end.
+    /// several wherever they go, once the user is sure, which is
+    /// asked once for them all. The tracks of those that are gone go as
+    /// they do; what kept the others is told the user at the end.
     fn delete_files(&self, files: Vec<deletion::File>, mode: deletion::Mode) {
         let store = *self;
         spawn(async move {
             if let Some((title, description)) = deletion::question(&files, mode) {
-                let answer = alert_dialog()
-                    .title(title)
-                    .description(description)
-                    .cancel("cancel", "Cancel")
-                    .destructive("delete", mode.verb())
-                    .show();
-                let sure = answer
-                    .await
-                    .is_ok_and(|answer| answer.action.as_deref() == Some("delete"));
-                if !sure {
+                let question = Question {
+                    title,
+                    says: description,
+                    no: "Cancel".into(),
+                    yes: Some(mode.verb().into()),
+                };
+                if !ask(question).await {
                     return;
                 }
             }
@@ -1009,18 +1006,25 @@ impl Store {
                 } else {
                     format!("{} of {asked} files could not be deleted", left.len())
                 };
-                let _ = alert_dialog()
-                    .title(title)
-                    .description(error.clone())
-                    .action("ok", "OK")
-                    .close_on_escape(true)
-                    .show()
-                    .await;
+                tell(title, error.clone()).await;
             }
         });
     }
 
-    /// Asks the user, in the system's alert, whether `copies` files of
+    /// Asks `question`, and does `then` once the user is sure. Under the
+    /// store's owner: a menu's row, which may ask, is gone as it is
+    /// pressed, and what it started with it.
+    pub(super) fn once_sure(&self, question: Question, then: impl FnOnce() + 'static) {
+        self.owner.run(|| {
+            spawn(async move {
+                if ask(question).await {
+                    then();
+                }
+            });
+        });
+    }
+
+    /// Asks the user whether `copies` files of
     /// songs the library has more than once are to be removed, saying
     /// that it is files that go, where to, and how much room that makes.
     /// Asked whichever way files are deleted: these are many at once.
@@ -1059,21 +1063,16 @@ impl Store {
                 "Delete",
             ),
         };
-        spawn(async move {
-            let answer = alert_dialog()
-                .title(title)
-                .description(description)
-                .cancel("cancel", "Cancel")
-                .destructive("remove", action)
-                .show();
-            let sure = answer
-                .await
-                .is_ok_and(|answer| answer.action.as_deref() == Some("remove"));
-            if sure {
-                store.dispatch(Message::Duplicates(
-                    super::duplicates::Message::Confirmed(merges),
-                ));
-            }
+        let question = Question {
+            title,
+            says: description,
+            no: "Cancel".into(),
+            yes: Some(action.into()),
+        };
+        self.once_sure(question, move || {
+            store.dispatch(Message::Duplicates(
+                super::duplicates::Message::Confirmed(merges),
+            ));
         });
     }
 
@@ -1162,31 +1161,24 @@ impl Store {
     }
 
     /// Asks the user whether to leave a room with `unkept` tracks of it
-    /// not kept, in the system's alert: they go with the room. The answer is
+    /// not kept: they go with the room. The answer is
     /// about that one, the room of `session`, and no other they may be in by
     /// then.
     fn confirm_room_leave(&self, session: u64, unkept: usize) {
         let store = *self;
-        spawn(async move {
-            let tracks = if unkept == 1 { "track" } else { "tracks" };
-            let answer = alert_dialog()
-                .title("Leave the room?")
-                .description(format!(
-                    "{unkept} {tracks} you did not keep will be removed from this device."
-                ))
-                .cancel("cancel", "Stay")
-                .destructive("leave", "Leave")
-                .show();
-            let sure = answer
-                .await
-                .is_ok_and(|answer| answer.action.as_deref() == Some("leave"));
-            if sure {
-                store.dispatch(Message::Room(RoomMessage::LeaveConfirmed(session)));
-            }
+        let tracks = if unkept == 1 { "track" } else { "tracks" };
+        let question = Question {
+            title: "Leave the room?".to_owned(),
+            says: format!("{unkept} {tracks} you did not keep will be removed from this device."),
+            no: "Stay".into(),
+            yes: Some("Leave".into()),
+        };
+        self.once_sure(question, move || {
+            store.dispatch(Message::Room(RoomMessage::LeaveConfirmed(session)));
         });
     }
 
-    /// Asks the user, in the system's alert, whether the files of a copied
+    /// Asks the user whether the files of a copied
     /// folder the library is without now go too, and says how much space
     /// they take. Any other answer keeps them.
     fn confirm_copy_deletion(&self, folder: std::path::PathBuf) {
@@ -1197,50 +1189,36 @@ impl Store {
                 // Android clears a cache when it runs short: nothing is left.
                 return;
             };
-            let answer = alert_dialog()
-                .title("Delete the copy\u{2019}s files too?")
-                // Back keeps them, as any answer but the one does.
-                .close_on_escape(true)
-                .description(
-                    "This folder is a copy the app made. Songs you kept from rooms or synced may be \
-                     only here.",
-                )
-                .cancel("keep", "Keep the files")
-                .destructive(
-                    "delete",
-                    format!("Delete the files ({})", super::view::file_size(size)),
-                )
-                .show();
-            let sure = answer
-                .await
-                .is_ok_and(|answer| answer.action.as_deref() == Some("delete"));
-            if sure {
+            let delete = format!("Delete the files ({})", super::view::file_size(size));
+            let question = Question {
+                title: "Delete the copy\u{2019}s files too?".to_owned(),
+                says: "This folder is a copy the app made. Songs you kept from rooms or synced may \
+                       be only here."
+                    .to_owned(),
+                no: "Keep the files".into(),
+                yes: Some(delete.into()),
+            };
+            if ask(question).await {
                 store.dispatch(Message::Access(access::Message::CopyDeletionConfirmed(folder)));
             }
         });
     }
 
-    /// Asks the user, in the system's alert, whether to trust the friend no
+    /// Asks the user whether to trust the friend no
     /// more: that ends it on both sides, and takes both to begin again.
     fn confirm_friend_removal(&self, friend: crate::platform::room::friends::FriendId, called: String) {
         let store = *self;
-        spawn(async move {
-            let answer = alert_dialog()
-                .title(format!("Stop trusting {called}?"))
-                .description(
-                    "You are asked again before they come into your room, and they no longer see \
-                     when you have one open. To trust each other again, both of you have to say \
-                     so in a room.",
-                )
-                .cancel("cancel", "Cancel")
-                .destructive("remove", "Stop trusting")
-                .show();
-            let sure = answer
-                .await
-                .is_ok_and(|answer| answer.action.as_deref() == Some("remove"));
-            if sure {
-                store.dispatch(Message::Friends(super::friends::Message::RemoveConfirmed(friend)));
-            }
+        let question = Question {
+            title: format!("Stop trusting {called}?"),
+            says: "You are asked again before they come into your room, and they no longer see when \
+                   you have one open. To trust each other again, both of you have to say so in a \
+                   room."
+                .to_owned(),
+            no: "Cancel".into(),
+            yes: Some("Stop trusting".into()),
+        };
+        self.once_sure(question, move || {
+            store.dispatch(Message::Friends(super::friends::Message::RemoveConfirmed(friend)));
         });
     }
 
