@@ -32,6 +32,7 @@ mod service;
 mod stats;
 pub(crate) mod tag_writer;
 mod track;
+pub(crate) mod values;
 mod watcher;
 
 use chrono::NaiveDate;

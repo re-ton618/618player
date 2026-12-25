@@ -145,7 +145,7 @@ impl Details {
                     ("Title", Some(track.title.clone()), true),
                     ("Artist", named(&track.artist), true),
                     ("Album", album, true),
-                    ("Album artist", named(&track.album_artist), true),
+                    ("Album artist", track.shown_album_artist().map(str::to_owned), true),
                     ("Composer", named(&track.composer), true),
                     ("Genre", named(&track.genre), true),
                     ("Year", track.year.map(|year| year.to_string()), false),

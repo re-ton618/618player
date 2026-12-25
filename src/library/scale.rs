@@ -42,6 +42,8 @@ fn metadata(index: usize) -> Metadata {
             artist
         }),
         genre: Some(format!("Genre {}", album % 23)),
+        artists: None,
+        album_artists: None,
         composer: album
             .is_multiple_of(5)
             .then(|| format!("Composer {}", album % 41)),

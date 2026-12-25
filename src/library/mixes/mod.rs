@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{Datelike, NaiveDate};
 
 use super::listens::Listen;
-use super::Track;
+use super::{values, Track};
 use crate::audio::analysis::Features;
 use order::Placed;
 use random::Random;
@@ -589,18 +589,20 @@ fn genres<'a>(songs: &[Song<'a>], kept: &'a [Mix]) -> Vec<(&'a str, Vec<usize>)>
     }
     // By the genre in lower case.
     let mut found: HashMap<String, Genre<'a>> = HashMap::new();
+    // A song of several genres counts whole for each.
     for (place, song) in songs.iter().enumerate() {
-        let name = song.track.genre.as_deref().unwrap_or_default().trim();
-        if name.is_empty() {
-            continue;
+        for name in song.track.genres() {
+            let genre = found.entry(name.to_lowercase()).or_insert(Genre {
+                name,
+                songs: Vec::new(),
+                plays: 0,
+            });
+            // Named twice, the song is of it once.
+            if genre.songs.last() != Some(&place) {
+                genre.songs.push(place);
+                genre.plays += song.heard.plays;
+            }
         }
-        let genre = found.entry(name.to_lowercase()).or_insert(Genre {
-            name,
-            songs: Vec::new(),
-            plays: 0,
-        });
-        genre.songs.push(place);
-        genre.plays += song.heard.plays;
     }
     let mut chosen = Vec::with_capacity(GENRE_MIXES);
     for mix in kept {
@@ -770,12 +772,18 @@ fn draw(
             if used.contains(&track.id) != shared {
                 continue;
             }
-            let artist = artists.entry(track.artist_key()).or_default();
+            // Of several artists, it is one more of each.
+            let by = || values::split(track.artists_key());
             let album = albums.entry(track.album_identity()).or_default();
-            let full = (!track.artist_key().is_empty() && *artist >= MOST_OF_AN_ARTIST)
-                || (!track.album_identity().is_empty() && *album >= MOST_OF_AN_ALBUM);
+            let full = by().any(|artist| {
+                artists.get(artist).is_some_and(|&songs| songs >= MOST_OF_AN_ARTIST)
+            }) || (!track.album_identity().is_empty() && *album >= MOST_OF_AN_ALBUM);
             if !full {
-                *artist += 1;
+                for (at, artist) in by().enumerate() {
+                    if !by().take(at).any(|before| before == artist) {
+                        *artists.entry(artist).or_default() += 1;
+                    }
+                }
                 *album += 1;
                 picked.push(place);
             }
@@ -801,7 +809,7 @@ fn arrange(songs: &[Song<'_>], picked: &[usize]) -> Vec<i64> {
             let song = &songs[place];
             Placed {
                 id: song.track.id,
-                artist: song.track.artist_key(),
+                artists: song.track.artists_key(),
                 album: song.track.album_identity(),
                 features: song.features,
             }

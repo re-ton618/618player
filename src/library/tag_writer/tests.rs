@@ -5,7 +5,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use lofty::config::WriteOptions;
+use lofty::aac::AacFile;
+use lofty::config::{ParseOptions, WriteOptions};
 use lofty::file::AudioFile;
 use lofty::mp4::{Atom, AtomData, AtomIdent};
 use lofty::tag::TagExt;
@@ -79,7 +80,7 @@ fn everything(path: &Path) -> Vec<String> {
     let kind = formats::kind(path).unwrap();
     let (loaded, lossy) = formats::load(path, kind).unwrap();
     assert_eq!(lossy, None, "{}", path.display());
-    loaded.snapshot()
+    loaded.snapshot().iter().map(formats::Said::to_string).collect()
 }
 
 /// Whether the file at `path` sounds as the file that held `before` did,
@@ -370,6 +371,848 @@ fn a_second_value_of_a_field_stays_unless_the_field_is_edited() {
         assert_eq!(tags(path).artist, some("Only Artist"));
         assert!(!everything(path).iter().any(|line| line.contains("Second Artist")));
     }
+}
+
+/// What the library makes of the file at `path`.
+fn read_by_the_player(path: &Path) -> crate::library::track::Metadata {
+    use crate::library::metadata::{MetadataJob, extract};
+    extract(&MetadataJob { id: 1, path: path.to_path_buf() }).metadata
+}
+
+/// Gives the file at `path` tags of several values, each in the form its
+/// kind has for them, as other programs write them: two artists listed
+/// beside a credit, two album artists, two genres and two composers. An
+/// ID3v2.3 tag, which has no such form, is given nulls as well.
+fn give_several_values(path: &Path) {
+    use lofty::flac::FlacFile;
+    use lofty::id3::v2::{ExtendedTextFrame, Frame, FrameId, TextInformationFrame};
+    use lofty::mp4::Mp4File;
+    use lofty::mpeg::MpegFile;
+    use lofty::ogg::{OpusFile, VorbisComments, VorbisFile};
+
+    const FIELDS: [(&str, &str, [&str; 2]); 3] = [
+        ("ALBUMARTIST", "TPE2", ["Band", "Orchestra"]),
+        ("GENRE", "TCON", ["Electronic", "Ambient"]),
+        ("COMPOSER", "TCOM", ["Writer", "Arranger"]),
+    ];
+    let credit = "Björk feat. Thom";
+    let listed = ["Björk", "Thom Yorke"];
+    let comment = |comments: &mut VorbisComments| {
+        for (key, _, values) in FIELDS {
+            comments.remove(key).for_each(drop);
+            for value in values {
+                comments.push(key.to_owned(), value.to_owned());
+            }
+        }
+        comments.remove("ARTIST").for_each(drop);
+        comments.push("ARTIST".to_owned(), credit.to_owned());
+        for artist in listed {
+            comments.push("ARTISTS".to_owned(), artist.to_owned());
+        }
+    };
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+    let options = WriteOptions::default();
+    let rewind = |file: &mut fs::File| std::io::Seek::rewind(file).unwrap();
+    match path.extension().unwrap().to_str().unwrap() {
+        "flac" => {
+            let mut read = FlacFile::read_from(&mut file, Default::default()).unwrap();
+            comment(read.vorbis_comments_mut().unwrap());
+            rewind(&mut file);
+            read.save_to(&mut file, options).unwrap();
+        }
+        "ogg" => {
+            let mut read = VorbisFile::read_from(&mut file, Default::default()).unwrap();
+            comment(read.vorbis_comments_mut());
+            rewind(&mut file);
+            read.save_to(&mut file, options).unwrap();
+        }
+        "opus" => {
+            let mut read = OpusFile::read_from(&mut file, Default::default()).unwrap();
+            comment(read.vorbis_comments_mut());
+            rewind(&mut file);
+            read.save_to(&mut file, options).unwrap();
+        }
+        "m4a" => {
+            let mut read = Mp4File::read_from(&mut file, Default::default()).unwrap();
+            let ilst = read.ilst_mut().unwrap();
+            let atom = |ident, values: &[&str]| {
+                let data = values.iter().map(|&value| AtomData::UTF8(value.to_owned()));
+                Atom::from_collection(ident, data.collect()).unwrap()
+            };
+            for (ident, values) in [
+                (*b"\xa9ART", &[credit][..]),
+                (*b"aART", &FIELDS[0].2),
+                (*b"\xa9gen", &FIELDS[1].2),
+                (*b"\xa9wrt", &FIELDS[2].2),
+            ] {
+                ilst.replace_atom(atom(AtomIdent::Fourcc(ident), values));
+            }
+            let ident = AtomIdent::Freeform {
+                mean: "com.apple.iTunes".into(),
+                name: "ARTISTS".into(),
+            };
+            ilst.replace_atom(atom(ident, &listed));
+            rewind(&mut file);
+            read.save_to(&mut file, options).unwrap();
+        }
+        "mp3" => {
+            let read = MpegFile::read_from(&mut file, Default::default()).unwrap();
+            let mut tag = read.id3v2().unwrap().clone();
+            let older = tag.original_version() == lofty::id3::v2::Id3v2Version::V3;
+            let encoding = if older {
+                lofty::TextEncoding::UTF16
+            } else {
+                lofty::TextEncoding::UTF8
+            };
+            let mut frame = |id: &'static str, text: String| {
+                let id = FrameId::Valid(id.into());
+                tag.insert(Frame::Text(TextInformationFrame::new(id, encoding, text)));
+            };
+            frame("TPE1", credit.to_owned());
+            for (_, id, values) in FIELDS {
+                frame(id, values.join("\0"));
+            }
+            tag.insert(Frame::UserText(ExtendedTextFrame::new(
+                encoding,
+                "ARTISTS".to_owned(),
+                listed.join("\0"),
+            )));
+            rewind(&mut file);
+            let mut options = options;
+            tag.save_to(&mut file, options.use_id3v23(older)).unwrap();
+        }
+        other => panic!("{other}"),
+    }
+}
+
+/// The tagged fixtures of each form several values have.
+const SEVERAL: [&str; 6] = [
+    "tagged-v23.mp3",
+    "tagged-v24.mp3",
+    "tagged.flac",
+    "tagged.ogg",
+    "tagged.opus",
+    "tagged.m4a",
+];
+
+#[test]
+fn every_value_a_file_has_is_read_and_stays_through_an_edit_of_another_field() {
+    for name in SEVERAL {
+        let (_folder, path) = copy(name);
+        give_several_values(&path);
+        let holds_all = |path: &Path| {
+            let read = read_by_the_player(path);
+            assert_eq!(read.artist, some("Björk feat. Thom"), "{name}");
+            assert_eq!(read.artists, some("Björk; Thom Yorke"), "{name}");
+            // The album is told by the first, as it always was.
+            assert_eq!(read.album_artist, some("Band"), "{name}");
+            assert_eq!(read.album_artists, some("Band; Orchestra"), "{name}");
+            assert_eq!(read.genre, some("Electronic; Ambient"), "{name}");
+            assert_eq!(read.composer, some("Writer; Arranger"), "{name}");
+        };
+        holds_all(&path);
+        assert_eq!(tags(&path).genre, some("Electronic; Ambient"), "{name}");
+        assert_eq!(tags(&path).album_artist, some("Band; Orchestra"), "{name}");
+
+        let edit = Edit {
+            title: text("New Title"),
+            // Said as it is: the list of artists beside it stays true.
+            artist: text("Björk feat. Thom"),
+            ..Edit::default()
+        };
+        assert_eq!(write(&path, &edit), Ok(Outcome::Written), "{name}");
+        holds_all(&path);
+
+        // Another credit is not who is listed.
+        let edit = Edit {
+            artist: text("Someone Else"),
+            ..Edit::default()
+        };
+        assert_eq!(write(&path, &edit), Ok(Outcome::Written), "{name}");
+        let read = read_by_the_player(&path);
+        assert_eq!((read.artist, read.artists), (some("Someone Else"), None), "{name}");
+        assert!(!everything(&path).iter().any(|line| line.contains("Thom Yorke")), "{name}");
+    }
+}
+
+/// The file at `path`, an MP3, with an ID3v2.3 tag of these frames by hand:
+/// Lofty does not write every form others do.
+fn give_id3v23(path: &Path, frames: &[(&str, Vec<u8>)]) {
+    let mut bytes = Vec::new();
+    for (id, held) in frames {
+        bytes.extend(id.as_bytes());
+        bytes.extend((held.len() as u32).to_be_bytes());
+        bytes.extend([0, 0]);
+        bytes.extend(held);
+    }
+    let size = bytes.len();
+    let mut tag = b"ID3\x03\0\0".to_vec();
+    tag.extend([21, 14, 7, 0].map(|by| (size >> by & 0x7F) as u8));
+    tag.extend(bytes);
+    let sound = fs::read(path).unwrap();
+    let old = if sound.starts_with(b"ID3") { 10 + id3_size(&sound) } else { 0 };
+    tag.extend(&sound[old..]);
+    fs::write(path, tag).unwrap();
+}
+
+/// How long the ID3v2 tag that `bytes` start with says it is.
+fn id3_size(bytes: &[u8]) -> usize {
+    bytes[6..10].iter().fold(0, |size, &byte| size << 7 | usize::from(byte))
+}
+
+/// What a text frame holds that says `text` in Latin-1.
+fn latin1(text: &str) -> Vec<u8> {
+    [&[0], text.as_bytes()].concat()
+}
+
+/// The frames of the ID3v2.3 tag of the file at `path`, byte for byte.
+fn raw_frames(path: &Path) -> Vec<(String, Vec<u8>)> {
+    let bytes = fs::read(path).unwrap();
+    assert_eq!(&bytes[..4], b"ID3\x03");
+    let mut rest = &bytes[10..10 + id3_size(&bytes)];
+    let mut frames = Vec::new();
+    while rest.len() > 10 && rest[0] != 0 {
+        let size = u32::from_be_bytes(rest[4..8].try_into().unwrap()) as usize;
+        let id = String::from_utf8(rest[..4].to_vec()).unwrap();
+        frames.push((id, rest[8..10 + size].to_vec()));
+        rest = &rest[10 + size..];
+    }
+    frames
+}
+
+#[test]
+fn an_id3v23_tag_keeps_every_other_frame_byte_for_byte_whatever_it_is_of() {
+    let dates: [&[(&str, &str)]; 7] = [
+        &[("TYER", "2001"), ("TDAT", "0302"), ("TIME", "0405")],
+        // Those of ID3v2.4, alone and beside what they stand for.
+        &[("TDRC", "2001")],
+        &[("TDRC", "2001"), ("TDAT", "0302"), ("TIME", "0405")],
+        &[("TYER", "2001"), ("TDRC", "2001"), ("TDAT", "0302")],
+        &[("TDRC", "2001-02")],
+        &[("TDRC", "2001-02-03T04")],
+        &[("TDRC", "2001-02-03T04:05:06")],
+    ];
+    for date in dates {
+        let (_folder, path) = copy("tone.mp3");
+        let mut frames = vec![
+            ("IPLS", latin1("producer\0Someone\0")),
+            ("TPE2", latin1("Band")),
+            ("COMM", b"\0eng\0kept comment".to_vec()),
+            ("TORY", latin1("1999")),
+            ("TIT2", latin1("Old Title")),
+            ("COMM", b"\0engof\0another".to_vec()),
+        ];
+        frames.extend(date.iter().map(|(id, said)| (*id, latin1(said))));
+        frames.extend([
+            ("GEOB", b"\0text/plain\0a.txt\0an object\0held".to_vec()),
+            ("TDOR", latin1("1999-12")),
+            ("TCON", latin1("17\x0018")),
+        ]);
+        give_id3v23(&path, &frames);
+        let filled = raw_frames(&path);
+        assert_eq!(filled.len(), frames.len(), "{date:?}");
+        let year = read_by_the_player(&path).year;
+
+        for (edit, touched) in [
+            (Edit { title: text("New Title"), ..Edit::default() }, "TIT2"),
+            (Edit { album_artist: text("Di; Eve"), ..Edit::default() }, "TPE2"),
+            (Edit { title: Change::Clear, ..Edit::default() }, "TIT2"),
+        ] {
+            let rest = |frames: Vec<(String, Vec<u8>)>| -> Vec<(String, Vec<u8>)> {
+                frames.into_iter().filter(|(id, _)| id != touched).collect()
+            };
+            let before = rest(raw_frames(&path));
+            assert_eq!(write(&path, &edit), Ok(Outcome::Written), "{date:?}: {touched}");
+            assert_eq!(rest(raw_frames(&path)), before, "{date:?}: {touched}");
+            assert_eq!(read_by_the_player(&path).year, year, "{date:?}: {touched}");
+        }
+        // A date that is edited is all of the date there is.
+        let edit = Edit {
+            date: Change::Set(Date::parse("2019-11-08").unwrap()),
+            ..Edit::default()
+        };
+        assert_eq!(write(&path, &edit), Ok(Outcome::Written), "{date:?}");
+        assert_eq!(tags(&path).date, some("2019-11-08"), "{date:?}");
+        assert_eq!(read_by_the_player(&path).year, Some(2019), "{date:?}");
+        let ids: Vec<String> = raw_frames(&path).into_iter().map(|(id, _)| id).collect();
+        let dated = ids.iter().filter(|id| ["TYER", "TDAT", "TDRC", "TIME"].contains(&id.as_str()));
+        assert_eq!(dated.collect::<Vec<_>>(), ["TYER", "TDAT"], "{date:?}");
+    }
+}
+
+#[test]
+fn genres_of_every_form_in_an_id3v23_tag_are_left_as_they_are_by_another_edit() {
+    for (genre, shown) in [
+        ("Electronic\0Ambient", Some("Electronic; Ambient")),
+        ("17\x0018", Some("Rock; Techno")),
+        ("Rock\0(18)", None),
+        ("(17)\0(18)", None),
+        ("(17)(18)", Some("Rock; Techno")),
+        ("(17)", Some("Rock")),
+        ("17", Some("Rock")),
+        ("Drone", Some("Drone")),
+    ] {
+        let (_folder, path) = copy("tone.mp3");
+        give_id3v23(&path, &[("TCON", latin1(genre)), ("TIT2", latin1("Old Title"))]);
+        let before = read_by_the_player(&path).genre;
+        assert!(shown.is_none() || before.as_deref() == shown, "{genre:?}: {before:?}");
+
+        for title in ["New Title", "Newer Title"] {
+            let edit = Edit {
+                title: text(title),
+                ..Edit::default()
+            };
+            assert_eq!(write(&path, &edit), Ok(Outcome::Written), "{genre:?}");
+            assert_eq!(read_by_the_player(&path).genre, before, "{genre:?}");
+            assert_eq!(tags(&path).title, some(title), "{genre:?}");
+            // The frame itself, name and size and all.
+            let mut frame = b"TCON".to_vec();
+            frame.extend((genre.len() as u32 + 1).to_be_bytes());
+            frame.extend([0, 0, 0]);
+            frame.extend(genre.as_bytes());
+            let bytes = fs::read(&path).unwrap();
+            assert!(bytes.windows(frame.len()).any(|bytes| bytes == frame), "{genre:?}");
+        }
+    }
+}
+
+#[test]
+fn a_genre_frame_of_a_group_stays_in_it() {
+    let (_folder, path) = copy("tone.mp3");
+    // The byte that says the group comes before what the frame holds.
+    let held = [&[7], latin1("Rock\0(18)").as_slice()].concat();
+    give_id3v23(&path, &[("TCON", held), ("TIT2", latin1("Old Title"))]);
+    let mut bytes = fs::read(&path).unwrap();
+    let flags = bytes.windows(4).position(|bytes| bytes == b"TCON").unwrap() + 9;
+    bytes[flags] = 0x20;
+    fs::write(&path, bytes).unwrap();
+    let genre = raw_frames(&path).remove(0);
+
+    let edit = Edit {
+        title: text("New Title"),
+        ..Edit::default()
+    };
+    assert_eq!(write(&path, &edit), Ok(Outcome::Written));
+    assert_eq!(raw_frames(&path)[0], genre);
+}
+
+#[test]
+fn the_order_of_values_is_saved_when_it_alone_changes() {
+    for name in PLAIN.iter().chain(&TAGGED) {
+        let (_folder, path) = copy(name);
+        for artists in ["Ann; Bo; Cy", "Bo; Ann; Cy"] {
+            let edit = Edit {
+                artist: text(artists),
+                album_artist: text(artists),
+                ..Edit::default()
+            };
+            assert_eq!(write(&path, &edit), Ok(Outcome::Written), "{name}: {artists}");
+            assert_eq!(tags(&path).artist, some(artists), "{name}");
+            let read = read_by_the_player(&path);
+            assert_eq!(read.artist, some(artists), "{name}");
+            let first = if *name == "tagged-v23.mp3" { artists } else { &artists[..2] };
+            assert!(read.album_artist.unwrap().starts_with(first), "{name}");
+        }
+    }
+}
+
+/// Everything in the tags of the file at `path` in the order it is there:
+/// what each goes by, and all it says.
+fn in_order(path: &Path) -> Vec<(String, String)> {
+    use lofty::flac::FlacFile;
+    use lofty::id3::v2::{Frame, Id3v2Tag};
+    use lofty::ogg::{OggPictureStorage, OpusFile, VorbisComments, VorbisFile};
+    use lofty::picture::{Picture, PictureInformation};
+
+    let mut file = fs::File::open(path).unwrap();
+    let hash = |data: &[u8]| format!("{} bytes {:?}", data.len(), &data[data.len() - 8..]);
+    let pictures = |pictures: &[(Picture, PictureInformation)]| -> Vec<(String, String)> {
+        let said = |picture: &Picture| format!("{picture:?} {}", hash(picture.data()));
+        pictures.iter().map(|(picture, _)| ("picture".to_owned(), said(picture))).collect()
+    };
+    let comments = |comments: &VorbisComments| -> Vec<(String, String)> {
+        let items = comments.items();
+        let items = items.map(|(key, value)| (key.to_ascii_uppercase(), value.to_owned()));
+        items.chain(pictures(comments.pictures())).collect()
+    };
+    let frames = |tag: Option<&Id3v2Tag>| -> Vec<(String, String)> {
+        let frames = tag.into_iter().flatten();
+        let named = frames.map(|frame| match frame {
+            Frame::Picture(_) => ("picture".to_owned(), formats::frame_said(frame)),
+            frame => (frame.id_str().to_owned(), formats::frame_said(frame)),
+        });
+        named.collect()
+    };
+    match path.extension().unwrap().to_str().unwrap() {
+        "flac" => {
+            let read = FlacFile::read_from(&mut file, Default::default()).unwrap();
+            let mut all = comments(read.vorbis_comments().unwrap());
+            all.extend(pictures(read.pictures()));
+            all
+        }
+        "ogg" => {
+            comments(VorbisFile::read_from(&mut file, Default::default()).unwrap().vorbis_comments())
+        }
+        "opus" => {
+            comments(OpusFile::read_from(&mut file, Default::default()).unwrap().vorbis_comments())
+        }
+        "m4a" => {
+            let read = lofty::mp4::Mp4File::read_from(&mut file, Default::default()).unwrap();
+            let mut all = Vec::new();
+            for atom in read.ilst().unwrap() {
+                for data in atom.data() {
+                    all.push(match data {
+                        AtomData::Picture(picture) => {
+                            ("picture".to_owned(), format!("{picture:?} {}", hash(picture.data())))
+                        }
+                        data => (format!("{:?}", atom.ident()), format!("{data:?}")),
+                    });
+                }
+            }
+            all
+        }
+        "mp3" => {
+            // Converting, Lofty moves the first frame.
+            let as_written = ParseOptions::new().implicit_conversions(false);
+            frames(lofty::mpeg::MpegFile::read_from(&mut file, as_written).unwrap().id3v2())
+        }
+        "wav" => {
+            let read = lofty::iff::wav::WavFile::read_from(&mut file, Default::default());
+            frames(read.unwrap().id3v2())
+        }
+        "aiff" => {
+            let read = lofty::iff::aiff::AiffFile::read_from(&mut file, Default::default());
+            frames(read.unwrap().id3v2())
+        }
+        "aac" => frames(AacFile::read_from(&mut file, Default::default()).unwrap().id3v2()),
+        other => panic!("{other}"),
+    }
+}
+
+/// Fills the tags of the file at `path` with what this player knows
+/// nothing of, some of it several times: before, between and after the
+/// fields it does know, which are there with several values, the first
+/// of them first of all. Its pictures are three, none marked as the front.
+fn fill(path: &Path) {
+    use lofty::flac::FlacFile;
+    use lofty::id3::v2::{
+        AttachedPictureFrame, BinaryFrame, CommentFrame, ExtendedTextFrame, ExtendedUrlFrame, Frame,
+        FrameId, Id3v2Tag, PopularimeterFrame, PrivateFrame, TextInformationFrame, UniqueFileIdentifierFrame,
+    };
+    use lofty::ogg::{OggPictureStorage, OpusFile, VorbisComments, VorbisFile};
+    use lofty::picture::{MimeType, Picture, PictureInformation, PictureType};
+    use lofty::TextEncoding;
+
+    let picture = |at: u8| {
+        let kinds = [PictureType::Artist, PictureType::Media, PictureType::CoverBack];
+        let mut data = cover("cover.png").data().to_vec();
+        data.extend([at; 8]);
+        let said = Some(format!("picture {at}"));
+        Picture::new_unchecked(kinds[usize::from(at)], Some(MimeType::Png), said, data)
+    };
+    const FIELDS: [(&str, &str, &str); 14] = [
+        ("ALBUMARTIST", "TPE2", "Band"),
+        ("ALBUMARTIST", "TPE2", "Orchestra"),
+        ("X-FIRST", "", "unknown 1"),
+        ("COMPOSER", "TCOM", "Writer"),
+        ("X-TWICE", "", "unknown 2"),
+        ("COMPOSER", "TCOM", "Arranger"),
+        ("ARTIST", "TPE1", "Ann"),
+        ("X-TWICE", "", "unknown 3"),
+        ("ARTIST", "TPE1", "Bo"),
+        ("GENRE", "TCON", "Drone"),
+        ("GENRE", "TCON", "Ambient"),
+        ("X-LAST", "", "unknown 4"),
+        ("ALBUM", "TALB", "Old Album"),
+        ("TITLE", "TIT2", "Old Title"),
+    ];
+    let comment = |comments: &mut VorbisComments| {
+        let known: Vec<(String, String)> = comments.take_items().collect();
+        for (key, _, value) in FIELDS {
+            comments.push(key.to_owned(), value.to_owned());
+        }
+        for (key, value) in known {
+            if !FIELDS.iter().any(|(field, ..)| field.eq_ignore_ascii_case(&key)) {
+                comments.push(key, value);
+            }
+        }
+        comments.push("Mood".to_owned(), "kept mood".to_owned());
+    };
+    let tag_of = |had: Option<&Id3v2Tag>| {
+        let had = had.cloned().unwrap_or_default();
+        let older = had.original_version() == lofty::id3::v2::Id3v2Version::V3;
+        let encoding = if older { TextEncoding::UTF16 } else { TextEncoding::UTF8 };
+        let frames: Vec<Frame<'static>> = (&had).into_iter().cloned().collect();
+        let mut tag = had;
+        tag.retain(|_| false);
+        for (key, id, value) in FIELDS {
+            let frame = if id.is_empty() {
+                let said = value.to_owned();
+                Frame::UserText(ExtendedTextFrame::new(encoding, format!("{key} {value}"), said))
+            } else {
+                let values = FIELDS.iter().filter(|(other, ..)| *other == key);
+                let values: Vec<&str> = values.map(|&(_, _, value)| value).collect();
+                if values[0] != value {
+                    continue;
+                }
+                let between = if older { "; " } else { "\0" };
+                let id = FrameId::Valid(id.into());
+                Frame::Text(TextInformationFrame::new(id, encoding, values.join(between)))
+            };
+            tag.insert(frame);
+        }
+        for frame in frames {
+            if !matches!(frame, Frame::Picture(_)) && tag.get(frame.id()).is_none()
+                || matches!(frame, Frame::UserText(_))
+            {
+                tag.insert(frame);
+            }
+        }
+        for frame in [
+            Frame::Private(PrivateFrame::new("owner".to_owned(), vec![1, 2, 3])),
+            Frame::UniqueFileIdentifier(UniqueFileIdentifierFrame::new(
+                "https://example.org".to_owned(),
+                vec![4, 5, 6],
+            )),
+            Frame::Popularimeter(PopularimeterFrame::new("someone".to_owned(), 196, 7)),
+            Frame::Comment(CommentFrame::new(encoding, *b"eng", "one".to_owned(), "c 1".to_owned())),
+            Frame::Comment(CommentFrame::new(encoding, *b"eng", "two".to_owned(), "c 2".to_owned())),
+            Frame::Binary(BinaryFrame::new(
+                FrameId::Valid("GEOB".into()),
+                b"\0text/plain\0a.txt\0an object\0held".to_vec(),
+            )),
+            Frame::UserUrl(ExtendedUrlFrame::new(
+                TextEncoding::Latin1,
+                "shop".to_owned(),
+                "https://example.org/a".to_owned(),
+            )),
+        ] {
+            tag.insert(frame);
+        }
+        for at in 0..3 {
+            tag.insert(Frame::Picture(AttachedPictureFrame::new(TextEncoding::Latin1, picture(at))));
+        }
+        (tag, older)
+    };
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+    let options = WriteOptions::default();
+    let rewind = |file: &mut fs::File| std::io::Seek::rewind(file).unwrap();
+    let information = PictureInformation::default();
+    match path.extension().unwrap().to_str().unwrap() {
+        "flac" => {
+            let mut read = FlacFile::read_from(&mut file, Default::default()).unwrap();
+            comment(read.vorbis_comments_mut().unwrap());
+            read.vorbis_comments_mut().unwrap().remove_pictures();
+            read.remove_pictures();
+            for at in 0..3 {
+                read.set_picture(usize::MAX, picture(at), information);
+            }
+            rewind(&mut file);
+            read.save_to(&mut file, options).unwrap();
+        }
+        "ogg" => {
+            let mut read = VorbisFile::read_from(&mut file, Default::default()).unwrap();
+            comment(read.vorbis_comments_mut());
+            read.vorbis_comments_mut().remove_pictures();
+            for at in 0..3 {
+                read.vorbis_comments_mut().set_picture(usize::MAX, picture(at), information);
+            }
+            rewind(&mut file);
+            read.save_to(&mut file, options).unwrap();
+        }
+        "opus" => {
+            let mut read = OpusFile::read_from(&mut file, Default::default()).unwrap();
+            comment(read.vorbis_comments_mut());
+            read.vorbis_comments_mut().remove_pictures();
+            for at in 0..3 {
+                read.vorbis_comments_mut().set_picture(usize::MAX, picture(at), information);
+            }
+            rewind(&mut file);
+            read.save_to(&mut file, options).unwrap();
+        }
+        "m4a" => {
+            let mut read = lofty::mp4::Mp4File::read_from(&mut file, Default::default()).unwrap();
+            let ilst = read.ilst_mut().unwrap();
+            let known: Vec<Atom<'static>> = (&*ilst).into_iter().cloned().collect();
+            ilst.retain(|_| false);
+            let codes = [("TPE2", *b"aART"), ("TPE1", *b"\xa9ART"), ("TCOM", *b"\xa9wrt"),
+                ("TCON", *b"\xa9gen"), ("TALB", *b"\xa9alb"), ("TIT2", *b"\xa9nam")];
+            for (key, id, value) in FIELDS {
+                let ident = match codes.iter().find(|(code, _)| *code == id) {
+                    Some((_, code)) => AtomIdent::Fourcc(*code),
+                    None => AtomIdent::Freeform { mean: "org.example".into(), name: key.into() },
+                };
+                // A second value joins the first.
+                ilst.insert(Atom::new(ident, AtomData::UTF8(value.to_owned())));
+            }
+            // Another program's own, not the one the player reads.
+            let ident = AtomIdent::Freeform { mean: "org.example".into(), name: "ARTISTS".into() };
+            ilst.insert(Atom::new(ident, AtomData::UTF8("kept artists".to_owned())));
+            for atom in known {
+                if ilst.get(atom.ident()).is_none()
+                    && !matches!(atom.data().next(), Some(AtomData::Picture(_)))
+                {
+                    ilst.insert(atom);
+                }
+            }
+            for at in 0..3 {
+                ilst.insert_picture(picture(at));
+            }
+            rewind(&mut file);
+            read.save_to(&mut file, options).unwrap();
+        }
+        kind => {
+            let (tag, older) = match kind {
+                "mp3" => {
+                    let read = lofty::mpeg::MpegFile::read_from(&mut file, Default::default());
+                    tag_of(read.unwrap().id3v2())
+                }
+                "aiff" => {
+                    let read = lofty::iff::aiff::AiffFile::read_from(&mut file, Default::default());
+                    tag_of(read.unwrap().id3v2())
+                }
+                "wav" | "aac" => tag_of(None),
+                other => panic!("{other}"),
+            };
+            rewind(&mut file);
+            let mut options = options;
+            tag.save_to(&mut file, options.use_id3v23(older)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn an_edit_of_one_field_leaves_everything_else_as_it_was_and_where_it_was() {
+    let set = |change: fn(&mut Edit)| {
+        let mut edit = Edit::default();
+        change(&mut edit);
+        edit
+    };
+    // Each edit, and what it may touch in any of the forms.
+    let edits: [(Edit, &[&str]); 12] = [
+        (set(|edit| edit.title = text("New Title")), &["TITLE", "TIT2", "\u{a9}nam"]),
+        (set(|edit| edit.artist = text("Cy; Di")), &["ARTIST", "TPE1", "\u{a9}ART"]),
+        (set(|edit| edit.album = text("New Album")), &["ALBUM", "TALB", "\u{a9}alb"]),
+        (set(|edit| edit.title = Change::Clear), &["TITLE", "TIT2", "\u{a9}nam"]),
+        (set(|edit| edit.genre = text("Rock; Pop")), &["GENRE", "TCON", "\u{a9}gen"]),
+        (set(|edit| edit.composer = text("Eve")), &["COMPOSER", "TCOM", "\u{a9}wrt"]),
+        (
+            set(|edit| edit.date = Change::Set(Date::parse("2011-01-02").unwrap())),
+            &["DATE", "YEAR", "TDRC", "TYER", "TDAT", "\u{a9}day"],
+        ),
+        (
+            set(|edit| edit.track_number = Change::Set(9)),
+            &["TRACKNUMBER", "TRACKTOTAL", "TOTALTRACKS", "TRCK", "trkn"],
+        ),
+        (
+            set(|edit| edit.disc_total = Change::Set(9)),
+            &["DISCNUMBER", "DISCTOTAL", "TOTALDISCS", "TPOS", "disk"],
+        ),
+        (set(|edit| edit.title = text("Newer Title")), &["TITLE", "TIT2", "\u{a9}nam"]),
+        (set(|edit| edit.album_artist = text("Fay")), &["ALBUMARTIST", "TPE2", "aART"]),
+        (set(|edit| edit.artist = Change::Clear), &["ARTIST", "TPE1", "\u{a9}ART"]),
+    ];
+    for name in PLAIN.iter().chain(&TAGGED) {
+        let (_folder, path) = copy(name);
+        if PLAIN.contains(name) && *name != "tone.aac" {
+            // The tags of the others are filled below; a plain file needs
+            // some to fill.
+            write(&path, &whole()).unwrap();
+        }
+        fill(&path);
+        let filled = in_order(&path);
+        assert!(filled.iter().filter(|(_, said)| said.contains("unknown")).count() >= 4, "{name}");
+        assert_eq!(filled.iter().filter(|(key, _)| key == "picture").count(), 3, "{name}");
+
+        for (edit, touched) in &edits {
+            // An atom goes by its code as bytes.
+            let is_touched = |key: &str| {
+                touched.iter().any(|field| {
+                    let code: Vec<u8> = field.chars().map(|letter| letter as u8).collect();
+                    key == *field
+                        || <[u8; 4]>::try_from(code)
+                            .is_ok_and(|code| key == format!("{:?}", AtomIdent::Fourcc(code)))
+                })
+            };
+            let rest = |all: Vec<(String, String)>| -> Vec<(String, String)> {
+                all.into_iter().filter(|(key, _)| !is_touched(key)).collect()
+            };
+            let before = rest(in_order(&path));
+            assert_eq!(write(&path, edit), Ok(Outcome::Written), "{name}: {touched:?}");
+            assert_eq!(rest(in_order(&path)), before, "{name}: {touched:?}");
+        }
+
+        // A cover takes the place of the one shown, the first here, and
+        // leaves the others in their order.
+        let others = |all: Vec<(String, String)>| -> Vec<(String, String)> {
+            all.into_iter().filter(|(_, said)| !said.contains("CoverFront")).collect()
+        };
+        let mut before = in_order(&path);
+        let shown = before.iter().position(|(key, _)| key == "picture").unwrap();
+        before.remove(shown);
+        let new = cover("cover.jpg");
+        let edit = Edit {
+            cover: Change::Set(new.clone()),
+            ..Edit::default()
+        };
+        assert_eq!(write(&path, &edit), Ok(Outcome::Written), "{name}");
+        let mut after = others(in_order(&path));
+        if name.ends_with("m4a") {
+            // An M4A picture does not say what it is of.
+            let first = after.iter().position(|(key, _)| key == "picture").unwrap();
+            after.remove(first);
+        }
+        // An M4A has its pictures in one atom, which goes last with them.
+        after.sort_by_key(|(key, _)| key == "picture");
+        before.sort_by_key(|(key, _)| key == "picture");
+        assert_eq!(after, before, "{name}");
+        let shown = crate::library::artwork::load_embedded_picture(&path).unwrap();
+        assert_eq!(shown.as_deref(), Some(new.data()), "{name}");
+    }
+}
+
+#[test]
+fn an_mp3_with_only_an_ape_tag_keeps_its_year_however_that_is_written() {
+    use lofty::ape::{ApeItem, ApeTag};
+    use lofty::tag::ItemValue;
+
+    for (year, date) in [
+        ("1983", "1983"),
+        ("1983-01-02", "1983-01-02"),
+        ("1983-01", "1983-01"),
+        ("1983/01/02", "1983"),
+        ("19830102", "1983"),
+    ] {
+        let (_folder, path) = copy("tone.mp3");
+        let mut tag = ApeTag::default();
+        tag.insert(ApeItem::new("Year".to_owned(), ItemValue::Text(year.to_owned())).unwrap());
+        let mut file = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        tag.save_to(&mut file, WriteOptions::default()).unwrap();
+        drop(file);
+        assert_eq!(read_by_the_player(&path).year, Some(1983), "{year}");
+
+        let edit = Edit {
+            title: text("New Title"),
+            ..Edit::default()
+        };
+        assert_eq!(write(&path, &edit), Ok(Outcome::Written), "{year}");
+        assert_eq!(read_by_the_player(&path).year, Some(1983), "{year}");
+        assert_eq!(tags(&path).date, some(date), "{year}");
+    }
+}
+
+#[test]
+fn an_mp3_with_only_an_ape_tag_shows_all_it_did_after_its_first_edit() {
+    use lofty::ape::{ApeItem, ApeTag};
+    use lofty::tag::ItemValue;
+
+    let (_folder, path) = copy("tone.mp3");
+    let mut tag = ApeTag::default();
+    for (key, said) in [
+        ("Title", "Old Title"),
+        ("Artist", "Ann\0Bo"),
+        ("Album", "Old Album"),
+        ("Album Artist", "Band"),
+        ("Genre", "Drone\0Ambient"),
+        ("Composer", "Writer"),
+        ("Year", "2001-02-03"),
+        ("Track", "3/12"),
+        ("Disc", "1/2"),
+        ("ISRC", "USRC17607839"),
+        ("REPLAYGAIN_TRACK_GAIN", "-6.50 dB"),
+        ("MUSICBRAINZ_ALBUMID", "0f2a1c3e-aaaa-bbbb-cccc-1234567890ab"),
+        ("Compilation", "1"),
+    ] {
+        tag.insert(ApeItem::new(key.to_owned(), ItemValue::Text(said.to_owned())).unwrap());
+    }
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    tag.save_to(&mut file, WriteOptions::default()).unwrap();
+    drop(file);
+    let before = read_by_the_player(&path);
+    assert_eq!(before.artist, some("Ann; Bo"));
+    assert_eq!((before.year, before.track_total), (Some(2001), Some(12)));
+    // The editor shows what the player does.
+    assert_eq!(tags(&path).artist, some("Ann; Bo"));
+    assert_eq!(tags(&path).date, some("2001-02-03"));
+
+    let edit = Edit {
+        title: text("New Title"),
+        ..Edit::default()
+    };
+    assert_eq!(write(&path, &edit), Ok(Outcome::Written));
+
+    let after = read_by_the_player(&path);
+    assert_eq!(after.title, "New Title");
+    let bitrate_kbps = after.bitrate_kbps;
+    assert_eq!(after, crate::library::track::Metadata {
+        title: "New Title".to_owned(),
+        bitrate_kbps,
+        ..before
+    });
+}
+
+#[test]
+fn values_typed_with_a_semicolon_are_written_as_values_of_their_own() {
+    for name in PLAIN.iter().chain(&TAGGED) {
+        let (_folder, path) = copy(name);
+        let edit = Edit {
+            // A title is one text, whatever is in it.
+            title: text("One; Two"),
+            artist: text("Björk;Sigur Rós ; björk"),
+            album_artist: text("AC/DC; Rock, Pop"),
+            genre: text("Electronic; Ambient; Rock & Roll"),
+            composer: text("Writer; Arranger"),
+            ..Edit::default()
+        };
+        assert_eq!(write(&path, &edit), Ok(Outcome::Written), "{name}");
+
+        let now = tags(&path);
+        assert_eq!(now.title, some("One; Two"), "{name}");
+        assert_eq!(now.artist, some("Björk; Sigur Rós"), "{name}");
+        assert_eq!(now.album_artist, some("AC/DC; Rock, Pop"), "{name}");
+        assert_eq!(now.genre, some("Electronic; Ambient; Rock & Roll"), "{name}");
+        assert_eq!(now.composer, some("Writer; Arranger"), "{name}");
+        let read = read_by_the_player(&path);
+        assert_eq!((read.artist, read.artists), (some("Björk; Sigur Rós"), None), "{name}");
+        assert_eq!(read.genre, some("Electronic; Ambient; Rock & Roll"), "{name}");
+        assert_eq!(write(&path, &edit), Ok(Outcome::Unchanged), "{name}");
+
+        // What is in the file: each value apart, but in an ID3v2.3 tag.
+        let bytes = fs::read(&path).unwrap();
+        let holds = |wanted: &[u8]| bytes.windows(wanted.len()).any(|bytes| bytes == wanted);
+        match *name {
+            "tagged-v23.mp3" => {
+                let utf16 = |text: &str| -> Vec<u8> {
+                    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+                };
+                assert!(holds(&utf16("Björk; Sigur Rós")));
+                assert!(holds(&utf16("Electronic; Ambient; Rock & Roll")));
+            }
+            name if name.ends_with("flac") => {
+                // The key is spelled as the file spells it.
+                let bytes = bytes.to_ascii_lowercase();
+                for said in ["artist=björk", "artist=sigur rós", "genre=ambient"] {
+                    let said = said.as_bytes();
+                    assert!(bytes.windows(said.len()).any(|bytes| bytes == said), "{name}");
+                }
+            }
+            name if name.ends_with("ogg") || name.ends_with("opus") || name.ends_with("m4a") => {
+                assert!(!holds("Björk; Sigur".as_bytes()) && !holds(b"Electronic; "), "{name}");
+            }
+            name => {
+                assert!(holds("Björk\0Sigur Rós".as_bytes()), "{name}");
+                assert!(holds(b"Electronic\0Ambient\0Rock & Roll"), "{name}");
+            }
+        }
+    }
+    // Nothing but what parts values is no value.
+    let (_folder, path) = copy("tagged.flac");
+    let edit = Edit {
+        genre: text(" ; ;"),
+        ..Edit::default()
+    };
+    assert_eq!(write(&path, &edit), Ok(Outcome::Written));
+    assert_eq!(tags(&path).genre, None);
 }
 
 #[test]

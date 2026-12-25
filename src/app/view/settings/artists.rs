@@ -1,6 +1,8 @@
 //! Artists: how large the Artists tab's covers are and the order its
 //! artists are in; who a track is read as crediting; and how the artist it
-//! opens shows: its cover, the order of its songs and their columns.
+//! opens shows: its cover, the order of its songs and their columns. The
+//! Genres tab's grid and the genre it opens are shown the same way, but
+//! for their columns, which are among the lists'.
 
 use nsh_base::{theme, ButtonElement};
 use nsh_core::prelude::*;
@@ -30,7 +32,7 @@ pub(super) fn page(store: Store) -> View {
 
     view()
         .w_full()
-        .child(section_title("Grid"))
+        .child(section_title("Artists and Genres grid"))
         .child(label_column_row("Covers").children(Size::ALL.map(|size| {
             choice(store, preferences, size.label(), size, |p| p.size, Message::ArtistSizeChosen)
         })))
@@ -61,7 +63,7 @@ pub(super) fn page(store: Store) -> View {
                     Message::ArtistAlbumArtistsChosen(true),
                 )),
         )
-        .child(section_title("Open artist"))
+        .child(section_title("Open artist or genre"))
         .child(
             label_column_row("Cover")
                 .child(pick("Hidden", |p| !p.cover, Message::ArtistCoverChosen(false)))

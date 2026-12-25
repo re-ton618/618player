@@ -962,7 +962,8 @@ impl Cache {
                     release_id = ?15, sample_rate = ?16, bit_depth = ?17, channels = ?18,
                     codec = ?19, bitrate_kbps = ?20, track_gain_db = ?21, track_peak = ?22,
                     album_gain_db = ?23, album_peak = ?24, metadata_state = ?25,
-                    metadata_error = ?26, isrc = ?27, recording_id = ?28
+                    metadata_error = ?26, isrc = ?27, recording_id = ?28, artists = ?29,
+                    album_artists = ?30
                  WHERE id = ?1",
             )?;
             for update in updates {
@@ -996,6 +997,8 @@ impl Cache {
                     update.metadata_error,
                     metadata.isrc,
                     metadata.recording_id,
+                    metadata.artists,
+                    metadata.album_artists,
                 ])?;
             }
         }
@@ -1027,8 +1030,10 @@ impl Cache {
                 Metadata {
                     title: row.get(at.title)?,
                     artist: row.get(at.artist)?,
+                    artists: row.get(at.artists)?,
                     album: row.get(at.album)?,
                     album_artist: row.get(at.album_artist)?,
+                    album_artists: row.get(at.album_artists)?,
                     genre: row.get(at.genre)?,
                     composer: row.get(at.composer)?,
                     year: row.get(at.year)?,
@@ -1148,6 +1153,8 @@ track_columns! {
     play_count,
     isrc,
     recording_id,
+    artists,
+    album_artists,
     favourite,
     favourite_changed_ms,
     rating,
@@ -1419,10 +1426,12 @@ mod tests {
             .id;
         let metadata = Metadata {
             title: "Title".into(),
-            artist: Some("Artist".into()),
+            artist: Some("Artist feat. Guest".into()),
+            artists: Some("Artist; Guest".into()),
             album: Some("Album".into()),
             album_artist: Some("Album artist".into()),
-            genre: Some("Genre".into()),
+            album_artists: Some("Album artist; Another".into()),
+            genre: Some("Genre; Other".into()),
             composer: Some("Composer".into()),
             year: Some(1977),
             duration_ms: Some(123_456),
@@ -1457,6 +1466,9 @@ mod tests {
         let cache = Cache::open_at(&root.join("library.sqlite3"))?;
         let track = &cache.tracks()[0];
 
+        assert_eq!(track.artist, metadata.artist);
+        assert_eq!(track.artists().collect::<Vec<_>>(), ["Artist", "Guest"]);
+        assert_eq!(track.album_artists().collect::<Vec<_>>(), ["Album artist", "Another"]);
         assert_eq!(track.album_artist, metadata.album_artist);
         assert_eq!(track.genre, metadata.genre);
         assert_eq!(track.composer, metadata.composer);
