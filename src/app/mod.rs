@@ -5356,6 +5356,35 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_asked_to_host_is_told_of_the_songs_it_has_not_kept_while_there_are_any() {
+        use crate::platform::room::{Hands, Heard};
+
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = hears_a_room(folder.path());
+        let _ = update(&mut app, in_room(Heard::Hands(Hands::OfferedMe)));
+        let warns = |app: &Model| {
+            let asked = room::handing::asked_to_host(app).unwrap();
+            asked.ends_with(" Songs from this room you have not kept yet are lost when you host.")
+        };
+        // One that is still arriving, or that only follows, cannot be kept.
+        assert!(!warns(&app));
+        let _ = update(&mut app, in_room(Heard::Received { track: 1, whole: true }));
+        assert!(warns(&app));
+        // Nor can any where the host lets none be.
+        let _ = update(&mut app, in_room(Heard::Keeping(false)));
+        assert!(!warns(&app));
+        let _ = update(&mut app, in_room(Heard::Keeping(true)));
+        assert!(warns(&app));
+        let kept = room::Message::TrackKept {
+            session: 1,
+            track: 1,
+            kept: Ok(room::kept::Kept { path: folder.path().join("kept.flac"), already: false }),
+        };
+        let _ = update(&mut app, Message::Room(kept));
+        assert!(!warns(&app));
+    }
+
+    #[test]
     fn a_guest_that_hosts_a_room_with_nothing_for_it_goes_on_with_its_own_music() {
         use crate::platform::room::{test_invite, Heard};
 

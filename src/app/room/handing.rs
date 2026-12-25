@@ -43,6 +43,8 @@ const MEANS: &str = "Your library plays from then on, and songs in the queue tha
 /// And to one who listens to music of its own.
 const KEEPS_ON: &str = "Your music plays from then on, then the room's queue. Songs in it that you do not have \
                         are skipped.";
+/// Said with either while there are any.
+const LOST: &str = " Songs from this room you have not kept yet are lost when you host.";
 const TAKING_OVER: &str = "The room is coming over to you\u{2026}";
 const OTHERS_AWAY: &str = "The room waits for others who lost their connection. What you hear plays on.";
 const STANDS: &str = "Most of the others are out of reach, so the room waits for them. Your music plays on.";
@@ -756,7 +758,8 @@ impl Hearing {
 pub(in crate::app) fn asked_to_host(model: &Model) -> Option<String> {
     let question = model.room.host_question()?;
     let means = if model.room.tuned() || !has_own(model) { MEANS } else { KEEPS_ON };
-    Some(format!("{question} {means}"))
+    let lost = if model.room.unkept() > 0 { LOST } else { "" };
+    Some(format!("{question} {means}{lost}"))
 }
 
 /// Whether the player has a song of its own on, be it paused.
