@@ -28,7 +28,7 @@ use crate::ui::{
 const LABEL: &str = "Look up on MusicBrainz";
 /// What is sent, said for as long as the panel is open.
 const SENT: &str = "The title, artist, album and MusicBrainz ids of what is looked up, and how \
-                    many songs an album has, are sent to musicbrainz.org. The id of the release \
+                    many tracks an album has, are sent to musicbrainz.org. The id of the release \
                     is sent to coverartarchive.org for its cover, which comes from archive.org.";
 /// The panel: as wide and as tall as this, where the window has room.
 const PANEL_WIDTH: f32 = 860.0;

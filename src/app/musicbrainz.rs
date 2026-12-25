@@ -592,6 +592,13 @@ fn subject(songs: &[&Track], album: bool) -> Subject {
         // Some of an album may have been tagged with it, and some not yet.
         release: songs.iter().find_map(|song| musicbrainz::id(song.release_id.as_deref()?)),
         compilation,
+        // Of a set of discs each disc counts its own.
+        tracks: songs[0]
+            .track_total
+            .filter(|_| songs.iter().all(|song| song.track_total == songs[0].track_total))
+            .filter(|_| songs.iter().all(|song| song.disc_total.is_none_or(|discs| discs <= 1)))
+            .filter(|_| songs.iter().all(|song| song.disc_number.is_none_or(|disc| disc <= 1)))
+            .map(|tracks| tracks as usize),
         songs: songs
             .iter()
             .map(|track| Song {
@@ -613,7 +620,7 @@ fn plan(subject: &Subject) -> VecDeque<Question> {
     let release = subject.release.clone().map(Question::Release);
     let by_name = |loosely| {
         if subject.album {
-            musicbrainz::search_releases(album?, artist, subject.songs.len(), loosely)
+            musicbrainz::search_releases(album?, artist, subject.expected(), loosely)
         } else {
             musicbrainz::search_recordings(&subject.songs[0].title, artist, album, loosely)
         }
@@ -1378,6 +1385,18 @@ mod tests {
         };
         assert!(send(&mut app, none).is_empty());
         assert_eq!(look(&app).cover_said(), None);
+    }
+
+    #[test]
+    fn an_album_is_searched_by_the_tracks_its_files_say_it_has() {
+        for (discs, said) in [(1, "tracks:22"), (2, "tracks:14")] {
+            let mut app = app(DISCOVERY_CD, |track| {
+                track.track_total = Some(22);
+                track.disc_total = Some(discs);
+            });
+            let work = open_album(&mut app);
+            assert!(matches!(asked(&work).1, Question::Releases(query) if query.ends_with(said)));
+        }
     }
 
     #[test]

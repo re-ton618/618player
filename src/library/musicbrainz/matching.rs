@@ -40,7 +40,17 @@ pub(crate) struct Subject {
     pub(crate) release: Option<String>,
     /// The files say they are a compilation.
     pub(crate) compilation: bool,
+    /// How many tracks the files say their album has, where they do: the
+    /// library may have only some of them.
+    pub(crate) tracks: Option<usize>,
     pub(crate) songs: Vec<Song>,
+}
+
+impl Subject {
+    /// How many tracks its release is to have.
+    pub(crate) fn expected(&self) -> usize {
+        self.tracks.unwrap_or(0).max(self.songs.len())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -320,7 +330,9 @@ pub(crate) fn weigh(subject: &Subject, release: &Release) -> Match {
         against.push("A song is called something else");
     }
 
-    let complete = !subject.album || matched == release.track_count as usize;
+    // All of the release, or all the library has of one of as many tracks.
+    let count = release.track_count as usize;
+    let complete = !subject.album || matched == count || subject.tracks == Some(count);
     let sureness = if by_id && all && near && renamed.is_empty() {
         Sureness::Sure
     } else if speaks_against || artist == Some(false) || release.tracks().next().is_none() {
@@ -351,8 +363,8 @@ pub(crate) fn weigh(subject: &Subject, release: &Release) -> Match {
     };
     let mut score = part(matched, songs, 400);
     if subject.album {
-        let count = release.track_count as usize;
-        score += part(songs.min(count), songs.max(count), 150);
+        let expected = subject.expected();
+        score += part(expected.min(count), expected.max(count), 150);
     }
     let placed = pairs().filter(|(song, (disc, track))| {
         song.number == Some(track.position) && song.disc.unwrap_or(1) == disc.position
@@ -461,6 +473,22 @@ pub(crate) mod tests {
         let vinyl = weigh(&album, &whole(DISCOVERY_VINYL));
         assert_eq!(vinyl.matched(), 14);
         assert!(vinyl.score < matched.score);
+    }
+
+    #[test]
+    fn some_songs_of_an_album_that_say_how_many_it_has_are_surely_of_it() {
+        let mut album = album_of(DISCOVERY_CD);
+        album.songs.truncate(5);
+        let cd = whole(DISCOVERY_CD);
+        let unsaid = weigh(&album, &cd);
+        assert_eq!(unsaid.sureness, Sureness::Likely);
+        album.tracks = Some(14);
+        assert_eq!(album.expected(), 14);
+        let said = weigh(&album, &cd);
+        assert_eq!(said.sureness, Sureness::Sure);
+        assert!(said.score > unsaid.score);
+        album.tracks = Some(20);
+        assert_eq!(weigh(&album, &cd).sureness, Sureness::Likely);
     }
 
     #[test]
