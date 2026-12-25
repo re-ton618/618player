@@ -6,7 +6,7 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::CELL_PADDING;
-use crate::app::leveling;
+use crate::app::{crossfade, leveling};
 use crate::app::queue::Repeat;
 use crate::app::store::Store;
 use crate::app::view::mixes::analyse_now;
@@ -132,6 +132,18 @@ pub(super) fn page(store: Store) -> View {
         .border_l_1()
         .border_color(border)
     };
+    let crossfade = store.select(|model| model.crossfade);
+    let shown_crossfade = store.select(|model| SharedString::from(crossfade::said(model)));
+    let crossfade_step = move |label, change: fn(u8) -> u8| {
+        ui::button(label, move || {
+            let seconds = change(crossfade.get_untracked());
+            store.dispatch(Message::CrossfadeChosen(seconds));
+        })
+        .w(px(STEPPER_WIDTH))
+        .justify_center()
+        .border_l_1()
+        .border_color(border)
+    };
     let listen_step = move |label, change: fn(u8) -> u8| {
         ui::button(label, move || {
             store.dispatch(Message::ListenPercentChosen(change(
@@ -185,6 +197,14 @@ pub(super) fn page(store: Store) -> View {
         )
         .child(replay_gain(store))
         .child(loudness_scan(store))
+        .child(
+            label_column_row("Crossfade")
+                .child(value(shown_crossfade))
+                .child(crossfade_step("\u{2212}", |seconds| seconds.saturating_sub(1)))
+                .child(crossfade_step("+", |seconds| {
+                    seconds.saturating_add(1).min(crossfade::MAX_SECONDS)
+                })),
+        )
         .child(section_title("Play count"))
         .child(
             label_column_row("Counts as played")

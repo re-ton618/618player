@@ -24,6 +24,9 @@ pub(super) struct State {
     chosen: Option<Device>,
     /// The output that plays, once the player told of one.
     opened: Option<Opened>,
+    /// Another was chosen since, and the player is yet to tell where that
+    /// went: until then it plays on the one it told of.
+    asked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -90,7 +93,7 @@ impl State {
         let elsewhere = self
             .opened
             .as_ref()
-            .is_some_and(|opened| opened.chosen.is_none());
+            .is_some_and(|opened| opened.chosen.is_none() && !self.asked);
         if self.devices.is_some() && self.device(&chosen.id).is_none() {
             Some("Not connected. The system default is used until it is back.")
         } else if elsewhere {
@@ -132,8 +135,7 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
                 None => None,
             };
             state.chosen.clone_from(&chosen);
-            // Not known until the player tells where it went.
-            state.opened = None;
+            state.asked = true;
             vec![
                 Effect::Player(audio::Command::Output(id)),
                 Effect::SaveOutputDevice(chosen),
@@ -153,6 +155,7 @@ pub(super) fn opened(model: &mut Model, opened: Opened) -> Vec<Effect> {
         }
     }
     state.opened = Some(opened);
+    state.asked = false;
     // A device came or went: a list that is shown says so.
     if state.chosen.is_some() {
         vec![Effect::ListOutputDevices]
@@ -302,8 +305,11 @@ mod tests {
         let _ = app_update(&mut app, told(None));
         assert_eq!(app.output_device.note(), None);
         let _ = send(&mut app, Message::Chosen(Some("b".to_owned())));
-        // Not said before the player told where it went.
+        // Not said before the player told where it went, which may be once
+        // two songs no longer overlap: it plays on where it was until then.
         assert_eq!(app.output_device.note(), None);
+        assert!(app.output_device.opened().is_some_and(|opened| opened.chosen.is_none()));
+        assert_eq!(app.output_device.called(), SYSTEM_DEFAULT);
         let _ = app_update(&mut app, told(Some("b")));
         assert_eq!(app.output_device.note(), None);
         assert_eq!(app.output_device.called(), "Headphones");

@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::{
-    albums, artists, dates, deletion, equalizer, keybinds, leveling, lists, tabs, volume_style,
+    albums, artists, crossfade, dates, deletion, equalizer, keybinds, leveling, lists, tabs, volume_style,
 };
 use crate::library::{Leveling, Moment};
 
@@ -123,6 +123,10 @@ const FILES: [File; 22] = [
         shared: true,
     },
     File {
+        name: "crossfade-v1.txt",
+        shared: true,
+    },
+    File {
         name: "listening-v1.txt",
         shared: true,
     },
@@ -216,6 +220,7 @@ pub(super) struct Restored {
     pub(super) quality_box: bool,
     pub(super) equalizer: equalizer::State,
     pub(super) leveling: Leveling,
+    pub(super) crossfade: u8,
     pub(super) listen_percent: u8,
     pub(super) albums: albums::Preferences,
     pub(super) artists: artists::Preferences,
@@ -371,6 +376,7 @@ pub(super) fn take_up(bundle: &Bundle) -> Result<Restored, String> {
         quality_box: super::quality::saved(),
         equalizer: equalizer::saved(),
         leveling: leveling::saved(),
+        crossfade: crossfade::saved(),
         listen_percent: super::listening::saved(),
         albums: albums::saved(),
         artists: artists::saved(),
