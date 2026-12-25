@@ -6,6 +6,7 @@ mod dates;
 mod deletion;
 mod duplicates;
 mod equalizer;
+mod folders;
 mod genres;
 mod input;
 mod interruption;
@@ -195,6 +196,8 @@ pub(crate) struct Model {
     interruption: interruption::State,
     /// What the Mixes tab shows, and the mix open over the window.
     mixes: mixes_tab::State,
+    /// Where the Folders tab is among the library's folders.
+    folder_tab: folders::State,
     /// When each listen under way started, by its serial: what names it
     /// in the library.
     listens: HashMap<u64, Moment>,
@@ -263,6 +266,7 @@ impl Default for Model {
             sleep_timer: sleep_timer::State::default(),
             interruption: interruption::State::default(),
             mixes: mixes_tab::State::default(),
+            folder_tab: folders::State::default(),
             listens: HashMap::new(),
             clock: Moment::now,
         };
@@ -530,6 +534,8 @@ enum Message {
     ArtistClosed,
     /// The Mixes tab was used, or the mix open over the window.
     Mixes(mixes_tab::Message),
+    /// The Folders tab was used.
+    Folders(folders::Message),
     /// The Genres tab was used, or the genre open over the window.
     Genres(genres::Message),
     /// The artist's songs are to play from the first, as the queue.
@@ -626,6 +632,8 @@ enum Effect {
     /// What looking up lyrics asks for.
     LyricsLookup(lyrics_lookup::Work),
     ScrollToTop(Listing),
+    /// Scrolls the listing's list to have this row in its middle.
+    ScrollToRow(Listing, usize),
     Player(audio::Command),
     /// Plays a short sound that tells the user something happened.
     Chime(audio::Chime),
@@ -924,7 +932,11 @@ impl Model {
                     effects.extend(room::take_in(self));
                     return effects;
                 }
-                LibraryEvent::Folders(folders) => self.folders = folders,
+                LibraryEvent::Folders(folders) => {
+                    self.folders = folders;
+                    self.folder_tab.library_changed();
+                    self.mark_stale(Listing::Folder);
+                }
                 LibraryEvent::MetadataBatch(tracks) => {
                     let current = self.queue.current().map(|entry| entry.track_id);
                     let mut current_track_updated = false;
@@ -1563,6 +1575,7 @@ impl Model {
                 }
             }
             Message::Mixes(message) => return mixes_tab::update(self, message),
+            Message::Folders(message) => return folders::update(self, message),
             Message::Genres(message) => return genres::update(self, message),
             Message::ArtistPlayPressed(artist) => {
                 let listed = self.artist_tracks(&artist);
@@ -1743,6 +1756,7 @@ impl Model {
         if self.tabs.zoomed() != zoomed {
             effects.push(Effect::ZoomPane(self.tabs.zoomed()));
         }
+        folders::tabs_changed(self);
         effects
     }
 
@@ -2369,10 +2383,19 @@ impl Model {
         &self.listed[listing.index()]
     }
 
-    /// The track shown in row `row` of `listing`.
+    /// How many rows the list of `listing` has over those of its tracks:
+    /// the folders in the one the Folders tab shows.
+    fn rows_above(&self, listing: Listing) -> usize {
+        match listing {
+            Listing::Folder => self.folder_tab.shown(),
+            _ => 0,
+        }
+    }
+
+    /// The track shown in row `row` of `listing`; none in a folder's row.
     fn listed_track(&self, listing: Listing, row: usize) -> Option<&Track> {
         self.rows(listing)
-            .get(row)
+            .get(row.checked_sub(self.rows_above(listing))?)
             .map(|&position| &self.tracks[position])
     }
 
@@ -2383,6 +2406,7 @@ impl Model {
             Listing::Library | Listing::Request => Some((self.sort_column, self.sort_direction)),
             Listing::RecentlyAdded => Some((SortColumn::Added, SortDirection::Descending)),
             Listing::MostPlayed => Some((SortColumn::Plays, SortDirection::Descending)),
+            Listing::Folder => None,
             Listing::Playlist
             | Listing::Album
             | Listing::Artist
@@ -2410,6 +2434,7 @@ impl Model {
         self.stale_catalog = true;
         self.albums.tracks_changed();
         self.artists.tracks_changed();
+        self.folder_tab.library_changed();
         self.genres.tracks_changed();
         self.retagged = false;
     }
@@ -2439,6 +2464,7 @@ impl Model {
             Listing::Album => self.albums.opened().is_some(),
             Listing::Artist => self.artists.opened().is_some(),
             Listing::Mix => self.mixes.opened().is_some(),
+            Listing::Folder => self.tabs.shows(tabs::Kind::Folders),
             Listing::Genre => self.genres.opened().is_some(),
             Listing::Request => self.room.picking() == Some(room::Picking::Song),
         }
@@ -2538,6 +2564,9 @@ impl Model {
     }
 
     fn rebuild_listing(&mut self, listing: Listing) {
+        if listing == Listing::Folder {
+            folders::refresh(self);
+        }
         self.listed[listing.index()] = self.listing_rows(listing);
         self.stale[listing.index()] = false;
     }
@@ -2558,6 +2587,9 @@ impl Model {
         }
         if listing == Listing::Mix {
             return mixes_tab::rows(self);
+        }
+        if listing == Listing::Folder {
+            return folders::rows(self);
         }
         if listing == Listing::Genre {
             return genres::rows(self);
