@@ -575,6 +575,34 @@ fn a_pairing_that_is_cut_off_or_not_proven_pairs_nobody() {
 }
 
 #[test]
+fn a_code_that_was_typed_is_good_for_one_exchange_however_often_the_other_comes_back() {
+    // It comes back after the proof it was given, or before it took one.
+    for takes_a_proof in [true, false] {
+        let install = Install::new();
+        let mut types = install.opens("Phone");
+        let peer = Peer::new(1);
+        types.types("123456", peer.id());
+        let mut talks = peer.greets(types.at);
+        let Some(Frame::Pair { message }) = peer.hears(&mut talks) else {
+            panic!("no exchange begun");
+        };
+        if takes_a_proof {
+            let mut line = [0; 32];
+            talks.connection.export_keying_material(&mut line, pair::LINE, b"").unwrap();
+            let guess = pair::Shown::new(std::time::Instant::now()).unwrap();
+            let between = Between::new(types.id(), peer.id(), &line);
+            let (_, answer) = between.shown(&guess, &message).unwrap();
+            peer.says(&mut talks, &Frame::Answer { message: answer });
+            assert!(matches!(peer.hears(&mut talks), Some(Frame::Proof { .. })));
+        }
+        // The line it makes takes the place of the one there is.
+        let again = peer.connect(types.at);
+        assert_eq!(types.until_unpaired(), Unpaired::Interrupted);
+        assert_eq!(peer.closed(&again), STRANGER);
+    }
+}
+
+#[test]
 fn who_is_not_paired_learns_a_name_and_nothing_else() {
     let install = Install::new();
     let mut side = install.opens("Computer");

@@ -287,7 +287,10 @@ impl Line {
     }
 }
 
-/// The device whose code was typed here.
+/// The device whose code was typed here. What was typed is good for one
+/// exchange: whoever answers may try one code on this side's proof, and one
+/// that came back for another each time would find the right one. So
+/// whatever breaks an exchange off ends it, and the user types it again.
 struct Picked {
     device: DeviceId,
     code: String,
@@ -847,10 +850,6 @@ impl<'a> Syncing<'a> {
                 return close(DOUBLE);
             }
             line.close(DOUBLE);
-            // What was begun on the one begins anew on the other.
-            if let Some(picked) = self.picked.as_mut().filter(|picked| picked.device == device) {
-                picked.stage = Stage::Reaching;
-            }
             self.end_line(device);
         }
         let strangers = self.lines.keys().filter(|device| !self.paired.has(**device)).count();
