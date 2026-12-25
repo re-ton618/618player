@@ -126,7 +126,7 @@ pub(crate) enum LibraryCommand {
     },
     RemoveFromPlaylist {
         playlist: i64,
-        track: i64,
+        tracks: Vec<i64>,
     },
     /// What is known of a listen: while it is under way, and when it ends.
     /// The first word of it that says it counted counts a play of its

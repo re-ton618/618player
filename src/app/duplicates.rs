@@ -646,10 +646,7 @@ fn files_removed(
     failed: Option<String>,
 ) -> Vec<Effect> {
     let freed: u64 = gone.iter().map(|&id| size_of(model)(id)).sum();
-    let mut effects = Vec::new();
-    for &track in &gone {
-        effects.extend(model.file_deleted(track));
-    }
+    let effects = model.files_deleted(&gone);
     let refused = std::mem::take(&mut model.duplicates.refused);
     let mut said = match (gone.len(), failed) {
         (0, None) => "No copy was removed.".to_owned(),

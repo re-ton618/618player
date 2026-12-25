@@ -306,10 +306,11 @@ impl Cache {
         Ok(())
     }
 
-    pub(super) fn remove_from_playlist(&mut self, id: i64, track: i64) -> CacheResult<()> {
+    pub(super) fn remove_from_playlist(&mut self, id: i64, tracks: &[i64]) -> CacheResult<()> {
+        let gone: HashSet<i64> = tracks.iter().copied().collect();
         let mut order = self.playlist_tracks(id)?;
         let before = order.len();
-        order.retain(|&held| held != track);
+        order.retain(|held| !gone.contains(held));
         if order.len() == before {
             return Ok(());
         }
@@ -2275,7 +2276,7 @@ mod tests {
             ]
         );
 
-        cache.remove_from_playlist(road, a)?;
+        cache.remove_from_playlist(road, &[a])?;
         cache.rename_playlist(road, "Road Trip")?;
         cache.delete_playlist(chill)?;
         // A playlist that is gone takes nothing.
