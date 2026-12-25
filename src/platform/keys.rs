@@ -70,7 +70,8 @@ impl From<io::Error> for Unheld {
 
 /// Holds the key for `purpose` that is kept in `folder`, made now when there
 /// is none yet. One that cannot be read as a key is replaced: whoever knew
-/// this device by it no longer does, and is told so by its silence.
+/// this device by it no longer does, and is told so by its silence. A file
+/// that says it is something else is left as it is.
 pub(crate) fn hold(folder: &Path, purpose: Purpose) -> Result<Held, Unheld> {
     make_private(folder)?;
     let lock = File::create(folder.join(purpose.name()).with_extension("lock"))?;
@@ -81,6 +82,10 @@ pub(crate) fn hold(folder: &Path, purpose: Purpose) -> Result<Held, Unheld> {
     };
     let path = folder.join(format!("{}-v1.txt", purpose.name()));
     let kept = match fs::read_to_string(&path) {
+        // A later version's, which that one goes on using.
+        Ok(contents) if !contents.is_empty() && contents.lines().next() != Some(HEADER) => {
+            return Err(io::Error::other("the key is kept as no version known here does").into());
+        }
         Ok(contents) => parse(&contents),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) if error.kind() == io::ErrorKind::InvalidData => None,
@@ -192,11 +197,22 @@ mod tests {
     fn a_key_that_does_not_read_is_replaced_by_one_that_does() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("sync-v1.txt");
-        for broken in ["", "618player-key-v1\nkey=ab\n", "something else"] {
+        for broken in ["", "618player-key-v1\n", "618player-key-v1\nkey=ab\n"] {
             fs::write(&path, broken).unwrap();
             let made = hold(folder.path(), Purpose::Sync).unwrap().key().to_bytes();
             let again = hold(folder.path(), Purpose::Sync).unwrap().key().to_bytes();
             assert_eq!(made, again, "{broken:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_a_later_version_keeps_is_not_written_over() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("sync-v1.txt");
+        for later in ["618player-key-v2\nkey=ab\n", "something else"] {
+            fs::write(&path, later).unwrap();
+            assert!(matches!(hold(folder.path(), Purpose::Sync), Err(Unheld::Failed(_))));
+            assert_eq!(fs::read_to_string(&path).unwrap(), later);
         }
     }
 }
