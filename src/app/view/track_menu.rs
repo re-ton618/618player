@@ -10,7 +10,7 @@ use crate::app::{opinions, tag_editor, Message};
 use crate::library::Rating;
 use crate::ui::{
     menu_choice, menu_divider, menu_row, menu_submenu, menu_submenu_showing, subject_menu, Icon,
-    MenuRows, SHOW_IN_FOLDER,
+    MenuRows, MENU_ROW_HEIGHT, SHOW_IN_FOLDER,
 };
 
 /// What ends a row that is chosen.
@@ -55,8 +55,8 @@ fn rows(menu: MenuRows, store: Store, in_playlist: bool, id: i64) -> MenuRows {
         ))
     })
     .child(menu_divider())
-    .child(favourite(store, id))
-    .child(rating(store, id))
+    .child(favourite(store, id, MENU_ROW_HEIGHT))
+    .child(rating(store, id, MENU_ROW_HEIGHT))
     .when_some(SHOW_IN_FOLDER.filter(|_| present), |menu, label| {
         menu.child(menu_divider())
             .child(menu_row(label, send(Message::ShowTrackInFolderPressed)))
@@ -127,8 +127,9 @@ fn add_to_playlist(store: Store, id: i64) -> impl IntoElement {
 }
 
 /// The row that makes the song a favourite, or no longer: it ends with
-/// the favourites' mark while it is one.
-fn favourite(store: Store, id: i64) -> impl IntoElement {
+/// the favourites' mark while it is one. `height` tall, as the menu's
+/// other rows are.
+pub(in crate::app) fn favourite(store: Store, id: i64, height: f32) -> impl IntoElement {
     let chosen = store.select(move |model| {
         model
             .track(id)
@@ -146,11 +147,12 @@ fn favourite(store: Store, id: i64) -> impl IntoElement {
             }))
         },
     )
+    .h(px(height))
 }
 
 /// The row that ends with the song's stars, and the menu beside it that
-/// gives it others, or none.
-fn rating(store: Store, id: i64) -> impl IntoElement {
+/// gives it others, or none; the rows of both `height` tall.
+pub(in crate::app) fn rating(store: Store, id: i64, height: f32) -> impl IntoElement {
     let chosen = store.select(move |model| {
         model
             .track(id)
@@ -170,6 +172,7 @@ fn rating(store: Store, id: i64) -> impl IntoElement {
             },
         )
         .role(AccessibilityRole::MenuItemRadio)
+        .h(px(height))
     };
     let stars = Rating::ALL.map(|rating| {
         let label = match rating.stars() {
@@ -181,7 +184,8 @@ fn rating(store: Store, id: i64) -> impl IntoElement {
         };
         choice(label, Some(rating)).into_element()
     });
-    menu_submenu_showing("Rating", columns::stars(move || chosen.get(), move || theme().muted_foreground))
+    let given = columns::stars(move || chosen.get(), move || theme().muted_foreground);
+    menu_submenu_showing("Rating", height, given)
         .children(stars)
         .child(menu_divider())
         .child(choice("No Rating", None))

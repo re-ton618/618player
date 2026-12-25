@@ -48,6 +48,7 @@ pub(super) use tag_editor::tag_editor;
 pub(super) use song_information::{current_artwork, current_details, Details};
 pub(super) use top_bar::room_cell;
 pub(super) use track_list::track_list;
+pub(super) use track_menu::{favourite, rating};
 pub(super) use workspace::content;
 
 use nsh_base::theme;

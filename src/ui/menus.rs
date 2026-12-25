@@ -11,7 +11,7 @@ use nsh_core::prelude::*;
 use super::Icon;
 
 /// A menu row, and the menu's inset above and below its rows.
-const ROW_HEIGHT: f32 = 30.0;
+pub(crate) const ROW_HEIGHT: f32 = 30.0;
 const ROW_PADDING: f32 = 10.0;
 const ROW_TEXT_SIZE: f32 = 11.0;
 const MENU_PADDING: f32 = 4.0;
@@ -101,21 +101,23 @@ pub(crate) fn menu_choice(
 /// A row of a menu that opens the menu beside it, which the caller gives
 /// its rows ([`menu_row`]); it ends with a chevron.
 pub(crate) fn menu_submenu(label: &'static str) -> SubmenuElement {
-    submenu().trigger(submenu_row(label).child(submenu_chevron()))
+    submenu().trigger(submenu_row(label, ROW_HEIGHT).child(submenu_chevron()))
 }
 
 /// A [`menu_submenu`] whose row shows, before its chevron, what is chosen
-/// in the menu it opens.
+/// in the menu it opens; `height` tall, as the menu's other rows are.
 pub(crate) fn menu_submenu_showing(
     label: &'static str,
+    height: f32,
     chosen: impl IntoElement,
 ) -> SubmenuElement {
-    submenu().trigger(submenu_row(label).child(chosen).child(submenu_chevron()))
+    let row = submenu_row(label, height);
+    submenu().trigger(row.child(chosen).child(submenu_chevron()))
 }
 
-fn submenu_row(label: &'static str) -> View {
+fn submenu_row(label: &'static str, height: f32) -> View {
     view()
-        .h(px(ROW_HEIGHT))
+        .h(px(height))
         .flex_row()
         .items_center()
         .gap(px(ROW_PADDING))
