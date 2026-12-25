@@ -151,18 +151,69 @@ pub(crate) fn pair(address: &str, pin: &str) -> Result<Paired, String> {
 }
 
 /// Pairs within `patience`, and keeps it at `path`: what was there stays as
-/// it is unless Mornye paired.
+/// it is unless Mornye paired, or is put aside when it is no pairing.
 fn pair_in(path: &Path, address: &str, pin: &str, patience: Duration) -> Result<Paired, String> {
     let address = authority(address)?;
     let pin = digits(pin)?;
-    // The same device to Mornye as before: pairing again replaces its key.
-    let device = load_from(path)
-        .ok()
-        .flatten()
-        .map_or_else(new_device, |host| host.device);
+    let device = device_in(path)?;
     let host = pair_with(&address, &pin, &device, Instant::now() + patience)?;
     save_to(path, &host).map_err(|error| format!("The pairing could not be kept: {error}"))?;
     Ok(host.shown())
+}
+
+/// Who this app is to pair as: the same device to Mornye as the pairing at
+/// `path`, so that pairing again replaces its key, or a new one. A file there
+/// that says no pairing is put aside, as the next pairing takes its place;
+/// one that could not be read may well be a pairing, and stays.
+fn device_in(path: &Path) -> Result<String, String> {
+    let error = match load_from(path) {
+        Ok(host) => return Ok(host.map_or_else(new_device, |host| host.device)),
+        Err(error) => error,
+    };
+    let unread = error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() != io::ErrorKind::InvalidData);
+    if unread {
+        return Err(format!(
+            "The pairing kept at {} could not be read: {error}. Nothing was paired.",
+            path.display()
+        ));
+    }
+    let aside = put_aside(path).map_err(|error| {
+        format!(
+            "The file at {} is no pairing this app can read, and could not be put aside: \
+             {error}. Nothing was paired.",
+            path.display()
+        )
+    })?;
+    crate::platform::report_error(&format!(
+        "Mornye pairing not read ({error}): put aside as {}",
+        aside.display()
+    ));
+    Ok(new_device())
+}
+
+/// Renames the file at `path` to a name beside it that nothing has yet, and
+/// tells which.
+fn put_aside(path: &Path) -> io::Result<PathBuf> {
+    let mut number = 1u32;
+    loop {
+        let aside = path.with_extension(format!("unread-{number}.txt"));
+        // Taken first, as a rename would replace what has the name.
+        match fs::OpenOptions::new().write(true).create_new(true).open(&aside) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                number += 1;
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+        if let Err(error) = fs::rename(path, &aside) {
+            let _ = remove(&aside);
+            return Err(error);
+        }
+        return Ok(aside);
+    }
 }
 
 /// The six digits of the code as typed: Mornye shows them in two threes,
@@ -1868,6 +1919,100 @@ mod tests {
         fs::write(&scratch, "key=left over\n").unwrap();
         forget_in(&path);
         assert!(!scratch.exists());
+    }
+
+    #[test]
+    fn a_file_that_is_no_pairing_is_put_aside_before_mornye_is_asked() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("mornye.txt");
+        let aside = |number: usize| path.with_extension(format!("unread-{number}.txt"));
+        let unread: [&[u8]; 3] = [
+            b"618player-mornye-v9\nkey=of-a-newer-app\n",
+            b"618player-mornye-v1\naddress=cut-off\n",
+            b"618player-mornye-v1\naddress=\xff\n",
+        ];
+
+        // Mornye does not pair: the file is not lost for that.
+        fs::write(&path, unread[0]).unwrap();
+        let (address, served) = serve(1, usize::MAX, |_, _| (404, Value::Null));
+        assert!(pair_in(&path, &address, PIN, PAIRING_TIME).is_err());
+        served.join().unwrap();
+        assert!(!path.exists());
+        assert_eq!(fs::read(aside(1)).unwrap(), unread[0]);
+
+        // It pairs, as a new device each time, and none put aside before
+        // is replaced.
+        let mut devices = Vec::new();
+        for (number, contents) in unread.iter().enumerate().skip(1) {
+            fs::write(&path, contents).unwrap();
+            let (address, served) = mornye(3);
+            pair_in(&path, &address, PIN, PAIRING_TIME).unwrap();
+            served.join().unwrap();
+            assert_eq!(fs::read(aside(number + 1)).unwrap(), *contents);
+            devices.push(load_from(&path).unwrap().unwrap().device);
+        }
+        assert_ne!(devices[0], devices[1]);
+        assert_eq!(fs::read(aside(1)).unwrap(), unread[0]);
+        assert_eq!(fs::read(aside(2)).unwrap(), unread[1]);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 4);
+    }
+
+    /// Pairs at `path`, which fails before anything is asked: tells why.
+    fn unasked(path: &Path) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let said = pair_in(path, &address, PIN, Duration::from_millis(400)).unwrap_err();
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err(), "Mornye was asked: {said}");
+        said
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_put_aside_stops_the_pairing_and_stays() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempdir().unwrap();
+        let folder = directory.path().join("kept");
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("mornye.txt");
+        fs::write(&path, "618player-mornye-v9\n").unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        // Permissions hold nobody back who runs the tests as root.
+        if fs::write(folder.join("probe"), "").is_ok() {
+            return;
+        }
+
+        let said = unasked(&path);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(said.contains("could not be put aside"), "{said}");
+        assert_eq!(fs::read(&path).unwrap(), b"618player-mornye-v9\n");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_pairing_that_could_not_be_read_stops_the_next_and_is_not_put_aside() {
+        let directory = tempdir().unwrap();
+        // A folder in its place: reading fails whoever asks.
+        let path = directory.path().join("mornye.txt");
+        fs::create_dir(&path).unwrap();
+        let said = unasked(&path);
+        assert!(said.contains("could not be read"), "{said}");
+        assert!(path.is_dir());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = directory.path().join("closed.txt");
+            save_to(&path, &host("192.168.1.20:47710")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            // Root reads it all the same.
+            if fs::read(&path).is_err() {
+                let said = unasked(&path);
+                assert!(said.contains("could not be read"), "{said}");
+                assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+            }
+        }
     }
 
     #[test]
