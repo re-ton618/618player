@@ -4,9 +4,9 @@
 //! is the library's ([`crate::library::tag_writer`]): this only says what
 //! to change, a field at a time, and nothing is written before Save.
 //!
-//! One track is edited whole. Several are edited by what they share: the
-//! lists have no selection of several tracks, so several are an album or
-//! a playlist, and a field they differ in is left as each has it unless
+//! One track is edited whole. Several (an album, a playlist, the songs
+//! selected in a list) are edited by what they share, and a field they
+//! differ in is left as each has it unless
 //! something is typed into it. A track's own title and number are not
 //! among the fields of several.
 
@@ -437,7 +437,7 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
 
 /// Opens the editor on `tracks`, those of them the library has files of:
 /// their tags are read from the files before anything can be typed.
-fn open(model: &mut Model, heading: Option<String>, tracks: Vec<i64>, several: bool) -> Vec<Effect> {
+pub(super) fn open(model: &mut Model, heading: Option<String>, tracks: Vec<i64>, several: bool) -> Vec<Effect> {
     if !OFFERED || model.tag_editor.editor.is_some() {
         return Vec::new();
     }

@@ -19,6 +19,7 @@ mod quality;
 mod queue_list;
 mod room;
 mod room_pick;
+mod selected;
 mod settings;
 mod sleep_timer;
 mod song_information;
