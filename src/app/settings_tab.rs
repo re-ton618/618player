@@ -72,10 +72,10 @@ impl Category {
         match self {
             Self::Library => "The folders your music is in, what they hold, and missing lyrics.",
             Self::Playback if cfg!(target_os = "android") => {
-                "Shuffle, repeat, the volume, and when a track counts as played."
+                "Shuffle, repeat, the volume, ReplayGain, and when a track counts as played."
             }
             Self::Playback => {
-                "Shuffle, repeat, the output and its volume, and when a track counts as played."
+                "Shuffle, repeat, the output, ReplayGain, and when a track counts as played."
             }
             Self::Lists => "How rows and dates read, and the columns of each list.",
             Self::Albums => "Cover size and order of the albums, and the open album's cover.",

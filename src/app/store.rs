@@ -99,6 +99,7 @@ impl Store {
         player.send(audio::Command::Volume(model.playback.volume()));
         player.send(audio::Command::Equalizer(model.equalizer.curve()));
         let player_for_media = player.sender();
+        let scans = model.playback.leveling.chosen() != library::Leveling::Off;
         let store = Self {
             model: signal_with(model, SignalEquals::Never),
             lists: Listing::ALL.map(|_| element_ref()),
@@ -113,7 +114,7 @@ impl Store {
             keyed: stored(None),
             search: element_ref(),
             player: stored(player),
-            library: stored(Library::spawn(move |event| {
+            library: stored(Library::spawn(scans, move |event| {
                 library_events.send(event).is_ok()
             })),
             session: stored(session::Writer::spawn()),
@@ -668,6 +669,7 @@ impl Store {
                 Effect::SaveVolumeStyle(style) => super::volume_style::save(style),
                 Effect::ListOutputDevices => self.list_output_devices(),
                 Effect::SaveOutputDevice(device) => super::output_device::save(device.as_ref()),
+                Effect::SaveLeveling(leveling) => super::leveling::save(leveling),
                 Effect::SaveWaveform(shown) => super::waveform::save(shown),
                 Effect::SaveKeybinds(keybinds) => super::keybinds::save(&keybinds),
                 Effect::FocusPane(kind) => self.focus_pane(kind),

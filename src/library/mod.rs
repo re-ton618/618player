@@ -14,7 +14,9 @@ mod duplicates;
 mod features;
 mod filter;
 mod identity;
+mod leveling;
 mod listens;
+mod loudness;
 /// The lyrics of a song that has none, as LRCLIB answers for them.
 pub(crate) mod lrclib;
 mod lyrics;
@@ -37,7 +39,7 @@ mod watcher;
 use chrono::NaiveDate;
 use std::path::PathBuf;
 
-pub(crate) use analyser::{Activity, Progress};
+pub(crate) use analyser::{Activity, Progress, Scan};
 pub(crate) use artwork::{data_uri_thumbnail, load_embedded_cover, load_embedded_data_uri};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) use artwork::load_embedded_picture;
@@ -51,13 +53,14 @@ pub(crate) use duplicates::{
     Found as Duplicates, Group as DuplicateGroup, Merge, Merged, Refusal, Removal, Seen,
 };
 pub(crate) use identity::{Folded, MatchLevel, TrackIdentity, known_ms, stands_in};
+pub(crate) use leveling::{Gains, Leveling};
 pub(crate) use listens::{Listen, ListenEnd, Moment};
 pub(crate) use scanner::modified_ns;
 pub(crate) use mixes::{Awaited, Mix, Mixes, Rule};
 pub(crate) use search::Search;
 pub(crate) use service::Library;
 pub(crate) use stats::{Bar, Entry, Period, Report};
-pub(crate) use track::{MetadataState, Track, TrackUpdate, VARIOUS_ARTISTS};
+pub(crate) use track::{MetadataState, ReplayGain, Track, TrackUpdate, VARIOUS_ARTISTS};
 
 /// A folder the library is made of.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +156,19 @@ pub(crate) enum LibraryCommand {
     /// Analyses though the device would rather not (a phone that is not
     /// charging), until the app closes.
     AnalyseNow,
+    /// Scans the songs without loudness tags for how loud they are, from
+    /// now on and the ones that are added too, or stops: beside the
+    /// analysis and by its rules. What is known of them all is told back
+    /// as [`LibraryEvent::Loudness`] at once, and more of it as it is
+    /// measured; how far it is, as [`LibraryEvent::Scan`].
+    ScanLoudness(bool),
+    /// These few tracks are to be measured before anything else, in their
+    /// order, whether the library is scanned or not and though the analysis
+    /// is paused or waits: they play now or next, here or for a room's
+    /// guests. They stand in for the ones named before. What is known of
+    /// them is told back as [`LibraryEvent::Loudness`] at once, and the
+    /// rest once it is measured, about a second a song later.
+    MeasureFirst(Vec<i64>),
     /// Writes tags into the files of these tracks, one after another, each
     /// whatever became of the one before, between whatever else is asked
     /// meanwhile: [`LibraryEvent::TagsWriting`] tells how far it is. Told
@@ -225,6 +241,14 @@ pub(crate) enum LibraryEvent {
     },
     /// How far the analysis of the tracks is.
     Analysis(Progress),
+    /// What came of measuring how loud tracks are, by their ids: with
+    /// `whole`, all that is known, and nothing of any other track.
+    Loudness {
+        whole: bool,
+        gains: Vec<(i64, ReplayGain)>,
+    },
+    /// How far the scan for the songs' loudness is, while there is one.
+    Scan(Scan),
     /// The mixes of the day that was asked for.
     Mixes(Box<Mixes>),
     /// How far the writing of a [`LibraryCommand::WriteTags`] is, after
