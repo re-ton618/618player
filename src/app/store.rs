@@ -475,6 +475,7 @@ impl Store {
                 Effect::LoadLyrics(lyrics::Request { request_id, path }) => {
                     self.load_lyrics(path, request_id);
                 }
+                Effect::LyricsLookup(work) => super::lyrics_lookup::carry_out(*self, work),
                 Effect::ScrollToTop(listing) => {
                     self.list(listing).scroll_to_offset(px(0.0), false);
                 }

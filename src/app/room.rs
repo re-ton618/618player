@@ -67,7 +67,7 @@ use super::playback::Transport;
 use super::{Effect, Model};
 use crate::audio::{self, Arriving};
 use crate::library::received::{About, Received};
-use crate::library::{LibraryCommand, Lyrics, Track, TrackIdentity};
+use crate::library::{LibraryCommand, Lyrics, MOST_LINE, MOST_LINES, Track, TrackIdentity};
 use crate::platform::room::{
     Command, Entered, Event, Heard, Invite, Member, Programme, Reply, Requested, Song, Timing,
     MOST_LISTED, MOST_REQUESTS, MOST_TRACK,
@@ -82,9 +82,6 @@ const MOST_PEOPLE: usize = 16;
 const MOST_NAME: usize = 40;
 const MOST_TITLE: usize = 200;
 const MOST_SAID: usize = 200;
-/// The lines kept of a track's lyrics, and the characters of each.
-const MOST_LINES: usize = 2_000;
-const MOST_LINE: usize = 400;
 /// The tracks a guest remembers its host said are too long to be sent: the
 /// last of them.
 const MOST_REFUSED: usize = 64;
