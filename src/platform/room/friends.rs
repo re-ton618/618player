@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use tokio::runtime::Builder;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 
 pub(crate) use book::{Book, Friend, FriendId, MOST_FRIENDS};
 pub(crate) use meeting::{Meeting, News, Proven, Said, Standing, Together, Word, RECOGNISE_TIME};
@@ -63,6 +63,9 @@ pub(crate) enum Command {
     /// The app is open in front of its user, who is told of friends' rooms;
     /// or it is not, and nobody is looked for.
     Look(bool),
+    /// The friend's room that was seen turned out not to be there: it is
+    /// told of once it is seen again.
+    Gone(FriendId),
     /// The friend is trusted no more.
     Remove(FriendId),
     /// The user calls the friend so from now on: a name it took and the user
@@ -144,7 +147,7 @@ impl Friends {
             }
             Command::Call { friend, name } => return self.book.call(friend, &name),
             Command::Show(Some(_)) => self.showing.set(true),
-            Command::Show(None) | Command::Look(_) => {}
+            Command::Show(None) | Command::Look(_) | Command::Gone(_) => {}
         }
         // The thread only goes away with the app.
         let _ = self.commands.send(command);
@@ -168,6 +171,8 @@ impl Friends {
 struct Wanted {
     room: Option<Invite>,
     looks: bool,
+    /// Whose rooms were not there, for who looks for them.
+    gone: Vec<FriendId>,
 }
 
 impl Wanted {
@@ -177,6 +182,7 @@ impl Wanted {
             Command::Look(looks) => self.looks = looks,
             // The list's own, which the thread hears of from it.
             Command::Remove(_) | Command::Call { .. } => {}
+            Command::Gone(friend) => self.gone.push(friend),
         }
     }
 
@@ -302,6 +308,7 @@ async fn work(
     // The door that is open, to which room, and whom it was made for.
     let mut open: Option<(Invite, Vec<FriendId>, door::Open)> = None;
     let mut looker: Option<tokio::task::JoinHandle<()>> = None;
+    let (unseen, _) = broadcast::channel(MOST_FRIENDS);
     let goes_on = loop {
         let (room, looks) = wanted.for_friends(book);
         let friends: Vec<FriendId> = book.friends().iter().map(|friend| friend.id).collect();
@@ -326,7 +333,7 @@ async fn work(
         }
         match (looker.take(), looks) {
             (None, true) => {
-                let looking = looking::look(book.clone(), board.clone(), tell.clone());
+                let looking = looking::look(book.clone(), board.clone(), tell.clone(), unseen.subscribe());
                 looker = Some(tokio::spawn(looking));
             }
             (Some(looking), false) => {
@@ -337,6 +344,10 @@ async fn work(
                 while told.try_recv().is_ok() {}
             }
             (looking, _) => looker = looking,
+        }
+        for friend in wanted.gone.drain(..) {
+            // Nobody looks: nobody is told of it either.
+            let _ = unseen.send(friend);
         }
         if open.is_none() && looker.is_none() {
             break true;

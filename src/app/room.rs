@@ -127,7 +127,7 @@ const ADVANCE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
 pub(super) const COVER_SIDE: u32 = 512;
 pub(super) const MOST_COVER: usize = 256 * 1024;
 
-const NOT_AN_INVITE: &str = "That is not a join code.";
+const NOT_AN_INVITE: &str = "That is not a join link or a join code.";
 /// What a player that gave no name is called.
 const NAMELESS: &str = "Someone";
 /// What this player is called where it is the one who asked for a track.
@@ -241,8 +241,11 @@ pub(super) enum Message {
     Named(String),
     /// A room of this player's is to be opened.
     CreatePressed,
-    /// What was pasted is to be read as an invite, and its room joined.
+    /// What was pasted has a link to a room or its join code in it, and that
+    /// room is to be joined.
     JoinPressed(String),
+    /// No room is to be joined after all: why the last was not is read.
+    JoinBackPressed,
     /// The room this friend has open, by its word, is to be joined.
     JoinFriend(FriendId, Invite),
     /// The person asking is to be let in.
@@ -595,6 +598,9 @@ struct Copy {
     arrived: Arrived,
     /// What the host told of the track as it began to play.
     told: Option<Song>,
+    /// What the host tells of it since, once that is something else: it
+    /// edited the track's tags, and its word is newer than any file's.
+    edited: Option<Song>,
     /// What its own tags say of it, its kind, and its cover as a `data:`
     /// URI: once it is here whole and was read.
     read: Option<(Song, Option<&'static str>)>,
@@ -1216,6 +1222,11 @@ impl State {
         }
     }
 
+    /// The room last asked for, whatever came of it.
+    pub(super) fn joined(&self) -> Option<&Invite> {
+        self.joined.as_ref()
+    }
+
     /// What the host of the room this player is a guest of is called here.
     pub(super) fn host(&self) -> Option<&str> {
         match &self.place {
@@ -1492,8 +1503,7 @@ impl State {
             return None;
         };
         let told = told.playing.as_ref()?;
-        let read = hearing.playing().and_then(|copy| copy.read.as_ref());
-        Some(read.map_or(told, |(song, _)| song))
+        Some(hearing.playing().and_then(Copy::song).unwrap_or(told))
     }
 
     /// The cover of what plays in the room this player is a guest of, as a
@@ -1840,10 +1850,14 @@ impl State {
                     keeping,
                 });
             }
-            (Message::JoinPressed(pasted), Place::Outside) => match Invite::read(&pasted) {
-                Some(invite) => return self.ask_in(invite, None),
-                None => self.said = Some(NOT_AN_INVITE.to_owned()),
+            (Message::JoinPressed(pasted), Place::Outside) => match super::links::pasted(&pasted) {
+                Ok(invite) => return self.ask_in(invite, None),
+                Err(refusal) => {
+                    let why = refusal.map(|refusal| refusal.to_string());
+                    self.said = Some(why.unwrap_or_else(|| NOT_AN_INVITE.to_owned()));
+                }
             },
+            (Message::JoinBackPressed, _) => self.said = None,
             (Message::JoinFriend(friend, invite), Place::Outside) => {
                 return self.ask_in(invite, Some(friend));
             }
@@ -2388,8 +2402,20 @@ impl State {
                 // row; asked for by another, or played again, it is one
                 // more.
                 let entering = *told == Programme::default();
-                *told = programme;
+                let before = std::mem::replace(told, programme);
                 let play = told.play;
+                // The tags of what plays were edited at the host's: its file
+                // goes by what it is called now. One that is still the play
+                // before's by its timing is left as it is.
+                if let (Some(song), Some(was)) = (&told.playing, &before.playing)
+                    && play.is_some()
+                    && play == before.play
+                    && let Some(timing) = hearing.timing
+                    && let Some(copy) = hearing.copy_mut(timing.track)
+                    && copy.edited.as_ref().or(copy.told.as_ref()) == Some(was)
+                {
+                    copy.hear(song);
+                }
                 hearing.again = play.is_some() && play != hearing.last_play;
                 hearing.last_play = play.or(hearing.last_play);
                 hearing.voted = hearing.voted.filter(|_| told.votes.is_some());
@@ -2412,6 +2438,7 @@ impl State {
                                     && !again(last) =>
                         {
                             if last.song != song {
+                                self.getting.renamed(&last.song, &song);
                                 last.song = song;
                                 self.played_changed = true;
                             }
@@ -2507,6 +2534,7 @@ impl State {
                         source,
                         arrived: Arrived::Arriving,
                         told: None,
+                        edited: None,
                         read: None,
                         cover: None,
                         about: None,
@@ -2614,7 +2642,8 @@ impl State {
                 return self.drive();
             }
             (Heard::Timed(timing), Place::Guest { told, hearing, .. }) => {
-                hearing.timing = timing;
+                let was = std::mem::replace(&mut hearing.timing, timing);
+                let begins = hearing.again || was.map(|was| was.track) != timing.map(|timing| timing.track);
                 // The same track from its start, once more: it is as good as
                 // loaded anew, and plays at what is known of it by now.
                 if std::mem::take(&mut hearing.again)
@@ -2627,9 +2656,9 @@ impl State {
                 // The track that plays is the one the host last told of.
                 if let (Some(timing), Some(song)) = (timing, &told.playing)
                     && let Some(copy) = hearing.copy_mut(timing.track)
-                    && copy.told.is_none()
+                    && (begins || copy.told.is_none())
                 {
-                    copy.told = Some(song.clone());
+                    copy.hear(song);
                 }
                 return self.drive();
             }
@@ -2644,9 +2673,9 @@ impl State {
         let read = self.hearing().and_then(|hearing| {
             let copies = hearing.copies.iter().rev();
             let mut read = copies.filter(|copy| copy.told.as_ref() == Some(told));
-            read.find_map(|copy| copy.read.as_ref())
+            read.find_map(|copy| copy.song().filter(|_| copy.edited.is_none()))
         });
-        read.map_or_else(|| told.clone(), |(song, _)| song.clone())
+        read.unwrap_or(told).clone()
     }
 
     /// What a room's track says of itself was read from its file: it is
@@ -2667,11 +2696,7 @@ impl State {
         let tag = |tag: Option<String>| kept(tag.as_deref().unwrap_or_default(), MOST_TITLE);
         let title = tag(read.title);
         let song = Song {
-            // A file without a name goes by the one the host told.
-            title: match (&told, title.is_empty()) {
-                (Some(told), true) => told.title.clone(),
-                _ => title,
-            },
+            title,
             artist: tag(read.artist),
             album: tag(read.album),
             year: read.year,
@@ -2679,7 +2704,8 @@ impl State {
         copy.cover = read
             .cover
             .map(|jpeg| crate::library::jpeg_data_uri(&jpeg).into());
-        copy.read = Some((song.clone(), read.extension));
+        copy.read = Some((song, read.extension));
+        copy.name();
         // The rest is another player's word as much as its names are.
         let more = |tag: Option<String>| {
             let tag = kept(tag.as_deref().unwrap_or_default(), MOST_TITLE);
@@ -2700,7 +2726,10 @@ impl State {
         });
         let wanted = copy.keep == Keep::Wanted;
         // Its rows of what played show what the file says.
-        if let Some(told) = told.filter(|told| *told != song) {
+        let song = copy.read.as_ref().map(|(song, _)| song.clone());
+        if let (Some(told), Some(song)) = (told, song)
+            && told != song
+        {
             for row in self.played.iter_mut().filter(|row| row.song == told) {
                 row.song = song.clone();
                 self.played_changed = true;
@@ -3579,8 +3608,31 @@ impl Copy {
     /// Whether this is the file of the track a row shows as `song`: one
     /// that played, as a file that only waits to follow has no row.
     fn is(&self, song: &Song) -> bool {
-        let read = self.read.as_ref().is_some_and(|(read, _)| read == song);
-        self.told.is_some() && (self.told.as_ref() == Some(song) || read)
+        self.told.is_some() && (self.told.as_ref() == Some(song) || self.song() == Some(song))
+    }
+
+    /// What the track is called, when that is not simply what the host told
+    /// as it began: by the host's newer word, or by its file's own tags.
+    fn song(&self) -> Option<&Song> {
+        self.edited.as_ref().or(self.read.as_ref().map(|(read, _)| read))
+    }
+
+    /// The host says the track that plays, this one, is `song`.
+    fn hear(&mut self, song: &Song) {
+        match &self.told {
+            Some(told) => self.edited = Some(song).filter(|song| *song != told).cloned(),
+            None => self.told = Some(song.clone()),
+        }
+        self.name();
+    }
+
+    /// Has a file without a name go by the one the host told.
+    fn name(&mut self) {
+        if let (Some((read, _)), Some(told)) = (&mut self.read, &self.told)
+            && read.title.is_empty()
+        {
+            read.title.clone_from(&told.title);
+        }
     }
 
     /// The file of it that is played: this player's own, when it has one.
@@ -5720,6 +5772,95 @@ pub(super) mod tests {
         };
         hear(&mut room, silent);
         assert!(!room.asking()[0].sound);
+    }
+
+    /// What the file of a room's track says of itself: that it is called this
+    /// (nothing, when it has no tags).
+    fn says(room: &mut State, track: u32, title: Option<&str>) {
+        let read = Received {
+            title: title.map(str::to_owned),
+            extension: Some("flac"),
+            ..Received::default()
+        };
+        let session = room.session;
+        let _ = room.update(Message::TrackRead { session, track, read: Some(Box::new(read)) });
+    }
+
+    /// The host tells that `title` plays, as the play of this number.
+    fn hears_play(room: &mut State, title: &str, play: u64) {
+        let programme = Programme { play: Some(play), ..programme(title, &["Ada"]) };
+        let _ = heard(room, Heard::Told(programme));
+    }
+
+    /// What the guest's bar and the first row of what played call the track.
+    fn shows(room: &State) -> [&str; 2] {
+        [&room.playing().unwrap().title, &room.played()[0].song.title]
+    }
+
+    #[test]
+    fn a_song_without_tags_goes_by_the_name_its_host_sees() {
+        let (_folder, one) = arriving();
+        let mut room = guest();
+        hears_play(&mut room, "First", 1);
+        let _ = heard(&mut room, timed(7, 1, true));
+        // Here and read before it plays, as what follows is.
+        let _ = heard(&mut room, Heard::Offered { track: 1, source: one, next: true });
+        says(&mut room, 1, None);
+        hears_play(&mut room, "untitled recording", 2);
+        assert_eq!(shows(&room)[1], "untitled recording");
+        let _ = heard(&mut room, timed(1, 0, true));
+        // Told once more, as somebody comes in; and played a second time.
+        hears_play(&mut room, "untitled recording", 2);
+        assert_eq!(shows(&room), ["untitled recording"; 2]);
+        hears_play(&mut room, "untitled recording", 3);
+        let _ = heard(&mut room, timed(1, 0, true));
+        assert_eq!(shows(&room), ["untitled recording"; 2]);
+        assert!(room.played().iter().all(|played| !played.song.title.is_empty()));
+    }
+
+    #[test]
+    fn a_song_whose_host_edits_its_tags_as_it_plays_has_one_name_everywhere() {
+        let (_folder, one) = arriving();
+        let mut room = guest();
+        hears_play(&mut room, "Two", 1);
+        let _ = heard(&mut room, Heard::Offered { track: 1, source: one, next: false });
+        let _ = heard(&mut room, timed(1, 5, true));
+        // Its file calls it something else than the host did.
+        says(&mut room, 1, Some("Two (Live)"));
+        assert_eq!(shows(&room), ["Two (Live)"; 2]);
+
+        hears_play(&mut room, "Second", 1);
+        assert_eq!(shows(&room), ["Second"; 2]);
+        assert_eq!(room.played().len(), 1);
+        let copy = room.hearing().unwrap().playing().unwrap();
+        assert!(copy.is(&room.played()[0].song), "the row is still that file's");
+        // Undone, it is as it was.
+        hears_play(&mut room, "Two", 1);
+        assert_eq!(shows(&room), ["Two (Live)"; 2]);
+
+        // Edited once more, and what plays next is none of that.
+        hears_play(&mut room, "Third", 1);
+        hears_play(&mut room, "Else", 2);
+        hears_play(&mut room, "Else", 2);
+        assert_eq!(room.played()[1].song.title, "Third");
+        let _ = heard(&mut room, timed(2, 0, true));
+        assert_eq!(shows(&room), ["Else"; 2]);
+        // Played again as it is called by now.
+        hears_play(&mut room, "Third", 3);
+        let _ = heard(&mut room, timed(1, 0, true));
+        assert_eq!(shows(&room), ["Third"; 2]);
+    }
+
+    #[test]
+    fn why_no_room_was_joined_goes_as_the_user_goes_back() {
+        let mut room = State::default();
+        let _ = room.update(Message::JoinPressed("hello".to_owned()));
+        assert_eq!(room.said(), Some(NOT_AN_INVITE));
+        assert_eq!(room.update(Message::JoinBackPressed), []);
+        assert_eq!(room.said(), None);
+        // The link its host shares is as good as the code.
+        let link = JoinLink::new(invite(), "Sam").to_string();
+        assert_eq!(room.update(Message::JoinPressed(link)), [join(1, NAMELESS)]);
     }
 
     #[test]

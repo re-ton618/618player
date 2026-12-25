@@ -12,7 +12,7 @@ use std::time::Duration;
 use nsh_core::platform::Lifecycle;
 use nsh_core::prelude::*;
 
-pub(super) use join::{JoinLink, Refusal};
+pub(super) use join::{pasted, JoinLink, Refusal};
 
 use super::room::{self, Stage};
 use crate::platform::room::friends::FriendId;
