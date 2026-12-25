@@ -14,6 +14,7 @@ use nsh_core::prelude::SharedString;
 
 use super::albums::Size;
 use super::thumbnails::Source;
+use crate::library::rules::Field;
 use crate::library::{Search, Track, VARIOUS_ARTISTS};
 
 type StoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -331,7 +332,7 @@ impl State {
                 .credited
                 .insert((read, credited(tracks, &Crediting::of(&self.preferences)))),
         };
-        self.tiles = tiles(found, tracks, query, self.preferences.order);
+        self.tiles = tiles(Field::Artist, found, tracks, query, self.preferences.order);
         self.stale = false;
     }
 
@@ -414,8 +415,10 @@ impl Summary {
 }
 
 /// The tiles of those of `credited` that `query` finds, by any of their
-/// songs among `tracks` or by their name, in `order`.
+/// songs among `tracks` or by their name, in `order`. They are values of
+/// `field`: a filter on it is of them, not of all their songs are of.
 pub(super) fn tiles(
+    field: Field,
     credited: &[Credited],
     tracks: &[Track],
     query: &str,
@@ -433,7 +436,7 @@ pub(super) fn tiles(
     let mut found: Vec<Found> = Vec::new();
     for one in credited {
         let songs: Vec<&Track> = one.positions.iter().map(|&at| &tracks[at]).collect();
-        if !songs.iter().any(|track| search.finds(track)) && !search.finds_in(&one.name) {
+        if !search.finds_for(field, &one.name, &songs) && !search.finds_in(&one.name) {
             continue;
         }
         found.push(Found {

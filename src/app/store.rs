@@ -158,6 +158,7 @@ impl Store {
         super::media_session::bind(store, player_for_media);
         super::sleep_timer::bind(store);
         super::tag_saves::bind(store);
+        super::links::bind(store);
         store.request_audio_access();
         store.follow_artwork(drawn_theme);
         // A newer version, at launch and then as often as the user chose;
@@ -333,6 +334,13 @@ impl Store {
         self.dispatch(Message::ViewPicked { kind, area });
     }
 
+    /// The offer of the search at this place was taken.
+    pub(super) fn take_offer(&self, at: usize) {
+        self.keyed.replace(Some(Instant::now()));
+        let area = self.area.get();
+        self.dispatch(Message::Bar(super::bar::Message::Taken { at, area }));
+    }
+
     /// The tab whose pane has a bright line.
     pub(super) fn pane_lit(&self) -> Option<Kind> {
         self.pane_lit.get()
@@ -364,13 +372,6 @@ impl Store {
         }
         if self.peek(|model| model.tabs.focus()) != Some(kind) {
             self.dispatch(Message::Tabs(super::tabs::Message::Focus(kind)));
-        }
-    }
-
-    /// Enter in the search field: the focused pane has what it found.
-    pub(super) fn leave_search(&self) {
-        if let Some(kind) = self.peek(|model| model.tabs.focus()) {
-            self.owner.run(|| self.focus_pane(kind));
         }
     }
 
@@ -600,7 +601,7 @@ impl Store {
                 Effect::SaveRoomVotes(threshold) => super::room::save_votes(threshold),
                 Effect::SaveRoomOwn(own) => super::room::save_own(own),
                 Effect::SaveRoomDelay(delay) => super::room::save_delay(delay),
-                Effect::ConfirmRoomLeave { unkept } => self.confirm_room_leave(unkept),
+                Effect::ConfirmRoomLeave { session, unkept } => self.confirm_room_leave(session, unkept),
                 Effect::ClearRoomFiles(folder) => {
                     // Off the UI thread: a file goes only once nothing
                     // has it open, which the player still may.
@@ -639,6 +640,13 @@ impl Store {
                             track,
                             kept,
                         }));
+                    });
+                }
+                Effect::ReadyLink { turn, after } => {
+                    let store = *self;
+                    spawn(async move {
+                        let _ = blocking(move || std::thread::sleep(after)).await;
+                        store.dispatch(Message::Links(super::links::Message::Ready(turn)));
                     });
                 }
                 Effect::ForgetRoomAnswer {
@@ -924,8 +932,10 @@ impl Store {
     }
 
     /// Asks the user whether to leave a room with `unkept` tracks of it
-    /// not kept, in the system's alert: they go with the room.
-    fn confirm_room_leave(&self, unkept: usize) {
+    /// not kept, in the system's alert: they go with the room. The answer is
+    /// about that one, the room of `session`, and no other they may be in by
+    /// then.
+    fn confirm_room_leave(&self, session: u64, unkept: usize) {
         let store = *self;
         spawn(async move {
             let tracks = if unkept == 1 { "track" } else { "tracks" };
@@ -941,7 +951,7 @@ impl Store {
                 .await
                 .is_ok_and(|answer| answer.action.as_deref() == Some("leave"));
             if sure {
-                store.dispatch(Message::Room(RoomMessage::LeaveConfirmed));
+                store.dispatch(Message::Room(RoomMessage::LeaveConfirmed(session)));
             }
         });
     }
