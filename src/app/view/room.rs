@@ -430,9 +430,8 @@ fn hosting(store: Store) -> View {
         .child(copy(move || invite.get_untracked(), copied, || false));
     // What plays, as the guests see it.
     let hosted = store.select(hosted);
-    let playing = when(computed(move || hosted.with(Option::is_some)), move || {
-        song_row(store, hosted)
-    });
+    let play = computed(move || hosted.with(|row| row.iter().map(|row| row.key).collect::<Vec<_>>()));
+    let playing = each(play, |key: &u64| *key, move |_, _| song_row(store, hosted));
     let close = row(ui::ROW_HEIGHT).child(
         action("Close the room", false, move || {
             store.dispatch(Message::Room(RoomMessage::LeavePressed));
@@ -1066,9 +1065,8 @@ fn song_menu(store: Store, shown: Memo<Option<Row>>) -> impl IntoElement {
     });
     let gets = computed(move || shown.with(|row| row.as_ref().filter(|row| row.gets).map(|row| row.key)));
     let reacts = computed(move || shown.with(|row| row.as_ref()?.reacts));
-    let any = computed(move || {
-        keeps.get().is_some() || gets.get().is_some() || reacts.get().is_some()
-    });
+    let named = crate::app::Layout::current() == crate::app::Layout::Mobile;
+    let any = computed(move || shown.with(|row| row.as_ref().is_some_and(|row| has_menu(row, named))));
     when(any, move || {
         let trigger = button()
             .w(px(MENU_CELL_WIDTH))
@@ -1111,11 +1109,11 @@ fn song_menu(store: Store, shown: Memo<Option<Row>>) -> impl IntoElement {
                 .child(text(reaction.emoji()).text_size(px(REACT_EMOJI_SIZE)))
         };
         let others = computed(move || keeps.get().is_some() || gets.get().is_some());
-        let named = crate::app::Layout::current() == crate::app::Layout::Mobile;
         let who = computed(move || {
             let badges = shown.with(|row| row.as_ref().map(|row| row.badges.clone()));
             badges.filter(|_| named).unwrap_or_default()
         });
+        let acts = computed(move || reacts.get().is_some() || others.get());
         let menu = ui::bar_menu(trigger)
             .child(when(move || reacts.get().is_some(), move || {
                 view().w_full().flex_row().children(Reaction::ALL.map(react))
@@ -1137,13 +1135,20 @@ fn song_menu(store: Store, shown: Memo<Option<Row>>) -> impl IntoElement {
                 })
             }))
             .child(when(move || who.with(|who| !who.is_empty()), move || {
-                view().child(ui::menu_divider()).child(dynamic(move || {
+                view().child(when(acts, ui::menu_divider)).child(dynamic(move || {
                     let lines = who.get().into_iter().map(|badge| who_line(&badge));
                     view().children(lines.collect::<Vec<_>>()).into_element()
                 }))
             }));
         view().h_full().flex_shrink_0().child(menu)
     })
+}
+
+/// Whether there is anything in the menu of a song's row: something to do
+/// with it, or, where the menu is what says so (`named`), who reacted.
+fn has_menu(row: &Row, named: bool) -> bool {
+    let keeps = matches!(row.cell, Cell::Keep(_) | Cell::Failed(..));
+    keeps || row.gets || row.reacts.is_some() || (named && !row.badges.is_empty())
 }
 
 /// The line of a song's menu that says who has a reaction.
@@ -1271,6 +1276,23 @@ mod tests {
 
     fn byline(row: &Row) -> String {
         super::byline(&row.song, row.by.as_deref())
+    }
+
+    #[test]
+    fn a_song_with_reactions_has_a_menu_where_only_that_says_whose_they_are() {
+        let bare = song("One", "Someone", "", None);
+        let badges = crate::app::room::test_badges();
+        let reacted = Row {
+            badges,
+            ..song("One", "Someone", "", None)
+        };
+        assert!(!has_menu(&bare, true) && !has_menu(&reacted, false));
+        assert!(has_menu(&reacted, true));
+        let keeps = Row {
+            cell: Cell::Keep(1),
+            ..bare
+        };
+        assert!(has_menu(&keeps, false));
     }
 
     #[test]

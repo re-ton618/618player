@@ -6,6 +6,7 @@ use nsh_base::{
     MenuItemElement, MenuSeparatorElement, SubmenuElement,
 };
 use nsh_core::element::StyleRefinement;
+use nsh_core::platform::{Idiom, SizeClass};
 use nsh_core::prelude::*;
 
 /// A menu row, and the menu's inset above and below its rows.
@@ -149,13 +150,19 @@ pub(crate) fn subject_menu(
         }))
 }
 
-/// The look of a menu's popup, which a phone shows as a sheet at the bottom
-/// of its screen: the last row is over the phone's own bar there.
+/// Whether a menu shows as a sheet at the bottom of the screen, as nsh has
+/// it: on a phone, and on a tablet while its window is as narrow as one.
+fn as_sheet() -> bool {
+    !is_desktop() && (idiom() != Idiom::Pad || horizontal_size_class() == SizeClass::Compact)
+}
+
+/// The look of a menu's popup; as a sheet, its last row is over the phone's
+/// own bar.
 fn panel(style: StyleRefinement) -> StyleRefinement {
     style
         .min_w(px(MENU_WIDTH))
         .pt(px(MENU_PADDING))
-        .pb_safe_area_plus(px(MENU_PADDING))
+        .pb(move || px(MENU_PADDING + if as_sheet() { safe_area().bottom.0 } else { 0.0 }))
         .bg(move || theme().popover)
         .border_1()
         .border_color(move || theme().border)

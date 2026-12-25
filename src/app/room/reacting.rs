@@ -105,6 +105,12 @@ pub(super) fn badges(by: &[Reacted], me: Option<u64>, mine: Option<Reactions>) -
     Reaction::ALL.into_iter().filter_map(badge).collect()
 }
 
+/// One badge, of one guest.
+#[cfg(test)]
+pub(in crate::app) fn test_badges() -> Vec<Badge> {
+    badges(&[], None, Some(Reactions::default().toggled(Reaction::Fire)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

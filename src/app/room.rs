@@ -74,6 +74,8 @@ use crate::platform::room::{
     Requested, Song, Timing, MOST_LISTED, MOST_PLAYS, MOST_REACTED, MOST_REQUESTS, MOST_TRACK,
 };
 pub(super) use reacting::Badge;
+#[cfg(test)]
+pub(super) use reacting::test_badges;
 
 /// The tracks kept of what was played in the rooms this player was in, and
 /// the people a room's guests are told of.
@@ -1868,15 +1870,23 @@ impl State {
                 // What plays joins what was played as it starts.
                 if let Some(song) = told.playing.clone() {
                     let song = self.shown(&song);
-                    let again = |last: &Played| {
-                        play.zip(last.play).is_some_and(|(play, last)| play != last)
-                    };
+                    let both = |last: &Played| play.zip(last.play);
+                    let again = |last: &Played| both(last).is_some_and(|(play, last)| play != last);
+                    // Its tags changed at the host's as it plays: it is
+                    // one play all the same, and what was made of it with
+                    // it.
+                    let same = |last: &Played| both(last).is_some_and(|(play, last)| play == last);
                     match self.played.first_mut() {
                         Some(last)
-                            if last.song == song
-                                && (entering || last.by == by)
-                                && !again(last) =>
+                            if same(last)
+                                || last.song == song
+                                    && (entering || last.by == by)
+                                    && !again(last) =>
                         {
+                            if last.song != song {
+                                last.song = song;
+                                self.played_changed = true;
+                            }
                             last.by = by;
                             last.play = play.or(last.play);
                         }
@@ -3335,7 +3345,9 @@ pub(super) fn hosted(model: &Model) -> Option<Row> {
     // Stopped, it is no play any more.
     let play = told.play.and_then(|play| Some((play, plays.of(play)?)));
     Some(Row {
-        key: 0,
+        // Another each time something plays: what is open over a row is
+        // about what it showed as it was opened.
+        key: play.map_or(0, |(play, _)| play),
         song: told.playing.clone()?,
         by: told.by.as_ref().map(|by| by.name.clone()),
         plays: Some(if sounding(model) { PLAYING } else { PAUSED }),
@@ -3928,6 +3940,7 @@ pub(super) mod tests {
         assert_eq!(badges_of(&hosted(&model).unwrap()), []);
         let late = react(&mut model, 2, 1, love);
         assert_eq!(late, Some((1, vec![(Some(1), fire), (Some(2), love)])));
+        assert_ne!(hosted(&model).unwrap().key, row.key);
         assert_eq!(badges_of(&hosted(&model).unwrap()), []);
         // Not for one that never was, nor for one long gone.
         assert_eq!(react(&mut model, 2, 3, love), None);
@@ -3995,6 +4008,18 @@ pub(super) mod tests {
             (Reaction::Fire, "You and Bo".to_owned(), true),
         ];
         assert_eq!(shown(&model), [now.to_vec()]);
+
+        // Its tags changed as it plays, it is the same row, under its new
+        // name: what is pressed is added to what the user said before.
+        let renamed = Programme {
+            play: Some(5),
+            ..programme("One (Live)", &["Ada", "Bo"])
+        };
+        hear(&mut model.room, Heard::Told(renamed));
+        assert_eq!((shown(&model), rows(&model)[0].song.title.as_str()), (vec![now.to_vec()], "One (Live)"));
+        let more = both.toggled(Reaction::Like);
+        assert_eq!(model.room.update(press(5, Reaction::Like)), sends(5, more));
+        assert_eq!(model.room.update(press(5, Reaction::Like)), sends(5, both));
 
         // The same track played again by the same one is a row of its own,
         // with reactions of its own; one that comes late is the first's.

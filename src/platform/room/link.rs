@@ -154,6 +154,12 @@ const NAMED_EVERY: Duration = Duration::from_secs(20);
 /// room. What comes faster waits, and only its last word on each play.
 const REACTS_AT_ONCE: u32 = 8;
 const REACTS_EVERY: Duration = Duration::from_millis(500);
+/// And how much of what everybody makes of what plays each guest is told
+/// at once, and how long it is until it is told more: whatever the whole
+/// room says, that is well within the frames a guest takes
+/// ([`FRAMES_A_SECOND`]), and holds up nothing else it is told.
+const RELAYED_AT_ONCE: u32 = 24;
+const RELAYED_EVERY: Duration = Duration::from_millis(125);
 /// How long the link's runtime has to wind down once its room is left.
 const SHUTDOWN_TIME: Duration = Duration::from_secs(2);
 /// How often a host looks where what plays is; how far from where it last
@@ -726,6 +732,10 @@ async fn host(
     // Where what plays was last said to be, and when it was said: nothing
     // plays in a room just opened, which goes without saying.
     let mut stood = Some((None, opened));
+    // What the guests are still to be told everybody made of the last
+    // plays: the last of it on each.
+    let mut relayed: BTreeMap<u64, Arc<[u8]>> = BTreeMap::new();
+    let mut relaying = Pace::new(RELAYED_AT_ONCE, RELAYED_EVERY, opened);
     let mut looking = tokio::time::interval(STAND_TIME);
     looking.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -733,6 +743,18 @@ async fn host(
     let next = loop {
         if !listening {
             break None;
+        }
+        // What waits goes on as the room looks where what plays is.
+        while !relayed.is_empty()
+            && relaying.take(Instant::now()).is_none()
+            && let Some((play, frame)) = relayed.pop_last()
+        {
+            say.send_modify(|said| {
+                said.reactions.insert(play, frame);
+                while said.reactions.len() > MOST_PLAYS {
+                    said.reactions.pop_first();
+                }
+            });
         }
         tokio::select! {
             command = commands.recv() => match command {
@@ -799,13 +821,10 @@ async fn host(
                 }
                 Some(Command::Keeping(keeping)) => say.send_modify(|said| said.keeping = keeping),
                 Some(Command::Reacted { play, by }) => {
-                    let frame = Frame::Reactions { play, by }.written().into();
-                    say.send_modify(|said| {
-                        said.reactions.insert(play, frame);
-                        while said.reactions.len() > MOST_PLAYS {
-                            said.reactions.pop_first();
-                        }
-                    });
+                    relayed.insert(play, Frame::Reactions { play, by }.written().into());
+                    while relayed.len() > MOST_PLAYS {
+                        relayed.pop_first();
+                    }
                 }
                 // A guest's to be asked.
                 Some(Command::Own { .. } | Command::React { .. }) => {}
@@ -3820,6 +3839,27 @@ mod tests {
             }
         }
         assert!(heard <= REACTS_AT_ONCE + 6, "{heard}");
+
+        // Nor is she told more than that, whatever the whole room says:
+        // the last word there is, and what else she is told beside it.
+        for _ in 0..200 {
+            host.send(Command::Reacted { play: 9, by: Vec::new() });
+            host.send(Command::Reacted { play: 9, by: by.clone() });
+        }
+        host.send(Command::Keeping(false));
+        host.send(Command::Reacted { play: 9, by: vec![reacted(1, "Ada", love)] });
+        let (mut told, mut keeping) = (0, false);
+        loop {
+            told += 1;
+            match ada.heard().await {
+                Heard::Reactions { play: 9, by } if by == [reacted(1, "Ada", love)] => break,
+                Heard::Reactions { play: 9, .. } => {}
+                Heard::Keeping(false) => keeping = true,
+                other => panic!("not a reaction: {other:?}"),
+            }
+        }
+        assert!(keeping);
+        assert!(told <= RELAYED_AT_ONCE + 8, "{told}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
