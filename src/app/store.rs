@@ -692,6 +692,7 @@ impl Store {
                 Effect::ListOutputDevices => self.list_output_devices(),
                 Effect::SaveOutputDevice(device) => super::output_device::save(device.as_ref()),
                 Effect::SaveLeveling(leveling) => super::leveling::save(leveling),
+                Effect::SaveCrossfade(seconds) => super::crossfade::save(seconds),
                 Effect::SaveWaveform(shown) => super::waveform::save(shown),
                 Effect::SaveQualityBox(shown) => super::quality::save(shown),
                 Effect::SaveKeybinds(keybinds) => super::keybinds::save(&keybinds),
