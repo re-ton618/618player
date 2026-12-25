@@ -1,13 +1,18 @@
 //! Android: the app's own directory, which only the engine knows, the
 //! shared Music folder, the user's leave to read it, the system's media
-//! controls ([`media`]), the leave to look for other devices ([`multicast`])
+//! controls ([`media`]), what keeps a room ([`room_shade`]) and a sync
+//! ([`sync_shade`]) going in the background, the folder dialog
+//! ([`folder_dialog`]), the leave to look for other devices ([`multicast`])
 //! and the app's own updates ([`updates`]).
 
+mod folder_dialog;
 pub(crate) mod media;
 pub(super) mod multicast;
+pub(crate) mod room_shade;
 pub(crate) mod sync_shade;
 pub(super) mod updates;
 
+pub(crate) use folder_dialog::pick_folder;
 pub(crate) use sync_shade::index;
 
 use std::path::PathBuf;
@@ -300,13 +305,49 @@ pub(crate) fn device_name() -> String {
 pub(crate) fn takes_songs() -> bool {
     /// `Build.VERSION_CODES.R`, Android 11.
     const ANDROID_11: i32 = 30;
-    static TAKES: OnceLock<bool> = OnceLock::new();
-    *TAKES.get_or_init(|| {
-        let version = nsh_android::with_env(|env| {
+    version().is_some_and(|version| version >= ANDROID_11)
+}
+
+/// `Build.VERSION_CODES.Q`, Android 10.
+const ANDROID_10: i32 = 29;
+
+/// `Build.VERSION.SDK_INT`; none where it cannot be asked.
+fn version() -> Option<i32> {
+    static VERSION: OnceLock<Option<i32>> = OnceLock::new();
+    *VERSION.get_or_init(|| {
+        let version = nsh_android::with_env(|env| -> JniResult<i32> {
             env.get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?.i()
         });
-        version.is_ok_and(|version| version >= ANDROID_11)
+        version.ok()
     })
+}
+
+/// Whether the shared music can be read by its files, once the user lets the
+/// app: on every Android but 10, which keeps them to itself unless the
+/// manifest asks for the storage as it was before
+/// (`requestLegacyExternalStorage`).
+pub(crate) fn reads_files() -> bool {
+    if version() != Some(ANDROID_10) {
+        return true;
+    }
+    let legacy = nsh_android::with_env(|env| -> JniResult<bool> {
+        env.call_static_method("android/os/Environment", "isExternalStorageLegacy", "()Z", &[])?.z()
+    });
+    legacy.unwrap_or(true)
+}
+
+/// What lets the app read the music: [`request_audio_access`] asks for it.
+const MUSIC_PERMISSIONS: [&str; 2] = [
+    "android.permission.READ_MEDIA_AUDIO",
+    "android.permission.READ_EXTERNAL_STORAGE",
+];
+
+/// Whether the user lets the app read the music by now, asking nobody: they
+/// may have said so in Android's settings.
+pub(crate) fn holds_audio_access() -> bool {
+    use nsh_android::permissions::{self, Permission};
+
+    permissions::states(&MUSIC_PERMISSIONS).is_ok_and(|states| states.contains(&Permission::Granted))
 }
 
 /// The shared Music folder, the library's first.
@@ -323,29 +364,31 @@ pub(crate) fn export_dir() -> Option<PathBuf> {
 /// `READ_EXTERNAL_STORAGE` before it (both declared in `nsh.json`), and
 /// for the leave to show notifications (Android 13+): some systems
 /// (ColorOS) hide the playback notification ([`media`]) of an app without
-/// it, though media notifications are meant to be exempt.
+/// it, though media notifications are meant to be exempt. And up to Android
+/// 10 for writing to the shared storage, where what is exported goes: it is
+/// let or refused together with reading, in one prompt.
 ///
 /// One request, which Android shows as one prompt after the other. Android
 /// shows the prompts only while the app is in front.
 pub(crate) async fn request_audio_access() -> AudioAccess {
     use nsh_android::permissions::{self, Permission};
-    /// The music's permissions, then the notifications'.
-    const WANTED: [&str; 3] = [
-        "android.permission.READ_MEDIA_AUDIO",
-        "android.permission.READ_EXTERNAL_STORAGE",
-        "android.permission.POST_NOTIFICATIONS",
-    ];
-    const MUSIC: usize = 2;
-    let states = permissions::states(&WANTED);
+    const MUSIC: usize = MUSIC_PERMISSIONS.len();
+    // The music's first.
+    let mut wanted = MUSIC_PERMISSIONS.to_vec();
+    wanted.push("android.permission.POST_NOTIFICATIONS");
+    if version().is_some_and(|version| version <= ANDROID_10) {
+        wanted.push("android.permission.WRITE_EXTERNAL_STORAGE");
+    }
+    let states = permissions::states(&wanted);
     let held = states
         .as_ref()
         .is_ok_and(|states| states[..MUSIC].contains(&Permission::Granted));
-    // Notifications granted, refused for good, or not a permission on this
+    // The others granted, refused for good, or not a permission on this
     // system: nothing is left to ask.
-    if held && states.is_ok_and(|states| states[MUSIC] != Permission::Default) {
+    if held && states.is_ok_and(|states| !states[MUSIC..].contains(&Permission::Default)) {
         return AudioAccess::Held;
     }
-    let answers = permissions::request(&WANTED).await;
+    let answers = permissions::request(&wanted).await;
     if let Err(error) = &answers {
         log::warn!("Permission request failed: {error}");
     }

@@ -26,6 +26,7 @@ mod letters;
 #[cfg_attr(not(target_os = "android"), allow(dead_code, reason = "a computer shows no notification"))]
 mod shade;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -445,15 +446,14 @@ fn files_of(files: usize) -> String {
 }
 
 /// The folder of the library songs are put in: the one the user chose while
-/// it is there, else the first that is; none where the system lets no app
-/// put any.
+/// it is there, else the first that is ([`super::access::home`]); none where
+/// the system lets no app put any.
 pub(super) fn into(model: &Model) -> Option<PathBuf> {
     if !takes_songs() {
         return None;
     }
     let there = |folder: &&Folder| folder.available;
-    let chosen = model.folders.iter().filter(there).find(|folder| Some(&folder.path) == model.sync.into.as_ref());
-    chosen.or_else(|| model.folders.iter().find(there)).map(|folder| folder.path.clone())
+    super::access::home(model.folders.iter().filter(there), model.sync.into.as_deref()).map(Cow::into_owned)
 }
 
 /// The files the library has yet to read, as far as it told.
@@ -1095,6 +1095,7 @@ fn go(model: &mut Model, plan: Plan) -> Vec<Effect> {
         Item::Comes(_) => None,
     });
     let known: Vec<(i64, Opinion)> = known.collect();
+    let gets_songs = plan.gets.0 > 0;
     let mut going = Going::of(plan, bytes);
     going.changed = changed(model, &known);
     let takes = take_files(run.device, true);
@@ -1103,6 +1104,9 @@ fn go(model: &mut Model, plan: Plan) -> Vec<Effect> {
     }
     // Before the other device hears that its files may come.
     let mut effects = vec![takes];
+    if gets_songs && let Some(folder) = into(model) {
+        effects.extend(super::access::adopt(model, &folder));
+    }
     effects.extend(opinions::settle(model, known));
     effects
 }

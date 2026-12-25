@@ -7,6 +7,7 @@ use nsh_base::{button, theme, ButtonElement};
 use nsh_core::prelude::*;
 
 use super::format::file_size;
+use crate::app::access;
 use crate::app::store::{store, Store};
 use crate::app::sync::{
     called, into, songs_of, Line, Message as SyncMessage, Over, Progress, Shown, Ticked,
@@ -332,8 +333,7 @@ fn pairing(store: Store) -> View {
 /// folders.
 fn folder(store: Store) -> View {
     let folders = store.select(|model: &Model| {
-        let there = model.folders.iter().filter(|folder| folder.available);
-        there.map(|folder| folder.path.clone()).collect::<Vec<_>>()
+        access::homes(model.folders.iter().filter(|folder| folder.available))
     });
     let chosen = store.select(into);
     view().w_full().child(section_title("Where new songs go")).child(dynamic(move || {

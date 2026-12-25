@@ -1121,6 +1121,7 @@ impl State {
         });
         let played: Vec<Played> = played.collect();
         Self {
+            session: files::first_session(),
             last_played: played.len() as u64,
             saved_name: name.clone(),
             name,
@@ -1171,6 +1172,11 @@ impl State {
 
     pub(super) fn said(&self) -> Option<&str> {
         self.said.as_deref()
+    }
+
+    /// Says to the user, who is in no room, what became of the last.
+    pub(super) fn say(&mut self, said: &str) {
+        self.said = Some(said.to_owned());
     }
 
     pub(super) fn name(&self) -> &str {
@@ -1460,6 +1466,19 @@ impl State {
         }
     }
 
+    /// The same without this player, which a newer host tells apart by its
+    /// number.
+    pub(super) fn others(&self) -> Vec<String> {
+        let me = self.hearing().and_then(|hearing| hearing.me);
+        match &self.place {
+            Place::Guest { told, .. } => (told.people.iter())
+                .filter(|member| me.is_none() || member.id != me)
+                .map(|member| member.name.clone())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     fn hearing(&self) -> Option<&Hearing> {
         match &self.place {
             Place::Guest { hearing, .. } => Some(hearing),
@@ -1643,6 +1662,12 @@ impl State {
     pub(super) fn listening(&self) -> bool {
         self.hearing()
             .is_some_and(|hearing| hearing.tuned && !hearing.paused)
+    }
+
+    /// Whether the host of the room a guest is in plays, as far as it said.
+    pub(super) fn host_plays(&self) -> bool {
+        let timing = self.hearing().and_then(|hearing| hearing.timing);
+        timing.is_none_or(|timing| timing.timeline.playing)
     }
 
     /// Whether a guest that went on to music of its own can listen to the
@@ -3676,10 +3701,8 @@ fn millis(time: std::time::Duration) -> u64 {
 /// send them.
 pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
     // Kept tracks go in the first folder the library was made of.
-    model.room.keep_in = model
-        .folders
-        .first()
-        .map(|folder| folder.path.join(kept::FOLDER));
+    model.room.keep_in = super::access::home(model.folders.iter(), None)
+        .map(|folder| folder.join(kept::FOLDER));
     if model.room.stage() == Stage::Guest {
         let mut effects = answer(model);
         effects.extend(level(model));
