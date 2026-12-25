@@ -1,100 +1,124 @@
 //! The menu of a song, wherever a row shows one: a listing, and the
-//! queue. The secondary button opens it, a held finger on a phone.
+//! queue. The secondary button opens it, a held finger on a phone. Opened
+//! on one of the selected songs it is about them all.
+
+use std::rc::Rc;
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::columns;
+use crate::app::listing::Listing;
+use crate::app::selection::{self, About, Item, Of};
 use crate::app::store::Store;
-use crate::app::{opinions, tag_editor, Message};
+use crate::app::{opinions, tag_editor, Layout, Message};
 use crate::library::Rating;
 use crate::ui::{
-    menu_choice, menu_divider, menu_row, menu_submenu, menu_submenu_showing, subject_menu, Icon,
-    MenuRows, MENU_ROW_HEIGHT, SHOW_IN_FOLDER,
+    menu_choice, menu_divider, menu_line, menu_row, menu_submenu, menu_submenu_showing,
+    subject_menu, Icon, MenuRows, MENU_ROW_HEIGHT, SHOW_IN_FOLDER,
 };
 
-/// What ends a row that is chosen.
-const MARK_SIZE: f32 = 10.0;
+const MIXED_TEXT_SIZE: f32 = 11.0;
 
-/// The menu about the song `subject` shows, whose id `track` reads: it
-/// queues it, puts it in a playlist or takes it out of the one listed
-/// (`in_playlist`), says what the user thinks of it, shows its file in its
-/// folder, edits its tags or deletes it. It is about the song that was
-/// there when it opened, whichever the row shows by the time one of its
-/// rows is chosen. A row that shows none the library knows has no menu.
+/// The menu about the song `subject` shows, or about every selected one
+/// where that is one of them: it queues them, puts them in a playlist or
+/// takes them out of the one listed, says what the user thinks of them,
+/// shows a file in its folder, edits tags or deletes files. It is about
+/// what was there when it opened, whichever the row shows by the time one
+/// of its rows is chosen. A row for which `item` has none has no menu.
 pub(super) fn track_menu(
     subject: impl IntoElement,
     store: Store,
-    in_playlist: bool,
-    track: impl Fn() -> Option<i64> + Copy + 'static,
+    item: impl Fn() -> Option<Item> + Copy + 'static,
 ) -> impl IntoElement {
-    let known = store.select(move |model| track().is_some_and(|id| model.track(id).is_some()));
-    subject_menu(subject, move |menu| match track() {
-        Some(id) => rows(menu, store, in_playlist, id),
+    subject_menu(subject, move |menu| match item() {
+        Some(item) => {
+            let about = store.peek(|model| About::of(model, item));
+            rows(menu, store, item, &about)
+        }
         None => menu,
     })
-    .disabled(move || !known.get())
+    .disabled(move || item().is_none())
 }
 
-fn rows(menu: MenuRows, store: Store, in_playlist: bool, id: i64) -> MenuRows {
-    let send = move |message: fn(i64) -> Message| move || store.dispatch(message(id));
-    // A file that is gone, which the queue still names, can be thought of
-    // and kept in a playlist, but not played or shown.
-    let present = store.peek(|model| model.track(id).is_some_and(|track| track.present));
+/// Sends what `message` makes of `songs` when it is run.
+fn send(store: Store, songs: &Rc<[i64]>, message: fn(Vec<i64>) -> Message) -> impl Fn() + 'static {
+    let songs = Rc::clone(songs);
+    move || store.dispatch(message(songs.to_vec()))
+}
 
-    menu.when(present, |menu| {
-        menu.child(menu_row("Play Next", send(Message::PlayNextPressed)))
-            .child(menu_row("Add to Queue", send(Message::AddToQueuePressed)))
+fn rows(menu: MenuRows, store: Store, item: Item, about: &About) -> MenuRows {
+    let one = about.songs.first().copied().filter(|_| about.rows == 1);
+    let in_playlist = matches!(item, Item::Listed(Listing::Playlist, _));
+    // Files that are gone, which the queue still names, can be thought of
+    // and kept in a playlist, but not played or shown.
+    let present = !about.files.is_empty();
+    // On a phone, where nothing is held while a row is pressed.
+    let selects = Layout::current() == Layout::Mobile
+        && one.is_some()
+        && !store.peek(|model| model.selection.picking(item.place()));
+
+    menu.when(one.is_none(), |menu| {
+        menu.child(menu_line(format!("{} songs", about.rows), "Selected"))
             .child(menu_divider())
     })
-    .child(add_to_playlist(store, id))
+    .when(present, |menu| {
+        let next = send(store, &about.playable, Message::PlayNextPressed);
+        let last = send(store, &about.playable, Message::AddToQueuePressed);
+        menu.child(menu_row("Play Next", next))
+            .child(menu_row("Add to Queue", last))
+            .child(menu_divider())
+    })
+    .child(add_to_playlist(store, about))
     .when(in_playlist, |menu| {
-        menu.child(menu_row(
-            "Remove from Playlist",
-            send(Message::RemoveFromPlaylistPressed),
-        ))
+        let remove = send(store, &about.songs, Message::RemoveFromPlaylistPressed);
+        menu.child(menu_row("Remove from Playlist", remove))
     })
     .child(menu_divider())
-    .child(favourite(store, id, MENU_ROW_HEIGHT))
-    .child(rating(store, id, MENU_ROW_HEIGHT))
-    .when_some(SHOW_IN_FOLDER.filter(|_| present), |menu, label| {
-        menu.child(menu_divider())
-            .child(menu_row(label, send(Message::ShowTrackInFolderPressed)))
-    })
-    // Not for a file that is gone or one a room put here, and not on a
-    // phone, whose music this player cannot write.
-    .when(tag_editor::OFFERED, |menu| {
-        let editable = store.select(move |model| model.track(id).is_some_and(tag_editor::offered));
-        menu.child(when(editable, move || {
-            menu_row(
-                "Edit Tags\u{2026}",
-                send(|id| Message::TagEditor(tag_editor::Message::TrackPressed(id))),
-            )
+    .child(favourite(store, about, MENU_ROW_HEIGHT))
+    .child(rating(store, about, MENU_ROW_HEIGHT))
+    .when(selects, |menu| {
+        menu.child(menu_divider()).child(menu_row("Select", move || {
+            store.dispatch(Message::Selection(selection::Message::SelectPressed(item)))
         }))
     })
-    .when(present, |menu| delete(menu, store, id))
+    .when_some(
+        SHOW_IN_FOLDER.zip(one.filter(|_| present)),
+        |menu, (label, track)| {
+            menu.child(menu_divider()).child(menu_row(label, move || {
+                store.dispatch(Message::ShowTrackInFolderPressed(track))
+            }))
+        },
+    )
+    // Not for a file that is gone or one a room put here, and not on a
+    // phone, whose music this player cannot write.
+    .when(!about.editable.is_empty(), |menu| {
+        let edit = send(store, &about.editable, |tracks| match tracks[..] {
+            [track] => Message::TagEditor(tag_editor::Message::TrackPressed(track)),
+            _ => Message::Selection(selection::Message::EditTagsPressed(tracks)),
+        });
+        menu.when(one.is_none(), |menu| menu.child(menu_divider()))
+            .child(menu_row("Edit Tags\u{2026}", edit))
+    })
+    .when(present, |menu| delete(menu, store, about))
 }
 
 /// Last, as it is the one that cannot be taken back. Its label follows
 /// the choice in Settings.
 #[cfg(not(target_os = "android"))]
-fn delete(menu: MenuRows, store: Store, id: i64) -> MenuRows {
-    let deletion = store.select(|model| model.deletion);
-    menu.child(dynamic(move || {
-        menu_row(deletion.get().action(), move || {
-            store.dispatch(Message::DeleteFilePressed(id))
-        })
-        .into_element()
-    }))
+fn delete(menu: MenuRows, store: Store, about: &About) -> MenuRows {
+    let label = store.peek(|model| model.deletion).action(about.files.len());
+    let delete = send(store, &about.files, Message::DeleteFilesPressed);
+    menu.child(menu_row(label, delete))
 }
 
 /// A phone deletes no files.
 #[cfg(target_os = "android")]
-fn delete(menu: MenuRows, _: Store, _: i64) -> MenuRows {
+fn delete(menu: MenuRows, _: Store, _: &About) -> MenuRows {
     menu
 }
 
-fn add_to_playlist(store: Store, id: i64) -> impl IntoElement {
+fn add_to_playlist(store: Store, about: &About) -> impl IntoElement {
     let playlists = store.select(|model| {
         model
             .playlists
@@ -103,10 +127,12 @@ fn add_to_playlist(store: Store, id: i64) -> impl IntoElement {
             .map(|playlist| (playlist.id, SharedString::from(playlist.name.clone())))
             .collect::<Vec<_>>()
     });
+    let songs = Rc::clone(&about.songs);
     menu_submenu("Add to Playlist")
-        .child(menu_row("New Playlist\u{2026}", move || {
-            store.dispatch(Message::NewPlaylistPressed(vec![id]))
-        }))
+        .child(menu_row(
+            "New Playlist\u{2026}",
+            send(store, &songs, Message::NewPlaylistPressed),
+        ))
         .child(when(
             move || playlists.with(|list| !list.is_empty()),
             menu_divider,
@@ -116,61 +142,50 @@ fn add_to_playlist(store: Store, id: i64) -> impl IntoElement {
             |entry: &(i64, SharedString)| entry.clone(),
             move |entry, _| {
                 let (playlist, name) = entry.get_untracked();
+                let songs = Rc::clone(&songs);
                 menu_row(name, move || {
                     store.dispatch(Message::AddToPlaylistPressed {
                         playlist,
-                        track: id,
+                        tracks: songs.to_vec(),
                     })
                 })
             },
         ))
 }
 
-/// The row that makes the song a favourite, or no longer: it ends with
-/// the favourites' mark while it is one. `height` tall, as the menu's
-/// other rows are.
-pub(in crate::app) fn favourite(store: Store, id: i64, height: f32) -> impl IntoElement {
-    let chosen = store.select(move |model| {
-        model
-            .track(id)
-            .is_some_and(|track| track.opinion.favourite.value)
-    });
-    menu_choice(
-        "Favourite",
-        Icon::Favourite,
-        MARK_SIZE,
-        move || chosen.get(),
-        move || {
-            store.dispatch(Message::Opinions(opinions::Message::FavouriteChosen {
-                tracks: vec![id],
-                favourite: !chosen.get_untracked(),
-            }))
-        },
-    )
+/// The row that makes the songs favourites, or no longer once all of them
+/// are: it ends with the favourites' mark while they are, and with a line
+/// while only some are. `height` tall, as the menu's other rows are.
+pub(in crate::app) fn favourite(store: Store, about: &About, height: f32) -> impl IntoElement {
+    let songs = Rc::clone(&about.songs);
+    let favourites = about.favourites;
+    let chosen = match favourites {
+        Of::None => Some(false),
+        Of::Some => None,
+        Of::All => Some(true),
+    };
+    menu_choice("Favourite", Icon::Favourite, chosen, move || {
+        store.dispatch(Message::Opinions(opinions::Message::FavouriteChosen {
+            tracks: songs.to_vec(),
+            favourite: favourites != Of::All,
+        }))
+    })
     .h(px(height))
 }
 
-/// The row that ends with the song's stars, and the menu beside it that
-/// gives it others, or none; the rows of both `height` tall.
-pub(in crate::app) fn rating(store: Store, id: i64, height: f32) -> impl IntoElement {
-    let chosen = store.select(move |model| {
-        model
-            .track(id)
-            .and_then(|track| track.opinion.rating.value)
-    });
-    let choice = move |label: &'static str, rating: Option<Rating>| {
-        menu_choice(
-            label,
-            Icon::Check,
-            MARK_SIZE,
-            move || chosen.get() == rating,
-            move || {
-                store.dispatch(Message::Opinions(opinions::Message::RatingChosen {
-                    tracks: vec![id],
-                    rating,
-                }))
-            },
-        )
+/// The row that ends with the songs' stars, or says that they differ, and
+/// the menu beside it that gives them others, or none; the rows of both
+/// `height` tall.
+pub(in crate::app) fn rating(store: Store, about: &About, height: f32) -> impl IntoElement {
+    let shared = about.rating;
+    let choice = |label: &'static str, rating: Option<Rating>| {
+        let songs = Rc::clone(&about.songs);
+        menu_choice(label, Icon::Check, Some(shared == Some(rating)), move || {
+            store.dispatch(Message::Opinions(opinions::Message::RatingChosen {
+                tracks: songs.to_vec(),
+                rating,
+            }))
+        })
         .role(AccessibilityRole::MenuItemRadio)
         .h(px(height))
     };
@@ -184,7 +199,15 @@ pub(in crate::app) fn rating(store: Store, id: i64, height: f32) -> impl IntoEle
         };
         choice(label, Some(rating)).into_element()
     });
-    let given = columns::stars(move || chosen.get(), move || theme().muted_foreground);
+    let given = match shared {
+        Some(rating) => {
+            columns::stars(move || rating, move || theme().muted_foreground).into_element()
+        }
+        None => text("Mixed")
+            .text_size(px(MIXED_TEXT_SIZE))
+            .text_color(move || theme().muted_foreground)
+            .into_element(),
+    };
     menu_submenu_showing("Rating", height, given)
         .children(stars)
         .child(menu_divider())

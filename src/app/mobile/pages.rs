@@ -9,6 +9,8 @@ use nsh_base::{button, theme, ButtonElement};
 use nsh_core::prelude::*;
 
 use super::split::Split;
+use crate::app::selection;
+use crate::app::store::store;
 use crate::app::tabs::Kind;
 use crate::ui::Icon;
 
@@ -77,18 +79,23 @@ impl Pages {
 /// page shows and the tab group has the room, the system's back button
 /// goes back too.
 pub(super) fn back_bar(pages: Pages, kind: Kind, index: &'static str) -> View {
-    bar(pages, index.into(), move || pages.back(kind))
+    bar(pages, kind, index.into(), move || pages.back(kind))
 }
 
-/// The bar over a page: [`back_bar`]'s, which goes back to `index` by
-/// `on_back`; that is false when there was nowhere to go. A name too long
-/// for the bar is cut.
+/// The bar over a page of `kind`'s tab: [`back_bar`]'s, which goes back to
+/// `index` by `on_back`; that is false when there was nowhere to go. A name
+/// too long for the bar is cut.
 pub(super) fn bar(
     pages: Pages,
+    kind: Kind,
     index: SharedString,
     on_back: impl Fn() -> bool + Copy + 'static,
 ) -> View {
-    on_back_press(move || pages.split.get_untracked() == Split::Upper && on_back());
+    let store = store();
+    // What is selected on the page is let go first.
+    on_back_press(move || {
+        pages.split.get_untracked() == Split::Upper && (selection::leave(store, kind) || on_back())
+    });
 
     let back: ButtonElement = button()
         .h_full()
@@ -107,6 +114,7 @@ pub(super) fn bar(
         .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
         .accessibility_label(format!("Back to {index}"))
         .on_press(move || {
+            selection::leave(store, kind);
             on_back();
         })
         .child(

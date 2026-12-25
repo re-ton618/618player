@@ -38,6 +38,7 @@ mod playlists;
 mod quality;
 mod queue;
 mod room;
+mod selection;
 mod session;
 mod settings_tab;
 mod sleep_timer;
@@ -53,7 +54,7 @@ mod visualizer;
 mod volume_style;
 mod waveform;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use nsh_core::geometry::{Points, Size};
@@ -173,6 +174,12 @@ pub(crate) struct Model {
     /// The tracks that play one after another, and which of them is
     /// current.
     queue: queue::State,
+    /// The tracks whose files are being deleted, one after another: none of
+    /// them is what plays next ([`Self::can_play`]), though its file may
+    /// still be there.
+    deleting: HashSet<i64>,
+    /// Which rows of the lists are selected.
+    selection: selection::State,
     /// The room friends are let into, or the one of a friend's this player
     /// is in (the Listen Together tab).
     room: room::State,
@@ -267,6 +274,8 @@ impl Default for Model {
             equalizer: equalizer::State::default(),
             equalizer_notice: None,
             queue: queue::State::default(),
+            deleting: HashSet::new(),
+            selection: selection::State::default(),
             room: room::State::default(),
             playback_failures: 0,
             resume_at: None,
@@ -301,10 +310,10 @@ enum Message {
     /// A row of a listing was pressed: its track plays, with the list as
     /// it is shown as the queue.
     TrackPressed(Listing, i64),
-    /// The track is to play right after the current one.
-    PlayNextPressed(i64),
-    /// The track is to play after everything queued.
-    AddToQueuePressed(i64),
+    /// The tracks are to play right after the current one, in this order.
+    PlayNextPressed(Vec<i64>),
+    /// The tracks are to play after everything queued, in this order.
+    AddToQueuePressed(Vec<i64>),
     /// A row of the queue was pressed, the entry of this key: it plays.
     QueueEntryPressed(u64),
     QueueRemovePressed(u64),
@@ -522,10 +531,10 @@ enum Message {
     DeletePlaylistConfirmed(i64),
     AddToPlaylistPressed {
         playlist: i64,
-        track: i64,
+        tracks: Vec<i64>,
     },
-    /// The track is to leave the playlist the Playlists tab shows.
-    RemoveFromPlaylistPressed(i64),
+    /// The tracks are to leave the playlist the Playlists tab shows.
+    RemoveFromPlaylistPressed(Vec<i64>),
     PromptNameChanged(String),
     PromptConfirmed,
     PromptCancelled,
@@ -599,14 +608,22 @@ enum Message {
     /// The folder of the album `identity` names is to show in the system's
     /// file manager.
     ShowAlbumInFolderPressed(SharedString),
-    /// The track's file is to be deleted, as the user chose in Settings.
+    /// The tracks' files are to be deleted, as the user chose in Settings.
     #[cfg_attr(
         target_os = "android",
         allow(dead_code, reason = "a phone deletes no files")
     )]
-    DeleteFilePressed(i64),
-    /// The file of the track of this id was deleted.
-    FileDeleted(i64),
+    DeleteFilesPressed(Vec<i64>),
+    /// The files of the tracks of these ids are being deleted from here on:
+    /// the user is sure.
+    DeletionStarted(Vec<i64>),
+    /// That is over; those that were not told as deleted are still there.
+    DeletionEnded(Vec<i64>),
+    /// The files of the tracks of these ids were deleted.
+    FilesDeleted(Vec<i64>),
+    /// Rows of a list were selected, or what is selected is to be let go
+    /// or edited.
+    Selection(selection::Message),
     /// The Duplicates tab was used, or what it asked for came back.
     Duplicates(duplicates::Message),
     /// What the user thinks of tracks was said: a favourite, or stars.
@@ -850,13 +867,12 @@ enum Effect {
     /// Shows the file or folder at the path selected in the system's file
     /// manager.
     ShowInFolder(PathBuf),
-    /// Deletes the track's file as `mode` says: to the trash at once, or
-    /// for good once the user is sure. Once it is gone it comes back as
-    /// [`Message::FileDeleted`]; what kept it is told the user.
-    DeleteFile {
-        track: i64,
-        path: PathBuf,
-        title: String,
+    /// Deletes these files as `mode` says: one to the trash at once, or for
+    /// good once the user is sure; several, wherever they go, once the user
+    /// is sure of them all. Those that are gone come back as
+    /// [`Message::FilesDeleted`]; what kept the others is told the user.
+    DeleteFiles {
+        files: Vec<deletion::File>,
         mode: deletion::Mode,
     },
     /// Asks the user whether these copies of songs the library has more
@@ -940,6 +956,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     model.sync_artists();
     genres::sync(model);
     model.sync_listings();
+    selection::sync(model);
     effects.extend(model.sync_stats());
     effects.extend(model.sync_duplicates());
     effects.extend(mixes_tab::sync(model));
@@ -1117,16 +1134,8 @@ impl Model {
                 let listed = self.listed_tracks(listing);
                 return self.play_listed(listed, track_id);
             }
-            Message::PlayNextPressed(track_id) => {
-                if self.track_positions.contains_key(&track_id) {
-                    self.queue.play_next([track_id]);
-                }
-            }
-            Message::AddToQueuePressed(track_id) => {
-                if self.track_positions.contains_key(&track_id) {
-                    self.queue.add(track_id);
-                }
-            }
+            Message::PlayNextPressed(tracks) => self.enqueue(self.known(tracks), true),
+            Message::AddToQueuePressed(tracks) => self.enqueue(self.known(tracks), false),
             Message::QueueEntryPressed(key) => {
                 let entry = self
                     .queue
@@ -1559,19 +1568,22 @@ impl Model {
             Message::DeletePlaylistConfirmed(playlist) => {
                 return vec![Effect::Library(LibraryCommand::DeletePlaylist(playlist))];
             }
-            Message::AddToPlaylistPressed { playlist, track } => {
-                if self.track_positions.contains_key(&track) {
+            Message::AddToPlaylistPressed { playlist, tracks } => {
+                let tracks = self.known(tracks);
+                if !tracks.is_empty() {
                     return vec![Effect::Library(LibraryCommand::AddToPlaylist {
                         playlist,
-                        tracks: vec![track],
+                        tracks,
                     })];
                 }
             }
-            Message::RemoveFromPlaylistPressed(track) => {
+            Message::RemoveFromPlaylistPressed(tracks) => {
                 if let Some(playlist) = self.playlists.chosen() {
+                    let playlist = playlist.id;
+                    self.selection.left(Listing::Playlist, &tracks);
                     return vec![Effect::Library(LibraryCommand::RemoveFromPlaylist {
-                        playlist: playlist.id,
-                        track,
+                        playlist,
+                        tracks,
                     })];
                 }
             }
@@ -1728,18 +1740,34 @@ impl Model {
                     return vec![Effect::ShowInFolder(folder)];
                 }
             }
-            Message::DeleteFilePressed(track_id) => {
-                if let Some(position) = self.playable(track_id) {
-                    let track = &self.tracks[position];
-                    return vec![Effect::DeleteFile {
-                        track: track_id,
-                        path: track.path.clone(),
-                        title: track.title.clone(),
+            Message::DeleteFilesPressed(tracks) => {
+                let files: Vec<deletion::File> = tracks
+                    .into_iter()
+                    .filter_map(|id| self.playable(id))
+                    .map(|position| {
+                        let track = &self.tracks[position];
+                        deletion::File {
+                            track: track.id,
+                            path: track.path.clone(),
+                            title: track.title.clone(),
+                        }
+                    })
+                    .collect();
+                if !files.is_empty() {
+                    return vec![Effect::DeleteFiles {
+                        files,
                         mode: self.deletion,
                     }];
                 }
             }
-            Message::FileDeleted(track_id) => return self.file_deleted(track_id),
+            Message::DeletionStarted(tracks) => self.deleting.extend(tracks),
+            Message::DeletionEnded(tracks) => {
+                for track in &tracks {
+                    self.deleting.remove(track);
+                }
+            }
+            Message::FilesDeleted(tracks) => return self.files_deleted(&tracks),
+            Message::Selection(message) => return selection::update(self, message),
             Message::Duplicates(message) => return duplicates::update(self, message),
             Message::Opinions(message) => return opinions::update(self, message),
             Message::LyricsLookup(message) => return lyrics_lookup::update(self, message),
@@ -2319,8 +2347,10 @@ impl Model {
             .filter(|&position| self.tracks[position].present)
     }
 
+    /// Whether the track may be played next: its file is there, and is not
+    /// about to go.
     fn can_play(&self, track_id: i64) -> bool {
-        self.playable(track_id).is_some()
+        self.playable(track_id).is_some() && !self.deleting.contains(&track_id)
     }
 
     /// Follows the current track through a change of the library: its
@@ -2407,16 +2437,32 @@ impl Model {
         std::iter::once(stop).chain(self.show_current()).collect()
     }
 
-    /// The track's file was deleted: the track goes absent at once, out of
-    /// every list, before the library notices, and when it was playing the
-    /// next one plays, or playback stops after the last.
-    fn file_deleted(&mut self, track_id: i64) -> Vec<Effect> {
-        let Some(position) = self.playable(track_id) else {
+    /// The files of the tracks were deleted: the tracks go absent at once,
+    /// out of every list and every selection, before the library notices,
+    /// and when one of them was playing the next one plays, or playback
+    /// stops after the last.
+    fn files_deleted(&mut self, tracks: &[i64]) -> Vec<Effect> {
+        let mut any = false;
+        for &track_id in tracks {
+            if let Some(position) = self.playable(track_id) {
+                self.tracks[position].present = false;
+                any = true;
+            }
+        }
+        if !any {
             return Vec::new();
-        };
-        self.tracks[position].present = false;
+        }
+        for listing in Listing::ALL {
+            self.selection.left(listing, tracks);
+        }
         self.tracks_changed();
         self.reconcile_current_track()
+    }
+
+    /// Those of `tracks` the library knows.
+    fn known(&self, mut tracks: Vec<i64>) -> Vec<i64> {
+        tracks.retain(|id| self.track_positions.contains_key(id));
+        tracks
     }
 
     /// The ids of the tracks of `listing`, as it is shown now. One that
@@ -2654,6 +2700,7 @@ impl Model {
             folders::refresh(self);
         }
         self.listed[listing.index()] = self.listing_rows(listing);
+        self.selection.listed(listing);
         self.stale[listing.index()] = false;
     }
 
@@ -3236,7 +3283,7 @@ mod tests {
         timed(
             "play next",
             &mut app,
-            Message::PlayNextPressed(tracks[7].id),
+            Message::PlayNextPressed(vec![tracks[7].id]),
         );
         let key = app.queue.entries()[40_000].key;
         timed("remove", &mut app, Message::QueueRemovePressed(key));
@@ -4064,13 +4111,13 @@ mod tests {
             skip: false,
         };
         let _ = update(&mut app, linked(back));
-        let _ = update(&mut app, Message::AddToQueuePressed(2));
+        let _ = update(&mut app, Message::AddToQueuePressed(vec![2]));
         assert_eq!(plays(&app), Some(4));
         let _ = update(&mut app, Message::QueueClearPressed);
         let _ = update(&mut app, Message::TrackPressed(Listing::Library, 4));
         let _ = update(&mut app, vote(1, 7));
         assert_eq!(plays(&app), Some(4));
-        let effects = update(&mut app, Message::AddToQueuePressed(2));
+        let effects = update(&mut app, Message::AddToQueuePressed(vec![2]));
         assert_eq!((plays(&app), votes(&effects)), (Some(2), Some((0, 1))));
 
         // Where guests do not vote, none counts, nor any from before.
@@ -5157,7 +5204,7 @@ mod tests {
         // host puts up next itself is nobody's.
         let _ = asks(&mut app, 1, 1);
         let _ = asks(&mut app, 2, 1);
-        let _ = update(&mut app, Message::PlayNextPressed(6));
+        let _ = update(&mut app, Message::PlayNextPressed(vec![6]));
         assert!(app.room.has_added());
         let (ada, bo) = (Some("Ada"), Some("Bo"));
         let rest = [(2, None), (3, None), (4, None), (5, None), (6, None)];
@@ -5356,22 +5403,22 @@ mod tests {
         let _ = update(&mut app, Message::TrackPressed(Listing::Library, 2));
 
         // Behind the current track: it is what the player has next now.
-        let effects = update(&mut app, Message::PlayNextPressed(5));
+        let effects = update(&mut app, Message::PlayNextPressed(vec![5]));
         assert_eq!(queued(&effects).unwrap().1, track_path(5));
-        let effects = update(&mut app, Message::AddToQueuePressed(1));
+        let effects = update(&mut app, Message::AddToQueuePressed(vec![1]));
         assert!(queued(&effects).is_none());
         assert_eq!(queued_ids(&app), [1, 2, 5, 3, 4, 5, 1]);
         assert_eq!(current_id(&app), Some(2));
 
         // Unknown tracks are not queued.
-        let _ = update(&mut app, Message::PlayNextPressed(999));
-        let _ = update(&mut app, Message::AddToQueuePressed(999));
+        let _ = update(&mut app, Message::PlayNextPressed(vec![999]));
+        let _ = update(&mut app, Message::AddToQueuePressed(vec![999]));
         assert_eq!(queued_ids(&app).len(), 7);
 
         // Into an empty queue: queued, and played from there.
         let mut app = app_with_tracks(5);
-        assert!(commands(&update(&mut app, Message::AddToQueuePressed(4))).is_empty());
-        let _ = update(&mut app, Message::PlayNextPressed(3));
+        assert!(commands(&update(&mut app, Message::AddToQueuePressed(vec![4]))).is_empty());
+        let _ = update(&mut app, Message::PlayNextPressed(vec![3]));
         let effects = update(&mut app, Message::PlayPausePressed);
         assert_eq!(loaded(&effects).1, track_path(3));
         assert_eq!(queued(&effects).unwrap().1, track_path(4));
@@ -5572,7 +5619,7 @@ mod tests {
         let stale = queued(&effects).unwrap().0;
 
         // Track 4 is put in front of 2, but the player had gone on to 2.
-        let _ = update(&mut app, Message::PlayNextPressed(4));
+        let _ = update(&mut app, Message::PlayNextPressed(vec![4]));
         let started = audio::Event::Started {
             ticket: stale,
             duration: None,
@@ -5928,8 +5975,8 @@ mod tests {
                 });
                 let message = match random(&mut seed, 24) {
                     0 => Message::TrackPressed(Listing::Library, track),
-                    1 => Message::PlayNextPressed(track),
-                    2 => Message::AddToQueuePressed(track),
+                    1 => Message::PlayNextPressed(vec![track]),
+                    2 => Message::AddToQueuePressed(vec![track]),
                     3 => Message::QueueRemovePressed(entry.unwrap_or(0)),
                     4 => Message::QueueMovePressed {
                         key: entry.unwrap_or(0),
@@ -6285,15 +6332,16 @@ mod tests {
     fn a_file_is_deleted_as_the_user_chose_and_only_while_it_is_there() {
         let deleted = |effects: Vec<Effect>| {
             effects.into_iter().find_map(|effect| match effect {
-                Effect::DeleteFile {
-                    track, path, mode, ..
-                } => Some((track, path, mode)),
+                Effect::DeleteFiles { mut files, mode } => {
+                    assert_eq!(files.len(), 1);
+                    files.pop().map(|file| (file.track, file.path, mode))
+                }
                 _ => None,
             })
         };
         let mut app = app_with_three_tracks();
         assert_eq!(
-            deleted(update(&mut app, Message::DeleteFilePressed(2))),
+            deleted(update(&mut app, Message::DeleteFilesPressed(vec![2]))),
             Some((2, track_path(2), deletion::Mode::Trash))
         );
         let _ = update(
@@ -6301,14 +6349,66 @@ mod tests {
             Message::DeletionChosen(deletion::Mode::Permanent),
         );
         assert_eq!(
-            deleted(update(&mut app, Message::DeleteFilePressed(2))),
+            deleted(update(&mut app, Message::DeleteFilesPressed(vec![2]))),
             Some((2, track_path(2), deletion::Mode::Permanent))
         );
 
-        assert_eq!(deleted(update(&mut app, Message::DeleteFilePressed(999))), None);
+        assert_eq!(deleted(update(&mut app, Message::DeleteFilesPressed(vec![999]))), None);
         let gone = absent(&app, 3);
         let _ = update(&mut app, gone);
-        assert_eq!(deleted(update(&mut app, Message::DeleteFilePressed(3))), None);
+        assert_eq!(deleted(update(&mut app, Message::DeleteFilesPressed(vec![3]))), None);
+    }
+
+    #[test]
+    fn a_long_deletion_moves_the_music_on_once_to_a_song_that_stays() {
+        // Every song but the last two goes, the playing one early among them.
+        let mut app = app_with_tracks(150);
+        let order: Vec<i64> = app.listed_tracks(Listing::Library);
+        let (goes, stays) = order.split_at(148);
+        let _ = update(&mut app, Message::TrackPressed(Listing::Library, goes[10]));
+
+        // The song that is ready behind it is one that stays from the start.
+        let effects = update(&mut app, Message::DeletionStarted(goes.to_vec()));
+        let behind = |effects: &[Effect]| {
+            commands(effects).into_iter().find_map(|command| match command {
+                audio::Command::Queue { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(behind(&effects), Some(track_path(stays[0])));
+        assert_eq!(current_id(&app), Some(goes[10]));
+
+        // The deletion is told a few at a time; the music moves on with the
+        // first, and is left alone by the rest.
+        let mut started = Vec::new();
+        for gone in goes.chunks(64) {
+            let effects = update(&mut app, Message::FilesDeleted(gone.to_vec()));
+            started.extend(commands(&effects).into_iter().filter_map(|command| match command {
+                audio::Command::Load { path, .. } => Some(path.clone()),
+                audio::Command::Stop => panic!("the music stopped"),
+                _ => None,
+            }));
+        }
+        let _ = update(&mut app, Message::DeletionEnded(goes.to_vec()));
+        assert_eq!(started, [track_path(stays[0])]);
+        assert_eq!(current_id(&app), Some(stays[0]));
+        assert!(app.deleting.is_empty());
+    }
+
+    #[test]
+    fn a_playing_song_whose_file_would_not_go_plays_on_and_can_be_played_after() {
+        let mut app = app_with_tracks(5);
+        let order: Vec<i64> = app.listed_tracks(Listing::Library);
+        let _ = update(&mut app, Message::TrackPressed(Listing::Library, order[0]));
+        let goes = order[..3].to_vec();
+        let _ = update(&mut app, Message::DeletionStarted(goes.clone()));
+        let effects = update(&mut app, Message::FilesDeleted(vec![order[1]]));
+        assert!(commands(&effects).is_empty());
+        let _ = update(&mut app, Message::DeletionEnded(goes));
+        assert_eq!(current_id(&app), Some(order[0]));
+        // The other that was left is next again, as its file is there.
+        let next = app.queue.upcoming(|id| app.can_play(id)).unwrap();
+        assert_eq!(app.queue.entries()[next].track_id, order[2]);
     }
 
     #[test]
@@ -6324,20 +6424,20 @@ mod tests {
         let mut app = app_with_three_tracks();
         let _ = update(&mut app, Message::TrackPressed(Listing::Library, 2));
 
-        let effects = update(&mut app, Message::FileDeleted(2));
+        let effects = update(&mut app, Message::FilesDeleted(vec![2]));
         assert_eq!(loaded(&effects).1, track_path(3));
         assert_eq!(current_id(&app), Some(3));
         assert_eq!(listed(&app), [1, 3]);
 
         // With nothing left to play, playback stops.
-        let effects = update(&mut app, Message::FileDeleted(3));
+        let effects = update(&mut app, Message::FilesDeleted(vec![3]));
         assert_eq!(commands(&effects), [&audio::Command::Stop]);
         assert!(app.current_track().is_none());
 
         // A track that is not playing only leaves the lists.
-        assert!(commands(&update(&mut app, Message::FileDeleted(1))).is_empty());
+        assert!(commands(&update(&mut app, Message::FilesDeleted(vec![1]))).is_empty());
         assert!(listed(&app).is_empty());
-        assert!(update(&mut app, Message::FileDeleted(1)).is_empty());
+        assert!(update(&mut app, Message::FilesDeleted(vec![1])).is_empty());
     }
 
     fn playlist(id: i64, name: &str, tracks: &[i64]) -> crate::library::Playlist {
@@ -6406,7 +6506,7 @@ mod tests {
             &mut app,
             Message::AddToPlaylistPressed {
                 playlist: 7,
-                track: 3,
+                tracks: vec![3],
             },
         );
         assert_eq!(
@@ -6421,7 +6521,7 @@ mod tests {
             &mut app,
             Message::AddToPlaylistPressed {
                 playlist: 7,
-                track: 99,
+                tracks: vec![99],
             },
         );
         assert!(library_commands(&effects).is_empty());
@@ -6434,12 +6534,12 @@ mod tests {
             ])),
         );
         let _ = update(&mut app, Message::PlaylistChosen(8));
-        let effects = update(&mut app, Message::RemoveFromPlaylistPressed(1));
+        let effects = update(&mut app, Message::RemoveFromPlaylistPressed(vec![1]));
         assert_eq!(
             library_commands(&effects),
             [&LibraryCommand::RemoveFromPlaylist {
                 playlist: 8,
-                track: 1,
+                tracks: vec![1],
             }]
         );
     }
@@ -6640,7 +6740,7 @@ mod tests {
         assert_eq!(current_id(&app), Some(4));
 
         // Put up next again, it is behind what was put there before.
-        let _ = update(&mut app, Message::PlayNextPressed(4));
+        let _ = update(&mut app, Message::PlayNextPressed(vec![4]));
         let again = Message::AlbumQueuePressed {
             album: album.clone(),
             next: true,

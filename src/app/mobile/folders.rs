@@ -10,6 +10,7 @@ use super::pages::{bar, index_row, Pages, BAR_HEIGHT};
 use crate::app::folders::{self, songs_said, Message as FoldersMessage, Row, Step};
 use crate::app::lists::Density;
 use crate::app::store::{store, Store};
+use crate::app::tabs::Kind;
 use crate::app::view::{folder_list, folder_menu, folder_notice, with_folder_menu};
 use crate::app::Message;
 use crate::ui::{bar_menu, chrome_glyph, Icon, Tone, SHOW_IN_FOLDER};
@@ -75,7 +76,7 @@ fn top(store: Store, pages: Pages, mut trail: Vec<Step>) -> Option<AnyElement> {
         )
         .children(folder_menu(store, &path, &entries, Some(MENU_ROW_HEIGHT)))
     });
-    let bar = bar(pages, above, move || {
+    let bar = bar(pages, Kind::Folders, above, move || {
         store.dispatch(Message::Folders(FoldersMessage::UpPressed));
         true
     })
