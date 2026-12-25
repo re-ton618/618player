@@ -51,7 +51,7 @@ fn write(path: &Path, edit: &Edit) -> Result<Outcome, WriteError> {
 }
 
 fn write_with(path: &Path, edit: &Edit, hooks: &Hooks) -> Result<Outcome, WriteError> {
-    super::write(path, edit, None, hooks).map(|(outcome, _)| outcome)
+    super::write(path, edit, None, None, hooks).map(|(outcome, _)| outcome)
 }
 
 fn fixture(name: &str) -> PathBuf {
@@ -191,7 +191,9 @@ fn whole_tags() -> Tags {
         track_total: some("15"),
         disc_number: some("2"),
         disc_total: some("3"),
-        cover: true,
+        recording_id: some(RECORDING),
+        release_id: some(RELEASE),
+        cover: formats::pictures([cover("cover.png").data()]),
     }
 }
 
@@ -1958,7 +1960,7 @@ fn what_an_edit_changed_is_taken_back_to_exactly_what_was_there() {
         let kept = tempdir().unwrap();
         let mut undo = Undo::new(kept.path().to_owned());
         for edit in &edits {
-            assert_eq!(undo.write(1, &path, edit), Ok(Outcome::Written), "{name}");
+            assert_eq!(undo.write(1, &path, edit, None), Ok(Outcome::Written), "{name}");
         }
         assert!(undo.is_offered(), "{name}");
         assert_ne!(everything(&path), before.0, "{name}");
@@ -1995,7 +1997,7 @@ fn a_file_that_had_no_tag_has_none_again() {
         }
         let kept = tempdir().unwrap();
         let mut undo = Undo::new(kept.path().to_owned());
-        assert_eq!(undo.write(1, &path, &whole()), Ok(Outcome::Written), "{name}");
+        assert_eq!(undo.write(1, &path, &whole(), None), Ok(Outcome::Written), "{name}");
         assert!(has(&path), "{name}");
         let (track, kept) = undo.next().unwrap();
         assert_eq!(undo.take_back(track, &path, &kept), Ok(()), "{name}");
@@ -2023,7 +2025,7 @@ fn an_id3v23_tag_is_taken_back_byte_for_byte() {
     assert_eq!(before.len(), 6);
     let kept = tempdir().unwrap();
     let mut undo = Undo::new(kept.path().to_owned());
-    assert_eq!(undo.write(1, &path, &whole()), Ok(Outcome::Written));
+    assert_eq!(undo.write(1, &path, &whole(), None), Ok(Outcome::Written));
     assert!(!raw_frames(&path).iter().any(|(id, _)| id == "TDRC"));
     let (track, kept) = undo.next().unwrap();
     assert_eq!(undo.take_back(track, &path, &kept), Ok(()));
@@ -2042,7 +2044,7 @@ fn a_file_that_changed_since_its_save_is_left_as_it_is() {
 
     // Its tags are others.
     let mut undo = Undo::new(kept.path().to_owned());
-    undo.write(1, &path, &edit("New Title")).unwrap();
+    undo.write(1, &path, &edit("New Title"), None).unwrap();
     write(&path, &edit("Newer Title")).unwrap();
     let now = fs::read(&path).unwrap();
     let (track, taken) = undo.next().unwrap();
@@ -2051,7 +2053,7 @@ fn a_file_that_changed_since_its_save_is_left_as_it_is() {
 
     // It says the same, and is another file all the same.
     let mut undo = Undo::new(kept.path().to_owned());
-    undo.write(1, &path, &edit("Newest Title")).unwrap();
+    undo.write(1, &path, &edit("Newest Title"), None).unwrap();
     let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
     fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
     let now = fs::read(&path).unwrap();
@@ -2069,7 +2071,7 @@ fn an_edit_whose_covers_cannot_be_kept_is_written_and_not_offered_to_be_taken_ba
     };
     write(&path, &covered).unwrap();
     let mut undo = Undo::new(PathBuf::from("/nowhere/at/all"));
-    assert_eq!(undo.write(1, &path, &whole()), Ok(Outcome::Written));
+    assert_eq!(undo.write(1, &path, &whole(), None), Ok(Outcome::Written));
     assert_eq!(tags(&path), whole_tags());
     assert!(!undo.is_offered());
 }
@@ -2205,7 +2207,7 @@ fn an_edit_that_emptied_a_tag_is_taken_back_with_the_tag_as_it_was() {
             title: Change::Clear,
             ..Edit::default()
         };
-        assert_eq!(undo.write(1, &path, &edit), Ok(Outcome::Written), "{name}");
+        assert_eq!(undo.write(1, &path, &edit, None), Ok(Outcome::Written), "{name}");
         assert_eq!(tags(&path), Tags::default(), "{name}");
         let (track, kept) = undo.next().unwrap();
         assert_eq!(undo.take_back(track, &path, &kept), Ok(()), "{name}");
@@ -2224,7 +2226,7 @@ fn an_edit_that_emptied_a_tag_is_taken_back_with_the_tag_as_it_was() {
         date: Change::Clear,
         ..Edit::default()
     };
-    assert_eq!(undo.write(1, &path, &edit), Ok(Outcome::Written));
+    assert_eq!(undo.write(1, &path, &edit, None), Ok(Outcome::Written));
     assert_eq!(read_by_the_player(&path).year, None);
     let (track, kept) = undo.next().unwrap();
     assert_eq!(undo.take_back(track, &path, &kept), Ok(()));
@@ -2313,7 +2315,7 @@ fn atoms_of_one_name_stay_apart_through_an_edit_and_its_undo() {
     let kept = tempdir().unwrap();
     let mut undo = Undo::new(kept.path().to_owned());
     for edit in &edits {
-        assert_eq!(undo.write(1, &path, edit), Ok(Outcome::Written));
+        assert_eq!(undo.write(1, &path, edit, None), Ok(Outcome::Written));
         let said = everything(&path);
         let apart = said.iter().filter(|line| line.contains("Their Own Name#")).count();
         assert_eq!(apart, 2, "{said:?}");

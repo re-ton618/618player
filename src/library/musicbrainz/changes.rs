@@ -16,17 +16,22 @@
 //! with another would be two albums. The id is written only when it goes
 //! into every song of the album ([`Comparison::release_goes`]), and the
 //! other two not where the album would come apart by them
-//! ([`Comparison::withheld`]).
+//! ([`Comparison::withheld`]). Where another album of the library is told
+//! by the same, the two would be one: that is left out until the user takes
+//! it ([`Comparison::keep_apart`]).
 //!
 //! A cover is taken only for the songs that have none: whether another is
 //! the better one, the user says.
 
+use std::path::PathBuf;
+
+use super::super::track::AlbumTold;
 use super::super::values;
 use super::super::tag_writer::{Change as Written, Cover, Date, Edit, Inspected, Tags};
 use super::cover::{Embedded, Found, Picture};
 use super::matching::Match;
-use super::Release;
 use super::super::TagEdit;
+use super::{Release, legible};
 
 /// A tag that MusicBrainz knows of a song.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,38 +117,66 @@ pub(crate) struct Song {
     /// The track it is: "3. Digital Love", and its length.
     pub(crate) counterpart: Option<(String, Option<u64>)>,
     pub(crate) stays: Option<Stays>,
+    /// Why its file is not written as long as that is so: it plays.
+    pub(crate) refused: Option<&'static str>,
     /// The user wants none of it.
     pub(crate) left: bool,
     pub(crate) changes: Vec<Change>,
+    /// The release its file says it is of.
+    release: Option<String>,
     /// What its album is told by, as the library has it.
     filed: Filed,
 }
 
-/// What the library tells the album of a song by
-/// ([`super::super::track::Fields`]): a release's id, else an artist and a
-/// title. Two songs of one album have what is not here in common.
+/// What the library tells the album of a song by.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Filed {
     pub(crate) release: Option<String>,
     pub(crate) artist: Option<String>,
     pub(crate) album: Option<String>,
+    pub(crate) compilation: bool,
+    pub(crate) path: PathBuf,
 }
 
 impl Filed {
     /// What tells one album from another.
-    fn key(&self) -> (Option<String>, Option<String>, String) {
-        let lower = |text: &Option<String>| text.as_deref().map(str::to_lowercase);
-        match &self.release {
-            Some(release) => (Some(release.to_lowercase()), None, String::new()),
-            None => (None, lower(&self.artist), lower(&self.album).unwrap_or_default()),
-        }
+    fn key(&self) -> String {
+        let told = AlbumTold {
+            release: self.release.as_deref(),
+            artist: self.artist.as_deref(),
+            compilation: self.compilation,
+            path: &self.path,
+        };
+        told.identity(&self.album.as_deref().unwrap_or_default().to_lowercase())
     }
 }
 
 impl Song {
     /// Something may be written into it, and the user lets it.
     pub(crate) fn accepted(&self) -> bool {
-        self.stays.is_none() && !self.left
+        self.stays.is_none() && self.refused.is_none() && !self.left
+    }
+
+    /// Whether its file says it is of the release of this id.
+    fn is_of(&self, release: &str) -> bool {
+        self.release.as_deref().is_some_and(|said| said.eq_ignore_ascii_case(release))
+    }
+
+    /// What its album is told by with the changes of these fields written,
+    /// and with this release.
+    fn filed_with(&self, goes: impl Fn(&Change) -> bool, release: Option<&String>) -> Filed {
+        let now = |field| self.change(field).filter(|change| goes(change)).map(|change| &change.now);
+        let mut filed = self.filed.clone();
+        if let Some(album) = now(Field::Album) {
+            filed.album = Some(album.clone());
+        }
+        if let Some(artists) = now(Field::AlbumArtist) {
+            filed.artist = values::split(artists).next().map(str::to_owned);
+        }
+        if let Some(release) = release {
+            filed.release = Some(release.clone());
+        }
+        filed
     }
 
     fn change(&self, field: Field) -> Option<&Change> {
@@ -177,8 +210,15 @@ pub(crate) enum Line {
 pub(crate) struct Known {
     pub(crate) track: i64,
     pub(crate) title: String,
-    pub(crate) recording: Option<String>,
     pub(crate) filed: Filed,
+}
+
+/// What of it is as it was shown when a save was asked for: nothing that
+/// was shown as not written is written by that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Shown {
+    withheld: Vec<Field>,
+    release_goes: bool,
 }
 
 /// The songs beside a release.
@@ -196,6 +236,13 @@ pub(crate) struct Comparison {
     /// The fields of the album that are not written, as it would come apart
     /// by them. Told again after every change.
     withheld: Vec<Field>,
+    /// How it was when a save was asked for, while there is one.
+    shown: Option<Shown>,
+    /// What tells other albums of the library that the songs could become
+    /// one with by what is offered; none until it is looked for.
+    met: Option<Vec<String>>,
+    /// What was left out for that.
+    kept_apart: Vec<&'static str>,
     /// The fields that are shown song by song, though every song's is the
     /// same.
     split: Vec<Field>,
@@ -224,7 +271,7 @@ impl Comparison {
                 (Ok(_), None) => Some(Stays::NoCounterpart),
             };
             let mut changes = match (file, track, &stays) {
-                (Ok(file), Some(track), None) => changes(known, &file.tags, release, track),
+                (Ok(file), Some(track), None) => changes(&file.tags, release, track),
                 _ => Vec::new(),
             };
             for change in &mut changes {
@@ -238,8 +285,10 @@ impl Comparison {
                     (name, track.length_ms)
                 }),
                 stays,
+                refused: None,
                 left: false,
                 changes,
+                release: file.as_ref().ok().and_then(|file| file.tags.release_id.clone()),
                 filed: known.filed.clone(),
             }
         });
@@ -251,6 +300,9 @@ impl Comparison {
             cover: None,
             guessed,
             withheld: Vec::new(),
+            shown: None,
+            met: None,
+            kept_apart: Vec::new(),
             split: Vec::new(),
         };
         comparison.settle();
@@ -317,10 +369,13 @@ impl Comparison {
     /// The id of the release, and the one the songs say they are from (none
     /// when they say none or several), when it is another.
     pub(crate) fn release_change(&self) -> Option<(Option<&str>, &str)> {
-        let mut said = self.songs.iter().map(|song| song.filed.release.as_deref());
+        if self.songs.iter().all(|song| song.is_of(&self.release)) {
+            return None;
+        }
+        let mut said = self.songs.iter().map(|song| song.release.as_deref());
         let first = said.next().flatten();
         let one = said.all(|other| other == first).then_some(first).flatten();
-        (one != Some(self.release.as_str())).then_some((one, self.release.as_str()))
+        Some((one, self.release.as_str()))
     }
 
     /// Why the id of the release is not written, though the user takes it:
@@ -330,7 +385,7 @@ impl Comparison {
             Some("Only written when every song of the album is looked up")
         } else if self.songs.iter().any(|song| song.stays == Some(Stays::NoCounterpart)) {
             Some("Only written when every song of the album has a counterpart")
-        } else if self.songs.iter().any(|song| song.stays.is_some()) {
+        } else if self.songs.iter().any(|song| song.stays.is_some() || song.refused.is_some()) {
             Some("Only written when every song of the album can be written")
         } else if self.songs.iter().any(|song| song.left) {
             Some("Only written when no song of the album is left out")
@@ -356,7 +411,11 @@ impl Comparison {
             &[Field::Album],
             &[Field::Album, Field::AlbumArtist],
         ];
-        let held = TRIED.into_iter().find(|without| self.stays_one(without));
+        let shown = self.shown.as_ref().map_or(&[][..], |shown| &shown.withheld);
+        let mut tried = TRIED.into_iter().filter(|without| {
+            shown.iter().all(|field| without.contains(field))
+        });
+        let held = tried.find(|without| self.stays_one(without));
         self.withheld = held.unwrap_or(TRIED[3]).to_vec();
     }
 
@@ -364,40 +423,126 @@ impl Comparison {
     /// but for the fields `without`; and still that of the songs of it that
     /// are not here.
     fn stays_one(&self, without: &[Field]) -> bool {
-        self.one_album(without, &[])
-    }
-
-    /// [`Self::stays_one`], with the songs of these places not written.
-    fn one_album(&self, without: &[Field], unwritten: &[usize]) -> bool {
         // Songs of no album leave none.
         if self.guessed {
             return true;
         }
-        let release = self.release_goes().then_some(&self.release);
-        let mut keys = self.songs.iter().enumerate().map(|(index, song)| {
-            let mut filed = song.filed.clone();
-            if song.accepted() && !unwritten.contains(&index) {
-                let now = |field| {
-                    let change = song.change(field).filter(|change| change.taken);
-                    change.filter(|_| !without.contains(&field)).map(|change| &change.now)
-                };
-                if let Some(album) = now(Field::Album) {
-                    filed.album = Some(album.clone());
-                }
-                if let Some(artists) = now(Field::AlbumArtist) {
-                    filed.artist = values::split(artists).next().map(str::to_owned);
-                }
-                if let Some(release) = release {
-                    filed.release = Some(release.clone());
-                }
-            }
-            filed.key()
-        });
         let others = (!self.whole_album).then(|| self.songs.first().map(|song| song.filed.key()));
+        let mut keys = self.keys(without);
         let Some(first) = others.flatten().or_else(|| keys.next()) else {
             return true;
         };
         keys.all(|key| key == first)
+    }
+
+    /// What the album of each song is told by once what is taken is written,
+    /// but for the fields `without`.
+    fn keys(&self, without: &[Field]) -> impl Iterator<Item = String> {
+        let release = self.release_goes().then_some(&self.release);
+        self.songs.iter().map(move |song| {
+            let goes = |change: &Change| change.taken && !without.contains(&change.field);
+            match song.accepted() {
+                true => song.filed_with(goes, release).key(),
+                false => song.filed.key(),
+            }
+        })
+    }
+
+    /// Leaves out what would make one album of the songs' and another of the
+    /// library's, where the user did not take it knowing that; `other` tells
+    /// whether there is one that is told by a key. The fewest that do.
+    pub(crate) fn keep_apart(&mut self, other: impl Fn(&str) -> bool) {
+        const TRIED: [(bool, &[Field]); 7] = [
+            (true, &[]),
+            (false, &[Field::AlbumArtist]),
+            (false, &[Field::Album]),
+            (true, &[Field::AlbumArtist]),
+            (true, &[Field::Album]),
+            (false, &[Field::Album, Field::AlbumArtist]),
+            (true, &[Field::Album, Field::AlbumArtist]),
+        ];
+        let met = self.could_meet(other);
+        if self.guessed || !self.meets(&met) {
+            self.met = Some(met);
+            return;
+        }
+        let before = self.parts();
+        let mut tried = TRIED.into_iter().map(|(release, fields)| {
+            let mut tried = self.clone();
+            tried.release_taken &= !release;
+            for change in tried.songs.iter_mut().flat_map(|song| &mut song.changes) {
+                change.taken &= !fields.contains(&change.field);
+            }
+            tried.settle();
+            tried
+        });
+        // Without all of it the songs are of the album they are of.
+        if let Some(mut apart) = tried.find(|tried| !tried.meets(&met)) {
+            let now = apart.parts();
+            apart.kept_apart = before.into_iter().filter(|part| !now.contains(part)).collect();
+            apart.met = Some(met);
+            *self = apart;
+        }
+    }
+
+    /// Whether it was looked for other albums that the songs could become
+    /// one with.
+    pub(crate) fn is_placed(&self) -> bool {
+        self.met.is_some()
+    }
+
+    /// Whether the songs would become one with an album the library did not
+    /// have when that was looked for.
+    pub(crate) fn meets_anew(&self, other: impl Fn(&str) -> bool) -> bool {
+        let known = self.met.as_deref().unwrap_or_default();
+        let mut met = self.could_meet(other);
+        met.retain(|key| !known.contains(key));
+        !self.guessed && self.meets(&met)
+    }
+
+    /// What was left out so that the songs do not become one album with
+    /// another of the library.
+    pub(crate) fn kept_apart(&self) -> &[&'static str] {
+        &self.kept_apart
+    }
+
+    /// Whether, by what is taken now, they do.
+    pub(crate) fn joins(&self) -> bool {
+        !self.guessed && self.meets(self.met.as_deref().unwrap_or_default())
+    }
+
+    fn meets(&self, met: &[String]) -> bool {
+        self.keys(&self.withheld).any(|key| met.contains(&key))
+    }
+
+    /// The keys of `other` albums that the songs could have by some of what
+    /// is offered.
+    fn could_meet(&self, other: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut met = Vec::new();
+        for song in &self.songs {
+            for some in 0..8 {
+                let goes = |change: &Change| match change.field {
+                    Field::Album => some & 1 != 0,
+                    Field::AlbumArtist => some & 2 != 0,
+                    _ => false,
+                };
+                let key = song.filed_with(goes, (some & 4 != 0).then_some(&self.release)).key();
+                if !met.contains(&key) && other(&key) {
+                    met.push(key);
+                }
+            }
+        }
+        met
+    }
+
+    /// A save was asked for: what is shown as not written by now is not,
+    /// whatever is told of the album meanwhile. Or there is none any more.
+    pub(crate) fn hold(&mut self, held: bool) {
+        self.shown = held.then(|| Shown {
+            withheld: self.withheld.clone(),
+            release_goes: self.release_goes(),
+        });
+        self.settle();
     }
 
     /// The library files the songs so now, and has other songs of their
@@ -418,32 +563,38 @@ impl Comparison {
         self.settle();
     }
 
-    /// Whether anything the album is told by is written.
-    pub(crate) fn refiles(&self) -> bool {
-        self.accepted().iter().any(|song| {
-            let edit = &song.edit;
-            !(edit.release_id.is_keep() && edit.album.is_keep() && edit.album_artist.is_keep())
-        })
+    /// Why the files of the songs are not written now, each that is not.
+    /// Whether that is news.
+    pub(crate) fn refuse(&mut self, why: impl IntoIterator<Item = Option<&'static str>>) -> bool {
+        let mut news = false;
+        for (song, why) in self.songs.iter_mut().zip(why) {
+            news |= song.refused != why;
+            song.refused = why;
+        }
+        if news {
+            self.settle();
+        }
+        news
     }
 
-    /// Whether the album came apart when all that is taken was written but
-    /// into the songs of these places.
-    pub(crate) fn apart_without(&self, unwritten: &[usize]) -> bool {
-        !self.one_album(&self.withheld, unwritten)
-    }
-
-    /// Whether the cover goes into any song.
-    pub(crate) fn writes_cover(&self) -> bool {
-        self.accepted().iter().any(|song| song.edit.changes_cover())
-    }
-
-    pub(crate) fn found_cover(&self) -> Option<&Found> {
-        self.cover.as_ref()
+    /// What is written of what the album is told by, in words.
+    pub(crate) fn parts(&self) -> Vec<&'static str> {
+        let accepted = self.accepted();
+        let goes = |of: fn(&Edit) -> bool| accepted.iter().any(|song| of(&song.edit));
+        let parts = [
+            (goes(|edit| !edit.release_id.is_keep()), "the release ID"),
+            (goes(|edit| !edit.album.is_keep()), "the album's title"),
+            (goes(|edit| !edit.album_artist.is_keep()), "the album artist"),
+        ];
+        parts.into_iter().filter(|(goes, _)| *goes).map(|(_, part)| part).collect()
     }
 
     /// Whether the id of the release is written.
     fn release_goes(&self) -> bool {
-        self.release_taken && self.release_change().is_some() && self.release_withheld().is_none()
+        self.release_taken
+            && self.shown.as_ref().is_none_or(|shown| shown.release_goes)
+            && self.release_change().is_some()
+            && self.release_withheld().is_none()
     }
 
     /// The change of `field` that every song with a counterpart has alike:
@@ -581,7 +732,7 @@ impl Comparison {
             };
             let cover = cover.filter(|_| taken(Field::Cover).is_some());
             let date = taken(Field::Date).and_then(|change| Date::parse(&change.now));
-            let release = release.filter(|&id| song.filed.release.as_ref() != Some(id));
+            let release = release.filter(|id| !song.is_of(id));
             TagEdit {
                 track: song.track,
                 edit: Edit {
@@ -599,6 +750,7 @@ impl Comparison {
                     release_id: release.cloned().map_or(Written::Keep, Written::Set),
                     ..Edit::default()
                 },
+                expected: None,
             }
         });
         accepted.filter(|song| !song.edit.is_empty()).collect()
@@ -630,11 +782,21 @@ pub(crate) fn count(edit: &Edit) -> usize {
 /// What the track of `release` says of a song that its file, which says
 /// `tags`, does not.
 fn changes(
-    known: &Known,
     tags: &Tags,
     release: &Release,
     (disc, track): (&super::Disc, &super::Track),
 ) -> Vec<Change> {
+    // What nobody sees of a name is no difference, and may turn the way the
+    // rest of a line is read.
+    let read = |text: &Option<String>| text.as_deref().map(legible);
+    let tags = &Tags {
+        title: read(&tags.title),
+        artist: read(&tags.artist),
+        album: read(&tags.album),
+        album_artist: read(&tags.album_artist),
+        recording_id: read(&tags.recording_id),
+        ..tags.clone()
+    };
     let artist = if track.artist.is_empty() {
         (release.artist.as_str(), &release.artists[..])
     } else {
@@ -676,9 +838,11 @@ fn changes(
         ),
         (
             Field::Recording,
-            &known.recording,
-            Some(track.recording.clone())
-                .filter(|id| !id.is_empty() && known.recording.as_ref() != Some(id)),
+            &tags.recording_id,
+            Some(track.recording.clone()).filter(|id| {
+                let said = tags.recording_id.as_deref();
+                !id.is_empty() && !said.is_some_and(|said| said.eq_ignore_ascii_case(id))
+            }),
         ),
     ];
     found
@@ -755,12 +919,15 @@ fn numbered(was: &Option<String>, now: u32) -> Option<String> {
 }
 
 /// The year of the album: the day this release came out when it is of the
-/// album's first year, else that year. A file that says either has it.
+/// album's first year, else that year. A file that says either has it. Of a
+/// release that names no day, the year alone: ID3v2.3 has no month without
+/// one.
 fn dated(was: &Option<String>, release: &Release) -> Option<String> {
     let of_release = release.date.as_deref();
     let first = release.first_date.as_deref().and_then(|date| date.get(..4));
     let now = match (of_release, first) {
         (Some(date), Some(first)) if !date.starts_with(first) => first,
+        (Some(date), _) if date.len() == "2001-02".len() => &date[..4],
         (Some(date), _) => date,
         (None, first) => first?,
     };
@@ -820,7 +987,6 @@ mod tests {
             .map(|(track, song)| Known {
                 track,
                 title: song.title.clone(),
-                recording: None,
                 filed: Filed {
                     album: Some(RELEASE.to_owned()),
                     ..Filed::default()
@@ -1206,7 +1372,6 @@ mod tests {
         let known = [Known {
             track: 1,
             title: "one more time".to_owned(),
-            recording: None,
             filed: Filed::default(),
         }];
         let file = Ok(Inspected {
@@ -1239,6 +1404,90 @@ mod tests {
         comparison.toggle(0, Field::Recording);
         comparison.toggle_song(0);
         assert!(!comparison.accepted()[0].edit.recording_id.is_keep());
+    }
+
+    #[test]
+    fn a_release_that_names_no_day_gives_its_year_alone() {
+        let mut release = whole(DISCOVERY_CD);
+        release.date = Some("2001-02".to_owned());
+        assert_eq!(dated(&None, &release).as_deref(), Some("2001"));
+        assert_eq!(dated(&Some("2001".to_owned()), &release), None);
+        release.first_date = None;
+        assert_eq!(dated(&Some("1999".to_owned()), &release).as_deref(), Some("2001"));
+    }
+
+    #[test]
+    fn a_mark_nobody_sees_and_an_id_in_capitals_are_no_difference() {
+        let mut files = files();
+        for tags in &mut files {
+            tags.release_id = Some(DISCOVERY_CD_ID.to_uppercase());
+        }
+        files[0].title = Some("\u{202e}One More\u{200b} Time\u{200f}".to_owned());
+        files[0].recording_id = Some(ONE_MORE_TIME_ID.to_uppercase());
+        files[1].title = Some("Aero\u{202e}!".to_owned());
+        let comparison = compared(DISCOVERY_CD, files, true);
+        assert_eq!(fields(&comparison, 0), []);
+        assert_eq!(comparison.songs[1].change(Field::Title).unwrap().was, "Aero!");
+        assert_eq!(comparison.release_change(), None);
+        assert!(comparison.accepted().iter().all(|song| song.edit.release_id.is_keep()));
+    }
+
+    #[test]
+    fn what_would_make_one_album_of_two_is_left_out_until_the_user_takes_it() {
+        let of = |others: &[Filed]| {
+            let mut files = files();
+            for tags in &mut files {
+                tags.album_artist = None;
+            }
+            let mut comparison = compared(DISCOVERY_CD, files, true);
+            for song in &mut comparison.songs {
+                song.filed.path = "/music/flac/1.flac".into();
+            }
+            let keys: Vec<String> = others.iter().map(Filed::key).collect();
+            comparison.keep_apart(|key| keys.iter().any(|other| other == key));
+            comparison
+        };
+        let other = |release: Option<&str>, artist: Option<&str>| Filed {
+            release: release.map(str::to_owned),
+            artist: artist.map(str::to_owned),
+            album: Some(RELEASE.to_owned()),
+            path: "/music/mp3/1.mp3".into(),
+            ..Filed::default()
+        };
+        // Neither the same release nor the same artist's.
+        assert!(of(&[]).kept_apart().is_empty());
+        assert!(of(&[other(None, Some("Another"))]).kept_apart().is_empty());
+        // The same release: without its id the artist tells it, which is
+        // another than the folder.
+        let mut same = of(&[other(Some(DISCOVERY_CD_ID), None)]);
+        assert_eq!(same.kept_apart(), ["the release ID"]);
+        assert_eq!(same.parts(), ["the album artist"]);
+        // With the artist's album of that title there too, neither.
+        let both = of(&[other(Some(DISCOVERY_CD_ID), None), other(None, Some("Daft Punk"))]);
+        assert_eq!(both.kept_apart(), ["the release ID", "the album artist"]);
+        assert!(both.parts().is_empty());
+        // Only the id tells them apart: with that left out by hand they are
+        // one, which is said and the user's to choose.
+        let mut artist = of(&[other(None, Some("Daft Punk"))]);
+        assert!(artist.kept_apart().is_empty() && !artist.joins());
+        artist.toggle_release();
+        assert!(artist.joins());
+        assert!(!artist.meets_anew(|key| key == other(None, Some("Daft Punk")).key()));
+        assert!(!same.joins());
+        same.toggle_release();
+        assert_eq!(same.parts(), ["the release ID", "the album artist"]);
+        assert!(same.joins());
+    }
+
+    #[test]
+    fn nothing_that_was_shown_as_not_written_is_once_a_save_was_asked_for() {
+        let mut comparison = compared(DISCOVERY_CD, files(), false);
+        assert!(comparison.parts().is_empty());
+        comparison.hold(true);
+        comparison.refile(comparison.songs.iter().map(|song| song.filed.clone()).collect(), true);
+        assert!(comparison.parts().is_empty());
+        comparison.hold(false);
+        assert_eq!(comparison.parts(), ["the release ID"]);
     }
 
     #[test]

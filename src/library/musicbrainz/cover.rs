@@ -91,7 +91,7 @@ pub(crate) fn compare(bytes: Vec<u8>, paths: &[PathBuf]) -> Result<Found, String
 }
 
 /// The cover each of the files at `paths` has, beside the release's.
-pub(crate) fn embedded(cover: &Cover, paths: &[PathBuf]) -> Vec<Embedded> {
+fn embedded(cover: &Cover, paths: &[PathBuf]) -> Vec<Embedded> {
     // The songs of an album mostly have one picture: it is shown from one.
     let mut last: Option<(Vec<u8>, Picture)> = None;
     let songs = paths.iter().map(|path| {

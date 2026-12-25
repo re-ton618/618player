@@ -398,7 +398,7 @@ fn changed_row(look: &Look, line: Changed) -> Option<Row> {
                 line,
                 was: (was.cloned(), change.was.clone()),
                 now: (Some(now.clone()), change.now.clone()),
-                taken: change.taken && !song.left,
+                taken: change.taken && song.accepted(),
                 split: None,
             }
         }
@@ -429,6 +429,9 @@ fn changed_row(look: &Look, line: Changed) -> Option<Row> {
         Changed::Song(index) => {
             let song = comparison.songs.get(index)?;
             let said = match (&song.stays, &song.counterpart) {
+                _ if song.refused.is_some() => {
+                    format!("Stays as it is. {}", song.refused.unwrap_or_default())
+                }
                 (Some(Stays::Unwritable(why)), _) => format!("Stays as it is. {why}"),
                 (Some(Stays::NoCounterpart), _) | (None, None) => {
                     "Stays as it is: the release has no such track".to_owned()
@@ -449,7 +452,7 @@ fn changed_row(look: &Look, line: Changed) -> Option<Row> {
                 line,
                 title: song.title.clone(),
                 said,
-                taken: song.stays.is_none().then_some(!song.left),
+                taken: (song.stays.is_none() && song.refused.is_none()).then_some(!song.left),
             }
         }
         Changed::Change(index, field) => {
@@ -460,7 +463,7 @@ fn changed_row(look: &Look, line: Changed) -> Option<Row> {
                 label: field.label(),
                 was: change.was.clone(),
                 now: change.now.clone(),
-                taken: change.taken && !song.left,
+                taken: change.taken && song.accepted(),
                 split: None,
                 withheld: comparison.withheld(field),
             }

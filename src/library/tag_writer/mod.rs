@@ -46,7 +46,7 @@ use std::time::SystemTime;
 
 pub(crate) use replace::remove_abandoned_copy;
 pub(crate) use undo::Undo;
-use undo::{Kept, Left, Shelf};
+use undo::{Kept, Left, Shelf, Whole};
 
 /// The bytes of a cover that is embedded, at most: what a FLAC picture
 /// block holds, less what else is in one.
@@ -54,6 +54,8 @@ const MOST_COVER: usize = 16 * 1024 * 1024 - 4096;
 
 const CHANGES_OTHERS: &str =
     "Its tags cannot be written back as they are: other tags of it would change.";
+
+const HELD: &str = "Another program has it open, and Windows replaces no file that is.";
 
 /// What becomes of one field.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -251,6 +253,23 @@ impl Edit {
         !self.cover.is_keep()
     }
 
+    /// Whether it names what the library tells albums apart by: written
+    /// into some songs of an album and not into the others, it makes two
+    /// of it.
+    pub(crate) fn refiles(&self) -> bool {
+        !(self.release_id.is_keep() && self.album.is_keep() && self.album_artist.is_keep())
+    }
+
+    /// The same edit without that.
+    pub(crate) fn without_album(self) -> Self {
+        Self {
+            release_id: Change::Keep,
+            album: Change::Keep,
+            album_artist: Change::Keep,
+            ..self
+        }
+    }
+
     /// The same edit with blank text cleared rather than set: a tag of
     /// nothing is no tag. Several values are each said once.
     fn tidied(&self) -> Self {
@@ -294,8 +313,11 @@ pub(crate) struct Tags {
     pub(crate) track_total: Option<String>,
     pub(crate) disc_number: Option<String>,
     pub(crate) disc_total: Option<String>,
-    /// It has a picture embedded.
-    pub(crate) cover: bool,
+    pub(crate) recording_id: Option<String>,
+    pub(crate) release_id: Option<String>,
+    /// What tells the pictures it has embedded from any others, when it
+    /// has some.
+    pub(crate) cover: Option<Whole>,
 }
 
 /// A file as [`inspect_all`] found it.
@@ -331,6 +353,17 @@ pub(crate) enum WriteError {
     /// The file is not as the save that is taken back left it: it is not
     /// that save's any more.
     Changed,
+    /// The file does not say any more what it said when the edit was made.
+    Outdated,
+    /// It was written, and taken back since: another file of its album
+    /// could not be, and what the album is told by goes into all or none.
+    TakenBack,
+}
+
+impl WriteError {
+    pub(crate) fn gone() -> Self {
+        Self::Failed("The library has no such file any more.".to_owned())
+    }
 }
 
 impl fmt::Display for WriteError {
@@ -338,6 +371,12 @@ impl fmt::Display for WriteError {
         match self {
             Self::Unwritable(why) | Self::Invalid(why) | Self::Failed(why) => f.write_str(why),
             Self::Changed => f.write_str("The file changed since its tags were saved."),
+            Self::Outdated => f.write_str(
+                "Its file was changed after it was read here. Look at it again, then save.",
+            ),
+            Self::TakenBack => f.write_str(
+                "It is as it was: what its album is told by goes into every song of it or none.",
+            ),
         }
     }
 }
@@ -431,14 +470,16 @@ impl Default for Hooks<'_> {
 /// Changes the tags of the file at `path` as `edit` says, and nothing
 /// else of it. The file is replaced whole or not at all. With `shelf`,
 /// what takes the edit back is kept, its pictures there: none of a file
-/// that was not written, nor where it could not be kept.
+/// that was not written, nor where it could not be kept. A file that does
+/// not say what is `expected` of it is not written.
 fn write(
     path: &Path,
     edit: &Edit,
+    expected: Option<&Tags>,
     shelf: Option<&mut Shelf>,
     hooks: &Hooks,
 ) -> Result<(Outcome, Option<Kept>), WriteError> {
-    guarded(|| written(path, edit, shelf, hooks)).unwrap_or_else(|| Err(gave_up()))
+    guarded(|| written(path, edit, expected, shelf, hooks)).unwrap_or_else(|| Err(gave_up()))
 }
 
 /// Gives the file at `path` back the tags it had before the edit `kept`
@@ -458,6 +499,7 @@ fn failed(error: std::io::Error) -> WriteError {
 fn written(
     path: &Path,
     edit: &Edit,
+    expected: Option<&Tags>,
     shelf: Option<&mut Shelf>,
     hooks: &Hooks,
 ) -> Result<(Outcome, Option<Kept>), WriteError> {
@@ -473,6 +515,9 @@ fn written(
         }
     }
     let mut file = Opened::at(path)?;
+    if expected.is_some_and(|expected| *expected != file.loaded.tags()) {
+        return Err(WriteError::Outdated);
+    }
     let was = file.loaded.snapshot();
     // What cannot be kept, for want of room on the disk, is no reason not
     // to write: what is kept already leaves that room to the file.
@@ -523,6 +568,28 @@ fn taken_back(
         kept.modified,
         hooks,
     )
+}
+
+/// Why the file at `path` would not be given back the tags it had before
+/// the edit `kept` is of, as far as it tells without being tried.
+fn hindrance(path: &Path, kept: &Kept, folders: &mut Folders) -> Option<WriteError> {
+    let real = match std::fs::canonicalize(path) {
+        Ok(real) => real,
+        Err(error) => return Some(failed(error)),
+    };
+    match std::fs::metadata(&real) {
+        Ok(metadata) if kept.left.is(&metadata) => {}
+        Ok(_) => return Some(WriteError::Changed),
+        Err(error) => return Some(failed(error)),
+    }
+    let folder = real.parent().unwrap_or(&real);
+    replace::unwritable(&real)
+        .or_else(|| {
+            let tried = folders.entry(folder.to_path_buf());
+            tried.or_insert_with(|| replace::folder_unwritable(&real)).clone()
+        })
+        .map(WriteError::Unwritable)
+        .or_else(|| replace::held(&real).then(|| WriteError::Failed(HELD.to_owned())))
 }
 
 /// The MusicBrainz id `text` is, a UUID in small letters; none when it is

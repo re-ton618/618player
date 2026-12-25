@@ -10,7 +10,7 @@ mod theme;
 mod ui;
 
 use nsh_core::desktop::WindowPosition;
-use nsh_core::element::desktop::window as app_window;
+use nsh_core::element::desktop::{on_app_quit, window as app_window};
 use nsh_core::prelude::*;
 
 pub use settings::{APP_ID, DEFAULT_SIZE, TITLE};
@@ -29,6 +29,10 @@ pub fn App() -> impl IntoElement {
     platform::init();
     let store = app::Store::new();
     provide_context(store);
+    on_app_quit(move || {
+        store.ending();
+        std::future::ready(())
+    });
     app_window()
         .id("main")
         .title(TITLE)

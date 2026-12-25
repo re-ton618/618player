@@ -15,28 +15,31 @@
 //! one. So the files are read again first: a song whose file says something
 //! else by now, or cannot be written now, is left out and named, and what
 //! the album is told by stays then as it is ([`checked`]). When a file
-//! fails only as it is written, the save is taken back and made once more
-//! without it ([`written`]). The writing is [`super::tag_saves`]', and so is
-//! the offer to undo it.
+//! fails only as it is written, the library takes the others back and writes
+//! them once more without that ([`crate::library::LibraryCommand::WriteTags`]).
+//! What the user has not seen is not written: a song that came to play, or
+//! another album that this one would become one with, has the panel say so
+//! and wait for another press. The writing is [`super::tag_saves`]', and so
+//! is the offer to undo it.
 
 mod client;
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 
 use nsh_core::prelude::*;
 
 use super::store::Store;
-use super::tag_saves::{self, ABSENT, OPEN_FILES_ARE_HELD, Save};
+use super::tag_saves::{self, ABSENT, HELD, Save};
 use super::{Effect, Message as AppMessage, Model, tag_editor};
 use crate::library::musicbrainz::changes::{
     Comparison, Field, Filed, Known, Line as Changed,
 };
-use crate::library::musicbrainz::cover::{self, Embedded, Found};
+use crate::library::musicbrainz::cover::Found;
 use crate::library::musicbrainz::matching::{Match, Song, Subject, Sureness, earlier, weigh};
-use crate::library::musicbrainz::{self, Question, Release};
-use crate::library::tag_writer::{self, Cover, Inspected};
-use crate::library::{TagEdit, TagsWritten, Track, VARIOUS_ARTISTS};
+use crate::library::musicbrainz::{self, Question, Release, legible};
+use crate::library::tag_writer::{self, Inspected, WriteError};
+use crate::library::{AlbumTags, TagEdit, TagsWritten, Track, VARIOUS_ARTISTS};
 
 /// How many releases one search has read whole, at most: each takes a
 /// second.
@@ -83,12 +86,10 @@ pub(crate) enum Message {
     SplitPressed(Field),
     /// What is taken is to be written.
     SavePressed,
-    /// The files were read again before that, and their covers when any is
-    /// to be written.
+    /// The files were read again before that.
     Reread {
         look: u64,
         files: Vec<Result<Inspected, String>>,
-        covers: Option<Vec<Embedded>>,
     },
     Closed,
 }
@@ -107,13 +108,8 @@ pub(crate) enum Work {
         release: String,
         paths: Vec<PathBuf>,
     },
-    /// Reads the files' tags once more, and their covers beside `cover`;
-    /// answered with [`Message::Reread`].
-    Reread {
-        look: u64,
-        paths: Vec<PathBuf>,
-        cover: Option<Cover>,
-    },
+    /// Reads the files' tags once more; answered with [`Message::Reread`].
+    Reread { look: u64, paths: Vec<PathBuf> },
 }
 
 /// How far a save is.
@@ -128,10 +124,9 @@ enum Phase {
         ticket: u64,
         done: usize,
         total: usize,
+        /// A file failed, and the others are written once more.
+        again: bool,
     },
-    /// The library takes back a save some files of which failed, to make it
-    /// again without those.
-    TakingBack { ticket: u64 },
     /// It ended with songs left out, which are named.
     Done(Report),
 }
@@ -142,10 +137,13 @@ struct Report {
     written: usize,
     /// The songs that were to be written and are not, and why.
     left: Vec<(String, String)>,
-    /// What the album is told by was taken, and not written.
-    withheld: bool,
-    /// It was written into some songs only, and could not be taken back.
-    apart: bool,
+    /// What of that the album is told by was to be written, and is not.
+    withheld: Vec<&'static str>,
+    /// It was written into some songs only, and could not be taken back:
+    /// whether Undo may yet.
+    apart: Option<bool>,
+    /// The cover was still looked for, and a song has none.
+    without_cover: bool,
 }
 
 /// A release that was found.
@@ -222,8 +220,13 @@ pub(crate) struct Look {
     phase: Phase,
     /// The songs that were to be saved and were left out so far, and why.
     left: Vec<(String, String)>,
-    /// What the album is told by was to be saved.
-    refiles: bool,
+    /// What of that the album is told by was to be saved.
+    parts: Vec<&'static str>,
+    /// The cover had not come when the save was asked for, and a song that
+    /// is written has none.
+    without_cover: bool,
+    /// Why a save that was asked for was not made.
+    note: Option<String>,
     lines: Vec<Line>,
 }
 
@@ -273,11 +276,7 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
                 model.musicbrainz.look = None;
             }
         }
-        Message::Reread {
-            look,
-            files,
-            covers,
-        } => return checked(model, look, files, covers),
+        Message::Reread { look, files } => return checked(model, look, files),
         message => {
             let State { look, numbers } = &mut model.musicbrainz;
             let Some(look) = look else {
@@ -310,8 +309,7 @@ fn open(model: &mut Model, heading: String, tracks: Vec<i64>, album: bool) -> Ve
     let plan = plan(&subject);
     let known = songs.iter().map(|track| Known {
         track: track.id,
-        title: track.title.clone(),
-        recording: track.recording_id.clone(),
+        title: legible(&track.title),
         filed: filed(track),
     });
     let known = known.collect();
@@ -324,7 +322,7 @@ fn open(model: &mut Model, heading: String, tracks: Vec<i64>, album: bool) -> Ve
     };
     let mut look = Look {
         number: numbered(),
-        heading,
+        heading: legible(&heading),
         subject,
         known,
         paths: paths.clone(),
@@ -343,7 +341,9 @@ fn open(model: &mut Model, heading: String, tracks: Vec<i64>, album: bool) -> Ve
         cover: CoverStep::Idle,
         phase: Phase::Open,
         left: Vec::new(),
-        refiles: false,
+        parts: Vec::new(),
+        without_cover: false,
+        note: None,
         lines: Vec::new(),
     };
     let read = Work::Read {
@@ -369,10 +369,49 @@ fn filed(track: &Track) -> Filed {
         release: track.release_id.clone(),
         artist: track.album_artist.clone(),
         album: track.album.clone(),
+        compilation: track.compilation,
+        path: track.path.clone(),
     }
 }
 
-const CHANGED: &str = "Its file was changed since it was looked up. Look it up again.";
+/// What the library tells its other albums by than that of the songs that
+/// are looked up.
+fn other_albums<'a>(model: &'a Model, known: &[Known]) -> HashSet<&'a str> {
+    let songs: HashSet<i64> = known.iter().map(|known| known.track).collect();
+    let mut others = HashSet::new();
+    let mut own = HashSet::new();
+    for track in &model.tracks {
+        let of = if songs.contains(&track.id) { &mut own } else { &mut others };
+        of.insert(track.album_identity());
+    }
+    others.retain(|album| !album.is_empty() && !own.contains(album));
+    others
+}
+
+/// Keeps what is compared as the library and the player have it: a song that
+/// plays may be one whose file cannot be written now, and the release may be
+/// another album of the library.
+pub(super) fn sync(model: &mut Model) {
+    let Some(mut look) = model.musicbrainz.look.take_if(|look| look.open()) else {
+        return;
+    };
+    if let Some(comparison) = &mut look.comparison {
+        let refusals = look.known.iter().map(|known| match model.track(known.track) {
+            Some(track) => tag_saves::refusal(model, track),
+            None => Some(ABSENT),
+        });
+        let mut news = comparison.refuse(refusals);
+        if !comparison.is_placed() {
+            let others = other_albums(model, &look.known);
+            comparison.keep_apart(|album| others.contains(album));
+            news = true;
+        }
+        if news {
+            look.relist();
+        }
+    }
+    model.musicbrainz.look = Some(look);
+}
 
 /// The files were read once more: what is taken is saved, but for the songs
 /// that are not as they were shown or cannot be written now; and with the
@@ -381,7 +420,6 @@ fn checked(
     model: &mut Model,
     number: u64,
     files: Vec<Result<Inspected, String>>,
-    covers: Option<Vec<Embedded>>,
 ) -> Vec<Effect> {
     let ours = |look: &Look| {
         look.number == number && look.phase == Phase::Checking && files.len() == look.paths.len()
@@ -389,160 +427,151 @@ fn checked(
     let Some(mut look) = model.musicbrainz.look.take_if(|look| ours(look)) else {
         return Vec::new();
     };
-    let Some(mut comparison) = look.comparison.take() else {
-        model.musicbrainz.look = Some(look);
+    let effects = save(model, &mut look, &files);
+    model.musicbrainz.look = Some(look);
+    close_or_relist(model);
+    effects
+}
+
+/// Has what is taken written, or ends the save when nothing is; or opens the
+/// panel again for what the user has not seen.
+fn save(model: &mut Model, look: &mut Look, files: &[Result<Inspected, String>]) -> Vec<Effect> {
+    let Some(comparison) = &mut look.comparison else {
         return Vec::new();
     };
-    look.refiles = comparison.refiles();
-
-    let now: Vec<Option<&Track>> = look
-        .known
-        .iter()
-        .map(|known| Some(&model.tracks[*model.track_positions.get(&known.track)?]))
-        .collect();
-    let shown = look.files.as_deref().unwrap_or_default();
-    let had = comparison.found_cover().map(|cover| cover.songs.clone());
+    let now: Vec<Option<&Track>> = look.known.iter().map(|known| model.track(known.track)).collect();
     let sent: Vec<i64> = comparison.accepted().iter().map(|song| song.track).collect();
-    let why = |index: usize| -> Option<String> {
-        let Some(track) = now[index] else {
-            return Some(ABSENT.to_owned());
-        };
-        if let Some(why) = tag_saves::refusal(model, track, OPEN_FILES_ARE_HELD) {
+    let sent: Vec<usize> =
+        (0..look.known.len()).filter(|&at| sent.contains(&look.known[at].track)).collect();
+    let refused = |at: usize| match now[at] {
+        Some(track) => tag_saves::refusal(model, track),
+        None => Some(ABSENT),
+    };
+    if let Some(&held) = sent.iter().find(|&&at| refused(at) == Some(HELD)) {
+        comparison.hold(false);
+        look.phase = Phase::Open;
+        look.note = Some(format!(
+            "Nothing was saved: \u{201c}{}\u{201d} came to play. Stop it, or save without it.",
+            short(&look.known[held].title)
+        ));
+        return Vec::new();
+    }
+
+    let shown = look.files.as_deref().unwrap_or_default();
+    let why = |at: usize| -> Option<String> {
+        if let Some(why) = refused(at) {
             return Some(why.to_owned());
         }
-        let known = &look.known[index];
-        let file = match &files[index] {
+        let file = match &files[at] {
             Ok(file) => file,
             Err(why) => return Some(why.clone()),
         };
         if let Some(why) = &file.unwritable {
             return Some(why.clone());
         }
-        let same = track.path == look.paths[index]
-            && track.recording_id == known.recording
-            && filed(track) == known.filed
-            && shown.get(index).is_some_and(|shown| {
+        let same = now[at].is_some_and(|track| filed(track) == look.known[at].filed)
+            && shown.get(at).is_some_and(|shown| {
                 shown.as_ref().is_ok_and(|shown| shown.tags == file.tags)
-            })
-            && covers.as_ref().is_none_or(|covers| {
-                covers.get(index) == had.as_ref().and_then(|had| had.get(index))
             });
-        (!same).then(|| CHANGED.to_owned())
+        (!same).then(|| WriteError::Outdated.to_string())
     };
-    let left: Vec<(usize, String)> = (0..look.known.len())
-        .filter(|&index| sent.contains(&look.known[index].track))
-        .filter_map(|index| Some((index, why(index)?)))
-        .collect();
+    let left: Vec<(usize, String)> =
+        sent.iter().filter_map(|&at| Some((at, why(at)?))).collect();
 
-    // The album may have gained a song, or lost one to another.
+    // The album may have gained a song, or lost one to another. That it lost
+    // one does not make it all of it: it was shown as less.
     let identity = now.first().copied().flatten().map_or("", |track| track.album_identity());
-    let whole_album = now.iter().all(|track| {
+    look.whole_album &= now.iter().all(|track| {
         track.is_some_and(|track| track.album_identity() == identity)
     }) && all_of(model, identity, look.known.len());
     let refiled = now.iter().zip(&look.known).map(|(track, known)| {
         track.map_or_else(|| known.filed.clone(), filed)
     });
-    comparison.refile(refiled.collect(), whole_album);
-    for (index, why) in left {
-        look.left.push((look.known[index].title.clone(), why.clone()));
-        comparison.keep_out(index, why);
+    comparison.refile(refiled.collect(), look.whole_album);
+    let others = other_albums(model, &look.known);
+    if comparison.meets_anew(|album| others.contains(album)) {
+        comparison.hold(false);
+        comparison.keep_apart(|album| others.contains(album));
+        look.phase = Phase::Open;
+        look.note = Some("Nothing was saved: the library has another such album by now.".to_owned());
+        return Vec::new();
     }
-    look.comparison = Some(comparison);
-    let effects = send(model, &mut look);
-    model.musicbrainz.look = Some(look);
-    close_or_relist(model);
-    effects
-}
+    for (at, why) in left {
+        look.left.push((look.known[at].title.clone(), why.clone()));
+        comparison.keep_out(at, why);
+    }
 
-/// Has what is taken written, or ends the save when nothing is.
-fn send(model: &mut Model, look: &mut Look) -> Vec<Effect> {
-    let edits = look.accepted();
+    let mut edits = comparison.accepted();
+    for edit in &mut edits {
+        let at = look.known.iter().position(|known| known.track == edit.track);
+        let file = at.and_then(|at| files[at].as_ref().ok());
+        edit.expected = file.map(|file| Box::new(file.tags.clone()));
+    }
     let total = edits.len();
+    let whole = edits.iter().any(|edit| edit.edit.refiles());
     let Save {
         ticket,
         refused,
         effects,
-    } = tag_saves::save(model, edits);
-    // What it refuses was asked just now, and left out by that.
-    debug_assert!(refused.is_empty());
+    } = tag_saves::save(model, edits, whole);
+    look.left.extend(refused.into_iter().filter_map(|(track, why)| {
+        let known = look.known.iter().find(|known| known.track == track)?;
+        Some((known.title.clone(), why.to_owned()))
+    }));
     match ticket {
         Some(ticket) => {
             look.phase = Phase::Saving {
                 ticket,
                 done: 0,
                 total,
+                again: false,
             };
         }
-        None => look.end(0, false),
+        None => look.end(0, AlbumTags::AsAsked, false),
     }
     effects
 }
 
-/// The library is `done` files into the write `ticket` of `total`.
-pub(super) fn writing(model: &mut Model, ticket: u64, done: usize, total: usize) {
+/// The library is `done` files into the write `ticket` of `total`, the
+/// second time (`again`) when a file failed the first.
+pub(super) fn writing(model: &mut Model, ticket: u64, done: usize, total: usize, again: bool) {
     if let Some(look) = &mut model.musicbrainz.look
-        && let Phase::Saving {
-            ticket: saving,
-            done: so_far,
-            total: all,
-        } = &mut look.phase
-        && *saving == ticket
+        && let Phase::Saving { ticket: saving, .. } = look.phase
+        && saving == ticket
     {
-        (*so_far, *all) = (done, total);
+        look.phase = Phase::Saving {
+            ticket,
+            done,
+            total,
+            again,
+        };
     }
 }
 
-/// The library ended the write `ticket`. Where it is this one's and a file
-/// failed that leaves its album in two, all of it is taken back, and made
-/// again without that file and without what the album is told by. The panel
-/// closes when every song was written, else names those that were not.
-pub(super) fn written(model: &mut Model, ticket: u64, written: &[TagsWritten]) -> Vec<Effect> {
-    let ours = |look: &Look| match look.phase {
-        Phase::Saving { ticket: saving, .. } => saving == ticket,
-        Phase::TakingBack { ticket: undoing } => undoing == ticket,
-        _ => false,
+/// The library ended the write `ticket`. Where it is this one's, the panel
+/// closes when all of it was written, else says what was not.
+pub(super) fn written(
+    model: &mut Model,
+    ticket: u64,
+    written: &[TagsWritten],
+    undoable: bool,
+    album: AlbumTags,
+) {
+    let look = model.musicbrainz.look.as_mut().filter(|look| {
+        matches!(look.phase, Phase::Saving { ticket: saving, .. } if saving == ticket)
+    });
+    let Some(look) = look else {
+        return;
     };
-    let Some(mut look) = model.musicbrainz.look.take_if(|look| ours(look)) else {
-        return Vec::new();
-    };
-    let failed: Vec<(usize, String)> = written
-        .iter()
-        .filter_map(|file| {
-            let why = file.result.as_ref().err()?.to_string();
-            let index = look.known.iter().position(|known| known.track == file.track)?;
-            Some((index, why))
-        })
-        .collect();
-    let mut effects = Vec::new();
-    if matches!(look.phase, Phase::TakingBack { .. }) {
-        if failed.is_empty() {
-            effects = send(model, &mut look);
-        } else {
-            look.end(failed.len(), true);
-        }
-    } else {
-        let places: Vec<usize> = failed.iter().map(|(index, _)| *index).collect();
-        let wrote = written.len() - failed.len();
-        let apart = wrote > 0
-            && (look.comparison.as_ref()).is_some_and(|comparison| comparison.apart_without(&places));
-        for (index, why) in failed {
-            look.left.push((look.known[index].title.clone(), why.clone()));
-            if let Some(comparison) = &mut look.comparison {
-                comparison.keep_out(index, why);
-            }
-        }
-        let back = if apart { tag_saves::take_back(model, ticket) } else { None };
-        match back {
-            Some((ticket, back)) => {
-                look.phase = Phase::TakingBack { ticket };
-                effects = back;
-            }
-            None => look.end(wrote, apart),
-        }
-    }
-    model.musicbrainz.look = Some(look);
+    let failed = written.iter().filter_map(|file| {
+        let why = file.result.as_ref().err()?.to_string();
+        let known = look.known.iter().find(|known| known.track == file.track)?;
+        Some((known.title.clone(), why))
+    });
+    look.left.extend(failed);
+    let wrote = written.iter().filter(|file| file.result.is_ok()).count();
+    look.end(wrote, album, undoable);
     close_or_relist(model);
-    effects
 }
 
 /// A save that wrote all of it closes the panel; the notice of
@@ -553,7 +582,10 @@ fn close_or_relist(model: &mut Model) {
     };
     let nothing_left = matches!(
         &look.phase,
-        Phase::Done(report) if report.left.is_empty() && !report.withheld && !report.apart
+        Phase::Done(report) if report.left.is_empty()
+            && report.withheld.is_empty()
+            && report.apart.is_none()
+            && !report.without_cover
     );
     if nothing_left {
         model.musicbrainz.look = None;
@@ -648,6 +680,9 @@ impl Look {
         if self.phase != Phase::Open {
             return None;
         }
+        // Whatever the user does next was done knowing it.
+        let does = !matches!(message, Message::CoverCame { .. } | Message::Answered { .. });
+        self.note.take_if(|_| does);
         match message {
             Message::Read { look, files } => {
                 if look == self.number && files.len() == self.paths.len() {
@@ -710,21 +745,27 @@ impl Look {
             }
             Message::SplitPressed(field) => self.comparison.as_mut()?.split(field),
             Message::SavePressed => {
-                let comparison = self.comparison.as_ref()?;
-                if comparison.accepted().is_empty() {
+                let comparison = self.comparison.as_mut()?;
+                let accepted = comparison.accepted();
+                if accepted.is_empty() {
                     return None;
                 }
-                let writes_cover = comparison.writes_cover();
-                let cover = comparison.found_cover().filter(|_| writes_cover);
-                let cover = cover.map(|found| found.cover.clone());
-                // What is still asked for is not waited for.
+                comparison.hold(true);
+                self.parts = comparison.parts();
+                // What is still asked for is not waited for: a cover nobody
+                // has seen yet is not written, and that is said.
+                let files = self.files.as_deref().unwrap_or_default();
+                let bare = self.known.iter().zip(files).any(|(known, file)| {
+                    file.as_ref().is_ok_and(|file| file.tags.cover.is_none())
+                        && accepted.iter().any(|song| song.track == known.track)
+                });
+                self.without_cover = bare && matches!(self.cover, CoverStep::Asked(_));
                 self.asked = None;
                 self.cover = CoverStep::Idle;
                 self.phase = Phase::Checking;
                 return Some(Work::Reread {
                     look: self.number,
                     paths: self.paths.clone(),
-                    cover,
                 });
             }
             Message::TrackPressed(_)
@@ -735,20 +776,27 @@ impl Look {
         None
     }
 
-    /// The save ended, `written` songs written.
-    fn end(&mut self, written: usize, apart: bool) {
-        let refiles = self.comparison.as_ref().is_some_and(Comparison::refiles);
+    /// The save ended, `written` songs written and what the album is told by
+    /// as `album` says. `undoable`: Undo is offered.
+    fn end(&mut self, written: usize, album: AlbumTags, undoable: bool) {
+        let goes = match album {
+            AlbumTags::Withheld => Vec::new(),
+            _ => self.comparison.as_ref().map_or_else(Vec::new, Comparison::parts),
+        };
+        let mut withheld = std::mem::take(&mut self.parts);
+        withheld.retain(|part| !goes.contains(part));
         self.phase = Phase::Done(Report {
             written,
             left: std::mem::take(&mut self.left),
-            withheld: self.refiles && !refiles,
-            apart,
+            withheld,
+            apart: (album == AlbumTags::Apart).then_some(undoable),
+            without_cover: self.without_cover,
         });
     }
 
-    /// Whether the library has files of it to write, or to take back.
+    /// Whether the library has files of it to write.
     fn writes(&self) -> bool {
-        matches!(self.phase, Phase::Saving { .. } | Phase::TakingBack { .. })
+        matches!(self.phase, Phase::Saving { .. })
     }
 
     fn ask(&mut self, question: Question, numbered: &mut impl FnMut() -> u64) -> Work {
@@ -1081,8 +1129,8 @@ impl Look {
         let tracks: Vec<_> = release.tracks().collect();
         let mut named = matched.renamed.iter().filter_map(|&song| {
             let (_, track) = tracks.get((*matched.counterparts.get(song)?)?)?;
-            let ours = &self.known.get(song)?.title;
-            Some(format!("\u{201c}{ours}\u{201d} is \u{201c}{}\u{201d} there", track.title))
+            let (ours, theirs) = (short(&self.known.get(song)?.title), short(&track.title));
+            Some(format!("\u{201c}{ours}\u{201d} is \u{201c}{theirs}\u{201d} there"))
         });
         let mut said: Vec<String> = named.by_ref().take(MOST_NAMED).collect();
         let more = named.count();
@@ -1102,14 +1150,22 @@ impl Look {
         match &self.phase {
             Phase::Open => {}
             Phase::Checking => return says("Reading the files again\u{2026}".to_owned(), false),
+            Phase::Saving { again: true, done, total, .. } => {
+                let said = "A file could not be written. Saving again without it";
+                return says(format!("{said}: {done} of {total}\u{2026}"), false);
+            }
+            // The library does nothing else while it reads a folder.
+            Phase::Saving { done: 0, .. } => {
+                let said = "Saving\u{2026} Folders that are being read are read first.";
+                return says(said.to_owned(), false);
+            }
             Phase::Saving { done, total, .. } => {
                 return says(format!("Saving: {done} of {total}\u{2026}"), false);
             }
-            Phase::TakingBack { .. } => {
-                let said = "A file could not be written. Saving again without it\u{2026}";
-                return says(said.to_owned(), false);
-            }
             Phase::Done(report) => return says(report.said(), true),
+        }
+        if let Some(note) = &self.note {
+            return says(note.clone(), true);
         }
         if let Some((_, why)) = &self.failed {
             return Status {
@@ -1166,31 +1222,83 @@ impl Look {
         if self.comparison.as_ref().is_some_and(Comparison::guessed) {
             said.push_str(" Its file names no album, so this one is a guess: only what is the song's own is ticked.");
         }
-        says(said, matched.sureness == Sureness::Unsure || renamed.is_some())
+        let kept_apart = self.comparison.as_ref().map_or(&[][..], Comparison::kept_apart);
+        let joins = self.comparison.as_ref().is_some_and(Comparison::joins);
+        if joins {
+            said.push_str(" As ticked, it becomes one with another album of the library.");
+        } else if !kept_apart.is_empty() {
+            said.push_str(&format!(
+                " The library has another album that this would become one with: {} left out. \
+                 Tick it if they are one.",
+                listed(kept_apart)
+            ));
+        }
+        let warning = matched.sureness == Sureness::Unsure
+            || renamed.is_some()
+            || joins
+            || !kept_apart.is_empty();
+        says(said, warning)
     }
 }
 
 impl Report {
     fn said(&self) -> String {
         let songs = |count: usize| if count == 1 { "1 song".to_owned() } else { format!("{count} songs") };
-        if self.apart {
-            return "Not every file could be written, and what was written could not all be \
-                    taken back: the songs of this album may show as two."
-                .to_owned();
-        }
         let mut said = match (self.written, self.left.len()) {
             (0, _) => "Nothing was saved.".to_owned(),
             (written, 0) => format!("Saved {}.", songs(written)),
             (written, left) => format!("Saved {}, and left {left} as they were.", songs(written)),
         };
-        if self.withheld && self.written > 0 {
+        if let Some(undoable) = self.apart {
             said.push_str(
-                " The album's title, its artist and the release ID stay too, so that the songs \
-                 are still one album.",
+                " What was written could not all be taken back: the songs of this album may show \
+                 as two.",
             );
+            said.push_str(if undoable {
+                " Close this and press Undo, or look the album up again once every file can be \
+                 written."
+            } else {
+                " Look the album up again once every file can be written."
+            });
+        } else if self.written > 0 && !self.withheld.is_empty() {
+            said.push_str(&format!(
+                " So that they stay one album, {} not written.",
+                listed(&self.withheld)
+            ));
+        }
+        if self.without_cover {
+            said.push_str(" The cover had not come yet: look it up again for that.");
         }
         said
     }
+}
+
+/// "the release ID is", "the release ID and the album's title are".
+fn listed(parts: &[&str]) -> String {
+    match parts {
+        [one] => format!("{one} is"),
+        [several @ .., last] => format!("{} and {last} are", several.join(", ")),
+        [] => String::new(),
+    }
+}
+
+/// A name in a line that names several, cut where it is long.
+fn short(name: &str) -> String {
+    const MOST: usize = 48;
+
+    let mut letters = name.chars();
+    let mut short: String = letters.by_ref().take(MOST).collect();
+    if letters.next().is_some() {
+        short.push('\u{2026}');
+    }
+    short
+}
+
+/// What the files at `paths` say, read off the UI thread.
+async fn read(paths: Vec<PathBuf>) -> Vec<Result<Inspected, String>> {
+    let asked = paths.len();
+    let read = blocking(move || tag_writer::inspect_all(&paths)).await;
+    read.unwrap_or_else(|error| vec![Err(error.to_string()); asked])
 }
 
 /// Carries out `work`, under the store's owner.
@@ -1198,30 +1306,10 @@ pub(super) fn carry_out(store: Store, work: Work) {
     let tell = move |message| store.dispatch(AppMessage::MusicBrainz(message));
     match work {
         Work::Read { look, paths } => {
-            spawn(async move {
-                let asked = paths.len();
-                let files = blocking(move || tag_writer::inspect_all(&paths))
-                    .await
-                    .unwrap_or_else(|error| vec![Err(error.to_string()); asked]);
-                tell(Message::Read { look, files });
-            });
+            spawn(async move { tell(Message::Read { look, files: read(paths).await }) });
         }
-        Work::Reread { look, paths, cover } => {
-            spawn(async move {
-                let asked = paths.len();
-                let read = move || {
-                    let covers = cover.map(|cover| cover::embedded(&cover, &paths));
-                    (tag_writer::inspect_all(&paths), covers)
-                };
-                let (files, covers) = blocking(read)
-                    .await
-                    .unwrap_or_else(|error| (vec![Err(error.to_string()); asked], None));
-                tell(Message::Reread {
-                    look,
-                    files,
-                    covers,
-                });
-            });
+        Work::Reread { look, paths } => {
+            spawn(async move { tell(Message::Reread { look, files: read(paths).await }) });
         }
         Work::Ask { number, question } => {
             spawn(async move {
@@ -1260,8 +1348,7 @@ mod tests {
     use crate::library::musicbrainz::answers::*;
     use crate::library::musicbrainz::changes::Stays;
     use crate::library::tag_writer::{Change, Outcome, Tags, WriteError};
-    use crate::library::{LibraryCommand, LibraryEvent};
-    use crate::library::test_track;
+    use crate::library::{AlbumTags, LibraryCommand, LibraryEvent, test_track};
 
     /// A library with the album of `answer` as tracks 1 and on, tagged as
     /// MusicBrainz has it but for `change`, and another song.
@@ -1315,6 +1402,8 @@ mod tests {
                     title: Some(track.title.clone()),
                     artist: track.artist.clone(),
                     album: track.album.clone(),
+                    recording_id: track.recording_id.clone(),
+                    release_id: track.release_id.clone(),
                     ..Tags::default()
                 },
                 unwritable: None,
@@ -1795,7 +1884,10 @@ mod tests {
     /// What the effects have the library write, and by which ticket.
     fn writes(effects: Vec<Effect>) -> Option<(u64, Vec<TagEdit>)> {
         effects.into_iter().find_map(|effect| match effect {
-            Effect::Library(LibraryCommand::WriteTags { ticket, edits }) => Some((ticket, edits)),
+            Effect::Library(LibraryCommand::WriteTags { ticket, edits, whole }) => {
+                assert_eq!(whole, refiles(&edits));
+                Some((ticket, edits))
+            }
             _ => None,
         })
     }
@@ -1812,17 +1904,13 @@ mod tests {
             panic!("the files are not read again: {work:?}");
         };
         change(app, &mut files);
-        let reread = Message::Reread {
-            look,
-            files,
-            covers: None,
-        };
+        let reread = Message::Reread { look, files };
         app_update(app, AppMessage::MusicBrainz(reread))
     }
 
-    /// The library ended the write `ticket` of `edits`, those of the tracks
-    /// `failed` without success.
-    fn ended(app: &mut Model, ticket: u64, tracks: &[i64], failed: &[i64]) -> Vec<Effect> {
+    /// The library ended the write `ticket` of `tracks`, those of `failed`
+    /// without success.
+    fn ended(app: &mut Model, ticket: u64, tracks: &[i64], failed: &[i64], album: AlbumTags) {
         let written = tracks.iter().map(|&track| TagsWritten {
             track,
             album: String::new(),
@@ -1836,8 +1924,9 @@ mod tests {
             ticket,
             written: written.collect(),
             undoable: failed.len() < tracks.len(),
+            album,
         };
-        app_update(app, AppMessage::LibraryEvent(event))
+        let _ = app_update(app, AppMessage::LibraryEvent(event));
     }
 
     fn tracks(edits: &[TagEdit]) -> Vec<i64> {
@@ -1858,7 +1947,14 @@ mod tests {
         let _ = send(&mut app, Message::ChangePressed(Changed::Change(0, Field::Recording)));
         let expected = look(&app).accepted();
         let (ticket, edits) = writes(save(&mut app, |_, _| {})).unwrap();
-        assert_eq!(edits, expected);
+        let bare = edits.iter().cloned().map(|edit| TagEdit { expected: None, ..edit });
+        assert_eq!(bare.collect::<Vec<_>>(), expected);
+        // Each with what its file said, to be written while it still does.
+        let files = look(&app).files.clone().unwrap();
+        for (edit, file) in edits.iter().zip(&files) {
+            assert_eq!(edit.expected.as_deref(), Some(&file.as_ref().unwrap().tags));
+        }
+        assert!(look(&app).status().said.contains("read first"));
         assert_eq!(tracks(&edits), (1..=14).collect::<Vec<_>>());
         assert!(edits[0].edit.recording_id.is_keep());
         assert!(edits.iter().all(|song| !song.edit.release_id.is_keep()));
@@ -1870,6 +1966,7 @@ mod tests {
                 ticket,
                 done: 3,
                 total: 14,
+                again: false,
             }),
         );
         assert_eq!(look(&app).status().said, "Saving: 3 of 14\u{2026}");
@@ -1879,9 +1976,9 @@ mod tests {
         assert!(send(&mut app, Message::SavePressed).is_empty());
 
         // Another's write is not its own.
-        let _ = ended(&mut app, ticket + 7, &[1], &[]);
+        ended(&mut app, ticket + 7, &[1], &[], AlbumTags::AsAsked);
         assert!(app.musicbrainz.look().is_some());
-        let _ = ended(&mut app, ticket, &tracks(&edits), &[]);
+        ended(&mut app, ticket, &tracks(&edits), &[], AlbumTags::AsAsked);
         assert!(app.musicbrainz.look().is_none());
         assert!(tag_saves::undoable(&app));
     }
@@ -1889,12 +1986,16 @@ mod tests {
     #[test]
     fn a_song_that_changed_since_is_left_out_and_named_and_the_album_stays_one() {
         type Change = fn(&mut Model, &mut Vec<Result<Inspected, String>>);
-        let changes: [Change; 5] = [
+        let changes: [Change; 6] = [
             |_, files| files[4].as_mut().unwrap().tags.genre = Some("House".to_owned()),
             |_, files| files[4].as_mut().unwrap().unwritable = Some("Read-only.".to_owned()),
             |_, files| files[4] = Err("Gone.".to_owned()),
             |app, _| app.tracks[4].present = false,
-            |app, _| app.tracks[4].recording_id = Some(ONE_MORE_TIME_ID.to_owned()),
+            // Another program wrote its id, or its cover, a moment ago.
+            |_, files| {
+                files[4].as_mut().unwrap().tags.recording_id = Some(ONE_MORE_TIME_ID.to_owned());
+            },
+            |_, files| files[4].as_mut().unwrap().tags.cover = Some([1; 32]),
         ];
         for change in changes {
             let mut app = ready(|_| {});
@@ -1903,12 +2004,12 @@ mod tests {
             let (ticket, edits) = writes(save(&mut app, change)).unwrap();
             assert_eq!(edits.len(), 13);
             assert!(!tracks(&edits).contains(&5) && !refiles(&edits));
-            let _ = ended(&mut app, ticket, &tracks(&edits), &[]);
+            ended(&mut app, ticket, &tracks(&edits), &[], AlbumTags::AsAsked);
             let look = look(&app);
             assert_eq!(look.lines(), [Line::Left(0)]);
             assert_eq!(look.left(0).unwrap().0, title);
             let said = look.status().said;
-            assert!(said.starts_with("Saved 13 songs, and left 1") && said.contains("one album"));
+            assert!(said.starts_with("Saved 13 songs, and left 1") && said.contains("the release ID and the album artist are not written"));
             let _ = send(&mut app, Message::Closed);
             assert!(app.musicbrainz.look().is_none());
         }
@@ -1935,60 +2036,191 @@ mod tests {
         let (ticket, edits) = writes(save(&mut app, gain)).unwrap();
         assert!(edits.len() == 14 && !refiles(&edits));
         // All of the songs were written, and yet not all that was taken.
-        let _ = ended(&mut app, ticket, &tracks(&edits), &[]);
-        assert!(look(&app).status().said.starts_with("Saved 14 songs. The album's title"));
+        ended(&mut app, ticket, &tracks(&edits), &[], AlbumTags::AsAsked);
+        assert_eq!(
+            look(&app).status().said,
+            "Saved 14 songs. So that they stay one album, the release ID and the album artist are \
+             not written."
+        );
     }
 
     #[test]
-    fn a_file_that_fails_as_it_is_written_has_the_save_made_again_without_it() {
-        let mut app = ready(|_| {});
-        let (ticket, edits) = writes(save(&mut app, |_, _| {})).unwrap();
-        assert!(refiles(&edits));
-        let effects = ended(&mut app, ticket, &tracks(&edits), &[9]);
-        let undo = effects.into_iter().find_map(|effect| match effect {
-            Effect::Library(LibraryCommand::UndoTags { ticket, of, .. }) => Some((ticket, of)),
-            _ => None,
-        });
-        let (undo, of) = undo.expect("it is taken back");
-        assert_eq!(of, ticket);
-        assert!(send(&mut app, Message::Closed).is_empty());
-        assert!(app.musicbrainz.look().is_some());
-
-        let others: Vec<i64> = (1..=14).filter(|&track| track != 9).collect();
-        let (second, edits) = writes(ended(&mut app, undo, &others, &[])).unwrap();
-        assert_eq!(tracks(&edits), others);
-        assert!(!refiles(&edits));
-        let _ = ended(&mut app, second, &others, &[]);
-        assert_eq!(look(&app).lines(), [Line::Left(0)]);
-        assert!(look(&app).left(0).unwrap().1.contains("the disk is full"));
-        // The last save is what can be undone.
-        assert!(tag_saves::undoable(&app));
-
-        // Where the first cannot be taken back, it is said.
-        let mut app = ready(|_| {});
-        let (ticket, edits) = writes(save(&mut app, |_, _| {})).unwrap();
-        let effects = ended(&mut app, ticket, &tracks(&edits), &[9]);
-        let undo = effects.iter().find_map(|effect| match effect {
-            Effect::Library(LibraryCommand::UndoTags { ticket, .. }) => Some(*ticket),
-            _ => None,
-        });
-        assert!(writes(ended(&mut app, undo.unwrap(), &others, &[3])).is_none());
-        assert!(look(&app).status().said.contains("may show as two"));
+    fn a_file_that_failed_is_named_with_what_became_of_the_album() {
+        let after = |album: AlbumTags| {
+            let mut app = ready(|_| {});
+            let (ticket, edits) = writes(save(&mut app, |_, _| {})).unwrap();
+            assert!(refiles(&edits));
+            let again = LibraryEvent::TagsWriting {
+                ticket,
+                done: 2,
+                total: 13,
+                again: true,
+            };
+            let _ = app_update(&mut app, AppMessage::LibraryEvent(again));
+            assert!(look(&app).status().said.ends_with("without it: 2 of 13\u{2026}"));
+            ended(&mut app, ticket, &tracks(&edits), &[9], album);
+            assert_eq!(look(&app).lines(), [Line::Left(0)]);
+            assert!(look(&app).left(0).unwrap().1.contains("the disk is full"));
+            assert!(tag_saves::undoable(&app));
+            look(&app).status().said
+        };
+        assert_eq!(
+            after(AlbumTags::Withheld),
+            "Saved 13 songs, and left 1 as they were. So that they stay one album, the release ID \
+             and the album artist are not written."
+        );
+        let apart = after(AlbumTags::Apart);
+        assert!(apart.contains("may show as two. Close this and press Undo"), "{apart}");
     }
 
     #[test]
-    fn a_file_that_fails_where_no_album_comes_apart_is_only_named() {
+    fn what_is_shown_as_not_written_is_not_though_the_album_is_all_there_by_now() {
+        // The library has a song more of the album than the files are of.
         let mut app = ready(|_| {});
+        let path = PathBuf::from("/music/album/15.flac");
+        let more = test_track(15, path, Some("Discovery"));
+        app.musicbrainz.look = None;
+        let mut songs = app.tracks.to_vec();
+        songs.push(more);
+        let _ = app.set_tracks(songs);
+        let known: Vec<i64> = (1..=14).collect();
+        let _ = open(&mut app, "Discovery".to_owned(), known, true);
+        let mut look = app.musicbrainz.look.take().unwrap();
+        assert!(!look.whole_album);
+        let files: Vec<_> = (0..14)
+            .map(|_| {
+                Ok(Inspected {
+                    tags: Tags {
+                        album: Some("Discovery".to_owned()),
+                        ..Tags::default()
+                    },
+                    unwritable: None,
+                })
+            })
+            .collect();
+        let matched = weigh(&look.subject, &whole(DISCOVERY_CD));
+        let release = whole(DISCOVERY_CD);
+        look.comparison = Some(Comparison::of(&look.known, &files, &release, &matched, false));
+        look.files = Some(files);
+        app.musicbrainz.look = Some(look);
+        assert!(!refiles(&super::tests::look(&app).accepted()));
+        let gone = |app: &mut Model, _: &mut Vec<Result<Inspected, String>>| {
+            app.tracks[app.track_positions[&15]].present = false;
+            let tracks = app.tracks.iter().filter(|track| track.id != 15).cloned().collect();
+            let _ = app.set_tracks(tracks);
+        };
+        let (_, edits) = writes(save(&mut app, gone)).unwrap();
+        assert!(edits.len() == 14 && !refiles(&edits));
+    }
+
+    #[test]
+    fn a_song_that_plays_where_its_file_is_held_is_said_to_before_anything_is_saved() {
+        let mut app = ready(|_| {});
+        let play = |app: &mut Model, track: i64| {
+            let listing = crate::app::Listing::Library;
+            let _ = app_update(app, AppMessage::TrackPressed(listing, track));
+            app.current_track().map(|track| track.id)
+        };
+        app.tag_saves.open_files_are_held = true;
+        assert!(refiles(&look(&app).accepted()));
+
+        // It comes to play between the press and the write.
+        let effects = save(&mut app, |app, _| {
+            app.sync_listings();
+            assert_eq!(play(app, 99), Some(99));
+            assert_eq!(play(app, 3), Some(3));
+        });
+        assert!(writes(effects).is_none());
+        let panel = look(&app);
+        assert!(panel.open() && panel.status().said.contains("came to play"));
+        let refused = |app: &Model| {
+            let songs = &look(app).comparison().unwrap().songs;
+            songs.iter().filter(|song| song.refused == Some(HELD)).map(|song| song.track).collect::<Vec<_>>()
+        };
+        // It says so itself, and so does the id, before the next press.
+        assert!(refused(&app).contains(&3));
+        assert!(!refiles(&look(&app).accepted()));
+        assert!(look(&app).comparison().unwrap().release_withheld().is_some());
+
+        // Saved without it.
+        let (ticket, edits) = writes(save(&mut app, |_, _| {})).unwrap();
+        assert!(!tracks(&edits).contains(&3) && !refiles(&edits));
+        ended(&mut app, ticket, &tracks(&edits), &[], AlbumTags::AsAsked);
+
+        // Once it is let go, all of it goes again.
+        let mut app = ready(|_| {});
+        app.tag_saves.open_files_are_held = true;
+        app.sync_listings();
+        assert_eq!(play(&mut app, 3), Some(3));
+        assert!(refused(&app).contains(&3));
+        app.tag_saves.open_files_are_held = false;
+        let _ = send(&mut app, Message::OthersShown(false));
+        assert!(refused(&app).is_empty() && refiles(&look(&app).accepted()));
+    }
+
+    #[test]
+    fn another_album_it_would_become_one_with_is_said_and_left_to_the_user() {
+        let another = || {
+            let path = PathBuf::from("/music/mp3/1.mp3");
+            let mut other = test_track(200, path, Some("Discovery"));
+            let mut update = crate::library::test_update(200, "One More Time");
+            update.metadata.album = Some("Discovery".to_owned());
+            update.metadata.release_id = Some(DISCOVERY_CD_ID.to_owned());
+            other.apply(update);
+            other
+        };
+        // It is there when the release is found.
+        let mut app = ready(|_| {});
+        let picked = look(&app).picked.clone().unwrap();
+        let mut other = another();
+        let mut update = crate::library::test_update(200, "One More Time");
+        update.metadata.album = Some("Discovery".to_owned());
+        update.metadata.release_id = Some(picked);
+        other.apply(update);
+        let event = |track: &Track| {
+            AppMessage::LibraryEvent(LibraryEvent::Changed(vec![track.clone()]))
+        };
+        // It came while the panel was open: Save says so first.
+        let effects = save(&mut app, |app, _| {
+            let _ = app_update(app, event(&other));
+        });
+        assert!(writes(effects).is_none());
+        let panel = look(&app);
+        assert!(panel.open() && panel.status().said.contains("another such album"));
+        assert!(panel.accepted().iter().all(|song| song.edit.release_id.is_keep()));
+        let _ = send(&mut app, Message::OthersShown(false));
+        let said = look(&app).status();
+        assert!(said.warning && said.said.contains("the release ID is left out"), "{said:?}");
+        // The user may say that they are one.
         let _ = send(&mut app, Message::ChangePressed(Changed::Release));
-        // The files name no album artist: all of them gain one.
-        let _ = send(&mut app, Message::ChangePressed(Changed::Shared(Field::AlbumArtist)));
-        let (ticket, edits) = writes(save(&mut app, |_, _| {})).unwrap();
-        assert!(!refiles(&edits));
-        let effects = ended(&mut app, ticket, &tracks(&edits), &[9]);
-        assert!(effects.iter().all(|effect| {
-            !matches!(effect, Effect::Library(LibraryCommand::UndoTags { .. }))
-        }));
-        assert_eq!(look(&app).status().said, "Saved 13 songs, and left 1 as they were.");
+        let said = look(&app).status();
+        assert!(said.warning && said.said.contains("becomes one with another album"), "{said:?}");
+        let (_, edits) = writes(save(&mut app, |_, _| {})).unwrap();
+        assert!(refiles(&edits));
+    }
+
+    #[test]
+    fn a_cover_that_is_still_looked_for_is_said_to_be_missing() {
+        for (bare, stays) in [(true, true), (false, false)] {
+            let mut app = app(DISCOVERY_CD, |_| {});
+            let work = open_album(&mut app);
+            for file in app.musicbrainz.look.as_mut().unwrap().files.iter_mut().flatten() {
+                file.as_mut().unwrap().tags.cover = (!bare).then_some([1; 32]);
+            }
+            let work = answer(&mut app, &work, found(DISCOVERY_SEARCH));
+            let _ = answer_release(&mut app, &work, DISCOVERY_CD);
+            assert!(look(&app).cover_said().is_some());
+            let (ticket, edits) = writes(save(&mut app, |_, _| {})).unwrap();
+            ended(&mut app, ticket, &tracks(&edits), &[], AlbumTags::AsAsked);
+            let said = app.musicbrainz.look().map(|look| look.status().said);
+            assert_eq!(said.is_some_and(|said| said.contains("cover had not come")), stays);
+        }
+    }
+
+    #[test]
+    fn a_long_name_is_cut_where_several_are_named() {
+        assert_eq!(short(&"a".repeat(48)), "a".repeat(48));
+        assert_eq!(short(&"\u{e9}".repeat(500)), format!("{}\u{2026}", "\u{e9}".repeat(48)));
     }
 
     #[test]
@@ -2000,11 +2232,7 @@ mod tests {
             panic!("the files are not read again");
         };
         let _ = send(&mut app, Message::Closed);
-        let late = Message::Reread {
-            look,
-            files,
-            covers: None,
-        };
+        let late = Message::Reread { look, files };
         assert!(send(&mut app, late).is_empty());
         // Nor with nothing taken.
         let mut app = ready(|_| {});

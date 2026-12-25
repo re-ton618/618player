@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use nsh_core::prelude::SharedString;
 
-use super::tag_saves::{self, OPEN_FILES_ARE_HELD, Save, refusal};
+use super::tag_saves::{self, Save, refusal};
 use super::view::file_name;
 use super::{Effect, Model, room};
 use crate::library::tag_writer::{
@@ -177,6 +177,8 @@ struct Target {
     path: PathBuf,
     /// Why it is not written, when it is not: said before anyone types.
     unwritable: Option<String>,
+    /// What its file said when it was read.
+    said: Option<Box<Tags>>,
 }
 
 impl Target {
@@ -448,7 +450,8 @@ pub(super) fn open(model: &mut Model, heading: Option<String>, tracks: Vec<i64>,
         .map(|track| Target {
             track: track.id,
             path: track.path.clone(),
-            unwritable: refusal(model, track, OPEN_FILES_ARE_HELD).map(str::to_owned),
+            unwritable: refusal(model, track).map(str::to_owned),
+            said: None,
         })
         .collect();
     if targets.is_empty() {
@@ -505,6 +508,7 @@ fn save(model: &mut Model) -> Vec<Effect> {
         .map(|target| TagEdit {
             track: target.track,
             edit: edit.clone(),
+            expected: target.said.clone(),
         })
         .collect();
     // A track may have come to play since the editor opened.
@@ -512,7 +516,7 @@ fn save(model: &mut Model) -> Vec<Effect> {
         ticket,
         refused,
         effects,
-    } = tag_saves::save(model, edits);
+    } = tag_saves::save(model, edits, false);
     let refused: HashMap<i64, &str> = refused.into_iter().collect();
     let editor = model.tag_editor.editor.as_mut().expect("the editor is open");
     editor.skipped = editor
@@ -600,6 +604,7 @@ impl Editor {
                     if target.unwritable.is_none() {
                         target.unwritable = inspected.unwritable;
                     }
+                    target.said = Some(Box::new(inspected.tags.clone()));
                     read.push((inspected.tags, target.unwritable.is_none()));
                 }
                 Err(why) => {
@@ -627,7 +632,7 @@ impl Editor {
                 entry.text = String::new();
             }
         }
-        let covers = shown.iter().filter(|tags| tags.cover).count();
+        let covers = shown.iter().filter(|tags| tags.cover.is_some()).count();
         self.covered = match covers {
             0 => Covered::None,
             count if count == shown.len() => Covered::All,
@@ -931,7 +936,7 @@ mod tests {
     use super::*;
     use crate::app::tag_saves::{ABSENT, HELD, ROOM_FILE};
     use crate::app::{Message as AppMessage, thumbnails, update as update_app};
-    use crate::library::{LibraryCommand, LibraryEvent, Playlist, test_track};
+    use crate::library::{AlbumTags, LibraryCommand, LibraryEvent, Playlist, test_track};
 
     fn app(count: i64) -> Model {
         let mut app = Model::default();
@@ -1053,6 +1058,7 @@ mod tests {
             ticket: ticket(app),
             written: files,
             undoable: false,
+            album: AlbumTags::AsAsked,
         };
         update_app(app, AppMessage::LibraryEvent(event))
     }
@@ -1062,6 +1068,7 @@ mod tests {
             ticket: ticket(app),
             done,
             total,
+            again: false,
         };
         let _ = update_app(app, AppMessage::LibraryEvent(event));
     }
@@ -1148,6 +1155,7 @@ mod tests {
                     track_total: Change::Set(12),
                     ..Edit::default()
                 },
+                expected: Some(Box::new(tags("Song", "Singer", Some("Ambient")))),
             }]
         );
         assert_eq!(editor(&app).stage(), Stage::Saving);
@@ -1236,12 +1244,13 @@ mod tests {
             ..Edit::default()
         };
         assert_eq!(
-            edits,
-            [1, 2, 3].map(|track| TagEdit {
-                track,
-                edit: edit.clone()
-            })
+            edits.iter().map(|sent| (sent.track, sent.edit.clone())).collect::<Vec<_>>(),
+            [1, 2, 3].map(|track| (track, edit.clone()))
         );
+        // Each goes with what its own file said.
+        let titles = edits.iter().map(|sent| sent.expected.as_ref()?.title.as_deref());
+        assert!(titles.clone().all(|title| title.is_some()));
+        assert_eq!(titles.collect::<std::collections::HashSet<_>>().len(), 3);
     }
 
     #[test]
@@ -1541,7 +1550,7 @@ mod tests {
         opened_on_one(
             &mut app,
             Tags {
-                cover: true,
+                cover: Some([1; 32]),
                 ..tags("Song", "Singer", None)
             },
         );
@@ -1614,23 +1623,28 @@ mod tests {
 
         // Where a rename leaves the open file to who has it open.
         for track in [playing, queued, other] {
-            assert_eq!(refusal(&app, track, false), None);
+            assert_eq!(refusal(&app, track), None);
         }
         // Where it does not: Windows.
-        assert_eq!(refusal(&app, playing, true), Some(HELD));
-        assert_eq!(refusal(&app, queued, true), Some(HELD));
-        assert_eq!(refusal(&app, other, true), None);
+        let [playing, queued, other] = [0, 1, 2].map(|at| app.tracks[at].clone());
+        app.tag_saves.open_files_are_held = true;
+        assert_eq!(refusal(&app, &playing), Some(HELD));
+        assert_eq!(refusal(&app, &queued), Some(HELD));
+        assert_eq!(refusal(&app, &other), None);
 
         // Saving the track that plays changes nothing of what plays.
-        opened_on_one(&mut app, tags("Song", "Singer", None));
-        type_in(&mut app, Field::Title, "New Song");
-        let effects = send(&mut app, Message::SavePressed);
-        assert!(!effects.iter().any(|effect| matches!(effect, Effect::Player(_))));
-        if OPEN_FILES_ARE_HELD {
-            assert!(sent(&effects).is_empty());
-            assert_eq!(editor(&app).report()[0].said, HELD);
-        } else {
-            assert_eq!(sent(&effects).len(), 1);
+        for held in [true, false] {
+            app.tag_saves.open_files_are_held = false;
+            opened_on_one(&mut app, tags("Song", "Singer", None));
+            type_in(&mut app, Field::Title, "New Song");
+            app.tag_saves.open_files_are_held = held;
+            let effects = send(&mut app, Message::SavePressed);
+            assert!(!effects.iter().any(|effect| matches!(effect, Effect::Player(_))));
+            assert_eq!(sent(&effects).len(), usize::from(!held));
+            if held {
+                assert_eq!(editor(&app).report()[0].said, HELD);
+                let _ = send(&mut app, Message::Closed);
+            }
         }
     }
 
@@ -1646,11 +1660,11 @@ mod tests {
         let mut gone = app.tracks[1].clone();
         gone.present = false;
         assert!(!offered(&gone));
-        assert_eq!(refusal(&app, &gone, false), Some(ABSENT));
+        assert_eq!(refusal(&app, &gone), Some(ABSENT));
         // What a room put here is the room's.
         let mut sent = app.tracks[1].clone();
         sent.path = room::files_root().join("1-1/7/asked-1-0.flac");
         assert!(!offered(&sent));
-        assert_eq!(refusal(&app, &sent, false), Some(ROOM_FILE));
+        assert_eq!(refusal(&app, &sent), Some(ROOM_FILE));
     }
 }

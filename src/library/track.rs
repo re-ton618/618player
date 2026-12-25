@@ -463,23 +463,45 @@ impl Fields {
 /// The last rule is what keeps an untagged compilation one album rather
 /// than one per track artist, and two same-titled albums apart.
 fn album_identity(track: &Fields) -> String {
-    let album = track.album_key();
-    if album.is_empty() {
-        return String::new();
+    AlbumTold {
+        release: track.release_id.as_deref(),
+        artist: track.album_artist.as_deref(),
+        compilation: track.compilation,
+        path: &track.path,
     }
-    if let Some(release) = &track.release_id {
-        return format!("release\n{}", release.to_lowercase());
+    .identity(track.album_key())
+}
+
+/// What tells the album of a track, beside its title.
+pub(crate) struct AlbumTold<'a> {
+    pub(crate) release: Option<&'a str>,
+    /// The first of the album artists.
+    pub(crate) artist: Option<&'a str>,
+    pub(crate) compilation: bool,
+    pub(crate) path: &'a Path,
+}
+
+impl AlbumTold<'_> {
+    /// What the album called `album`, in lower case, is told by
+    /// ([`Track::album_identity`]).
+    pub(crate) fn identity(&self, album: &str) -> String {
+        if album.is_empty() {
+            return String::new();
+        }
+        if let Some(release) = self.release {
+            return format!("release\n{}", release.to_lowercase());
+        }
+        if let Some(artist) = self.artist {
+            return format!("artist\n{}\n{album}", artist.to_lowercase());
+        }
+        if self.compilation {
+            return format!("compilation\n{album}");
+        }
+        format!(
+            "folder\n{}\n{album}",
+            album_folder(self.path).to_string_lossy().to_lowercase(),
+        )
     }
-    if let Some(artist) = &track.album_artist {
-        return format!("artist\n{}\n{album}", artist.to_lowercase());
-    }
-    if track.compilation {
-        return format!("compilation\n{album}");
-    }
-    format!(
-        "folder\n{}\n{album}",
-        album_folder(&track.path).to_string_lossy().to_lowercase(),
-    )
 }
 
 /// The folder an album's files are in: the file's own, or the one above

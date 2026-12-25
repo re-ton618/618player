@@ -417,6 +417,11 @@ fn is_read(letter: &char) -> bool {
     !letter.is_control() && !hidden
 }
 
+/// `text` without what is there without being read.
+pub(crate) fn legible(text: &str) -> String {
+    text.chars().filter(is_read).collect()
+}
+
 /// A name anyone may have written: on one line, without what is no part of
 /// a text, and no longer than a name is.
 fn text(said: &Value) -> Option<String> {

@@ -33,6 +33,12 @@ const DELETED_AT_ONCE: usize = 64;
 /// being read, which a slow drive takes its time for.
 const CLOSING_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long the app, its window gone, goes on for tags that are being
+/// written, at most: an album is half a minute on a slow drive, twice that
+/// when a file of it fails. What is not written by then is left; every file
+/// is whole at any time.
+const TAGS_PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// The bytes of decoded pictures kept, the ones on screen (which always
 /// are) among them; a picture costs its pixels and their copy on the GPU.
 const MOST_PICTURES: usize = 64 << 20;
@@ -449,6 +455,13 @@ impl Store {
     /// The window is about to close: the session is saved before it does.
     pub(crate) fn closing(&self) {
         self.dispatch(Message::Closing);
+    }
+
+    /// The app ends, however it does: tags that are being written are
+    /// written first, as an album some songs of which have its new ones is
+    /// two.
+    pub(crate) fn ending(&self) {
+        self.library.with(|library| library.finish_tags(TAGS_PATIENCE));
     }
 
     /// Closes the app as its window's close button does: what closing

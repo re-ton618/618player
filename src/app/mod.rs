@@ -973,6 +973,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     genres::sync(model);
     model.sync_listings();
     selection::sync(model);
+    musicbrainz::sync(model);
     effects.extend(model.sync_stats());
     effects.extend(model.sync_duplicates());
     effects.extend(mixes_tab::sync(model));
@@ -1086,20 +1087,21 @@ impl Model {
                     ticket,
                     done,
                     total,
+                    again,
                 } => {
                     tag_editor::writing(self, ticket, done, total);
                     tag_saves::writing(self, ticket, done, total);
-                    musicbrainz::writing(self, ticket, done, total);
+                    musicbrainz::writing(self, ticket, done, total, again);
                 }
                 LibraryEvent::TagsWritten {
                     ticket,
                     written,
                     undoable,
+                    album,
                 } => {
                     tag_editor::written(self, ticket, &written);
-                    let mut effects = tag_saves::written(self, ticket, &written, undoable);
-                    effects.extend(musicbrainz::written(self, ticket, &written));
-                    return effects;
+                    musicbrainz::written(self, ticket, &written, undoable, album);
+                    return tag_saves::written(self, ticket, &written, undoable, album);
                 }
                 LibraryEvent::LyricsLookup { track, lookup } => {
                     lyrics_lookup::told(self, track, lookup);
