@@ -51,8 +51,6 @@ struct Player {
     /// How many milliseconds that takes.
     takes: u64,
     news: Vec<News>,
-    /// What it has on disk.
-    kept: Option<Kept>,
     /// Which part of the network it is in.
     part: u8,
 }
@@ -155,18 +153,16 @@ impl World {
             says: Some(true),
             takes: 0,
             news: Vec::new(),
-            kept: None,
             part: 0,
         };
         if id == 0 {
-            player.room = Some(Room::opened(member, 1000, player.now()));
+            player.room = Some(Room::opened(member, player.now()));
         } else {
             let host = self.host().expect("somebody lets it in");
             self.tell(host, Input::Joined(member));
             let roster = self.room(host).roster().clone();
             if member.able {
-                let run = 1000 + member.id;
-                player.room = Some(Room::entered(member.id, run, roster, player.now()));
+                player.room = Some(Room::entered(member.id, roster, player.now()));
             }
         }
         let host = self.host();
@@ -256,7 +252,8 @@ impl World {
         let room = self.room(id);
         let mut with: Vec<MemberId> = Vec::new();
         for member in room.roster().members.iter().filter(|member| member.able) {
-            if long(id, member.id) && with.iter().all(|other| long(*other, member.id)) {
+            let runs = self.runs(member.id).is_some();
+            if runs && long(id, member.id) && with.iter().all(|other| long(*other, member.id)) {
                 with.push(member.id);
             }
         }
@@ -295,7 +292,6 @@ impl World {
 
     /// Whether it was taken.
     fn tell(&mut self, id: MemberId, input: Input) -> bool {
-        let today = Duration::from_millis(self.at);
         let player = self.player(id);
         let now = player.now();
         if player.asleep {
@@ -303,7 +299,6 @@ impl World {
         }
         let Some(room) = &mut player.room else { return false };
         let step = room.step(now, input);
-        player.kept = room.kept(today);
         player.news.extend(&step.news);
         let answers = step.news.contains(&News::AskMe) || step.news.contains(&News::OfferedMe);
         let says = player.says.filter(|_| answers).map(|says| (player.takes, says));
@@ -390,24 +385,21 @@ impl World {
         self.player(id).room = None;
     }
 
-    /// The player leaves, and says so to the host it has a line to.
-    fn leaves(&mut self, id: MemberId) {
-        let host = self.host().filter(|host| *host != id && self.is_line(*host, id));
-        self.dies(id);
-        if let Some(host) = host {
-            self.tell(host, Input::Left { id, put_out: false });
+    /// The user closes the room, or leaves it: who has a line hears it.
+    fn closes(&mut self, id: MemberId) {
+        let room = self.runs(id);
+        if room.is_some_and(|room| room.is_host() || room.is_own()) {
+            // The room is over for all, and rightly.
+            self.judges = false;
         }
-    }
-
-    /// Its app starts again with what it has on disk.
-    fn starts(&mut self, id: MemberId) {
-        let today = Duration::from_millis(self.at);
-        let run = 5000 + self.at;
-        self.lines.retain(|(one, other), _| *one != id && *other != id);
-        let player = self.player(id);
-        let kept = player.kept.clone().expect("it hosted");
-        player.room = Room::reopened(kept, run, today, player.now());
-        assert!(player.room.is_some(), "it is not long ago");
+        self.tell(id, Input::Closes);
+        let says: Vec<Letter> = self.letters.extract_if(.., |letter| letter.1 == id).collect();
+        self.dies(id);
+        for (_, _, to, word) in says {
+            if usize::try_from(to).unwrap() < self.players.len() && self.is_line(id, to) {
+                self.tell(to, Input::Said(id, word));
+            }
+        }
     }
 
     /// The network is cut: these are apart from the others.
@@ -544,7 +536,7 @@ fn a_host_notices_nothing_of_guests_who_could_not_elect_another() {
         }
         // Nor of any number that said they leave, all at once.
         let mut world = World::plain(many);
-        (1..many).for_each(|id| world.leaves(id));
+        (1..many).for_each(|id| world.closes(id));
         always_hosts(&mut world, 200);
         assert_eq!(world.room(0).roster().members.len(), 1);
     }
@@ -764,22 +756,6 @@ fn a_host_takes_the_room_back_from_one_that_said_yes_and_is_gone() {
 }
 
 #[test]
-fn a_host_whose_app_was_cut_short_goes_on_with_its_room_or_finds_who_has_it() {
-    let mut world = World::plain(4);
-    world.dies(0);
-    world.run(20);
-    world.starts(0);
-    assert_eq!(world.host(), None, "not before the others answer");
-    world.until(10, |world| world.follow(0, &[1, 2, 3]));
-
-    world.dies(0);
-    world.until(90, |world| world.follow(1, &[2, 3]));
-    world.starts(0);
-    world.until(60, |world| world.follow(1, &[0, 2, 3]));
-    assert_eq!(world.heard(0, News::Follows(1)), 1);
-}
-
-#[test]
 fn a_host_that_slept_is_none_from_the_moment_it_wakes() {
     let mut world = World::plain(4);
     world.player(0).asleep = true;
@@ -841,7 +817,7 @@ fn players_from_before_all_this_count_and_neither_host_nor_choose() {
 #[test]
 fn one_who_was_put_out_is_not_in_the_room_and_not_known_again() {
     let mut world = World::plain(4);
-    world.tell(0, Input::Left { id: 1, put_out: true });
+    world.tell(0, Input::Left { id: 1 });
     world.run(5);
     assert_eq!(world.room(2).roster().line(), [2, 3]);
     assert_eq!(world.room(0).who(member(1).standby), None);
@@ -858,7 +834,6 @@ fn whoever_says_it_hosts_is_not_believed_while_the_host_is_heard() {
     let mut world = World::plain(3);
     let later = |round| Term { round, host: 2 };
     let claim = |term, hosts| Word::Pulse {
-        run: 1,
         number: 1,
         term,
         hosts,
@@ -948,13 +923,13 @@ fn what_a_new_guest_promised_counts_from_when_it_joined() {
 #[test]
 fn guests_who_leave_together_do_not_take_the_room_with_them() {
     let mut world = World::plain(3);
-    world.leaves(1);
-    world.leaves(2);
+    world.closes(1);
+    world.closes(2);
     world.run(200);
     assert!(is_one_room(&world, 0));
 
     let mut world = World::plain(5);
-    (1..4).for_each(|id| world.leaves(id));
+    (1..4).for_each(|id| world.closes(id));
     world.run(200);
     assert!(is_one_room(&world, 0));
     assert_eq!(world.room(4).roster().members.len(), 2);
@@ -986,11 +961,11 @@ fn a_room_is_not_given_away_when_too_many_are_out_of_reach() {
 fn a_room_is_given_away_with_every_change_that_was_made() {
     let mut world = World::plain(5);
     world.tell(0, Input::Offers(Some(1)));
-    world.tell(0, Input::Left { id: 2, put_out: true });
+    world.tell(0, Input::Left { id: 2 });
     world.dies(2);
     world.tell(0, Input::Trusts(4, true));
     world.comes(member(5));
-    world.tell(0, Input::Left { id: 3, put_out: true });
+    world.tell(0, Input::Left { id: 3 });
     world.dies(3);
     world.until(20, |world| is_one_room(world, 1));
     let ids = |member: &Member| (member.id, member.trusted);
@@ -1177,7 +1152,7 @@ fn a_room_offered_to_one_who_leaves_is_offered_no_more() {
     world.player(1).says = None;
     world.tell(0, Input::Offers(Some(1)));
     world.run(3);
-    world.leaves(1);
+    world.closes(1);
     world.run(1);
     assert_eq!(world.heard(0, News::NotTaken(1)), 1);
 }
@@ -1246,7 +1221,7 @@ fn what_is_only_a_hosts_to_say_is_refused_from_a_guest_and_so_is_what_means_noth
     let mut world = World::plain(3);
     let hosts = [
         Input::Joined(member(3)),
-        Input::Left { id: 2, put_out: true },
+        Input::Left { id: 2 },
         Input::Trusts(2, true),
         Input::Offers(Some(2)),
         Input::Answers(true),
@@ -1258,8 +1233,8 @@ fn what_is_only_a_hosts_to_say_is_refused_from_a_guest_and_so_is_what_means_noth
         // The number and the key of one that is there.
         Input::Joined(Member { standby: key(9), ..member(2) }),
         Input::Joined(Member { standby: key(2), ..member(9) }),
-        Input::Left { id: 0, put_out: true },
-        Input::Left { id: 7, put_out: false },
+        Input::Left { id: 0 },
+        Input::Left { id: 7 },
         Input::Trusts(7, true),
         Input::Offers(Some(7)),
         Input::Answers(true),
@@ -1327,27 +1302,6 @@ fn a_guest_that_joined_long_before_it_is_in_the_roster_counts_from_when_it_joine
 }
 
 #[test]
-fn a_room_that_stood_still_or_was_closed_long_ago_is_not_hosted_at_once() {
-    let mut world = World::plain(2);
-    let now = world.player(0).now();
-    let mut kept = world.player(0).kept.clone().unwrap();
-    let today = kept.at;
-    // The one guest cannot have another host.
-    let hosts = |kept: &Kept, today| {
-        Room::reopened(kept.clone(), 2, today, now).map(|room| room.hosts(now))
-    };
-    assert_eq!(hosts(&kept, today + Duration::from_secs(60)), Some(true));
-    assert_eq!(hosts(&kept, today + Duration::from_secs(3600)), None);
-    kept.paused = true;
-    assert_eq!(hosts(&kept, today), Some(false));
-
-    let mut world = World::plain(3);
-    (1..3).for_each(|id| world.dies(id));
-    world.until(60, |world| world.host().is_none());
-    assert!(world.player(0).kept.as_ref().is_some_and(|kept| kept.paused));
-}
-
-#[test]
 fn a_room_goes_on_when_every_third_word_is_lost() {
     for seed in 0..40 {
         let mut world = World::plain(5);
@@ -1404,7 +1358,6 @@ fn whoever_knows_a_later_roster_follows_none_that_goes_by_an_earlier_one() {
     let last = world.room(2).roster().stamp;
     let its = Term { round: 2, host: 1 };
     let claim = |number| Word::Pulse {
-        run: 1,
         number: 1,
         term: its,
         hosts: false,
@@ -1431,7 +1384,7 @@ fn a_roster_changes_again_only_once_enough_have_the_last_one() {
     let before = number(&world);
     world.cut(&[0]);
     for id in [1, 2, 3] {
-        world.tell(0, Input::Left { id, put_out: true });
+        world.tell(0, Input::Left { id });
     }
     world.run(20);
     assert_eq!(number(&world), before + 1);
@@ -1446,7 +1399,7 @@ fn a_host_counts_whom_it_put_out_for_as_long_as_the_others_have_not_heard_it() {
     world.cut(&[0, 1]);
     // By the roster without it two of four are missing, which would be fine;
     // the three out of reach go by the one before, and have a host.
-    world.tell(0, Input::Left { id: 2, put_out: true });
+    world.tell(0, Input::Left { id: 2 });
     let stopped = world.until(60, |world| world.host().is_none());
     assert!((40..=50).contains(&stopped), "{stopped}");
     world.until(60, |world| world.follow(2, &[3, 4]));
@@ -1502,7 +1455,6 @@ fn a_word_of_a_host_from_long_ago_makes_nobody_follow_it_again() {
     world.dies(1);
     world.until(90, |world| matches!(world.room(3).state, State::Searches(_)));
     let old = Word::Pulse {
-        run: 1000,
         number: 900,
         term: roster.stamp.term,
         hosts: true,
@@ -1520,7 +1472,7 @@ fn a_roster_is_taken_from_nobody_but_the_host_while_there_is_one() {
     let mut world = World::plain(3);
     let mut forged = world.room(1).roster().clone();
     forged.stamp.number = 900;
-    forged.members.retain(|member| member.id == 2);
+    forged.members.retain(|member| member.id != 0);
     let words = [
         Word::With {
             term: forged.stamp.term,
@@ -1541,6 +1493,186 @@ fn a_roster_is_taken_from_nobody_but_the_host_while_there_is_one() {
     world.run(5);
     assert!(world.follow(0, &[1, 2]));
     assert_eq!(world.room(1).roster().members.len(), 3);
+}
+
+/// Everyone but the host is alone, and that one with those who are with it.
+fn scatters(world: &mut World, with_host: &[MemberId]) {
+    for id in world.all().filter(|id| *id != 0 && !with_host.contains(id)) {
+        world.player(id).part = u8::try_from(id).unwrap();
+    }
+}
+
+#[test]
+fn whom_a_host_put_out_stays_out_though_the_room_stood_still_meanwhile() {
+    let mut world = World::plain(5);
+    scatters(&mut world, &[1, 2]);
+    for id in [1, 2] {
+        world.tell(0, Input::Left { id });
+        world.dies(id);
+    }
+    world.until(60, |world| world.heard(0, News::Paused) == 1);
+    world.mend();
+    world.until(40, |world| world.follow(0, &[3, 4]));
+    world.run(10);
+    let ids: Vec<_> = world.room(4).roster().members.iter().map(|member| member.id).collect();
+    assert_eq!(ids, [0, 3, 4]);
+    assert_eq!([1, 2].map(|id| world.room(0).who(key(id))), [None, None]);
+}
+
+#[test]
+fn one_let_in_just_before_the_room_stands_still_is_in_it_once_it_goes_on() {
+    let mut world = World::plain(3);
+    scatters(&mut world, &[]);
+    world.run(20);
+    world.comes(member(3));
+    world.run(400);
+    assert_eq!((world.host(), world.heard(0, News::Paused)), (None, 1));
+    assert_eq!(world.heard(3, News::StandsStill(0)), 1);
+    world.mend();
+    world.until(40, |world| world.follow(0, &[1, 2, 3]));
+    assert!(world.room(1).roster().get(3).is_some());
+    assert_eq!(world.heard(3, News::Over), 0);
+}
+
+#[test]
+fn a_host_closes_its_room_for_everybody_also_while_it_stands_still() {
+    let mut world = World::plain(4);
+    world.closes(0);
+    assert!(world.all_over(&[1, 2, 3]));
+
+    let mut world = World::plain(6);
+    scatters(&mut world, &[1]);
+    // Who is with it knows how it is, and waits for as long as it does.
+    world.run(900);
+    assert_eq!((world.heard(1, News::StandsStill(0)), world.heard(1, News::Over)), (1, 0));
+    world.closes(0);
+    assert!(world.all_over(&[1]));
+
+    // Whoever gave it away only leaves, and so does a guest.
+    let mut world = World::plain(5);
+    world.tell(0, Input::Offers(Some(1)));
+    while world.host().is_some() {
+        world.moment();
+    }
+    world.closes(0);
+    world.closes(4);
+    world.until(20, |world| world.follow(1, &[2, 3]));
+}
+
+#[test]
+fn a_host_that_puts_everyone_out_goes_on_alone_once_they_heard_it() {
+    // Both at once; or one, right after the other was gone.
+    for crashed in [false, true] {
+        let mut world = World::plain(3);
+        if crashed {
+            world.dies(1);
+            world.run(3);
+        }
+        for id in [1, 2] {
+            world.tell(0, Input::Left { id });
+        }
+        for id in [1, 2].into_iter().filter(|id| !crashed || *id == 2) {
+            world.closes(id);
+        }
+        always_hosts(&mut world, 200);
+        assert_eq!(world.room(0).roster().members.len(), 1);
+    }
+}
+
+#[test]
+fn one_that_says_for_ever_that_it_is_asked_keeps_nobody_else_from_it() {
+    let mut world = World::plain(5);
+    let word = Word::With {
+        term: world.room(1).term,
+        how: Stand::Asked,
+        refused: Vec::new(),
+        roster: world.room(1).roster().clone(),
+    };
+    world.dies(0);
+    world.dies(1);
+    let mut took = 0;
+    while world.host() != Some(2) {
+        for id in 2..5 {
+            world.tell(id, Input::Said(1, word.clone()));
+        }
+        world.run(1);
+        took += 1;
+        assert!(took < 200, "{:#?}", world.log);
+    }
+}
+
+#[test]
+fn a_made_up_roster_does_not_end_the_room_for_a_host_that_it_leaves_out() {
+    let mut world = World::plain(4);
+    scatters(&mut world, &[]);
+    world.run(60);
+    let mut roster = world.room(0).roster().clone();
+    roster.members.remove(0);
+    let term = Term { round: 50, host: 1 };
+    roster.stamp.term = term;
+    for how in [Stand::Looks, Stand::Over] {
+        let roster = roster.clone();
+        for id in 1..4 {
+            let (refused, roster) = (Vec::new(), roster.clone());
+            world.tell(0, Input::Said(id, Word::With { term, how, refused, roster }));
+        }
+    }
+    // They might have followed another, and be over for that.
+    world.run(200);
+    assert_eq!((world.host(), world.heard(0, News::Over)), (None, 0));
+    world.mend();
+    world.until(40, |world| world.follow(0, &[1, 2, 3]));
+}
+
+#[test]
+fn a_host_after_whom_there_was_another_needs_more_than_half_again() {
+    let mut world = World::plain(4);
+    scatters(&mut world, &[]);
+    world.run(60);
+    let mut roster = world.room(0).roster().clone();
+    let term = Term { round: 2, host: 1 };
+    roster.stamp = Stamp { term, number: 1 };
+    for id in 1..4 {
+        let (how, refused, roster) = (Stand::Looks, Vec::new(), roster.clone());
+        world.tell(0, Input::Said(id, Word::With { term, how, refused, roster }));
+    }
+    // It tries, and two of four follow: the other two may have their host.
+    let heard = |room: &Room| Word::Heard {
+        number: room.number,
+        term: room.term,
+        has: roster.stamp,
+        takes: None,
+    };
+    let word = heard(world.room(0));
+    world.tell(0, Input::Said(3, word));
+    let State::Leads(lead) = &world.room(0).state else { panic!("it tries") };
+    assert!(lead.answered.contains_key(&3) && !world.room(0).is_host());
+    let word = heard(world.room(0));
+    world.tell(0, Input::Said(2, word));
+    let State::Leads(lead) = &world.room(0).state else { panic!("it tries") };
+    assert!(matches!(lead.stage, Stage::Spreads(_)));
+}
+
+#[test]
+fn a_host_goes_on_with_as_many_as_leave_too_few_for_another() {
+    let mut world = World::plain(4);
+    scatters(&mut world, &[]);
+    world.run(100);
+    world.player(1).part = 0;
+    world.until(20, |world| world.follow(0, &[1]));
+    assert_eq!(world.heard(0, News::GoesOn), 1);
+
+    // Or alone, when it hears that the room is over for everyone else.
+    let mut world = World::plain(4);
+    world.open = true;
+    scatters(&mut world, &[]);
+    world.run(800);
+    assert!(world.all_over(&[1, 2, 3]));
+    assert_eq!(world.host(), None);
+    world.mend();
+    world.until(20, |world| world.host() == Some(0));
+    world.run(10);
+    assert_eq!(world.room(0).roster().members.len(), 1);
 }
 
 /// Anything that may happen, in any order, again and again: there is one host
@@ -1579,10 +1711,13 @@ fn play(seeds: std::ops::Range<u64>) {
                 4 => world.mend(),
                 5 => world.player(id).asleep = true,
                 6 | 7 => (0..many).for_each(|id| world.player(id).asleep = false),
-                8 if host == Some(id) => {
-                    world.dies(id);
-                    world.run(chance.below(100));
-                    world.starts(id);
+                8 if host == Some(id) && chance.one_in(2) => {
+                    // Its user closes the room, or it is cut short.
+                    if chance.one_in(3) {
+                        world.closes(id);
+                    } else {
+                        world.dies(id);
+                    }
                 }
                 // Set back, or on: noticed, as it does not sleep.
                 9 if !world.player(id).asleep => {
@@ -1607,13 +1742,17 @@ fn play(seeds: std::ops::Range<u64>) {
                         many += 1;
                     }
                     4 => {
-                        // Whoever hears of it is in the room no more.
+                        // Whoever hears of it says so, or only goes.
                         let hears = world.is_line(host, id);
-                        if world.tell(host, Input::Left { id, put_out: true }) && hears {
-                            world.dies(id);
+                        if world.tell(host, Input::Left { id }) && hears {
+                            if chance.one_in(2) {
+                                world.closes(id);
+                            } else {
+                                world.dies(id);
+                            }
                         }
                     }
-                    5 if host != id => world.leaves(id),
+                    5 if host != id => world.closes(id),
                     6 => {
                         world.tell(host, Input::Trusts(id, chance.one_in(2)));
                     }
@@ -1640,8 +1779,11 @@ fn play(seeds: std::ops::Range<u64>) {
                     State::Over => true,
                     State::Leads(lead) => matches!(lead.stage, Stage::Hosts),
                     State::Follows(follow) => !follow.waiting,
-                    // A host whose guests are all gone waits for them.
-                    State::Searches(search) => search.own,
+                    // A host whose guests are gone waits for them, and those
+                    // it has wait with it.
+                    State::Searches(search) => {
+                        search.own || search.has_host(&room.roster, room.now())
+                    }
                 })
             })
         };
