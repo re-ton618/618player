@@ -18,6 +18,7 @@ const MIGRATIONS: &[Migration] = &[
     track_identifiers,
     dismissed_duplicates,
     track_features,
+    lyrics_lookups,
 ];
 
 /// Brings `connection`'s schema up to this build's. A database a newer
@@ -221,6 +222,22 @@ fn track_features(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
              key INTEGER,
              key_clarity REAL,
              error TEXT
+         );",
+    )
+}
+
+/// Step 8: what came of looking up the lyrics of tracks that have none
+/// (`super::lrclib`): when it was asked and what, and the words where they
+/// could not be put beside the song. A row without words says there were
+/// none to find, so that it is not asked at every play.
+fn lyrics_lookups(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "CREATE TABLE lyrics_lookups (
+             track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+             asked_at INTEGER NOT NULL,
+             query TEXT NOT NULL,
+             instrumental INTEGER NOT NULL,
+             words TEXT
          );",
     )
 }

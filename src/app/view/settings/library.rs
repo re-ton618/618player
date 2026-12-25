@@ -1,5 +1,6 @@
-//! Library: the folders it is made of, what it holds, and (on a computer)
-//! where a deleted file goes and the Mornye that fetches more of it.
+//! Library: the folders it is made of, what it holds, whether lyrics it
+//! lacks are looked up online, and (on a computer) where a deleted file
+//! goes and the Mornye that fetches more of it.
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
@@ -21,8 +22,9 @@ const FOLDER_TEXT_SIZE: f32 = 11.0;
 const REMOVE_ICON_SIZE: f32 = 10.0;
 
 /// Library: the folders it is made of, each with the cell that takes it
-/// out, under the title whose cell adds one; then what it holds; then, on
-/// a computer, where a deleted file goes, and Mornye.
+/// out, under the title whose cell adds one; then what it holds; then
+/// whether lyrics are looked up; then, on a computer, where a deleted file
+/// goes, and Mornye.
 pub(super) fn page(store: Store) -> View {
     let border = move || theme().border;
     let folders = store.select(|model| model.folders.clone());
@@ -59,12 +61,47 @@ pub(super) fn page(store: Store) -> View {
             |folder: &Folder| (folder.id, folder.available),
             move |folder, _| folder_row(store, folder.get_untracked()),
         ))
-        .child(ui::strip(summary).border_b_1().border_color(border));
+        .child(ui::strip(summary).border_b_1().border_color(border))
+        .child(lyrics(store));
     #[cfg(not(target_os = "android"))]
     let page = page
         .child(deletion(store))
         .child(super::mornye::section(store));
     page
+}
+
+/// Whether the lyrics of a song that has none are looked up on LRCLIB as
+/// it plays, and what that sends to whom.
+fn lyrics(store: Store) -> View {
+    use crate::app::lyrics_lookup::Message as LookupMessage;
+
+    let border = move || theme().border;
+    let enabled = store.select(|model| model.lyrics_lookup.enabled());
+    let look_up = move |label, on: bool| {
+        ui::choice(
+            label,
+            move || enabled.get() == on,
+            move || store.dispatch(Message::LyricsLookup(LookupMessage::Chosen(on))),
+        )
+        .border_l_1()
+        .border_color(border)
+    };
+
+    view()
+        .w_full()
+        .child(section_title("Lyrics"))
+        .child(
+            ui::label_column_row("Look up missing lyrics online")
+                .child(look_up("Off", false))
+                .child(look_up("On", true)),
+        )
+        .child(
+            ui::strip(
+                "When on, playing a song without lyrics sends its title, artist, album and length to lrclib.net. Lyrics that are found are saved as an .lrc file beside the song, or in the app where that cannot be done.",
+            )
+            .border_b_1()
+            .border_color(border),
+        )
 }
 
 /// Where a file deleted from a track's menu goes: to the system's trash,
