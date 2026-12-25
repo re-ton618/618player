@@ -387,7 +387,7 @@ mod tests {
                 album: String::new(),
                 year: None,
             }),
-            people: Vec::new(),
+            ..Programme::default()
         });
         let timed = Heard::Timed(Some(Timing {
             track: 1,

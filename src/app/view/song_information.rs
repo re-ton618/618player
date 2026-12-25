@@ -59,6 +59,8 @@ pub(in crate::app) struct Details {
     pub(in crate::app) quality: Vec<SharedString>,
     /// Codec, rate, depth and channels, as tags.
     pub(in crate::app) tags: Vec<SharedString>,
+    /// That a guest of the room it plays in asked for it, and which.
+    pub(in crate::app) added: Option<SharedString>,
     /// What is wrong with what is known of it.
     notice: Option<SharedString>,
     sections: Vec<Section>,
@@ -94,12 +96,12 @@ struct Lead {
 /// written: the current track, or the room's while the playback bar is the
 /// room's ([`room::showing`]).
 pub(in crate::app) fn current_details(model: &Model) -> Option<Details> {
-    if let Some(song) = room::showing(model) {
-        return Some(Details::of_room(song, &model.room));
-    }
-    model
-        .current_track()
-        .map(|track| Details::of(track, model.dates))
+    let mut details = match room::showing(model) {
+        Some(song) => Details::of_room(song, &model.room),
+        None => Details::of(model.current_track()?, model.dates),
+    };
+    details.added = room::added_by(model).map(|by| format!("Added by {by}").into());
+    Some(details)
 }
 
 /// Its artwork, empty without one: the current track's, or the cover of
@@ -292,6 +294,7 @@ impl Details {
             codec,
             quality,
             tags,
+            added: None,
             notice: notice.map(SharedString::from),
             sections: sections
                 .into_iter()
@@ -591,6 +594,11 @@ fn identity(details: &Details) -> View {
         }))
         .when_some(details.album.clone(), |lines, album| {
             lines.child(cut(album, BYLINE_TEXT_SIZE, FontWeight::NORMAL, || {
+                theme().muted_foreground
+            }))
+        })
+        .when_some(details.added.clone(), |lines, added| {
+            lines.child(cut(added, BYLINE_TEXT_SIZE, FontWeight::NORMAL, || {
                 theme().muted_foreground
             }))
         })

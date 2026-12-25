@@ -17,6 +17,8 @@ use super::duplicates::{self, Merge, Merged, Removal};
 use super::identity::{IdentityIndex, TrackIdentity};
 use super::features;
 use super::listens::{self, Moment};
+use super::lrclib::{self, Found, Lookup};
+use super::lyrics;
 use super::metadata::{self, MetadataJob};
 use super::mixes::{self, Mixes};
 use super::scanner::{self, DiscoveredTrack, is_within};
@@ -356,6 +358,15 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
                 left: edits.into_iter(),
                 taken_up: Vec::new(),
             }),
+            LibraryCommand::FindLyricsLookup(track) => match self.lyrics_lookup(track) {
+                Ok(lookup) => self.emit(LibraryEvent::LyricsLookup { track, lookup }),
+                Err(error) => self.fail(error),
+            },
+            LibraryCommand::KeepLyricsLookup { track, lookup } => {
+                if let Err(error) = self.keep_lyrics_lookup(track, &lookup) {
+                    self.fail(error);
+                }
+            }
         }
     }
 
@@ -368,6 +379,32 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<E> {
         if !told.is_empty() {
             self.emit(LibraryEvent::Opinions(told));
         }
+    }
+
+    /// What was kept of looking up the lyrics of `track`: the words in the
+    /// `.lrc` beside it, which may have been put there after the app looked
+    /// for one, else what the database has.
+    fn lyrics_lookup(&self, track: i64) -> CacheResult<Option<Lookup>> {
+        let beside = || {
+            let (written, _) = lyrics::beside(&self.cache.track(track)?.path)?;
+            Some(Lookup::beside(written))
+        };
+        Ok(beside().or(lrclib::kept(self.cache.connection(), track)?))
+    }
+
+    /// Keeps what came of looking up the lyrics of `track`, as
+    /// [`LibraryCommand::KeepLyricsLookup`] says.
+    fn keep_lyrics_lookup(&self, id: i64, lookup: &Lookup) -> CacheResult<()> {
+        let Some(track) = self.cache.track(id) else {
+            return Ok(());
+        };
+        if let Found::Words(words) = &lookup.found
+            && lyrics::put_beside(&track.path, words)
+        {
+            return Ok(());
+        }
+        lrclib::keep(self.cache.connection(), id, lookup)?;
+        Ok(())
     }
 
     /// Tells the app the library's duplicates as they are now.
@@ -879,6 +916,8 @@ mod tests {
         written: Vec<TagsWritten>,
         /// How far it told the writing was: how many done, of how many.
         writing: Vec<(usize, usize)>,
+        /// What it last told it kept of looking up a track's lyrics.
+        lookup: Option<Option<Lookup>>,
     }
 
     impl Following {
@@ -922,6 +961,7 @@ mod tests {
                 held: None,
                 written: Vec::new(),
                 writing: Vec::new(),
+                lookup: None,
             }
         }
 
@@ -987,6 +1027,7 @@ mod tests {
                 LibraryEvent::Held { ticket, tracks } => self.held = Some((ticket, tracks)),
                 LibraryEvent::TagsWritten(written) => self.written.extend(written),
                 LibraryEvent::TagsWriting { done, total } => self.writing.push((done, total)),
+                LibraryEvent::LyricsLookup { lookup, .. } => self.lookup = Some(lookup),
                 LibraryEvent::Complete
                 | LibraryEvent::Stats(_)
                 | LibraryEvent::Exported(_)
@@ -2066,6 +2107,108 @@ mod tests {
             tag.save_to_path(path, WriteOptions::default()).unwrap();
         }
         paths
+    }
+
+    #[test]
+    fn lyrics_that_are_looked_up_go_beside_the_song_or_else_in_the_database() {
+        let (home, music) = music();
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| all_read(library, 4));
+        let (song, blank) = (music.join("first/1.wav"), music.join("first/2.wav"));
+        let id = |library: &Following, path: &Path| {
+            library.tracks.values().find(|track| track.path == path).unwrap().id
+        };
+        let (song_id, blank_id) = (id(&library, &song), id(&library, &blank));
+        let mut track = library.tracks[&song_id].clone();
+        track.artist = Some("Someone".to_owned());
+        track.duration_ms = Some(180_000);
+        let question = lrclib::Question::of(&track).unwrap();
+        let lookup = |found| Lookup::new(question.clone(), found, 5_000);
+        let words = || Found::Words("[00:01.00]Hello\n".to_owned());
+        let kept = |library: &mut Following, track: i64| {
+            library.lookup = None;
+            library.send(LibraryCommand::FindLyricsLookup(track));
+            library.until_told("the lookup", |library| library.lookup.is_some());
+            library.lookup.take().unwrap()
+        };
+        let keep = |library: &Following, track: i64, found| {
+            library.send(LibraryCommand::KeepLyricsLookup {
+                track,
+                lookup: lookup(found),
+            });
+        };
+
+        // Nothing is known, then that there is nothing.
+        assert_eq!(kept(&mut library, song_id), None);
+        for found in [Found::Nothing, Found::Instrumental] {
+            keep(&library, song_id, found.clone());
+            assert_eq!(kept(&mut library, song_id), Some(lookup(found)));
+        }
+
+        // Words go beside the song, and are found there from then on.
+        keep(&library, song_id, words());
+        assert_eq!(kept(&mut library, song_id).unwrap().found, words());
+        let beside = song.with_extension("lrc");
+        assert_eq!(fs::read_to_string(&beside).unwrap(), "[00:01.00]Hello\n");
+        assert_eq!(lrclib_rows_with_words(home.path()), 0);
+
+        // Where a file is in the way it stays, and the words are kept.
+        let in_the_way = blank.with_extension("lrc");
+        fs::write(&in_the_way, "").unwrap();
+        keep(&library, blank_id, words());
+        assert_eq!(kept(&mut library, blank_id), Some(lookup(words())));
+        assert_eq!(fs::read_to_string(&in_the_way).unwrap(), "");
+        // A track the library does not know keeps nothing, and fails
+        // nothing.
+        keep(&library, 999, words());
+        assert_eq!(kept(&mut library, 999), None);
+
+        // Still so at the next launch.
+        library.stop();
+        let mut library = Following::start(home.path(), &music);
+        assert_eq!(kept(&mut library, blank_id), Some(lookup(words())));
+        library.stop();
+    }
+
+    fn lrclib_rows_with_words(home: &Path) -> i64 {
+        rusqlite::Connection::open(home.join("library.sqlite3"))
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM lyrics_lookups WHERE words IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lyrics_for_a_song_in_a_read_only_folder_are_kept_in_the_database() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (home, music) = music();
+        let mut library = Following::start(home.path(), &music);
+        library.until("the first scan", |library| all_read(library, 4));
+        let folder = music.join("first");
+        let of_it = library.tracks.values().find(|track| track.path.starts_with(&folder));
+        let mut track = of_it.unwrap().clone();
+        track.artist = Some("Someone".to_owned());
+        track.duration_ms = Some(180_000);
+        let words = Found::Words("Hello\n".to_owned());
+        let lookup = Lookup::new(lrclib::Question::of(&track).unwrap(), words, 5_000);
+
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        library.send(LibraryCommand::KeepLyricsLookup {
+            track: track.id,
+            lookup: lookup.clone(),
+        });
+        library.send(LibraryCommand::FindLyricsLookup(track.id));
+        library.until_told("the lookup", |library| library.lookup.is_some());
+        let beside = track.path.with_extension("lrc").exists();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!beside);
+        assert_eq!(library.lookup.take().unwrap(), Some(lookup));
+        library.stop();
     }
 
     fn all_read(library: &Following, files: usize) -> bool {

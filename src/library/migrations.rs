@@ -18,6 +18,7 @@ const MIGRATIONS: &[Migration] = &[
     track_identifiers,
     dismissed_duplicates,
     track_features,
+    lyrics_lookups,
     opinions,
 ];
 
@@ -226,7 +227,23 @@ fn track_features(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
-/// Step 8: what the user thinks of each track (`super::opinion`): whether
+/// Step 8: what came of looking up the lyrics of tracks that have none
+/// (`super::lrclib`): when it was asked and what, and the words where they
+/// could not be put beside the song. A row without words says there were
+/// none to find, so that it is not asked at every play.
+fn lyrics_lookups(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "CREATE TABLE lyrics_lookups (
+             track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+             asked_at INTEGER NOT NULL,
+             query TEXT NOT NULL,
+             instrumental INTEGER NOT NULL,
+             words TEXT
+         );",
+    )
+}
+
+/// Step 9: what the user thinks of each track (`super::opinion`): whether
 /// it is a favourite, and its stars, 1 to 5, NULL without any. Beside each
 /// is when it last changed, taking it back included, in milliseconds since
 /// 1970; NULL while it never did.

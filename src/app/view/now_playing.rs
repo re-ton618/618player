@@ -89,6 +89,8 @@ fn lyrics() -> impl IntoElement {
         Shown::Missing => notice(
             "No lyrics for this track. Add them to its tags, or put an .lrc file of the same name beside it.",
         ),
+        Shown::LookingUp => notice("Looking for lyrics on LRCLIB\u{2026}"),
+        Shown::Instrumental => notice("This track is instrumental, says LRCLIB."),
         Shown::Unsent => notice("No lyrics came with this track."),
         Shown::Ready(lyrics) => lines(store, lyrics, seeks.get()).into_element(),
     }

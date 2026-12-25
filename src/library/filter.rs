@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use super::catalog::compare_in_album;
-use super::Track;
+use super::{Search, Track};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SortColumn {
@@ -58,11 +58,11 @@ pub(crate) fn matching_track_indices(
     sort_column: SortColumn,
     sort_direction: SortDirection,
 ) -> Vec<usize> {
-    let query = query.trim().to_lowercase();
+    let search = Search::of(query);
     let mut indices: Vec<_> = tracks
         .iter()
         .enumerate()
-        .filter_map(|(index, track)| matches(track, &query).then_some(index))
+        .filter_map(|(index, track)| matches(track, &search).then_some(index))
         .collect();
 
     indices.sort_unstable_by(|&left_index, &right_index| {
@@ -81,10 +81,10 @@ pub(crate) fn matching_in_order(
     positions: impl IntoIterator<Item = usize>,
     query: &str,
 ) -> Vec<usize> {
-    let query = query.trim().to_lowercase();
+    let search = Search::of(query);
     positions
         .into_iter()
-        .filter(|&position| matches(&tracks[position], &query))
+        .filter(|&position| matches(&tracks[position], &search))
         .collect()
 }
 
@@ -105,9 +105,9 @@ pub(crate) fn album_track_indices(tracks: &[Track], identity: &str) -> Vec<usize
     indices
 }
 
-/// The track is there and matches `query`, lowercased and trimmed.
-fn matches(track: &Track, query: &str) -> bool {
-    track.present && (query.is_empty() || track.search_key().contains(query))
+/// The track is there and `search` finds it.
+fn matches(track: &Track, search: &Search) -> bool {
+    track.present && search.finds(track)
 }
 
 fn compare_tracks(
@@ -401,6 +401,31 @@ mod tests {
         assert_eq!(found("BAROQUE"), [2]);
         assert_eq!(found("telemann"), [3]);
         assert_eq!(found(""), [1, 3, 2]);
+    }
+
+    #[test]
+    fn a_search_without_accents_or_punctuation_finds_songs_and_leaves_their_order() {
+        let tracks = [
+            track(1, "Svefn-g-englar", Some("Sigur Rós"), None),
+            track(2, "Ágætis byrjun", Some("Sigur Rós"), None),
+            track(3, "T.N.T.", Some("AC/DC"), None),
+            track(4, "Zebra", Some("Other"), None),
+        ];
+        let found = |query: &str| {
+            ids(
+                &tracks,
+                matching_track_indices(&tracks, query, SortColumn::Title, SortDirection::Ascending),
+            )
+        };
+        // "Á" still sorts after "z".
+        assert_eq!(found("sigur ros"), [1, 2]);
+        assert_eq!(found(""), [1, 3, 4, 2]);
+        assert_eq!(found("svefn g englar"), [1]);
+        assert_eq!(found("agaetis"), [2]);
+        assert_eq!(found("acdc"), [3]);
+        assert_eq!(found("ac dc"), [3]);
+        assert_eq!(found("tnt"), [3]);
+        assert_eq!(matching_in_order(&tracks, [3, 2, 1, 0], "sigur ros"), [1, 0]);
     }
 
     #[test]
