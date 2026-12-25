@@ -881,9 +881,9 @@ mod tests {
         // A filter is of the songs, once it says something.
         search(&mut app, "title:");
         assert_eq!(listed(&app), ["empty/ 0", "music/ 7"]);
-        search(&mut app, "title:middle plays:0");
+        search(&mut app, "title:003 plays:0");
         assert_eq!(listed(&app), ["music/ 7"]);
-        search(&mut app, "title:middle plays:1");
+        search(&mut app, "title:003 plays:1");
         assert_eq!(notice(&app), Some("Nothing in here matches the search."));
     }
 
