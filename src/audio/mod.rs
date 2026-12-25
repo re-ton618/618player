@@ -102,10 +102,35 @@ pub(crate) enum Command {
     },
     /// The volume, in percent.
     Volume(u8),
+    /// How far the sound is held down from outside the app, whatever the
+    /// volume. What plays goes on: a host's guests hear it still.
+    Hush(Hush),
     /// What the equalizer plays from now on.
     Equalizer(equalizer::Curve),
     /// Drops the loaded file.
     Stop,
+}
+
+/// How far a call or another app holds the sound down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Hush {
+    #[default]
+    Off,
+    /// Something short is said over it.
+    Lowered,
+    Silent,
+}
+
+impl Hush {
+    /// The factor it scales the samples by, on top of the volume's.
+    /// Lowered, by the 14 dB Android lowers other players by.
+    fn gain(self) -> f32 {
+        match self {
+            Self::Off => 1.0,
+            Self::Lowered => 0.2,
+            Self::Silent => 0.0,
+        }
+    }
 }
 
 /// What the engine reports of the file that is heard: the one loaded or

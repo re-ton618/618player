@@ -69,7 +69,7 @@ fn pairing(store: Store) -> View {
                 "Keep Mornye open in the tray or CLI. Use \u{201c}Mornye on your phone\u{201d} \
                  to add 618 Player as a client by pairing 618 Player as a phone. Input the \
                  phone pairing code in 618 Player, and it'll use the default settings to \
-                 fetch tracks.",
+                 fetch tracks. Pairing takes Mornye 5.6.0 or newer.",
             )
             .border_b_1()
             .border_color(border),

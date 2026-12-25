@@ -476,6 +476,7 @@ impl Store {
                 Effect::LoadLyrics(lyrics::Request { request_id, path }) => {
                     self.load_lyrics(path, request_id);
                 }
+                Effect::LyricsLookup(work) => super::lyrics_lookup::carry_out(*self, work),
                 Effect::ScrollToTop(listing) => {
                     self.list(listing).scroll_to_offset(px(0.0), false);
                 }
@@ -526,6 +527,22 @@ impl Store {
                 Effect::FetchInMornye(found) => {
                     self.ask_mornye(true, move || mornye::fetch(&found), Message::MornyeQueued);
                 }
+                Effect::SearchForRoom { get, query } => self.ask_mornye(
+                    false,
+                    move || mornye::search(&query),
+                    move |found| {
+                        let searched = super::room::getting::Message::Searched { get, found };
+                        Message::Room(super::room::Message::Get(searched))
+                    },
+                ),
+                Effect::FetchForRoom { get, found } => self.ask_mornye(
+                    true,
+                    move || mornye::fetch(&found),
+                    move |queued| {
+                        let asked = super::room::getting::Message::Asked { get, queued };
+                        Message::Room(super::room::Message::Get(asked))
+                    },
+                ),
                 Effect::WatchMornye(after) => self.ask_mornye(
                     false,
                     move || {

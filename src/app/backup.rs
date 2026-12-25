@@ -65,8 +65,9 @@ struct File {
 
 /// The settings' files, and whether a friend may take each up. Left out:
 /// the session (its tracks are this library's), what played in rooms, the
-/// Mornye paired with (its key), and whether debug information is
-/// collected.
+/// Mornye paired with (its key), whether debug information is collected,
+/// and whether lyrics are looked up online: only its own switch says that
+/// what plays may be sent, so that nothing taken up here turns it on.
 const FILES: [File; 20] = [
     File {
         name: "theme-v1.txt",
@@ -574,6 +575,32 @@ mod tests {
                     file=dates-v1.txt 4\na\r\nb\r\n";
         let bundle = read(text).unwrap();
         assert_eq!(bundle.files, [("dates-v1.txt", "a\nb\n".to_owned())]);
+    }
+
+    #[test]
+    fn no_backup_and_no_share_carries_or_turns_on_the_lyrics_lookup() {
+        let home = tempdir().unwrap();
+        let name = "lyrics-lookup-v1.txt";
+        let on = "618player-lyrics-lookup-v1\nonline=on\n";
+        fs::write(home.path().join(name), on).unwrap();
+        for kind in [Kind::Backup, Kind::Share] {
+            assert!(!collect_from(home.path(), kind, &[]).contains("lyrics-lookup"));
+
+            // One that was made to carry it all the same.
+            let made = format!(
+                "{HEADER}\nkind={}\nfile={name} {}\n{on}\n",
+                kind.slug(),
+                on.len()
+            );
+            let code = format!("{SHARE_PREFIX}{}", encode(made.as_bytes()));
+            for text in [made, code] {
+                let bundle = read(&text).unwrap();
+                assert_eq!(bundle.files, []);
+                let to = tempdir().unwrap();
+                write_files(to.path(), &bundle).unwrap();
+                assert!(!to.path().join(name).exists());
+            }
+        }
     }
 
     #[test]

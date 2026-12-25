@@ -632,6 +632,21 @@ mod tests {
     }
 
     #[test]
+    fn a_feed_at_no_volume_is_silent_and_still_taken_at_its_pace() {
+        let (mut renderer, shared) = renderer();
+        let feed = feed(&shared, 1.0);
+        let mut out = vec![0.0_f32; 2_400 * FORMAT.channels];
+        renderer.render(&mut out);
+
+        shared.gain.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        renderer.render(&mut out);
+        renderer.render(&mut out);
+
+        assert!(out.iter().all(|&sample| sample == 0.0));
+        assert_eq!(feed.played_frames(), 3 * 2_400);
+    }
+
+    #[test]
     fn a_feed_tells_which_of_its_frames_is_heard_when() {
         let (mut renderer, shared) = renderer();
         let feed = feed(&shared, 0.5);

@@ -33,7 +33,7 @@ use nsh_core::prelude::*;
 use super::dates::Hours;
 use super::store::Store;
 use super::view::time_left;
-use super::{Effect, Model, room};
+use super::{Effect, Model, interruption, room};
 use crate::audio;
 
 /// How long what sounds takes to fade out before the timer is due, or the
@@ -201,13 +201,8 @@ fn look(model: &mut Model, now_ms: i64) -> Vec<Effect> {
     let volume = model.playback.volume();
     if left_ms <= 0 {
         model.sleep_timer.armed = None;
-        // The bar's own pause, and only of what sounds: pressed on a
-        // silent player it would start it.
-        let mut effects = if room::sounding(model) {
-            model.handle(super::Message::PlayPausePressed)
-        } else {
-            Vec::new()
-        };
+        // What a call paused is not to play on after it either.
+        let mut effects = interruption::update(model, interruption::Message::StayPaused);
         effects.extend(model.sleep_timer.restore(volume));
         if model.sleep_timer.action == Action::Close {
             effects.push(Effect::Quit);
@@ -621,6 +616,21 @@ mod tests {
     }
 
     #[test]
+    fn a_timer_due_during_a_call_keeps_what_the_call_paused_paused() {
+        let mut app = app();
+        let _ = super::super::update(&mut app, PLAY_PAUSE);
+        let _ = send(&mut app, Message::Set(When::In(1)));
+        let call = |app: &mut Model, message| {
+            super::super::update(app, super::super::Message::Interruption(message))
+        };
+        let _ = call(&mut app, interruption::Message::Interrupted);
+        assert!(!playing(&app));
+        assert!(commands(&tick_at(&mut app, 60_000)).is_empty());
+        let _ = call(&mut app, interruption::Message::Restored);
+        assert!(!playing(&app));
+    }
+
+    #[test]
     fn a_new_timer_takes_the_place_of_the_old_and_a_cancelled_one_is_gone() {
         let mut app = app();
         let _ = super::super::update(&mut app, PLAY_PAUSE);
@@ -761,7 +771,7 @@ mod tests {
                 album: String::new(),
                 year: None,
             }),
-            people: Vec::new(),
+            ..Programme::default()
         });
         let folder = tempfile::tempdir().unwrap();
         let source = Arriving::create(folder.path().join("1"), 1_000).unwrap();

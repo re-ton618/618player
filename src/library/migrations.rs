@@ -18,6 +18,7 @@ const MIGRATIONS: &[Migration] = &[
     track_identifiers,
     dismissed_duplicates,
     track_features,
+    lyrics_lookups,
     track_loudness,
 ];
 
@@ -226,7 +227,23 @@ fn track_features(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
-/// Step 8: how loud each song was measured to be
+/// Step 8: what came of looking up the lyrics of tracks that have none
+/// (`super::lrclib`): when it was asked and what, and the words where they
+/// could not be put beside the song. A row without words says there were
+/// none to find, so that it is not asked at every play.
+fn lyrics_lookups(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "CREATE TABLE lyrics_lookups (
+             track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+             asked_at INTEGER NOT NULL,
+             query TEXT NOT NULL,
+             instrumental INTEGER NOT NULL,
+             words TEXT
+         );",
+    )
+}
+
+/// Step 9: how loud each song was measured to be
 /// ([`crate::audio::loudness`]), for playing songs as loud as each other
 /// where their tags do not say how, in a table of its own as the analysis
 /// has: the tags' gains stay the tags'. The blocks are what an album's

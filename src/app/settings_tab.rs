@@ -5,7 +5,8 @@
 /// and the page of sections it shows on the right.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Category {
-    /// The folders the library is made of, and what it holds.
+    /// The folders the library is made of, what it holds, and whether
+    /// lyrics it lacks are looked up online.
     #[default]
     Library,
     /// What the queue does at its end, and the volume.
@@ -68,7 +69,7 @@ impl Category {
     /// for one (a phone's index of the categories).
     pub(super) const fn summary(self) -> &'static str {
         match self {
-            Self::Library => "The folders your music is in, and what they hold.",
+            Self::Library => "The folders your music is in, what they hold, and missing lyrics.",
             Self::Playback => "Shuffle, repeat, the volume, ReplayGain, and when a track counts as played.",
             Self::Lists => "How rows and dates read, and the columns of each list.",
             Self::Albums => "Cover size and order of the albums, and the open album's cover.",

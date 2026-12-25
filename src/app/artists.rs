@@ -14,7 +14,7 @@ use nsh_core::prelude::SharedString;
 
 use super::albums::Size;
 use super::thumbnails::Source;
-use crate::library::{Track, VARIOUS_ARTISTS};
+use crate::library::{Search, Track, VARIOUS_ARTISTS};
 
 type StoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -318,17 +318,14 @@ impl State {
             plays: u64,
         }
 
-        let query = query.trim().to_lowercase();
+        let search = Search::of(query);
         let crediting = Crediting::of(&self.preferences);
         let mut found: Vec<Found> = Vec::new();
         for artist in credited(tracks, &crediting) {
             let songs: Vec<&Track> = artist.positions.iter().map(|&at| &tracks[at]).collect();
-            let matches = query.is_empty()
-                || artist.key.contains(&query)
-                || songs
-                    .iter()
-                    .any(|track| track.search_key().contains(&query));
-            if !matches {
+            // Their name is in the tags of each of their songs, so what
+            // finds it finds those.
+            if !songs.iter().any(|track| search.finds(track)) {
                 continue;
             }
             found.push(Found {
@@ -912,6 +909,27 @@ mod tests {
         assert_eq!(names(&mut state, &tracks, " EELS "), ["The Eels"]);
         assert_eq!(names(&mut state, &tracks, "cyan"), ["Cy & Di"]);
         assert!(names(&mut state, &tracks, "nobody").is_empty());
+    }
+
+    #[test]
+    fn an_artist_is_found_without_the_accents_and_punctuation_of_their_name_or_songs() {
+        let tracks = [
+            song(1, "Svefn-g-englar", "Sigur Rós", "Ágætis byrjun", 1999),
+            song(2, "T.N.T.", "AC/DC", "", 1975),
+            song(3, "Hunter (feat. Ólöf)", "Björk", "", 1997),
+            song(4, "Pardon", "!!!", "", 2007),
+        ];
+        let mut state = State::default();
+        let mut found = |query: &str| names(&mut state, &tracks, query);
+        for query in ["sigur ros", "Sigur Rós", "agaetis", "svefn g englar"] {
+            assert_eq!(found(query), ["Sigur Rós"], "{query}");
+        }
+        for query in ["acdc", "ac dc", "AC/DC"] {
+            assert_eq!(found(query), ["AC/DC"], "{query}");
+        }
+        // A guest a title names, beside whose song it is.
+        assert_eq!(found("olof"), ["Björk", "Ólöf"]);
+        assert_eq!(found("!!!"), ["!!!"]);
     }
 
     #[test]

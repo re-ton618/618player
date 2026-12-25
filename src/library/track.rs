@@ -4,6 +4,8 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::search;
+
 /// What an album without an album artist of its own is filed under, once
 /// its tracks disagree about who made it.
 pub(crate) const VARIOUS_ARTISTS: &str = "Various Artists";
@@ -183,6 +185,9 @@ pub(crate) struct Fields {
     title_end: usize,
     artist_end: usize,
     album_end: usize,
+    /// The search key folded, for a search to pass over accents and
+    /// punctuation ([`super::search`]).
+    search_text: Box<str>,
     album_identity: Box<str>,
 }
 
@@ -240,6 +245,7 @@ impl Track {
             title_end: 0,
             artist_end: 0,
             album_end: 0,
+            search_text: Box::default(),
             album_identity: Box::default(),
         };
         fields.set_metadata(metadata);
@@ -297,6 +303,10 @@ impl Fields {
 
     pub(crate) fn search_key(&self) -> &str {
         &self.search_key
+    }
+
+    pub(super) fn search_text(&self) -> &str {
+        &self.search_text
     }
 
     pub(crate) fn title_key(&self) -> &str {
@@ -362,11 +372,15 @@ impl Fields {
             lowered(&self.album_artist),
             lowered(&self.genre),
             lowered(&self.composer),
-            self.relative_path.to_string_lossy().to_lowercase(),
         ] {
             key.push('\n');
             key.push_str(&rest);
         }
+        let tags_end = key.len();
+        key.push('\n');
+        key.push_str(&self.relative_path.to_string_lossy().to_lowercase());
+        let (tags, path) = key.split_at(tags_end);
+        self.search_text = search::text_of(tags, path).into_boxed_str();
         self.search_key = key.into_boxed_str();
         self.album_identity = album_identity(self).into_boxed_str();
     }

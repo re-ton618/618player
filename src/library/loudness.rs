@@ -1,6 +1,6 @@
 //! How loud each song was measured to be ([`crate::audio::loudness`]),
 //! kept in the library database in a table of its own
-//! ([`super::migrations`], step 8) and never written to the files; and the
+//! ([`super::migrations`], step 9) and never written to the files; and the
 //! gains that come of it, a song's and its album's.
 //!
 //! Only songs without loudness tags are measured, as it takes every frame

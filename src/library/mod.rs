@@ -17,6 +17,8 @@ mod identity;
 mod leveling;
 mod listens;
 mod loudness;
+/// The lyrics of a song that has none, as LRCLIB answers for them.
+pub(crate) mod lrclib;
 mod lyrics;
 mod metadata;
 mod migrations;
@@ -26,6 +28,7 @@ pub(crate) mod received;
 #[cfg(test)]
 mod scale;
 mod scanner;
+mod search;
 mod service;
 mod stats;
 pub(crate) mod tag_writer;
@@ -41,9 +44,7 @@ pub(crate) use artwork::{data_uri_thumbnail, load_embedded_cover, load_embedded_
 pub(crate) use artwork::load_embedded_picture;
 pub(crate) use artwork::{jpeg_data_uri, load_embedded_jpeg};
 pub(crate) use catalog::{Album, Catalog};
-pub(crate) use lyrics::{Lyrics, load as load_lyrics};
-#[cfg(test)]
-pub(crate) use lyrics::parse as parse_lyrics;
+pub(crate) use lyrics::{Lyrics, MOST_LINE, MOST_LINES, load as load_lyrics, parse as parse_lyrics};
 pub(crate) use filter::{
     SortColumn, SortDirection, album_track_indices, matching_in_order, matching_track_indices,
 };
@@ -55,6 +56,7 @@ pub(crate) use leveling::{Gains, Leveling};
 pub(crate) use listens::{Listen, ListenEnd, Moment};
 pub(crate) use scanner::modified_ns;
 pub(crate) use mixes::{Awaited, Mix, Mixes, Rule};
+pub(crate) use search::Search;
 pub(crate) use service::Library;
 pub(crate) use stats::{Bar, Entry, Period, Report};
 pub(crate) use track::{MetadataState, ReplayGain, Track, TrackUpdate, VARIOUS_ARTISTS};
@@ -172,6 +174,16 @@ pub(crate) enum LibraryCommand {
     /// back as [`LibraryEvent::TagsWritten`], after the tracks that were
     /// written are told as changed. Their tags are read again at once.
     WriteTags(Vec<TagEdit>),
+    /// Looks for what was kept of looking up the lyrics of this track, told
+    /// back as [`LibraryEvent::LyricsLookup`].
+    FindLyricsLookup(i64),
+    /// Keeps what came of looking up the lyrics of the track: words in an
+    /// `.lrc` beside its file, or in the database when that cannot be made;
+    /// that there are none, in the database.
+    KeepLyricsLookup {
+        track: i64,
+        lookup: lrclib::Lookup,
+    },
 }
 
 /// What to change of the tags of one track's file.
@@ -244,6 +256,11 @@ pub(crate) enum LibraryEvent {
     /// What became of every edit of a [`LibraryCommand::WriteTags`], in
     /// the order they were asked.
     TagsWritten(Vec<TagsWritten>),
+    /// What was kept of looking up the lyrics of a track, or none.
+    LyricsLookup {
+        track: i64,
+        lookup: Option<lrclib::Lookup>,
+    },
     Failed(String),
 }
 
