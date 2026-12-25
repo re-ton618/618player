@@ -432,6 +432,26 @@ impl Cache {
     /// that has its listens too; the tracks that changed though nobody
     /// named them are given back.
     pub(super) fn keep_opinions(&mut self, said: &[(i64, Opinion)]) -> CacheResult<Vec<i64>> {
+        self.keep_said(said, |opinion| opinion)
+    }
+
+    /// As [`Self::keep_opinions`], of what another device said: nothing
+    /// counts as said later than `now_ms`, neither there nor here.
+    pub(super) fn settle_opinions(
+        &mut self,
+        said: &[(i64, Opinion)],
+        now_ms: i64,
+    ) -> CacheResult<Vec<i64>> {
+        self.keep_said(said, |opinion| opinion.held_to(now_ms))
+    }
+
+    /// Keeps the later word of what is known and what was `said`, each as
+    /// `held` has it.
+    fn keep_said(
+        &mut self,
+        said: &[(i64, Opinion)],
+        held: impl Fn(Opinion) -> Opinion,
+    ) -> CacheResult<Vec<i64>> {
         let mut changed: HashMap<i64, Opinion> = HashMap::new();
         let mut unnamed = Vec::new();
         for &(id, opinion) in said {
@@ -441,7 +461,7 @@ impl Cache {
                     continue;
                 };
                 let known = changed.get(&of).copied().unwrap_or(track.opinion);
-                let latest = known.latest(opinion);
+                let latest = held(known).latest(held(opinion));
                 if latest != known {
                     changed.insert(of, latest);
                     if of != id && !unnamed.contains(&of) {
@@ -2512,9 +2532,19 @@ mod tests {
         assert!(cache.keep_opinions(&[(copy, rated(1, 300))])?.is_empty());
         assert_eq!(cache.track(keep).unwrap().opinion, taken_back);
 
+        // What another device says holds against a word kept here from
+        // before this clock was put right, and is kept as said by now.
+        cache.keep_opinions(&[(other, rated(2, 9_000))])?;
+        assert!(cache.settle_opinions(&[(other, rated(5, 1_000)), (999, rated(1, 1))], 1_000)?.is_empty());
+        assert_eq!(cache.track(other).unwrap().opinion, rated(5, 1_000));
+        cache.settle_opinions(&[(other, rated(3, 9_000))], 2_000)?;
+        assert_eq!(cache.track(other).unwrap().opinion, rated(3, 2_000));
+        assert!(cache.settle_opinions(&[(other, rated(4, 1_999))], 3_000)?.is_empty());
+
         drop(cache);
         let cache = Cache::open_at(&root.join("library.sqlite3"))?;
         assert_eq!(cache.track(keep).unwrap().opinion, taken_back);
+        assert_eq!(cache.track(other).unwrap().opinion, rated(3, 2_000));
         assert_eq!(
             cache.track(copy).unwrap().opinion,
             favourite(false, 200).latest(rated(1, 300))

@@ -181,7 +181,7 @@ pub(super) fn supports_embedded_metadata(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("wma"))
 }
 
-pub(super) fn is_supported_audio(path: &Path) -> bool {
+pub(crate) fn is_supported_audio(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {

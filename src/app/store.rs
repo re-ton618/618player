@@ -10,7 +10,7 @@ use nsh_core::desktop::QuitMode;
 use nsh_core::element::desktop;
 use nsh_core::file_dialog::{FileDialog, FileFilter};
 use nsh_core::prelude::*;
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use super::keybinds::Action;
 use super::room::Message as RoomMessage;
@@ -78,6 +78,10 @@ pub(crate) struct Store {
     room: Stored<Link>,
     /// What shows the room to trusted friends, and looks for theirs.
     friends: Stored<Friends>,
+    /// What carries a sync with another device, from when it is first asked
+    /// for anything until the app closes, and what it tells comes by.
+    sync: Stored<Option<crate::platform::sync::Link>>,
+    sync_events: Stored<UnboundedSender<crate::platform::sync::Event>>,
     /// The covers the lists show beside their tracks.
     thumbnails: Thumbnails,
     /// The covers of the Albums tab's tiles.
@@ -101,6 +105,7 @@ impl Store {
         let (library_events, mut library_reports) = unbounded_channel();
         let (room_events, mut room_reports) = unbounded_channel();
         let (friend_events, mut friend_reports) = unbounded_channel();
+        let (sync_events, mut sync_reports) = unbounded_channel();
         let model = Model::restored();
         // The theme the last run was in, before anything is drawn; a
         // cover's, if it follows the album art, once one is read.
@@ -139,6 +144,8 @@ impl Store {
             session: stored(session::Writer::spawn()),
             room: stored(link),
             friends: stored(friends),
+            sync: stored(None),
+            sync_events: stored(sync_events),
             thumbnails: Thumbnails::new(Limits::ROWS),
             album_covers: Thumbnails::new(Limits::TILES),
             waveforms: Waveforms::new(),
@@ -165,6 +172,11 @@ impl Store {
                 store.dispatch(Message::Friends(super::friends::Message::Told(event)));
             }
         });
+        spawn(async move {
+            while let Some(event) = sync_reports.recv().await {
+                store.dispatch(Message::Sync(super::sync::Message::Linked(event)));
+            }
+        });
         // What a run that was killed left of its rooms' files.
         let _ = std::thread::Builder::new()
             .name("room-files".to_owned())
@@ -177,6 +189,8 @@ impl Store {
         super::smart::bind(store);
         super::tag_saves::bind(store);
         super::links::bind(store);
+        #[cfg(target_os = "android")]
+        super::sync::bind(store);
         store.request_audio_access();
         store.follow_artwork(drawn_theme);
         // A newer version, at launch and then as often as the user chose;
@@ -840,6 +854,7 @@ impl Store {
                 Effect::RemoveDuplicateFiles { removals, mode } => {
                     self.remove_duplicate_files(removals, mode);
                 }
+                Effect::Sync(work) => self.work_on_sync(work),
                 Effect::BackUp {
                     folders,
                     playlists,
@@ -1028,6 +1043,38 @@ impl Store {
                 super::duplicates::Message::FilesRemoved { gone, left },
             ));
         });
+    }
+
+    /// Does what a sync asks for: the link's part at once, and what takes
+    /// its time with a large library off the UI thread.
+    fn work_on_sync(&self, work: super::sync::Work) {
+        use super::sync::{work as done, Message as SyncMessage, Work};
+
+        let store = *self;
+        match work {
+            Work::Link(command) => {
+                let events = self.sync_events.with(|events| events.clone());
+                let link = || super::sync::spawn_link(move |event| events.send(event).is_ok());
+                self.sync.with(|there| there.get_or_insert_with(link).send(command));
+            }
+            Work::Wait { turn, after } => {
+                set_timeout(after, move || store.dispatch(Message::Sync(SyncMessage::Waited(turn))));
+            }
+            Work::Finish => {
+                if let Some(link) = self.sync.replace(None) {
+                    link.finish();
+                }
+            }
+            work => {
+                spawn(async move {
+                    match blocking(move || done(work)).await {
+                        Ok(Some(message)) => store.dispatch(Message::Sync(message)),
+                        Ok(None) => {}
+                        Err(error) => crate::platform::report_error(&format!("Sync failed: {error}")),
+                    }
+                });
+            }
+        }
     }
 
     /// Reads the artwork embedded in the file at `path` off the UI thread,

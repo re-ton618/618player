@@ -206,6 +206,8 @@ pub(crate) struct Field<P> {
     pub(crate) select_on_focus: bool,
     /// It has a left edge, as the cells of a [`label_column_row`] have.
     pub(crate) edged: bool,
+    /// Digits are typed: a phone's keyboard has them alone.
+    pub(crate) digits: bool,
 }
 
 /// A text field cell of a row on `card`: it fills what the row has left,
@@ -234,7 +236,9 @@ pub(crate) fn field<P: IntoReactive<String>>(
     } else {
         input
     };
+    let keyboard = if of.digits { KeyboardType::Number } else { KeyboardType::Default };
     let input = input
+        .keyboard_type(keyboard)
         .max_length(of.most)
         .placeholder(of.placeholder)
         .placeholder_color(|| color(tokens::text_faint()))

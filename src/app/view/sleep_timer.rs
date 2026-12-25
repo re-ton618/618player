@@ -175,6 +175,7 @@ fn entry(
         auto_focus: false,
         select_on_focus: false,
         edged: true,
+        digits: false,
     };
 
     ui::label_column_row(name)

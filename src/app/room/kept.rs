@@ -8,21 +8,14 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use crate::names::{self, clean};
+
 /// The folder kept tracks go in, in the library's first folder.
 pub(super) const FOLDER: &str = "Listen Together";
 /// What a track that says no name of its own is kept as.
 const NAMELESS: &str = "Track";
-/// The bytes of a kept file's name before its kind, at most: under what
-/// any file system takes, with room for a number behind it.
-const MOST_NAME: usize = 120;
 /// How many files of one name are kept apart by a number.
 const MOST_ALIKE: u32 = 99;
-/// What Windows takes for a device whatever follows the name.
-const DEVICES: [&str; 28] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    "COM\u{b9}", "COM\u{b2}", "COM\u{b3}", "LPT\u{b9}", "LPT\u{b2}", "LPT\u{b3}",
-];
 
 /// What a track by `artist` called `title` is kept as, before its kind:
 /// `Artist - Title`, or the title alone when nobody is named.
@@ -33,40 +26,10 @@ pub(in crate::app) fn file_name(artist: &str, title: &str) -> String {
         (true, false) => title,
         (false, false) => format!("{artist} - {title}"),
     };
-    // Whole characters, as many as fit.
-    let mut end = name.len().min(MOST_NAME);
-    while !name.is_char_boundary(end) {
-        end -= 1;
+    match names::file_name(&name) {
+        name if name.is_empty() => NAMELESS.to_owned(),
+        name => name,
     }
-    // Windows drops the dots and spaces a name ends with, and no system
-    // shows a file whose name starts with a dot.
-    let name = name[..end]
-        .trim_end_matches(['.', ' '])
-        .trim_start_matches(['.', ' ']);
-    let device = name.split('.').next().unwrap_or_default().trim_end();
-    if name.is_empty() {
-        NAMELESS.to_owned()
-    } else if DEVICES.iter().any(|reserved| reserved.eq_ignore_ascii_case(device)) {
-        format!("_{name}")
-    } else {
-        name.to_owned()
-    }
-}
-
-/// `part` on one line, without what parts a path or is no part of a name
-/// on some system, without what turns the way a name is read (a kind
-/// written backwards before the real one), and without the words that are
-/// only dots: what is left of a path that climbs.
-fn clean(part: &str) -> String {
-    let kept = part.chars().map(|c| match c {
-        '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
-        c if c.is_control() || super::steers(c) => ' ',
-        c => c,
-    });
-    let kept: String = kept.collect();
-    let words = kept.split_whitespace();
-    let words = words.filter(|word| !word.chars().all(|c| c == '.'));
-    words.collect::<Vec<_>>().join(" ")
 }
 
 /// A track that is kept: where, and whether it was there already.
@@ -175,7 +138,7 @@ mod tests {
 
         // No longer than a name may be, cut between two characters.
         let long = file_name(&"\u{e9}".repeat(100), &"x".repeat(300));
-        assert!(long.len() <= MOST_NAME && long.starts_with('\u{e9}'));
+        assert!(long.len() <= 120 && long.starts_with('\u{e9}'));
         assert!(long.chars().all(|c| c == '\u{e9}'));
     }
 
