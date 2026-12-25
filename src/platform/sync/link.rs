@@ -479,7 +479,10 @@ impl<'a> Syncing<'a> {
                     Some(incoming) => self.admit(incoming),
                     None => break,
                 },
-                Some(met) = meets.recv() => self.met(met),
+                Some(met) = meets.recv() => {
+                    self.met(met);
+                    continue;
+                }
                 _ = tick.tick() => self.tick(Instant::now()),
             }
             self.tell_devices();
@@ -759,9 +762,20 @@ impl<'a> Syncing<'a> {
         });
     }
 
+    /// Takes what a task tells, and tells the app of the devices when that
+    /// is of one there is a line to. What the network says of any waits for
+    /// the next tick: it may say more than a screen shows.
     fn met(&mut self, met: Met) {
+        if let Met::Seen(seen) = met {
+            return self.saw(seen);
+        }
+        self.met_on_a_line(met);
+        self.tell_devices();
+    }
+
+    fn met_on_a_line(&mut self, met: Met) {
         match met {
-            Met::Seen(seen) => self.saw(seen),
+            Met::Seen(_) => {}
             Met::Reached { connection, dialed } => self.reached(connection, dialed),
             Met::Unreached(device) => self.dial_later(device),
             Met::Said { line, frame } => {
@@ -830,8 +844,18 @@ impl<'a> Syncing<'a> {
         Some(*line.0)
     }
 
+    fn searches(&self) -> bool {
+        #[cfg(test)]
+        if self.setting.alone {
+            return self.searching;
+        }
+        self.search.is_some()
+    }
+
     fn saw(&mut self, seen: Seen) {
         match seen {
+            // Told before the search ended, and come by only now.
+            Seen::Here(_) if !self.searches() => {}
             Seen::Here(found) => {
                 let is_known = self.seen.contains_key(&found.id) || self.paired.has(found.id);
                 if found.id == self.me || !is_known && self.seen.len() >= MOST_SEEN {
@@ -856,8 +880,13 @@ impl<'a> Syncing<'a> {
         }
     }
 
-    /// Has a device that did not answer, or went, dialed again in a while.
+    /// Has a device that did not answer, or went, dialed again in a while:
+    /// one there is an address of. Anyone may connect under any number of
+    /// keys, and none of those leaves anything behind.
     fn dial_later(&mut self, device: DeviceId) {
+        if !self.seen.contains_key(&device) {
+            return;
+        }
         let again = self.dials.get(&device).map_or(FIRST_AGAIN, |dial| dial.again);
         self.dials.insert(
             device,
@@ -1652,5 +1681,37 @@ mod tests {
         let name = |seed| told.iter().find(|told| told.id == device(seed)).unwrap().name.as_str();
         // One that never said a name goes by what there is.
         assert_eq!([name(1), name(2), name(3)], ["Phone", "Tablet", "Phone"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_strangers_do_on_the_network_neither_piles_up_nor_floods_the_screen() {
+        let home = tempfile::tempdir().unwrap();
+        let setting = setting(&home);
+        let told = std::cell::Cell::new(0);
+        let mut emit = |_| {
+            told.set(told.get() + 1);
+            true
+        };
+        let (met, _meets) = channel(1);
+        let mut syncing = Syncing::open("Here".into(), None, &setting, met, &mut emit).await.unwrap();
+        // Those that connect without being found are not dialed back.
+        for seed in 1..200 {
+            syncing.dial_later(device(seed));
+        }
+        assert!(syncing.dials.is_empty());
+
+        // What is told once nobody looks any more is of no use.
+        let here = |name: &str| Met::Seen(Seen::Here(found(device(1), name)));
+        syncing.met(here("Late"));
+        assert!(syncing.seen.is_empty());
+        syncing.searching = true;
+        for name in 0..100 {
+            syncing.met(here(&name.to_string()));
+        }
+        assert_eq!((syncing.seen.len(), told.get()), (1, 0));
+        syncing.tell_devices();
+        assert_eq!(told.get(), 1);
+        syncing.dial_later(device(1));
+        assert_eq!(syncing.dials.len(), 1);
     }
 }
