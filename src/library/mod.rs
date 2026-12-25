@@ -25,7 +25,13 @@ mod metadata;
 mod migrations;
 /// The day's mixes, made of the library, the listens and the analysis.
 pub(crate) mod mixes;
+mod query;
 pub(crate) mod received;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "how rules are kept is for playlists that fill themselves")
+)]
+pub(crate) mod rules;
 #[cfg(test)]
 mod scale;
 mod scanner;
@@ -58,7 +64,7 @@ pub(crate) use leveling::{Gains, Leveling};
 pub(crate) use listens::{Listen, ListenEnd, Moment};
 pub(crate) use scanner::modified_ns;
 pub(crate) use mixes::{Awaited, Mix, Mixes, Rule};
-pub(crate) use search::Search;
+pub(crate) use query::{FILTERS, Search, Typing, quoted, unfinished};
 pub(crate) use service::Library;
 pub(crate) use stats::{Bar, Entry, Period, Report};
 pub(crate) use track::{MetadataState, ReplayGain, Track, TrackUpdate, VARIOUS_ARTISTS};

@@ -377,6 +377,7 @@ impl Cache {
         transaction.commit()?;
         if newly_counted && let Some(track) = self.tracks.get_mut(&id) {
             track.play_count = track.play_count.saturating_add(1);
+            track.last_played_ms = track.last_played_ms.max(Some(listen.started.utc_ms));
         }
         if let Some(listened) = &mut self.listened {
             let (first, counted) = listened.entry(id).or_insert((i64::MAX, 0));
@@ -512,6 +513,14 @@ impl Cache {
         }
         transaction.commit()?;
         let mut changed = Vec::new();
+        for &id in plays.keys() {
+            let last = self.last_played(id)?;
+            if let Some(track) = self.tracks.get_mut(&id)
+                && track.last_played_ms != last
+            {
+                track.last_played_ms = last;
+            }
+        }
         for (id, count) in plays {
             if let Some(track) = self.tracks.get_mut(&id)
                 && track.play_count != count
@@ -528,6 +537,15 @@ impl Cache {
             self.merged_into.insert(from, into);
         }
         Ok(changed)
+    }
+
+    /// When the last listen of track `id` that counted started.
+    fn last_played(&self, id: i64) -> CacheResult<Option<i64>> {
+        Ok(self.connection.query_row(
+            "SELECT MAX(started_at) FROM listens WHERE track_id = ?1 AND counted",
+            [id],
+            |row| row.get(0),
+        )?)
     }
 
     /// The sets of tracks the user said are not duplicates of each other.
@@ -1024,6 +1042,19 @@ impl Cache {
             tracks.insert(track.id, track);
         }
         drop(statement);
+        // Out of the listens each time, so that it is never another than
+        // they tell.
+        let mut statement = self.connection.prepare(
+            "SELECT track_id, MAX(started_at) FROM listens WHERE counted GROUP BY track_id",
+        )?;
+        let last_played = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        for row in last_played {
+            let (id, last): (i64, i64) = row?;
+            if let Some(track) = tracks.get_mut(&id) {
+                track.last_played_ms = Some(last);
+            }
+        }
+        drop(statement);
         (self.tracks, self.by_path, self.by_identity) = (tracks, by_path, by_identity);
         Ok(())
     }
@@ -1451,10 +1482,13 @@ mod tests {
         cache.record_listen(&listen(500_000, 40_000, true, Some(ListenEnd::Stopped)))?;
         cache.record_listen(&listen(900_000, 2_000, false, Some(ListenEnd::Skipped)))?;
         assert_eq!(cache.tracks()[0].play_count, 2);
+        // Last played as it last counted, not as it was last begun.
+        assert_eq!(cache.tracks()[0].last_played_ms, Some(500_000));
 
         drop(cache);
         let mut cache = Cache::open_at(&root.join("library.sqlite3"))?;
         assert_eq!(cache.tracks()[0].play_count, 2);
+        assert_eq!(cache.tracks()[0].last_played_ms, Some(500_000));
         scan(&mut cache, folder, root, files());
         assert_eq!(cache.tracks()[0].play_count, 2);
         assert_eq!(
@@ -2152,6 +2186,8 @@ mod tests {
         assert_eq!(plays, [(keep, 4), (copy, 1), (again, 0)]);
         assert_eq!(cache.track(keep).unwrap().play_count, 4);
         assert_eq!(cache.track(copy).unwrap().play_count, 1);
+        let last = |cache: &Cache, id: i64| cache.track(id).unwrap().last_played_ms;
+        assert_eq!((last(&cache, keep), last(&cache, again)), (Some(9_000), None));
 
         // The copy that stays is where the other was, once.
         assert_eq!(cache.playlist_tracks(both)?, [other, keep]);
@@ -2181,6 +2217,7 @@ mod tests {
         cache.record_listen(&heard(again, 20_000, true))?;
         assert_eq!(cache.track(keep).unwrap().play_count, 5);
         assert_eq!(cache.track(again).unwrap().play_count, 0);
+        assert_eq!((last(&cache, keep), last(&cache, again)), (Some(20_000), None));
         assert_eq!(of(&cache, again)?, Vec::<i64>::new());
 
         // The tracks keep their rows, and all of it survives a reopen.

@@ -212,6 +212,8 @@ fn scale_of_search_sort_and_catalog_at_50_000_tracks() {
         ("an album", "album 3141"),
         ("a genre", "genre 7"),
         ("nothing", "zzzz"),
+        ("a filter most have", "genre:genre"),
+        ("filters", "artist:\"artist 7\" year:1990-1999 -live plays:0"),
     ] {
         let found = timed(&format!("search: {what}, sorted by title"), || {
             matching_track_indices(&tracks, query, SortColumn::Title, SortDirection::Ascending)

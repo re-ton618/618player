@@ -193,6 +193,10 @@ pub(crate) struct Fields {
     /// How many times the track was listened to: played for at least the
     /// share of it the user set.
     pub(crate) play_count: u32,
+    /// When the last listen that counted started, in milliseconds since
+    /// 1970: none without one, though plays from before listens were kept
+    /// may be counted.
+    pub(crate) last_played_ms: Option<i64>,
     /// The title, the artist, the album and the rest that is searched, in
     /// lower case, a line each; and where the first four end, the fourth
     /// being the artists where the second does not list them.
@@ -259,6 +263,7 @@ impl Track {
             metadata_state,
             metadata_error,
             play_count: 0,
+            last_played_ms: None,
             search_key: Box::default(),
             title_end: 0,
             artist_end: 0,
@@ -636,7 +641,7 @@ pub(crate) mod tests {
         assert_eq!(track.artists_key(), "björk; thom yorke");
         assert_eq!(track.album_key(), "album");
         for typed in ["bjork feat thom", "thom yorke", "second", "pop"] {
-            assert!(search::Search::of(typed).finds(&track), "{typed}");
+            assert!(search::Words::of(typed).finds(&track), "{typed}");
         }
         // The album is told by the first album artist, as it always was.
         assert_eq!(track.album_identity(), "artist\nfirst\nalbum");
