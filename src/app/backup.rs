@@ -25,7 +25,7 @@ use super::{
     albums, artists, crossfade, dates, deletion, equalizer, keybinds, leveling, lists, tabs, volume_style,
 };
 use crate::library::smart::Kept;
-use crate::library::{Leveling, Moment};
+use crate::library::{Leveling, Moment, m3u};
 
 const HEADER: &str = "618player-settings-v1";
 /// What starts shared preferences: the bundle, in base64 on one line.
@@ -218,6 +218,8 @@ pub(super) struct Status {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Said {
     Copied,
+    /// Backed up to this file, where the user was not asked for one.
+    Saved(PathBuf),
     Imported(Kind),
     Failed(Kind, String),
 }
@@ -228,6 +230,11 @@ impl Status {
         match &self.said {
             Some(Said::Failed(of, why)) if *of == kind => return Some((why.clone(), true)),
             Some(Said::Imported(of)) if *of == kind => return Some(("Imported".to_owned(), false)),
+            // Not under what name: a cell does not have the room.
+            Some(Said::Saved(path)) if kind == Kind::Backup => {
+                let folder = path.parent().and_then(Path::file_name).unwrap_or_default();
+                return Some((format!("Saved in {}", folder.to_string_lossy()), false));
+            }
             Some(Said::Copied) if kind == Kind::Share => {
                 return Some(("Copied".to_owned(), false));
             }
@@ -458,16 +465,23 @@ fn write_files(directory: &Path, bundle: &Bundle) -> std::io::Result<()> {
 }
 
 /// Writes a backup of every setting, `folders` and `playlists` to `path`,
-/// and keeps `at` as when the settings were last backed up.
+/// or to a `new` file beside it when one is there, and keeps `at` as when
+/// the settings were last backed up. Tells where it wrote.
 pub(super) fn back_up(
-    path: &Path,
+    path: PathBuf,
     folders: &[PathBuf],
     playlists: &[SmartPlaylist],
     at: Moment,
-) -> Result<(), String> {
+    new: bool,
+) -> Result<PathBuf, String> {
     let mut text = collect(Kind::Backup, folders);
     text.push_str(&playlists_file(playlists));
-    fs::write(path, text).map_err(|error| error.to_string())?;
+    let path = if new {
+        m3u::write_new(path, text.as_bytes())?
+    } else {
+        fs::write(&path, text).map_err(|error| error.to_string())?;
+        path
+    };
     let last = format!(
         "{LAST_HEADER}\nutc_ms={}\noffset_min={}\n",
         at.utc_ms, at.offset_min
@@ -475,7 +489,7 @@ pub(super) fn back_up(
     if let Err(error) = fs::write(directory().join(LAST_FILE), last) {
         eprintln!("Backup date save failed: {error}");
     }
-    Ok(())
+    Ok(path)
 }
 
 /// When the settings were last backed up, if they were.
@@ -787,6 +801,10 @@ mod tests {
             .unwrap()
             .0
             .starts_with("Last"));
+        let saved = "/storage/emulated/0/Download/618player-settings.txt";
+        status.said = Some(Said::Saved(saved.into()));
+        let line = "Saved in Download".to_owned();
+        assert_eq!(status.line(Kind::Backup, dates), Some((line, false)));
         status.said = Some(Said::Copied);
         assert_eq!(
             status.line(Kind::Share, dates),

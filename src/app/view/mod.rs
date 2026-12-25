@@ -17,6 +17,7 @@ mod playlist_prompt;
 mod update_prompt;
 mod playlists;
 mod quality;
+mod access;
 mod queue_list;
 mod queue_stack;
 mod room;

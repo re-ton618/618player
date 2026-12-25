@@ -8,6 +8,7 @@
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -25,6 +26,14 @@ const TRY_PAUSE: Duration = Duration::from_millis(200);
 /// once it has made it.
 static NAME: OnceLock<String> = OnceLock::new();
 static HELD: OnceLock<Option<File>> = OnceLock::new();
+
+/// How many rooms an app may open and join before the next in the same
+/// process: a phone's process outlives the app the user swipes away, and the
+/// rooms of the one they open then must not go by the numbers, and so by the
+/// folders, of the last one's.
+const SESSIONS: u64 = 1 << 32;
+/// The number the rooms of the app that started last count from.
+static FIRST: AtomicU64 = AtomicU64::new(0);
 
 /// Where every run's folder is: found once, as every row of a list asks
 /// whether its file is under it each time the model changes. What the
@@ -98,10 +107,31 @@ pub(super) fn clear(folder: &Path) {
     eprintln!("A room's files are still there: {}", folder.display());
 }
 
+/// What the rooms of an app that starts count on from: another number for
+/// each in this process.
+pub(super) fn first_session() -> u64 {
+    FIRST.fetch_add(SESSIONS, Ordering::Relaxed) + SESSIONS
+}
+
 /// Removes what the runs before this one left behind: every folder whose
-/// run is gone. Called once, as the app starts.
+/// run is gone; and, in this run's own, the rooms of the apps before the one
+/// that starts now. Called once, as the app starts.
 pub(super) fn sweep() {
     sweep_under(root(), Some(&run()));
+    sweep_rooms(&run(), FIRST.load(Ordering::Relaxed));
+}
+
+/// Removes the rooms in a run's folder that count from before `first`.
+fn sweep_rooms(run: &Path, first: u64) {
+    let Ok(rooms) = fs::read_dir(run) else {
+        return;
+    };
+    for room in rooms.flatten() {
+        let session = room.file_name().to_str().and_then(|name| name.parse::<u64>().ok());
+        if session.is_some_and(|session| session < first) {
+            let _ = fs::remove_dir_all(room.path());
+        }
+    }
 }
 
 fn sweep_under(root: &Path, own: Option<&Path>) {
@@ -132,6 +162,31 @@ fn abandoned(folder: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rooms_of_an_app_opened_again_in_the_same_process_have_folders_of_their_own() {
+        let (last, now) = (first_session(), first_session());
+        assert!(now > last);
+        // However many rooms the last one was in.
+        assert_ne!(folder(last + 1), folder(now + 1));
+
+        let run = tempfile::tempdir().unwrap();
+        fs::write(run.path().join(LOCK), "").unwrap();
+        for session in [last + 1, last + 2, now, now + 1] {
+            let room = run.path().join(session.to_string());
+            fs::create_dir(&room).unwrap();
+            fs::write(room.join("1"), "song").unwrap();
+        }
+        sweep_rooms(run.path(), now);
+        let mut left: Vec<String> = fs::read_dir(run.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let mut kept = vec![now.to_string(), (now + 1).to_string(), LOCK.to_owned()];
+        kept.sort();
+        assert_eq!(left, kept);
+    }
 
     #[test]
     fn what_a_run_that_is_gone_left_is_swept_and_a_running_ones_is_not() {

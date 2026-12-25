@@ -1121,6 +1121,7 @@ impl State {
         });
         let played: Vec<Played> = played.collect();
         Self {
+            session: files::first_session(),
             last_played: played.len() as u64,
             saved_name: name.clone(),
             name,
@@ -1460,6 +1461,19 @@ impl State {
         }
     }
 
+    /// The same without this player, which a newer host tells apart by its
+    /// number.
+    pub(super) fn others(&self) -> Vec<String> {
+        let me = self.hearing().and_then(|hearing| hearing.me);
+        match &self.place {
+            Place::Guest { told, .. } => (told.people.iter())
+                .filter(|member| me.is_none() || member.id != me)
+                .map(|member| member.name.clone())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     fn hearing(&self) -> Option<&Hearing> {
         match &self.place {
             Place::Guest { hearing, .. } => Some(hearing),
@@ -1643,6 +1657,12 @@ impl State {
     pub(super) fn listening(&self) -> bool {
         self.hearing()
             .is_some_and(|hearing| hearing.tuned && !hearing.paused)
+    }
+
+    /// Whether the host of the room a guest is in plays, as far as it said.
+    pub(super) fn host_plays(&self) -> bool {
+        let timing = self.hearing().and_then(|hearing| hearing.timing);
+        timing.is_none_or(|timing| timing.timeline.playing)
     }
 
     /// Whether a guest that went on to music of its own can listen to the

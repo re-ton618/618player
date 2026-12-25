@@ -6,6 +6,7 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::{CELL_PADDING, TAG_LETTER_SPACING, TAG_TEXT_SIZE};
+use crate::app::access;
 use crate::app::store::Store;
 use crate::app::tabs::{Kind, Message as TabMessage};
 use crate::app::Message;
@@ -19,6 +20,10 @@ use crate::ui::{
 const FOLDER_ROW_HEIGHT: f32 = 28.0 + CHROME_BORDER_WIDTH;
 const FOLDER_TEXT_SIZE: f32 = 11.0;
 const REMOVE_ICON_SIZE: f32 = 10.0;
+/// What is to be known of a folder an older version copied into the app.
+const COPIED: &str = "An older version of 618 Player copied a folder into the app instead of reading the \
+    real one: songs added to that since are not in it. Add the real folder, then remove the copy. The \
+    playlists that have songs of the copy lose them with it.";
 
 /// Library: the folders it is made of, each with the cell that takes it
 /// out, under the title whose cell adds one; then what it holds; then
@@ -28,6 +33,8 @@ pub(super) fn page(store: Store) -> View {
     let border = move || theme().border;
     let folders = store.select(|model| model.folders.clone());
     let empty = store.select(|model| model.folders.is_empty());
+    let unread = store.select(|model| model.access.unread().map(|why| SharedString::from(why.to_owned())));
+    let copied = store.select(|model| model.folders.iter().any(|folder| access::is_copy(&folder.path)));
     let summary = store.select(|model| {
         let catalog = &model.catalog;
         SharedString::from(format!(
@@ -49,6 +56,13 @@ pub(super) fn page(store: Store) -> View {
                 .border_color(border),
             ),
         )
+        .child(crate::app::view::access::notice(store))
+        .child(dynamic(move || unread.get().map(|why| {
+            ui::warning_strip(why).border_b_1().border_color(border)
+        })))
+        .child(when(copied, move || {
+            ui::strip(COPIED).border_b_1().border_color(border)
+        }))
         .child(when(empty, move || {
             ui::strip("No folders in the library.")
                 .border_b_1()
@@ -170,7 +184,11 @@ fn folder_row(store: Store, folder: Folder) -> View {
         available,
     } = folder;
     let border = move || theme().border;
-    let shown = path.to_string_lossy().into_owned();
+    let mut shown = path.to_string_lossy().into_owned();
+    if access::is_copy(&path) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        shown = format!("{name} (a copy in the app)");
+    }
 
     view()
         .w_full()

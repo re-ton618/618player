@@ -18,7 +18,7 @@ use super::tabs::Kind;
 use super::thumbnails::{self, Limits, Thumbnails};
 use super::waveform::Waveforms;
 use super::{
-    Effect, Listing, Message, Model, albums, artists, backup, deletion, leaving, lyrics, playback,
+    Effect, Listing, Message, Model, access, albums, artists, backup, deletion, leaving, lyrics, playback,
     playlists, session, tag_editor, update,
 };
 use crate::audio;
@@ -191,6 +191,8 @@ impl Store {
         super::links::bind(store);
         #[cfg(target_os = "android")]
         super::sync::bind(store);
+        #[cfg(target_os = "android")]
+        super::room_shade::bind(store);
         store.request_audio_access();
         store.follow_artwork(drawn_theme);
         // A newer version, at launch and then as often as the user chose;
@@ -201,13 +203,17 @@ impl Store {
 
     /// Asks for the device's music where the system wants that asked
     /// ([`crate::platform::request_audio_access`]), once the app is in
-    /// front, and scans again when the user allows it.
+    /// front, and scans again when the user allows it. Who says no may
+    /// change that in the system's settings: it is looked at whenever they
+    /// come back to the app.
     fn request_audio_access(&self) {
         use crate::platform::{request_audio_access, AudioAccess};
         use nsh_core::platform::Lifecycle;
 
         let store = *self;
         let asking = signal(false);
+        let refused = signal(false);
+        let told = move |music| store.dispatch(Message::Access(access::Message::Music(music)));
         // The store's: the prompt pauses the app, and the effect, running
         // again then, would cancel a task of its own before the user
         // answers, leaving the library unscanned until the next launch.
@@ -216,15 +222,32 @@ impl Store {
             if lifecycle() != Lifecycle::Active || asking.get_untracked() {
                 return;
             }
+            #[cfg(target_os = "android")]
+            if refused.get_untracked() {
+                if crate::platform::holds_audio_access() {
+                    refused.set(false);
+                    told(readable());
+                    store.library.with(|library| library.send(library::LibraryCommand::Rescan));
+                }
+                return;
+            }
             asking.set(true);
             owner.run(|| {
                 spawn(async move {
                     match request_audio_access().await {
-                        AudioAccess::Granted => store
-                            .library
-                            .with(|library| library.send(library::LibraryCommand::Rescan)),
+                        AudioAccess::Granted => {
+                            told(readable());
+                            store
+                                .library
+                                .with(|library| library.send(library::LibraryCommand::Rescan));
+                        }
                         AudioAccess::Unasked => asking.set(false),
-                        AudioAccess::Held | AudioAccess::Refused => {}
+                        AudioAccess::Held => told(readable()),
+                        AudioAccess::Refused => {
+                            told(access::Music::Refused);
+                            refused.set(true);
+                            asking.set(false);
+                        }
                     }
                 });
             });
@@ -611,6 +634,9 @@ impl Store {
                     self.export_playlist(playlist);
                 }
                 Effect::PickFolder => self.pick_folder(),
+                Effect::SweepCopies { keep } => {
+                    drop(blocking(move || access::sweep(&keep)));
+                }
                 Effect::Library(command) => self.library.with(|library| library.send(command)),
                 Effect::SaveWorkspace(workspace) => {
                     if let Err(error) = super::tab_store::save(&workspace) {
@@ -1301,6 +1327,21 @@ impl Store {
 
     /// Asks the user for folders to add to the library, in the system's
     /// dialog.
+    #[cfg(target_os = "android")]
+    fn pick_folder(&self) {
+        let store = *self;
+        spawn(async move {
+            match crate::platform::pick_folder().await {
+                Ok(Some(path)) => store.dispatch(Message::FolderPicked(path)),
+                Ok(None) => {}
+                Err(why) => store.dispatch(Message::Access(access::Message::FolderUnread(why))),
+            }
+        });
+    }
+
+    /// Asks the user for folders to add to the library, in the system's
+    /// dialog.
+    #[cfg(not(target_os = "android"))]
     fn pick_folder(&self) {
         let store = *self;
         let dialog = file_dialog()
@@ -1319,8 +1360,9 @@ impl Store {
     }
 
     /// Asks the user where to back the settings up to, in the system's
-    /// dialog, and writes the backup there off the UI thread. Nothing when
-    /// the user chose nowhere.
+    /// dialog, and writes the backup there off the UI thread: on a phone,
+    /// which has none, to a new file in the shared Download folder. Nothing
+    /// when the user chose nowhere.
     fn back_up(
         &self,
         folders: Vec<std::path::PathBuf>,
@@ -1329,13 +1371,23 @@ impl Store {
     ) {
         let store = *self;
         let day = at.local().format("%Y-%m-%d");
-        let dialog = file_dialog()
-            .file_name(format!("618player-settings-{day}.txt"))
-            .filter(FileFilter::new("618 Player settings", ["txt"]))
-            .title("Back up settings")
-            .button_label("Back up");
+        let file = format!("618player-settings-{day}.txt");
+        let phone = cfg!(target_os = "android");
         spawn(async move {
-            let path = match dialog.save_file().await {
+            let picked = if phone {
+                crate::platform::export_dir()
+                    .map(|folder| Some(folder.join(file)))
+                    .ok_or_else(|| "there is no folder to back up to".to_owned())
+            } else {
+                file_dialog()
+                    .file_name(file)
+                    .filter(FileFilter::new("618 Player settings", ["txt"]))
+                    .title("Back up settings")
+                    .button_label("Back up")
+                    .save_file()
+                    .await
+            };
+            let path = match picked {
                 Ok(Some(path)) => path,
                 Ok(None) => return,
                 Err(error) => {
@@ -1343,10 +1395,10 @@ impl Store {
                     return;
                 }
             };
-            let done = blocking(move || backup::back_up(&path, &folders, &playlists, at))
+            let done = blocking(move || backup::back_up(path, &folders, &playlists, at, phone))
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()));
-            store.dispatch(Message::BackedUp(done.map(|()| at)));
+            store.dispatch(Message::BackedUp(done.map(|path| (at, phone.then_some(path)))));
         });
     }
 
@@ -1481,6 +1533,16 @@ impl Store {
             }));
         });
     }
+}
+
+/// Whether the music the user lets the app read can be read: not where the
+/// system keeps the files of it to itself.
+fn readable() -> access::Music {
+    #[cfg(target_os = "android")]
+    if !crate::platform::reads_files() {
+        return access::Music::Closed;
+    }
+    access::Music::Readable
 }
 
 /// Asks the user for one file, in the system's `dialog`. None when the
