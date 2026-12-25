@@ -5,7 +5,7 @@
 //! After a save a notice offers to undo it, for a few seconds, and that is
 //! all there is of it: the library keeps what the files said only as long
 //! ([`crate::library::tag_writer::Undo`]). The offer ends with the notice,
-//! and with the next save. The notice stays while the pointer is on it, as
+//! and with the next save. The offer stays while the pointer is on it, as
 //! whoever is there is about to press it, and while something is open over
 //! it: the tag editor with what it could not write, or the album the song
 //! was edited from. One that names files that were
@@ -37,6 +37,8 @@ const MOST_NAMED: usize = 4;
 /// How often the notice counts down, and from how much: ten seconds.
 const TICK: Duration = Duration::from_millis(500);
 const TICKS: u32 = 20;
+/// What it says of an undo that left no file asks for nothing: five.
+const UNDONE_TICKS: u32 = 10;
 /// What it has left at least once the pointer goes from it.
 const TICKS_LEFT_BEHIND: u32 = 4;
 
@@ -176,8 +178,7 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
         Message::Hovered(hovered) => {
             let state = &mut model.tag_saves;
             state.hovered = hovered && state.notice.is_some();
-            if let Some(Notice::Saved { ticks, .. } | Notice::Undone { ticks, .. }) =
-                &mut state.notice
+            if let Some(Notice::Saved { ticks, .. }) = &mut state.notice
                 && !hovered
             {
                 *ticks = (*ticks).max(TICKS_LEFT_BEHIND);
@@ -225,7 +226,7 @@ fn undo(model: &mut Model) -> Vec<Effect> {
         state.notice = Some(Notice::Undone {
             files: 0,
             left,
-            ticks: TICKS,
+            ticks: UNDONE_TICKS,
         });
         return vec![Effect::Library(LibraryCommand::ForgetTagUndo(of))];
     }
@@ -320,7 +321,7 @@ pub(super) fn written(
         model.tag_saves.notice = Some(Notice::Undone {
             files: written.iter().filter(done).count(),
             left,
-            ticks: TICKS,
+            ticks: UNDONE_TICKS,
         });
     } else if undoable && model.tag_saves.latest == Some(ticket) {
         let mut tracks: Vec<i64> = written.iter().filter(done).map(|file| file.track).collect();
@@ -345,11 +346,12 @@ pub(super) fn why(error: &WriteError) -> &str {
 /// Whether the notice counts down.
 fn ticking(model: &Model) -> bool {
     let passes = match &model.tag_saves.notice {
-        Some(Notice::Saved { .. }) => true,
+        Some(Notice::Saved { .. }) => !model.tag_saves.hovered,
+        // The pointer is still where it pressed Undo.
         Some(Notice::Undone { left, .. }) => left.is_empty(),
         Some(Notice::Undoing { .. }) | None => false,
     };
-    passes && !model.tag_saves.hovered && !covered(model)
+    passes && !covered(model)
 }
 
 /// Whether something is open over the window that the notice lies under,
@@ -634,7 +636,9 @@ mod tests {
         told(&mut app, 2, vec![file(1, Ok(Outcome::Written))], false);
         assert_eq!(says(&app).as_deref(), Some("Undone. The tags are as they were."));
         assert!(!stays(&app) && !undoable(&app));
-        for _ in 0..TICKS {
+        // The pointer is where it pressed Undo, and that keeps nothing.
+        let _ = send(&mut app, Message::Hovered(true));
+        for _ in 0..UNDONE_TICKS {
             assert!(library(&send(&mut app, Message::Tick)).is_empty());
         }
         assert_eq!(says(&app), None);
