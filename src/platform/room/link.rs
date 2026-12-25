@@ -44,7 +44,7 @@
 //! The link's thread waits for a room to be opened or joined, and runs a
 //! runtime only while there is one.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -64,9 +64,9 @@ use tokio::time::{timeout, MissedTickBehavior};
 
 use super::wire::{self, Frame, Stand};
 use super::{
-    note, Carrying, Command, Entered, Event, Heard, Invite, Mine, Reply, Requested, Timing,
-    COVER_SIDE, HASH_LENGTH, KEY_LENGTH, MOST_ARRIVED, MOST_COVER, MOST_LISTED, MOST_REQUESTS,
-    MOST_TRACK, SECRET_LENGTH,
+    note, Carrying, Command, Entered, Event, Heard, Invite, Mine, Reactions, Reply, Requested, Timing,
+    COVER_SIDE, HASH_LENGTH, KEY_LENGTH, MOST_ARRIVED, MOST_COVER, MOST_LISTED, MOST_PLAYS,
+    MOST_REQUESTS, MOST_TRACK, SECRET_LENGTH,
 };
 use crate::audio::{Arriving, Clock, Timeline};
 use crate::library::TrackIdentity;
@@ -149,6 +149,11 @@ const MOST_NAMES: usize = 8;
 /// A song named beyond that is not looked for: its file is taken.
 const NAMED_AT_ONCE: u32 = 6;
 const NAMED_EVERY: Duration = Duration::from_secs(20);
+/// The words of a guest on what plays that its host takes at once, and how
+/// long it is until it takes one more: each is told on to everybody in the
+/// room. What comes faster waits, and only its last word on each play.
+const REACTS_AT_ONCE: u32 = 8;
+const REACTS_EVERY: Duration = Duration::from_millis(500);
 /// How long the link's runtime has to wind down once its room is left.
 const SHUTDOWN_TIME: Duration = Duration::from_secs(2);
 /// How often a host looks where what plays is; how far from where it last
@@ -370,6 +375,8 @@ async fn room(
         | Command::Carry { .. }
         | Command::Name(_)
         | Command::Own { .. }
+        | Command::Reacted { .. }
+        | Command::React { .. }
         | Command::Keeping(_)
         | Command::Let { .. }
         | Command::Request { .. }
@@ -403,6 +410,8 @@ async fn until_left<T>(
                     | Command::Carry { .. }
                     | Command::Name(_)
                     | Command::Own { .. }
+                    | Command::Reacted { .. }
+                    | Command::React { .. }
                     | Command::Keeping(_)
                     | Command::Let { .. }
                     | Command::Request { .. }
@@ -503,6 +512,12 @@ enum Met {
         request: u32,
         index: u32,
         fetched: Result<(), String>,
+    },
+    /// What the guest makes of a play, all of it.
+    Reacted {
+        peer: u64,
+        play: u64,
+        reactions: Reactions,
     },
     Gone(u64),
 }
@@ -661,6 +676,9 @@ struct Said {
     playing: Option<Arc<Sent>>,
     next: Option<Arc<Sent>>,
     keeping: bool,
+    /// The frames that tell what everybody made of the last plays, by the
+    /// play each is of: for the guests whose players know of reactions.
+    reactions: BTreeMap<u64, Arc<[u8]>>,
 }
 
 /// What every connection's task has of its room.
@@ -780,8 +798,17 @@ async fn host(
                     });
                 }
                 Some(Command::Keeping(keeping)) => say.send_modify(|said| said.keeping = keeping),
+                Some(Command::Reacted { play, by }) => {
+                    let frame = Frame::Reactions { play, by }.written().into();
+                    say.send_modify(|said| {
+                        said.reactions.insert(play, frame);
+                        while said.reactions.len() > MOST_PLAYS {
+                            said.reactions.pop_first();
+                        }
+                    });
+                }
                 // A guest's to be asked.
-                Some(Command::Own { .. }) => {}
+                Some(Command::Own { .. } | Command::React { .. }) => {}
                 // Who is gone is asked nothing: the app is told it left.
                 Some(Command::Let { peer, requests }) => {
                     if let Some(peer) = peers.get(&peer) {
@@ -850,6 +877,11 @@ async fn host(
                 Met::Fetched { peer, request, index, fetched } => {
                     if peers.contains_key(&peer) {
                         listening = emit(Heard::Fetched { peer, request, index, fetched });
+                    }
+                }
+                Met::Reacted { peer, play, reactions } => {
+                    if peers.contains_key(&peer) {
+                        listening = emit(Heard::Reacted { peer, play, reactions });
                     }
                 }
                 Met::Gone(peer) => {
@@ -948,14 +980,15 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
             return;
         }
     };
-    let (name, sound, own, plays) = match Frame::read(&frame) {
+    let (name, sound, own, plays, reacts) = match Frame::read(&frame) {
         Some(Frame::Ask {
             secret,
             name,
             sound,
             own,
             plays,
-        }) if same(&secret, &door.secret) => (name, sound, own, plays),
+            reacts,
+        }) if same(&secret, &door.secret) => (name, sound, own, plays, reacts),
         _ => {
             note(format_args!(
                 "connection {peer} was turned away: it did not show the room's invite"
@@ -1008,6 +1041,7 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
         sound: true,
         keeping: door.said.borrow().keeping,
         me: Some(peer),
+        reacts: true,
     };
     match send.write_all(&accepted.written()).await {
         Ok(()) => {
@@ -1015,7 +1049,7 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
             let Frame::Accepted { keeping, .. } = accepted else {
                 return;
             };
-            let room = (door.opened, keeping, own);
+            let room = (door.opened, keeping, own, reacts);
             let host = (orders, door.met.clone());
             serve(peer, &mut send, recv, door.said, &connection, room, host).await;
         }
@@ -1033,7 +1067,9 @@ async fn admit(incoming: Incoming, peer: u64, door: Door, permit: OwnedSemaphore
 /// and told where what plays is, what the host's
 /// clock reads (it started when the room `opened`), and whether what
 /// plays may be kept when that is no longer as it was let in with
-/// (`kept`). One the host lets (`orders`, what the host asks of this task)
+/// (`kept`). One whose player knows of reactions (`reacts`) is told what
+/// everybody makes of the last plays, whenever that changes, and is heard
+/// on what it makes of them itself. One the host lets (`orders`, what the host asks of this task)
 /// is taken requests of, which the host's loop is told (`met`) once they
 /// are whole, and sends the files the host fetches of those it took: one
 /// at a time, on streams taken only meanwhile.
@@ -1043,7 +1079,7 @@ async fn serve(
     recv: Option<RecvStream>,
     mut said: watch::Receiver<Said>,
     connection: &Connection,
-    (opened, kept, own): (Instant, bool, bool),
+    (opened, kept, own, reacts): (Instant, bool, bool, bool),
     (mut orders, met): (UnboundedReceiver<Order>, UnboundedSender<Met>),
 ) {
     let sound = recv.is_some();
@@ -1065,6 +1101,10 @@ async fn serve(
     let mut fetching: Option<Fetching> = None;
     let mut last_fetch = 0;
     let files = Files::default();
+    // What it makes of the last plays and its host was not told yet: the
+    // last word on each, which goes on no faster than it may.
+    let mut reactions: BTreeMap<u64, Reactions> = BTreeMap::new();
+    let mut reacting = Pace::new(REACTS_AT_ONCE, REACTS_EVERY, Instant::now());
     let (did, mut done) = unbounded_channel();
     let taking = tokio::spawn(take_streams(connection.clone(), Arc::clone(&files), did.clone()));
     let mut watching = tokio::time::interval(FETCH_WATCH);
@@ -1082,6 +1122,12 @@ async fn serve(
         });
     };
     'served: loop {
+        while !reactions.is_empty()
+            && reacting.take(Instant::now()).is_none()
+            && let Some((play, reactions)) = reactions.pop_last()
+        {
+            let _ = met.send(Met::Reacted { peer, play, reactions });
+        }
         let latest = said.borrow_and_update().clone();
         let mut frames: Vec<Arc<[u8]>> = Vec::new();
         // What plays before its cover: a guest takes a cover to be of
@@ -1092,6 +1138,15 @@ async fn serve(
                 frames.push(Arc::clone(frame));
                 *had = Some(Arc::clone(frame));
             }
+        }
+        // Of a play it was told of by now.
+        if reacts {
+            for (play, frame) in &latest.reactions {
+                if has.reactions.get(play).is_none_or(|had| !Arc::ptr_eq(had, frame)) {
+                    frames.push(Arc::clone(frame));
+                }
+            }
+            has.reactions.clone_from(&latest.reactions);
         }
         if sound {
             if keeping != latest.keeping {
@@ -1191,6 +1246,13 @@ async fn serve(
                         if offered.iter().any(|sent| sent.track == track) {
                             sending.remove(&track);
                             note(format_args!("guest {peer} plays its own copy of track {track}"));
+                        }
+                        None
+                    }
+                    Some(Frame::React { play, reactions: now }) => {
+                        reactions.insert(play, now);
+                        while reactions.len() > MOST_PLAYS {
+                            reactions.pop_first();
                         }
                         None
                     }
@@ -1419,6 +1481,10 @@ async fn serve(
         reading.abort();
     }
     taking.abort();
+    // Its last words count, though it left with them.
+    for (play, reactions) in reactions {
+        let _ = met.send(Met::Reacted { peer, play, reactions });
+    }
     if let Some(fetch) = fetching {
         end_fetch(fetch, &files, connection, false);
     }
@@ -1612,7 +1678,8 @@ async fn guest(
     let (heard, mut hears) = unbounded_channel();
     let (ask, asks) = unbounded_channel();
     let (own, owns) = unbounded_channel();
-    let visiting = tokio::spawn(visit(endpoint.clone(), asking, heard, (asks, owns)));
+    let (react, reacts) = unbounded_channel();
+    let visiting = tokio::spawn(visit(endpoint.clone(), asking, heard, (asks, owns, reacts)));
     let next = loop {
         tokio::select! {
             command = commands.recv() => match command {
@@ -1625,6 +1692,9 @@ async fn guest(
                 Some(Command::Own { track, mine }) => {
                     let _ = own.send((track, mine));
                 }
+                Some(Command::React { play, reactions }) => {
+                    let _ = react.send((play, reactions));
+                }
                 // A host's to be asked.
                 Some(
                     Command::Answer { .. }
@@ -1633,6 +1703,7 @@ async fn guest(
                     | Command::Show(_)
                     | Command::Carry { .. }
                     | Command::Name(_)
+                    | Command::Reacted { .. }
                     | Command::Keeping(_)
                     | Command::Let { .. }
                     | Command::Reply { .. }
@@ -1664,15 +1735,19 @@ type Asks = (u32, Option<String>, Vec<(Requested, PathBuf)>);
 /// track, and its own file of the song when it has one.
 type Owns = (u32, Option<Mine>);
 
+/// What a guest makes of a play, all of it, as its link is given it: the
+/// play's number, and its reactions.
+type Reacts = (u64, Reactions);
+
 /// A guest's side of its connection: what came of asking, then what the
 /// host tells, then why it ended. What the guest asks its host to queue
-/// meanwhile comes in on `asks`, and its word on the tracks the host
-/// names on `owns`.
+/// meanwhile comes in on `asks`, its word on the tracks the host names on
+/// `owns`, and what it makes of what plays on `reacts`.
 async fn visit(
     endpoint: Endpoint,
     mut asking: Asking,
     heard: UnboundedSender<Heard>,
-    (asks, owns): (UnboundedReceiver<Asks>, UnboundedReceiver<Owns>),
+    says: (UnboundedReceiver<Asks>, UnboundedReceiver<Owns>, UnboundedReceiver<Reacts>),
 ) {
     let folder = std::mem::take(&mut asking.folder);
     let (connection, send, mut recv, entered) = match enter(&endpoint, asking).await {
@@ -1692,7 +1767,7 @@ async fn visit(
         return;
     }
     if sound {
-        listen(&connection, send, recv, folder, &heard, (asks, owns)).await;
+        listen(&connection, send, recv, folder, &heard, says).await;
     } else {
         // A host from before rooms had sound tells what plays, no more.
         while let Some(frame) = read(&mut recv, wire::MOST_FRAME).await {
@@ -1855,7 +1930,11 @@ async fn listen(
     recv: RecvStream,
     folder: PathBuf,
     heard: &UnboundedSender<Heard>,
-    (mut asks, mut owns): (UnboundedReceiver<Asks>, UnboundedReceiver<Owns>),
+    (mut asks, mut owns, mut reacts): (
+        UnboundedReceiver<Asks>,
+        UnboundedReceiver<Owns>,
+        UnboundedReceiver<Reacts>,
+    ),
 ) {
     connection.set_max_concurrent_uni_streams(VarInt::from_u32(MOST_STREAMS));
     let entered = Instant::now();
@@ -1933,6 +2012,7 @@ async fn listen(
                     Some(Frame::Told(programme)) => Some(Heard::Told(programme)),
                     Some(Frame::Cover(cover)) => Some(Heard::Shown(shown(cover))),
                     Some(Frame::Keeping(keeping)) => Some(Heard::Keeping(keeping)),
+                    Some(Frame::Reactions { play, by }) => Some(Heard::Reactions { play, by }),
                     Some(Frame::Named { track, song }) => {
                         named = Some((track, song));
                         None
@@ -2202,6 +2282,9 @@ async fn listen(
                     }
                 }
             }
+            Some((play, reactions)) = reacts.recv() => {
+                let _ = say.try_send(Frame::React { play, reactions });
+            }
             Some((track, mine)) = owns.recv() => {
                 // Of a track that is not offered any more, it has none.
                 let Some(taking) = tracks.get_mut(&track) else {
@@ -2466,6 +2549,7 @@ async fn enter(
         sound: true,
         own,
         plays: true,
+        reacts: true,
     }
     .written();
     send.write_all(&ask).await.map_err(|error| {
@@ -2479,12 +2563,14 @@ async fn enter(
             sound,
             keeping,
             me,
+            reacts,
         }) => {
             let entered = Entered {
                 host,
                 sound,
                 keeping,
                 me,
+                reacts,
             };
             Ok((connection, send, recv, entered))
         }
@@ -2541,7 +2627,7 @@ fn same(one: &[u8; SECRET_LENGTH], other: &[u8; SECRET_LENGTH]) -> bool {
 mod tests {
     use tokio::task::JoinHandle;
 
-    use super::super::{Member, Programme, Song};
+    use super::super::{Member, Programme, Reacted, Reaction, Song};
     use super::*;
 
     const SECRET: [u8; SECRET_LENGTH] = [0x5e; SECRET_LENGTH];
@@ -2665,6 +2751,7 @@ mod tests {
             sound: true,
             keeping: true,
             me: Some(peer),
+            reacts: true,
         }
     }
 
@@ -3193,6 +3280,7 @@ mod tests {
             sound: true,
             keeping: true,
             me: Some(1),
+            reacts: true,
         };
         send.write_all(&accepted.written()).await.unwrap();
         assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
@@ -3670,6 +3758,7 @@ mod tests {
         }
         let joined = Entered {
             me: None,
+            reacts: false,
             ..entered()
         };
         assert_eq!(ada.heard().await, Heard::Joined(Ok(joined)));
@@ -3679,6 +3768,110 @@ mod tests {
             ..programme("One")
         };
         assert_eq!(ada.heard().await, Heard::Told(told));
+    }
+
+    /// What `peer` of the test's room made of a play.
+    fn reacted(peer: u64, name: &str, reactions: Reactions) -> Reacted {
+        Reacted {
+            member: Member {
+                id: Some(peer),
+                name: name.to_owned(),
+            },
+            reactions,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_guest_makes_of_a_play_reaches_its_host_and_everybodys_every_guest() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut host, mut ada) = room_with_ada(Clock::default(), folder.path().join("ada")).await;
+        let fire = Reactions::default().toggled(Reaction::Fire);
+
+        ada.send(Command::React { play: 7, reactions: fire });
+        // Who it is from is the connection's word.
+        assert_eq!(host.heard().await, Heard::Reacted { peer: 1, play: 7, reactions: fire });
+        let by = vec![reacted(1, "Ada", fire)];
+        host.send(Command::Reacted { play: 7, by: by.clone() });
+        assert_eq!(ada.heard().await, Heard::Reactions { play: 7, by: by.clone() });
+        // Another play's do not say this one's again.
+        host.send(Command::Reacted { play: 8, by: Vec::new() });
+        assert_eq!(ada.heard().await, Heard::Reactions { play: 8, by: Vec::new() });
+
+        // However fast she goes on, the host hears no more than it takes at
+        // once and then a few, the last of them her last word.
+        let love = fire.toggled(Reaction::Love);
+        for _ in 0..50 {
+            ada.send(Command::React { play: 7, reactions: Reactions::default() });
+            ada.send(Command::React { play: 7, reactions: fire });
+        }
+        ada.send(Command::React { play: 7, reactions: love });
+        let mut heard = 0;
+        loop {
+            heard += 1;
+            match host.heard().await {
+                Heard::Reacted { peer: 1, play: 7, reactions } if reactions == love => break,
+                Heard::Reacted { peer: 1, play: 7, .. } => {}
+                other => panic!("not a reaction: {other:?}"),
+            }
+        }
+        assert!(heard <= REACTS_AT_ONCE + 6, "{heard}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_from_before_reactions_is_told_none_and_one_let_in_later_those_there_are() {
+        let endpoint = local(true).await;
+        let address = endpoint.addr();
+        let invite = Invite {
+            host: *endpoint.id().as_bytes(),
+            secret: SECRET,
+        };
+        let mut host = hosting(endpoint, invite.clone());
+        assert_eq!(host.heard().await, Heard::Opened(Ok(invite)));
+        host.send(Command::Tell(programme("One")));
+        let like = Reactions::default().toggled(Reaction::Like);
+        let by = |play| vec![reacted(play, "Studio", like)];
+        // Of more plays than are kept, the first are told no more.
+        let last = MOST_PLAYS as u64 + 3;
+        for play in 1..=last {
+            host.send(Command::Reacted { play, by: by(play) });
+        }
+
+        // A player of 0.1.17, by what it says.
+        let old = local(false).await;
+        let connection = old.connect(address.clone(), ALPN).await.unwrap();
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        let ask = format!(
+            r#"{{"is":"ask","secret":"{}","name":"Old","sound":1,"own":1}}"#,
+            crate::hex(&SECRET)
+        );
+        let mut written = u32::try_from(ask.len()).unwrap().to_be_bytes().to_vec();
+        written.extend_from_slice(ask.as_bytes());
+        send.write_all(&written).await.unwrap();
+        let peer = host.asked("Old").await;
+        host.send(Command::Answer { peer, accepted: true });
+
+        let mut ada = visiting(&address, SECRET, "Ada").await;
+        let peer = host.asked("Ada").await;
+        host.send(Command::Answer { peer, accepted: true });
+        assert_eq!(ada.heard().await, Heard::Joined(Ok(entered_as(peer))));
+        // What plays comes first: a reaction is to something she was told.
+        assert_eq!(ada.heard().await, Heard::Told(programme("One")));
+        for play in last - MOST_PLAYS as u64 + 1..=last {
+            assert_eq!(ada.heard().await, Heard::Reactions { play, by: by(play) });
+        }
+
+        host.send(Command::Tell(programme("End")));
+        let mut kinds = Vec::new();
+        loop {
+            let frame = read(&mut recv, wire::MOST_FRAME).await.unwrap();
+            let said: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+            if said["playing"]["title"] == "End" {
+                break;
+            }
+            kinds.push(said["is"].as_str().unwrap().to_owned());
+        }
+        assert!(kinds.contains(&"told".to_owned()), "{kinds:?}");
+        assert!(!kinds.contains(&"reactions".to_owned()), "{kinds:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3700,6 +3893,7 @@ mod tests {
             sound: true,
             keeping: true,
             me: Some(1),
+            reacts: true,
         };
         send.write_all(&accepted.written()).await.unwrap();
         assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
@@ -3791,6 +3985,7 @@ mod tests {
             sound: true,
             keeping: true,
             me: Some(1),
+            reacts: true,
         };
         send.write_all(&accepted.written()).await.unwrap();
         assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
