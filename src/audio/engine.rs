@@ -18,7 +18,7 @@ use super::convert::Converter;
 use super::decoder::{Decoder, Lack};
 use super::equalizer::Curve;
 use super::output::{Feed, Output};
-use super::{Clock, Command, Event, Format, Heard, Timeline};
+use super::{Clock, Command, Event, Format, Heard, Hush, Timeline};
 
 /// How often the ring is topped up while it drains.
 const FILL_INTERVAL: Duration = Duration::from_millis(20);
@@ -128,7 +128,9 @@ struct Engine<E> {
     /// then of it.
     stream: Option<Stream>,
     playing: bool,
+    /// The volume's factor, and what holds the sound down apart from it.
     gain: f32,
+    hush: Hush,
     /// What the equalizer plays, on this output and the next one opened.
     curve: Curve,
     /// When the silent output's stream may rest.
@@ -305,6 +307,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             stream: None,
             playing: false,
             gain: 1.0,
+            hush: Hush::Off,
             curve: Curve::FLAT,
             rest_at: None,
             opened_at: None,
@@ -429,9 +432,11 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             }
             Command::Volume(percent) => {
                 self.gain = super::gain(percent);
-                if let Some(output) = &self.output {
-                    output.set_gain(self.gain);
-                }
+                self.set_loudness();
+            }
+            Command::Hush(hush) => {
+                self.hush = hush;
+                self.set_loudness();
             }
             Command::Equalizer(curve) => {
                 self.curve = curve;
@@ -923,7 +928,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
         if self.output.as_ref().is_none_or(Output::failed) {
             self.output = None;
             let output = Output::open()?;
-            output.set_gain(self.gain);
+            output.set_gain(self.loudness());
             output.set_equalizer(self.curve);
             self.opened_at = Some(Instant::now());
             self.output = Some(output);
@@ -992,6 +997,17 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                 self.silence();
                 self.emit(Event::Failed { ticket, error });
             }
+        }
+    }
+
+    /// What the output scales the samples by: the volume, held down.
+    fn loudness(&self) -> f32 {
+        self.gain * self.hush.gain()
+    }
+
+    fn set_loudness(&self) {
+        if let Some(output) = &self.output {
+            output.set_gain(self.loudness());
         }
     }
 
@@ -1452,6 +1468,25 @@ mod tests {
         engine.advance();
 
         assert_eq!(engine.wait(), None);
+    }
+
+    #[test]
+    fn a_hushed_engine_plays_on_in_silence_whatever_the_volume_is_set_to() {
+        let mut engine = Engine::new(|_| true, Clock::default());
+        engine.set_playing(true);
+        engine.handle(Command::Volume(50));
+        engine.handle(Command::Hush(Hush::Silent));
+        assert_eq!(engine.loudness(), 0.0);
+        // The slider and the sleep timer's fade do not bring it back.
+        engine.handle(Command::Volume(100));
+        assert_eq!(engine.loudness(), 0.0);
+        assert!(engine.playing);
+
+        engine.handle(Command::Hush(Hush::Lowered));
+        assert!(engine.loudness() > 0.0 && engine.loudness() < 0.5);
+        // The volume set meanwhile is the one it comes back at.
+        engine.handle(Command::Hush(Hush::Off));
+        assert_eq!(engine.loudness(), 1.0);
     }
 
     /// A 440 Hz tone at half scale, as 16-bit samples.

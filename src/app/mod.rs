@@ -7,6 +7,7 @@ mod deletion;
 mod duplicates;
 mod equalizer;
 mod input;
+mod interruption;
 mod keybinds;
 mod layout;
 mod listening;
@@ -175,6 +176,8 @@ pub(crate) struct Model {
     duplicates: duplicates::State,
     /// The timer that pauses what plays, whether its tab is open or not.
     sleep_timer: sleep_timer::State,
+    /// What a call or another app that has the sound left of playback.
+    interruption: interruption::State,
     /// What the Mixes tab shows, and the mix open over the window.
     mixes: mixes_tab::State,
     /// When each listen under way started, by its serial: what names it
@@ -240,6 +243,7 @@ impl Default for Model {
             stats: stats_tab::State::default(),
             duplicates: duplicates::State::default(),
             sleep_timer: sleep_timer::State::default(),
+            interruption: interruption::State::default(),
             mixes: mixes_tab::State::default(),
             listens: HashMap::new(),
             clock: Moment::now,
@@ -565,6 +569,8 @@ enum Message {
     },
     /// The sleep timer was set or called off, or is to look at the clock.
     SleepTimer(sleep_timer::Message),
+    /// The sound was taken from outside the app, or is its own again.
+    Interruption(interruption::Message),
     /// The tag editor was asked for or used, or what it asked for came
     /// back.
     TagEditor(tag_editor::Message),
@@ -814,8 +820,10 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
         model.duplicates.library_changed(event);
     }
     let (held, tuned) = (model.room.holds_engine(), model.room.tuned());
+    let had_guests = interruption::has_guests(model);
     let mut effects = model.handle(message);
     model.share_engine(held, tuned, &mut effects);
+    effects.extend(interruption::settle(model, had_guests));
     // A room left as the app goes: its link is told first, and waited for
     // last, once the rest of what closing waits for is done.
     let leave = Effect::Room(crate::platform::room::Command::Leave);
@@ -1035,6 +1043,9 @@ impl Model {
                 };
             }
             Message::PlayPausePressed => {
+                if self.interruption.let_go() {
+                    return Vec::new();
+                }
                 // A guest's bar is its room's: it stops and starts
                 // listening.
                 if let Some(effects) = self.room.toggle() {
@@ -1583,6 +1594,7 @@ impl Model {
             // the room to be left.
             Message::Closing => return self.room.close(),
             Message::SleepTimer(message) => return sleep_timer::update(self, message),
+            Message::Interruption(message) => return interruption::update(self, message),
         }
 
         Vec::new()
@@ -5253,6 +5265,7 @@ mod tests {
                     | audio::Command::QueueStream { .. }
                     | audio::Command::Follow { .. }
                     | audio::Command::Volume(_)
+                    | audio::Command::Hush(_)
                     | audio::Command::Equalizer(_) => {}
                 }
             }
