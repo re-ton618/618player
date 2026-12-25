@@ -51,7 +51,7 @@ impl Paired {
     /// Pairs with `device`, or has it go by another name. As it is only once
     /// that is kept.
     pub(super) fn keep(&mut self, device: DeviceId, name: &str) -> io::Result<()> {
-        let name = names::shown(name, MOST_NAME);
+        let name = names::called(name, MOST_NAME);
         let mut devices = self.devices.clone();
         match devices.iter_mut().find(|(id, _)| *id == device) {
             Some((_, kept)) if *kept == name => return Ok(()),
@@ -83,7 +83,7 @@ impl Paired {
 
 fn parse(line: &str) -> Option<(DeviceId, String)> {
     let (device, name) = line.split_once(' ')?;
-    Some((DeviceId::read(device)?, names::shown(name, MOST_NAME)))
+    Some((DeviceId::read(device)?, names::called(name, MOST_NAME)))
 }
 
 #[cfg(test)]

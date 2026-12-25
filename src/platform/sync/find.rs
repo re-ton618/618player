@@ -109,7 +109,7 @@ impl Search {
                         let name = told.get_property_val_str(NAME).unwrap_or_default();
                         Seen::Here(Found {
                             id,
-                            name: names::shown(name, MOST_NAME),
+                            name: names::called(name, MOST_NAME),
                             at,
                         })
                     }

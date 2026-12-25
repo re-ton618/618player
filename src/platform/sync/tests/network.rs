@@ -85,7 +85,7 @@ fn app() {
     let link = Link::spawn_with(setting, |event| {
         match event {
             Event::Devices(devices) => {
-                for Device { id, name, paired, near, ready } in devices {
+                for Device { id, name, paired, near, ready, .. } in devices {
                     println!("\n@device {id} {name} {paired} {near} {}", ready.is_some());
                 }
             }

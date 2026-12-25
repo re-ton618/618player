@@ -455,7 +455,7 @@ impl<'a> Syncing<'a> {
         let now = Instant::now();
         Ok(Self {
             me: endpoint.id().into(),
-            name: names::shown(&name, MOST_NAME),
+            name: names::called(&name, MOST_NAME),
             endpoint,
             _held: held,
             paired,
@@ -538,6 +538,7 @@ impl<'a> Syncing<'a> {
             Device {
                 id,
                 name: name.to_owned(),
+                has_double: false,
                 paired: kept.is_some(),
                 near: self.seen.contains_key(&id) || line.is_some(),
                 ready: line.and_then(|line| line.ready),
@@ -551,6 +552,13 @@ impl<'a> Syncing<'a> {
             .collect();
         let strangers = self.seen.keys().filter(|id| !self.paired.has(**id));
         devices.extend(strangers.map(|id| device(*id, None)));
+        let mut looks: HashMap<String, usize> = HashMap::new();
+        for device in &devices {
+            *looks.entry(names::look(&device.name)).or_default() += 1;
+        }
+        for device in &mut devices {
+            device.has_double = looks[&names::look(&device.name)] > 1;
+        }
         if devices != self.told {
             self.told.clone_from(&devices);
             self.tell(Event::Devices(devices));
@@ -1016,7 +1024,7 @@ impl<'a> Syncing<'a> {
             // It is said once.
             Frame::Hello { .. } if line.greeted.is_some() => {}
             Frame::Hello { name } => {
-                let name = names::shown(&name, MOST_NAME);
+                let name = names::called(&name, MOST_NAME);
                 line.greeted = Some(name.clone());
                 if self.paired.has(device) {
                     if !name.is_empty()
@@ -1746,6 +1754,10 @@ mod tests {
         let name = |seed| told.iter().find(|told| told.id == device(seed)).unwrap().name.as_str();
         // One that never said a name goes by what there is.
         assert_eq!([name(1), name(2), name(3)], ["Phone", "Tablet", "Phone"]);
+        // Two that look alike are told apart by a mark.
+        let double = |seed| told.iter().find(|told| told.id == device(seed)).unwrap().has_double;
+        assert_eq!([double(1), double(2), double(3)], [true, false, true]);
+        assert_ne!(device(1).mark(), device(3).mark());
     }
 
     #[tokio::test(flavor = "multi_thread")]

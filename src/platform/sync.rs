@@ -102,6 +102,14 @@ impl DeviceId {
     }
 }
 
+impl DeviceId {
+    /// A few letters of its key, to tell it from another of its name. They
+    /// prove nothing: who is who is told by the code.
+    pub(crate) fn mark(self) -> String {
+        self.to_string()[..6].to_uppercase()
+    }
+}
+
 impl From<iroh::EndpointId> for DeviceId {
     fn from(id: iroh::EndpointId) -> Self {
         Self(*id.as_bytes())
@@ -161,6 +169,9 @@ pub(crate) struct Device {
     /// What it calls itself: a claim, which any device may copy. Empty for
     /// one that has said nothing yet.
     pub(crate) name: String,
+    /// Another device of the list looks just like it by its name: this is
+    /// to be shown beside it ([`DeviceId::mark`]).
+    pub(crate) has_double: bool,
     pub(crate) paired: bool,
     /// It was found on the network, or its address was typed.
     pub(crate) near: bool,
