@@ -1,0 +1,319 @@
+//! Looking for friends' open rooms: each friend about once a minute, at a
+//! moment of its own, so that nobody's app asks for all of them at once and
+//! all apps do not ask together.
+//!
+//! Asking after a friend is one question to the lookup, and only a door that
+//! stands there is knocked at. No more than [`MOST_A_MINUTE`] friends are
+//! asked after in a minute, however many there are, and one not seen for a
+//! week, or a month, is asked after less often still.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use iroh::Endpoint;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+
+use super::super::{note, Invite};
+use super::book::{seconds, Book, FriendId, Kept};
+use super::door::{knock, Board, Told};
+use super::Event;
+
+/// How long it is between two looks at one friend, about.
+const LOOK_EVERY: Duration = Duration::from_secs(60);
+/// The first look at each friend, once the app is open, comes within this.
+const FIRST_LOOK: Duration = Duration::from_secs(12);
+/// The friends asked after in a minute, at most, once each had its first
+/// look; and how many at once.
+const MOST_A_MINUTE: u32 = 12;
+const MOST_AT_ONCE: usize = 3;
+/// How long a friend was not seen, in seconds, to be asked after less often:
+/// every so many looks.
+const QUIET: u64 = 7 * 24 * 3600;
+const QUIET_LOOKS: u32 = 5;
+const SILENT: u64 = 30 * 24 * 3600;
+const SILENT_LOOKS: u32 = 15;
+/// The looks in a row that may come to nothing, as the network does, before
+/// a room that was open is taken to be closed.
+const MOST_MISSED: u32 = 2;
+
+/// What one look at a friend came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Seen {
+    Open(Invite),
+    Shut,
+    /// The lookup or the door did not answer.
+    Missed,
+}
+
+/// What is known of a friend from the last looks at it.
+struct Watched {
+    due: Instant,
+    /// It is being looked at.
+    looking: bool,
+    open: Option<Invite>,
+    missed: u32,
+}
+
+/// Looks for the rooms of the friends in `book` until it is stopped, and
+/// tells what it sees.
+pub(super) async fn look(book: Book, board: Board, tell: UnboundedSender<Event>) {
+    let mut changes = book.changes();
+    let mut watched: HashMap<FriendId, Watched> = HashMap::new();
+    let mut looks: JoinSet<(FriendId, Seen)> = JoinSet::new();
+    let at_once = Arc::new(Semaphore::new(MOST_AT_ONCE));
+    let knocker = Arc::new(Knocker::default());
+    loop {
+        let friends = book.kept();
+        let now = Instant::now();
+        let mut told = true;
+        watched.retain(|&id, was| {
+            let still = friends.iter().any(|kept| kept.id() == id);
+            if !still && was.open.is_some() {
+                told &= tell.send(Event::Shut(id)).is_ok();
+            }
+            still
+        });
+        if !told {
+            return;
+        }
+        for friend in friends {
+            let watched = watched.entry(friend.id()).or_insert_with(|| Watched {
+                due: now + part_of(FIRST_LOOK),
+                looking: false,
+                open: None,
+                missed: 0,
+            });
+            if !watched.looking && watched.due <= now {
+                watched.looking = true;
+                let (book, board) = (book.clone(), board.clone());
+                let (at_once, knocker) = (Arc::clone(&at_once), Arc::clone(&knocker));
+                looks.spawn(async move {
+                    let _turn = at_once.acquire().await;
+                    (friend.id(), look_at(&friend, &book, &board, &knocker).await)
+                });
+            }
+        }
+        // The endpoint to knock with goes once no door is there.
+        if looks.is_empty() && watched.values().all(|watched| watched.open.is_none()) {
+            knocker.put_away().await;
+        }
+        let next = watched
+            .values()
+            .filter(|watched| !watched.looking)
+            .map(|watched| watched.due)
+            .min();
+        tokio::select! {
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            () = tokio::time::sleep_until(next.unwrap_or(now)), if next.is_some() => {}
+            Some(looked) = looks.join_next() => {
+                let Ok((id, seen)) = looked else { continue };
+                if matches!(seen, Seen::Open(_)) {
+                    book.seen(id);
+                }
+                let friends = book.kept();
+                let Some(watched) = watched.get_mut(&id) else { continue };
+                watched.looking = false;
+                watched.due = Instant::now() + wait(&friends, id, seconds());
+                if let Some(event) = watched.take(id, seen)
+                    && tell.send(event).is_err()
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl Watched {
+    /// Takes in what was seen of the friend `id`: what is news of it.
+    fn take(&mut self, id: FriendId, seen: Seen) -> Option<Event> {
+        match seen {
+            Seen::Open(invite) => {
+                self.missed = 0;
+                if self.open.as_ref() == Some(&invite) {
+                    return None;
+                }
+                self.open = Some(invite.clone());
+                Some(Event::Open { friend: id, invite })
+            }
+            Seen::Shut => {
+                self.missed = 0;
+                self.open.take().map(|_| Event::Shut(id))
+            }
+            Seen::Missed => {
+                self.missed = self.missed.saturating_add(1);
+                if self.missed < MOST_MISSED {
+                    return None;
+                }
+                self.open.take().map(|_| Event::Shut(id))
+            }
+        }
+    }
+}
+
+/// How many looks one is worth at a friend last seen at `seen`. A clock that
+/// was set back tells nothing of it, and it is looked at as any other.
+fn looks_for(seen: u64, now: u64) -> u32 {
+    match now.saturating_sub(seen) {
+        SILENT.. => SILENT_LOOKS,
+        QUIET.. => QUIET_LOOKS,
+        _ => 1,
+    }
+}
+
+/// How long until the friend `id` is looked at again, and a little more or
+/// less, so that looks that came together do not stay so.
+fn wait(friends: &[Kept], id: FriendId, now: u64) -> Duration {
+    let looks = |kept: &Kept| looks_for(kept.seen, now);
+    let own = friends.iter().find(|kept| kept.id() == id).map_or(1, looks);
+    // Among many, what all of them come to in a minute stays as much.
+    let load: f64 = friends.iter().map(|kept| 1.0 / f64::from(looks(kept))).sum();
+    let stretch = (load / f64::from(MOST_A_MINUTE)).max(1.0);
+    let whole = LOOK_EVERY.mul_f64(f64::from(own) * stretch);
+    whole.mul_f64(0.9) + part_of(whole.mul_f64(0.2))
+}
+
+/// Some part of `whole`, by chance.
+fn part_of(whole: Duration) -> Duration {
+    let mut chance = [0; 4];
+    // Without any it is the middle: they are spread less, and no worse.
+    let part = getrandom::fill(&mut chance)
+        .map_or(0.5, |()| f64::from(u32::from_le_bytes(chance)) / f64::from(u32::MAX));
+    whole.mul_f64(part)
+}
+
+async fn look_at(friend: &Kept, book: &Book, board: &Board, knocker: &Knocker) -> Seen {
+    let sign = friend.sign_of(friend.id()).public();
+    let door = match board.ask(sign).await {
+        Told::Door(door) => door,
+        Told::Nothing => return Seen::Shut,
+        Told::Unknown => return Seen::Missed,
+    };
+    let Some(endpoint) = knocker.endpoint(board).await else {
+        return Seen::Missed;
+    };
+    match knock(&endpoint, door, friend, book).await {
+        Some(invite) => Seen::Open(invite),
+        None => Seen::Missed,
+    }
+}
+
+/// The endpoint doors are knocked at with, made when one is there: under a
+/// key of its own that is good for nothing else, as a friend is told by its
+/// proof and nobody else is to know this player by it.
+#[derive(Default)]
+struct Knocker(Mutex<Option<Endpoint>>);
+
+impl Knocker {
+    async fn endpoint(&self, board: &Board) -> Option<Endpoint> {
+        let mut made = self.0.lock().await;
+        if made.is_none() {
+            *made = board
+                .endpoint(false)
+                .await
+                .inspect_err(|error| note(format_args!("no friend can be asked: {error}")))
+                .ok();
+        }
+        made.clone()
+    }
+
+    async fn put_away(&self) {
+        let made = self.0.lock().await.take();
+        if let Some(endpoint) = made {
+            endpoint.close().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::book::Friend;
+    use super::super::super::test_invite;
+    use super::*;
+
+    const NOW: u64 = 2_000_000_000;
+
+    fn friends(many: u8, quiet_for: u64) -> Vec<Kept> {
+        (0..many)
+            .map(|n| Kept {
+                friend: Friend {
+                    id: FriendId([n; 32]),
+                    name: String::new(),
+                    since: 0,
+                },
+                pair: [n; 32],
+                seen: NOW - quiet_for,
+            })
+            .collect()
+    }
+
+    /// The looks a minute all of `friends` come to, at most.
+    fn a_minute(friends: &[Kept]) -> f64 {
+        let each = |kept: &Kept| 60.0 / wait(friends, kept.id(), NOW).as_secs_f64();
+        friends.iter().map(each).sum()
+    }
+
+    #[test]
+    fn a_few_friends_are_looked_at_about_once_a_minute_each() {
+        let few = friends(5, 3600);
+        for kept in &few {
+            let wait = wait(&few, kept.id(), NOW).as_secs_f64();
+            assert!((53.0..=67.0).contains(&wait), "{wait}");
+        }
+    }
+
+    #[test]
+    fn however_many_friends_there_are_few_are_looked_at_in_a_minute() {
+        assert!(a_minute(&friends(64, 3600)) < 14.0);
+        // Those not seen for weeks take next to none of it.
+        assert!(a_minute(&friends(64, 40 * 24 * 3600)) < 5.0);
+        let mut mixed = friends(64, 40 * 24 * 3600);
+        mixed[0].seen = NOW;
+        assert!(wait(&mixed, mixed[0].id(), NOW) < Duration::from_secs(67));
+    }
+
+    #[test]
+    fn a_clock_that_was_set_back_makes_nobody_quiet() {
+        assert_eq!(looks_for(NOW + 1_000_000, NOW), 1);
+        assert_eq!(looks_for(NOW, NOW), 1);
+        assert_eq!(looks_for(NOW - QUIET, NOW), QUIET_LOOKS);
+        assert_eq!(looks_for(0, NOW), SILENT_LOOKS);
+    }
+
+    #[test]
+    fn a_room_is_told_once_and_is_closed_when_it_is_or_stays_unanswered() {
+        let id = FriendId([1; 32]);
+        let mut watched = Watched {
+            due: Instant::now(),
+            looking: false,
+            open: None,
+            missed: 0,
+        };
+        let open = || Seen::Open(test_invite());
+        let news = Event::Open {
+            friend: id,
+            invite: test_invite(),
+        };
+        assert_eq!(watched.take(id, Seen::Missed), None);
+        assert_eq!(watched.take(id, Seen::Missed), None);
+        assert_eq!(watched.take(id, open()), Some(news.clone()));
+        assert_eq!(watched.take(id, open()), None);
+        // One look that came to nothing is no news; the next one is.
+        assert_eq!(watched.take(id, Seen::Missed), None);
+        assert_eq!(watched.take(id, open()), None);
+        assert_eq!(watched.take(id, Seen::Missed), None);
+        assert_eq!(watched.take(id, Seen::Missed), Some(Event::Shut(id)));
+        assert_eq!(watched.take(id, Seen::Missed), None);
+        assert_eq!(watched.take(id, open()), Some(news));
+        assert_eq!(watched.take(id, Seen::Shut), Some(Event::Shut(id)));
+        assert_eq!(watched.take(id, Seen::Shut), None);
+    }
+}

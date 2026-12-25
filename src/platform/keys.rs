@@ -9,8 +9,6 @@
 //! would be taken for each other, so a second player on this computer is
 //! told that the key is taken.
 
-#![allow(dead_code, reason = "nothing on a screen uses a key yet")]
-
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -26,7 +24,10 @@ const HEADER: &str = "618player-key-v1";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Purpose {
     /// Syncing with the user's own other devices ([`super::sync`]).
+    #[cfg_attr(not(test), allow(dead_code, reason = "nothing syncs yet"))]
     Sync,
+    /// Being known again by trusted friends ([`super::room::friends`]).
+    Friends,
 }
 
 impl Purpose {
@@ -34,6 +35,7 @@ impl Purpose {
     const fn name(self) -> &'static str {
         match self {
             Self::Sync => "sync",
+            Self::Friends => "friends",
         }
     }
 }

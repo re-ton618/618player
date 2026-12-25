@@ -36,6 +36,7 @@
 //! else. Between a host and a guest one of which is from before this,
 //! nothing of it is said, and every file is sent.
 
+pub(crate) mod friends;
 mod link;
 mod reactions;
 mod wire;
