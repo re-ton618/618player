@@ -13,7 +13,7 @@ public final class SyncService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && Sync.ACTION_STOP.equals(intent.getAction())) {
-            Sync.stopPressed();
+            Sync.stopPressed(this);
         } else {
             Sync.attach(this);
         }

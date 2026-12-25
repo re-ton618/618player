@@ -44,9 +44,9 @@ use crate::library::compare::playlists::Listed;
 use crate::library::compare::{Entry, Item, MOST_SONGS};
 use crate::library::smart::Kept;
 use crate::library::compare::opinions::{Change, Tally};
-use crate::library::{Folder, LibraryCommand, MetadataState, Opinion};
+use crate::library::{Folder, LibraryCommand, MetadataState, Opinion, Track};
 use crate::platform::sync::{
-    parts, CodeOver, Command, Device, DeviceId, Event, Failure, Link, Outgoing, Way,
+    parts, CodeOver, Command, Device, DeviceId, Event, Failure, Link, Outgoing, Step, Way,
 };
 use crate::platform::{device_name, takes_songs};
 
@@ -192,6 +192,9 @@ enum Stage {
         page: u32,
         /// This library is still to be told, once it is read.
         owes: bool,
+        /// The files the other device has yet to read before its user can
+        /// choose.
+        reading: Option<usize>,
     },
     Going(Box<Going>),
 }
@@ -241,6 +244,10 @@ pub(super) struct State {
     /// The device and the number of the last run that was seen through, and
     /// what was said last in it: the line may have broken on that.
     last: Option<(DeviceId, u64, Word)>,
+    /// A run that is through here, of which the other device has yet to say
+    /// that it sent everything: the line may break as it hears that a song
+    /// is here, and it offers it again.
+    owed: Option<(DeviceId, u64)>,
     /// The tab was looked at too long for nothing: it looks no more.
     rests: bool,
     /// The tab showed as this was last looked at.
@@ -333,10 +340,15 @@ impl State {
             })
         };
         match &run.stage {
-            Stage::Asking { reading: Some(left), .. } => busy(format!(
-                "{name} is still reading its own library, {} to go. They are compared once it is done.",
-                files_of(*left)
-            )),
+            Stage::Asking { reading: Some(left), .. } | Stage::Waiting { owes: false, reading: Some(left), .. } => {
+                let left = match left {
+                    0 => String::new(),
+                    left => format!(", {} to go", files_of(*left)),
+                };
+                busy(format!(
+                    "{name} is still reading its own library{left}. The two are compared once it is done."
+                ))
+            }
             Stage::Asking { of: Some(of), page, .. } if page == of => {
                 busy("This library is still being read. The two are compared once it is.".to_owned())
             }
@@ -379,6 +391,21 @@ impl State {
     fn drop_run(&mut self) {
         self.last = self.run.take().map(|run| (run.device, run.id, Word::End));
         self.lingers = true;
+    }
+
+    /// Whether either library is still being read for the sync: that takes as
+    /// long as it takes.
+    fn reads(&self) -> bool {
+        self.run.as_ref().is_some_and(|run| match run.stage {
+            Stage::Asking { reading, .. } => reading.is_some() || run.reads.is_some(),
+            Stage::Waiting { owes, reading, .. } => owes || reading.is_some(),
+            _ => false,
+        })
+    }
+
+    /// Takes no file any more for the run that is through here.
+    fn shut(&mut self) -> Option<Effect> {
+        self.owed.take().map(|(device, _)| take_files(device, false))
     }
 }
 
@@ -430,8 +457,8 @@ pub(super) fn into(model: &Model) -> Option<PathBuf> {
 }
 
 /// The files the library has yet to read, as far as it told.
-fn unread(model: &Model) -> usize {
-    let pending = model.tracks.iter().filter(|track| track.present && track.metadata_state == MetadataState::Pending);
+fn unread(tracks: &[Track]) -> usize {
+    let pending = tracks.iter().filter(|track| track.present && track.metadata_state == MetadataState::Pending);
     pending.count()
 }
 
@@ -479,13 +506,14 @@ fn catalogue(model: &Model) -> Option<(Catalogue, Vec<i64>, Vec<i64>)> {
     let ids: Vec<i64> = songs.iter().map(|song| song.id).collect();
     let places: HashMap<i64, usize> = ids.iter().copied().zip(0..).collect();
     let lists = model.playlists.list();
+    let mut told = 0;
     let listed = lists.iter().map(|list| Listed {
         name: letters::list_name(&list.name),
         songs: match list.smart {
             Some(_) => Vec::new(),
             None => list.tracks.iter().filter_map(|track| places.get(track).copied()).collect(),
         },
-        rules: list.smart.as_ref().map(|smart| smart.text().to_owned()),
+        rules: list.smart.as_ref().map(|smart| letters::rules(smart.text(), &mut told)),
     });
     let told = Catalogue {
         name: device_name(),
@@ -563,13 +591,22 @@ fn take(model: &mut Model, message: Message) -> Vec<Effect> {
                 return Vec::new();
             };
             if choice.is_empty(Way::To) && choice.is_empty(Way::From) {
-                let said = format!("This device and {} have the same songs, playlists and ratings.", run.name);
+                let left_out = [Way::To, Way::From].map(|way| choice.left_out(way, &run.name));
+                let left_out: Vec<String> = left_out.into_iter().flatten().collect();
+                let said = if left_out.is_empty() {
+                    format!("This device and {} have the same songs, playlists and ratings.", run.name)
+                } else {
+                    format!("There is nothing to sync with {}. {}", run.name, left_out.join(" "))
+                };
                 let left = run.tell(&Word::End);
                 state.drop_run();
                 state.say(said, false);
                 return vec![left];
             }
             run.stage = Stage::Choosing(choice);
+            // The other device's wait for the user begins.
+            state.told_still_ms = now_ms;
+            return vec![run.tell(&Word::Still)];
         }
         Message::WayShown(way) => choose(state, |choice| choice.way = way),
         Message::AlbumPressed(way, album) => choose(state, |choice| choice.open(way, album)),
@@ -624,7 +661,7 @@ fn ask(model: &mut Model, device: DeviceId) -> Vec<Effect> {
     };
     let asked = run.tell(&Word::Ask);
     (state.run, state.over, state.said) = (Some(run), None, None);
-    vec![asked]
+    state.shut().into_iter().chain([asked]).collect()
 }
 
 fn asking() -> Stage {
@@ -660,6 +697,7 @@ fn linked(model: &mut Model, event: Event) -> Vec<Effect> {
             {
                 return vec![take_files(*device, true)];
             }
+            return state.owed.iter().map(|(device, _)| take_files(*device, true)).collect();
         }
         Event::Closed(why) => {
             // One that was asked to close was opened again by now, or is no
@@ -727,6 +765,17 @@ fn linked(model: &mut Model, event: Event) -> Vec<Effect> {
         }
         Event::File { device, way, file, step } => {
             let mut effects = Vec::new();
+            // It is through with the sync, and has the song or was stopped:
+            // which of them only its app knows.
+            if way == Way::To
+                && step == Step::Failed(Failure::Stopped)
+                && let Some(run) = state.run.as_mut().filter(|run| run.device == device)
+                && let Stage::Going(going) = &mut run.stage
+                && going.ended.is_none()
+            {
+                let asks = !std::mem::replace(&mut going.asks, true);
+                return asks.then(|| run.tell(&Word::Still)).into_iter().collect();
+            }
             if let Some(Run { stage: Stage::Going(going), .. }) =
                 state.run.as_mut().filter(|run| run.device == device)
                 && going.ended.is_none()
@@ -773,7 +822,16 @@ fn heard(model: &mut Model, from: DeviceId, id: u64, word: Word) -> Vec<Effect> 
     }
     let now_ms = (model.clock)().utc_ms;
     let state = &mut model.sync;
-    if word == Word::Still && state.run_of(from, id).is_some() {
+    let mut effects = Vec::new();
+    if matches!(word, Word::Sent { .. } | Word::End) && state.owed == Some((from, id)) {
+        effects.extend(state.shut());
+    }
+    if word == Word::Still
+        && let Some(run) = state.run_of(from, id)
+    {
+        if let Stage::Waiting { reading, .. } = &mut run.stage {
+            *reading = None;
+        }
         // Its user is there: they have all their time again.
         state.waits = Waits::Nothing;
     }
@@ -789,12 +847,12 @@ fn heard(model: &mut Model, from: DeviceId, id: u64, word: Word) -> Vec<Effect> 
             // The plan was done before this one's answer to it was lost.
             (Word::Page { .. }, Some((_, _, last))) => vec![said(&Word::Begun), said(last)],
             (Word::Still | Word::Page { .. }, None) => vec![said(&Word::Gone)],
-            _ => Vec::new(),
+            _ => effects,
         };
     };
     let name = run.name.clone();
     match (word, &mut run.stage) {
-        (Word::Reading(left), Stage::Asking { reading, .. }) => *reading = Some(left),
+        (Word::Reading(left), Stage::Asking { reading, .. } | Stage::Waiting { reading, .. }) => *reading = Some(left),
         (Word::Refused(why), Stage::Asking { .. }) => {
             state.drop_run();
             state.say(
@@ -820,7 +878,10 @@ fn heard(model: &mut Model, from: DeviceId, id: u64, word: Word) -> Vec<Effect> 
             if page + 1 < of {
                 return vec![run.tell(&Word::Next(page + 1))];
             }
-            return read(model, false);
+            let reads = run.tell(&Word::Reading(unread(&model.tracks)));
+            let mut effects = read(model, false);
+            effects.push(reads);
+            return effects;
         }
         (Word::Page { page, of, lines, .. }, Stage::Waiting { plan, page: next, .. }) => {
             if page != *next {
@@ -846,6 +907,13 @@ fn heard(model: &mut Model, from: DeviceId, id: u64, word: Word) -> Vec<Effect> 
         (Word::Sent { failed, count }, Stage::Going(going)) => {
             going.was_told = true;
             going.from.told(failed, count);
+            if going.asks {
+                // Its last word, and it takes nothing more.
+                return leave(model, Ended::There);
+            }
+            if going.settles {
+                return vec![take_files(from, false)];
+            }
             return go_on(model);
         }
         (Word::Gone, Stage::Going(_)) => return leave(model, Ended::Closed),
@@ -881,7 +949,7 @@ fn misread(model: &mut Model) -> Vec<Effect> {
 
 /// Another device wants this one's library, to choose there.
 fn asked(model: &mut Model, from: DeviceId, id: u64) -> Vec<Effect> {
-    let unread = unread(model);
+    let unread = unread(&model.tracks);
     let now_ms = (model.clock)().utc_ms;
     let state = &mut model.sync;
     if let Some(run) = &state.run {
@@ -908,16 +976,18 @@ fn asked(model: &mut Model, from: DeviceId, id: u64) -> Vec<Effect> {
             plan: Reading::default(),
             page: 0,
             owes: true,
+            reading: None,
         },
         songs: Vec::new(),
         lists: Vec::new(),
         pages: Vec::new(),
         reads: None,
     };
-    let reads = (unread > 0).then(|| run.tell(&Word::Reading(unread)));
+    let reads = run.tell(&Word::Reading(unread));
     (state.run, state.over, state.said) = (Some(run), None, None);
-    let mut effects = read(model, false);
-    effects.extend(reads);
+    let mut effects: Vec<Effect> = state.shut().into_iter().collect();
+    effects.extend(read(model, false));
+    effects.push(reads);
     effects
 }
 
@@ -1098,6 +1168,7 @@ fn came_back(model: &mut Model) -> Vec<Effect> {
         return Vec::new();
     };
     let word = match &run.stage {
+        Stage::Asking { .. } if run.reads.is_some() => Word::Reading(unread(&model.tracks)),
         Stage::Asking { page: 0, .. } => Word::Ask,
         Stage::Asking { page, of, .. } if Some(*page) != *of => Word::Next(*page),
         Stage::Waiting { page: page @ 1.., .. } => Word::Next(*page),
@@ -1140,7 +1211,9 @@ fn go_on(model: &mut Model) -> Vec<Effect> {
         return effects;
     }
     going.settles = true;
-    effects.push(take_files(run.device, false));
+    if going.was_told || going.ended.is_some() {
+        effects.push(take_files(run.device, false));
+    }
     if going.landed.is_empty() {
         effects.extend(settle(model));
     } else {
@@ -1194,6 +1267,9 @@ fn settle(model: &mut Model) -> Vec<Effect> {
         return Vec::new();
     };
     model.sync.lingers = true;
+    if going.ended.is_none() && !going.was_told {
+        model.sync.owed = Some((run.device, run.id));
+    }
     let last = if going.ended.is_some() { Word::End } else { sent(&going) };
     model.sync.last = Some((run.device, run.id, last));
     let track = |item: &Item| match item {
@@ -1375,7 +1451,7 @@ pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
         // the device that waits hears of them while they do.
         match state.is_ready() {
             false => Waits::Away,
-            true if !is_going && !(run.chooses && shown) => Waits::Look,
+            true if !is_going && !state.reads() && !(run.chooses && shown) => Waits::Look,
             true => Waits::Nothing,
         }
     } else if state.lingers {

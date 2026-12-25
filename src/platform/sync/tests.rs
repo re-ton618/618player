@@ -1178,7 +1178,7 @@ fn a_file_is_taken_only_while_the_app_says_so() {
     let mut talks = peer.opens(side.at);
     side.until_ready(peer.id());
     peer.says(&mut talks, &offered(&offer(1, &["One.mp3"], 5)));
-    let refused = Frame::Refuse { file: 1, why: Failure::Unwilling };
+    let refused = Frame::Refuse { file: 1, why: Failure::Stopped };
     assert_eq!(peer.hears(&mut talks), Some(refused));
     side.send(take(true));
     // Another word of the app's, answered once that one is taken.

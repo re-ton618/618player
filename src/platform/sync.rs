@@ -450,7 +450,8 @@ pub(crate) enum Failure {
     Unwritten,
     /// What arrived is not what was sent, more than once.
     Garbled,
-    /// It was still being offered as everything was stopped.
+    /// It was still being offered as everything was stopped, or is for a
+    /// device that is in no sync with this one any more.
     Stopped,
     /// It is for a device this one is not paired with.
     Unpaired,

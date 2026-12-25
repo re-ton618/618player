@@ -1450,7 +1450,7 @@ impl<'a> Syncing<'a> {
             if let Some(line) = self.lines.get(&device) {
                 line.say(&Frame::Refuse {
                     file: offer.file,
-                    why: Failure::Unwilling,
+                    why: Failure::Stopped,
                 });
             }
             return;

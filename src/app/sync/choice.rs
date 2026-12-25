@@ -9,10 +9,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::letters::{Catalogue, Gain, Plan};
+use super::letters::{Catalogue, Gain, Plan, MOST_FILLED, MOST_RULES};
 use crate::app::view::{count, file_size};
 use crate::library::compare::opinions::{opinions, Change, Tally};
-use crate::library::compare::playlists::{additions, Addition};
+use crate::library::compare::playlists::{additions, kept, Addition};
 use crate::library::compare::{self, Compared, Entry, There};
 use crate::platform::sync::Way;
 
@@ -87,6 +87,10 @@ struct Heap {
     songs: usize,
     bytes: u64,
     lines: Vec<Line>,
+    /// How many playlists that fill themselves are left out ([`letters::rules`]).
+    ///
+    /// [`letters::rules`]: super::letters::rules
+    kept: usize,
     /// The device it goes to takes songs: an Android before 11 lets no app
     /// put any in its library.
     takes: bool,
@@ -124,7 +128,8 @@ impl Choice {
             song.opinion = song.opinion.shifted_by(ahead_ms.saturating_neg());
         }
         let compared = compare::songs(&ours.songs, &theirs.songs);
-        let heap = |songs: &[Entry], there: &[There], takes: bool| Heap {
+        let kept = (kept(&ours.lists, &theirs.lists), kept(&theirs.lists, &ours.lists));
+        let heap = |songs: &[Entry], there: &[There], takes: bool, kept: usize| Heap {
             ticked: songs
                 .iter()
                 .zip(there)
@@ -132,12 +137,13 @@ impl Choice {
                 .collect(),
             albums: if takes { albums(songs, there) } else { Vec::new() },
             words: true,
+            kept,
             takes,
             ..Heap::default()
         };
         let mut choice = Self {
-            to: heap(&ours.songs, &compared.ours, takes.0),
-            from: heap(&theirs.songs, &compared.theirs, takes.1),
+            to: heap(&ours.songs, &compared.ours, takes.0, kept.0),
+            from: heap(&theirs.songs, &compared.theirs, takes.1, kept.1),
             now_ms: ours.now_ms,
             ours,
             theirs,
@@ -215,6 +221,21 @@ impl Choice {
             Way::To => self.theirs.free,
             Way::From => self.ours.free,
         }
+    }
+
+    /// What there is to say of the playlists that are left out this way,
+    /// where the other device is called `name`.
+    pub(in crate::app) fn left_out(&self, way: Way, name: &str) -> Option<String> {
+        let whose = match way {
+            Way::To => "this device",
+            Way::From => name,
+        };
+        let what = match self.heap(way).kept {
+            0 => return None,
+            1 => format!("1 playlist of {whose} that fills itself is left out"),
+            many => format!("{} playlists of {whose} that fill themselves are left out", count(many)),
+        };
+        Some(format!("{what}: a sync takes {MOST_FILLED}, each with rules of up to {}.", file_size(MOST_RULES as u64)))
     }
 
     /// Whether the device songs go to this way takes any.

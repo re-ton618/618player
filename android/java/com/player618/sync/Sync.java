@@ -57,6 +57,10 @@ public final class Sync {
     private static Service service;
     private static long shownAt;
     private static boolean due;
+    /** The app's activity went away: what its engine still says is not shown. */
+    private static boolean closed;
+    /** The system let no service start: the app was in the background. */
+    private static boolean refused;
     private static PowerManager.WakeLock awake;
     private static WifiManager.WifiLock wifi;
 
@@ -82,6 +86,7 @@ public final class Sync {
     public static void update(Context context, String title, String text, int permille) {
         Context application = context.getApplicationContext();
         MAIN.post(() -> {
+            if (closed) return;
             init(application);
             boolean begins = state == null;
             state = new State(title, text, permille);
@@ -100,6 +105,7 @@ public final class Sync {
     public static void done(Context context, String title, String text) {
         Context application = context.getApplicationContext();
         MAIN.post(() -> {
+            if (closed) return;
             init(application);
             manager().notify(OVER, builder(android.R.drawable.stat_sys_download_done)
                     .setContentTitle(title)
@@ -112,7 +118,13 @@ public final class Sync {
 
     /** Rust's: the user looks at the app, which shows what came of the last sync. Any thread. */
     public static void seen(Context context) {
-        ((NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE)).cancel(OVER);
+        Context application = context.getApplicationContext();
+        MAIN.post(() -> {
+            init(application);
+            manager().cancel(OVER);
+            // One of a process that is no more, and of its sync.
+            if (state == null) manager().cancel(NOTIFICATION);
+        });
     }
 
     /**
@@ -138,11 +150,16 @@ public final class Sync {
         ((Application) app).registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
             @Override public void onActivityDestroyed(Activity a) {
                 // The app's activity going for good takes its engine with it, and the sync.
-                if (ACTIVITY.equals(a.getClass().getName()) && !a.isChangingConfigurations()) end();
+                if (ACTIVITY.equals(a.getClass().getName()) && !a.isChangingConfigurations()) close();
             }
-            @Override public void onActivityCreated(Activity a, Bundle state) {}
+            @Override public void onActivityCreated(Activity a, Bundle state) {
+                if (ACTIVITY.equals(a.getClass().getName())) closed = false;
+            }
             @Override public void onActivityStarted(Activity a) {}
-            @Override public void onActivityResumed(Activity a) {}
+            @Override public void onActivityResumed(Activity a) {
+                // In front the system lets it start what it refused before.
+                if (refused && state != null) begin();
+            }
             @Override public void onActivityPaused(Activity a) {}
             @Override public void onActivityStopped(Activity a) {}
             @Override public void onActivitySaveInstanceState(Activity a, Bundle state) {}
@@ -150,12 +167,15 @@ public final class Sync {
     }
 
     private static void begin() {
+        refused = false;
         manager().cancel(OVER);
         try {
             // The service shows the notification as it starts ({@link #attach}).
             app.startForegroundService(new Intent(app, SyncService.class));
         } catch (RuntimeException e) {
-            // Android 12+: not from the background. It goes on for as long as the app is let.
+            // Android 12+: not from the background. It goes on for as long as the app is let,
+            // and is tried again once the app is in front.
+            refused = true;
             Log.w(TAG, "sync service not started", e);
             manager().notify(NOTIFICATION, notification());
         }
@@ -185,18 +205,27 @@ public final class Sync {
         if (service == s) service = null;
     }
 
-    /** The notification's Stop. */
-    static void stopPressed() {
-        try {
+    /** The notification's Stop, which starts {@code s} if it does not run. */
+    static void stopPressed(Service s) {
+        if (state != null) {
             stop();
-        } catch (UnsatisfiedLinkError e) {
-            // A process the system started for the button alone: there is no sync.
-            end();
+            return;
         }
+        // The notification outlived its sync, and maybe its process: this one
+        // is there for the button alone.
+        init(s.getApplicationContext());
+        service = s;
+        end();
     }
 
     /** The app was swiped away from the recent apps, and its engine with it. */
     static void taskRemoved() {
+        close();
+    }
+
+    /** The app's UI is gone for good, and its engine with it: whatever it still says comes too late. */
+    private static void close() {
+        closed = true;
         end();
     }
 
@@ -217,6 +246,7 @@ public final class Sync {
 
     private static void end() {
         state = null;
+        refused = false;
         if (awake != null && awake.isHeld()) awake.release();
         if (wifi != null && wifi.isHeld()) wifi.release();
         if (service != null) {

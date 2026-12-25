@@ -247,6 +247,9 @@ pub(super) struct Going {
     /// This device said that it has sent all there was, and the other did.
     pub(super) has_told: bool,
     pub(super) was_told: bool,
+    /// The other device takes nothing more, as its part of the sync is over:
+    /// it was asked how that ended.
+    pub(super) asks: bool,
     pub(super) ended: Option<Ended>,
     /// Nothing goes any more: the library reads what came.
     pub(super) settles: bool,
@@ -275,6 +278,7 @@ impl Going {
             is_begun: false,
             has_told: false,
             was_told: false,
+            asks: false,
             ended: None,
             settles: false,
         }

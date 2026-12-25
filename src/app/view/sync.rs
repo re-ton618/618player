@@ -479,6 +479,10 @@ fn choosing(store: Store) -> impl IntoElement {
             Way::From => format!("This device has everything there is on {name}."),
         })
     });
+    let left_out = store.select(|model| {
+        let choice = model.sync.choice()?;
+        choice.left_out(choice.shown(), model.sync.with())
+    });
     let list = list(move || count.get(), move |at| line(store, at))
         .estimated_item_size(px(LINE_HEIGHT))
         .flex_1();
@@ -508,6 +512,10 @@ fn choosing(store: Store) -> impl IntoElement {
             None => view().into_element(),
         }))
         .child(dynamic(move || match nothing.get() {
+            Some(said) => strip(said).into_element(),
+            None => view().into_element(),
+        }))
+        .child(dynamic(move || match left_out.get() {
             Some(said) => strip(said).into_element(),
             None => view().into_element(),
         }))

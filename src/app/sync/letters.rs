@@ -17,7 +17,7 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::library::compare::playlists::Listed;
+use crate::library::compare::playlists::{mark, Listed, Rules};
 use crate::library::compare::{Entry, Format, Item, MOST_SONGS};
 use crate::library::{Opinion, Rating, Said, TrackIdentity};
 use crate::names;
@@ -42,9 +42,10 @@ const MOST_ID: usize = 64;
 const MOST_TOLD: usize = 192 * 1024 * 1024;
 /// The bytes of the rules of a playlist that fills itself, at most, about a
 /// hundred of them, and how many such playlists there may be: each is filled
-/// anew as the library changes.
-const MOST_RULES: usize = 8 * 1024;
-const MOST_FILLED: usize = 200;
+/// anew as the library changes. A library with more tells of the rest only
+/// that they are there ([`rules`]).
+pub(super) const MOST_RULES: usize = 8 * 1024;
+pub(super) const MOST_FILLED: usize = 200;
 /// The files a device tells it could not send, at most: the rest are counted.
 const MOST_FAILED: usize = 200;
 
@@ -264,7 +265,12 @@ impl Paged for Catalogue {
         for list in &self.lists {
             let mut parts = list.songs.chunks(MOST_IN_LINE);
             let first = parts.next().unwrap_or_default();
-            tell(json!({"list": list.name, "of": first, "rules": list.rules}));
+            let (rules, kept) = match &list.rules {
+                Some(Rules::Told(rules)) => (Some(rules), None),
+                Some(Rules::Kept(mark)) => (None, Some(mark)),
+                None => (None, None),
+            };
+            tell(json!({"list": list.name, "of": first, "rules": rules, "kept": kept}));
             parts.for_each(|part| tell(json!({"more": part})));
         }
     }
@@ -281,7 +287,10 @@ impl Paged for Catalogue {
             let list = Listed {
                 name: list_name(name),
                 songs: places(&line["of"]),
-                rules: counted.rules(line),
+                rules: match line["kept"].as_str() {
+                    Some(mark) => Some(Rules::Kept(cleaned(mark, MOST_ID))),
+                    None => counted.rules(line).map(Rules::Told),
+                },
             };
             counted.list(list.songs.len())?;
             self.lists.push((self.lists.len() < MOST_LISTS).then_some(list)?);
@@ -366,6 +375,17 @@ impl Paged for Plan {
         }
         Some(())
     }
+}
+
+/// The rules of the next playlist that fills itself as they are told, once
+/// so many before it told theirs: those the other device would not take stay
+/// here.
+pub(super) fn rules(text: &str, told: &mut usize) -> Rules {
+    if text.len() > MOST_RULES || *told >= MOST_FILLED {
+        return Rules::Kept(mark(text));
+    }
+    *told += 1;
+    Rules::Told(text.to_owned())
 }
 
 /// `entry` with its texts as they are read from another device: two sides
@@ -698,6 +718,24 @@ mod tests {
         }
         assert_eq!(told.lists.len(), MOST_FILLED + 2);
         assert_eq!(told.lists.iter().filter(|list| list.rules.is_some()).count(), MOST_FILLED);
+    }
+
+    #[test]
+    fn rules_the_other_device_would_not_take_stay_and_all_else_is_told() {
+        let long = "x".repeat(MOST_RULES + 1);
+        let texts = (0..=MOST_FILLED).map(|at| at.to_string());
+        let mut told = 0;
+        let lists = std::iter::once(long.clone()).chain(texts).map(|text| Listed {
+            name: "Mix".to_owned(),
+            songs: Vec::new(),
+            rules: Some(rules(&text, &mut told)),
+        });
+        let told = Catalogue { lists: lists.collect(), ..Catalogue::default() };
+        let read: Catalogue = taken(&told.pages()).unwrap();
+        assert_eq!(read, told);
+        let kept = [0, MOST_FILLED + 1].map(|at| read.lists[at].rules.clone());
+        assert_eq!(kept, [mark(&long), mark(&MOST_FILLED.to_string())].map(|mark| Some(Rules::Kept(mark))));
+        assert_eq!(read.lists[MOST_FILLED].rules, Some(Rules::Told((MOST_FILLED - 1).to_string())));
     }
 
     #[test]

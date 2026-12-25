@@ -10,7 +10,55 @@
 
 use std::collections::{HashMap, HashSet};
 
+use sha2::{Digest, Sha256};
+
 use super::{Item, There};
+
+/// What a playlist fills itself by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Rules {
+    Told(String),
+    /// They stay on their side, which tells only what they are known by
+    /// ([`mark`]): enough to see that the other side has the same.
+    Kept(String),
+}
+
+/// What rules are known by where they are not told themselves.
+pub(crate) fn mark(rules: &str) -> String {
+    crate::hex(&Sha256::digest(rules))
+}
+
+impl Rules {
+    fn mark(&self) -> String {
+        match self {
+            Self::Told(rules) => mark(rules),
+            Self::Kept(mark) => mark.clone(),
+        }
+    }
+}
+
+/// The marks of the playlists of `lists` that fill themselves.
+fn marks(lists: &[Listed]) -> HashSet<String> {
+    lists.iter().filter_map(|list| Some(list.rules.as_ref()?.mark())).collect()
+}
+
+fn is_kept(list: &Listed) -> bool {
+    matches!(list.rules, Some(Rules::Kept(_)))
+}
+
+/// How many playlists of `from` that fill themselves `into` has not and does
+/// not get either, as their rules stay where they are.
+pub(crate) fn kept(from: &[Listed], into: &[Listed]) -> usize {
+    if !from.iter().any(is_kept) {
+        return 0;
+    }
+    let there = marks(into);
+    let kept = from.iter().filter_map(|list| match &list.rules {
+        Some(Rules::Kept(mark)) => Some(mark),
+        _ => None,
+    });
+    kept.filter(|mark| !there.contains(*mark)).count()
+}
 
 /// A playlist as one side tells it: its songs by their places in that
 /// side's list.
@@ -19,7 +67,7 @@ pub(crate) struct Listed {
     pub(crate) name: String,
     pub(crate) songs: Vec<usize>,
     /// What it fills itself by; its songs are not told then.
-    pub(crate) rules: Option<String>,
+    pub(crate) rules: Option<Rules>,
 }
 
 /// What one playlist gains on the side the sync goes to.
@@ -56,17 +104,23 @@ pub(crate) fn additions(
     let by_hand = numbered(into).into_iter().zip(into).zip(0..);
     let names: HashMap<(String, usize), usize> =
         by_hand.filter(|((_, list), _)| list.rules.is_none()).map(|((name, _), at)| (name, at)).collect();
+    // Worked out only for the sake of rules that were not told.
+    let kept = if into.iter().any(is_kept) { marks(into) } else { HashSet::new() };
     let mut additions = Vec::new();
     for (at, (list, name)) in from.iter().zip(numbered(from)).enumerate() {
         if let Some(rules) = &list.rules {
-            if !into.iter().any(|there| there.rules.as_ref() == Some(rules)) {
+            let is_there = into.iter().any(|there| there.rules.as_ref() == Some(rules));
+            if let Rules::Told(text) = rules
+                && !is_there
+                && (kept.is_empty() || !kept.contains(&mark(text)))
+            {
                 let is_taken = into.iter().any(|there| is_called(&there.name, &list.name));
                 additions.push(Addition {
                     from: at,
                     name: if is_taken { format!("{} ({device})", list.name) } else { list.name.clone() },
                     onto: None,
                     songs: Vec::new(),
-                    rules: Some(rules.clone()),
+                    rules: Some(text.clone()),
                     left: 0,
                 });
             }
@@ -227,7 +281,7 @@ mod tests {
 
     #[test]
     fn a_playlist_that_fills_itself_goes_as_its_rules_beside_any_of_its_name() {
-        let smart = |name: &str, rules: &str| Listed { rules: Some(rules.to_owned()), ..list(name, &[]) };
+        let smart = |name: &str, rules: &str| Listed { rules: Some(Rules::Told(rules.to_owned())), ..list(name, &[]) };
         let added = |from: &[Listed], into: &[Listed]| {
             let added = additions("Phone", from, into, &[There::Has(0)], &[There::Has(0)], ALL);
             added.into_iter().map(|list| (list.name, list.onto, list.rules)).collect::<Vec<_>>()
@@ -245,6 +299,23 @@ mod tests {
         let hand = added(&[list("Loved", &[0])], &[smart("Loved", "b")]);
         assert_eq!(hand, [("Loved".to_owned(), None, None)]);
         assert!(added(&[list("Loved", &[0])], &[smart("Loved", "b"), list("Loved", &[0])]).is_empty());
+    }
+
+    #[test]
+    fn rules_that_stay_on_their_side_are_known_there_and_are_not_made_twice() {
+        let list = |rules: Rules| Listed { rules: Some(rules), ..list("Loved", &[]) };
+        let (told, stays) = (list(Rules::Told("a".to_owned())), list(Rules::Kept(mark("a"))));
+        let added = |from: &Listed, into: &[Listed]| {
+            additions("Phone", std::slice::from_ref(from), into, &[], &[], ALL).len()
+        };
+        assert_eq!((added(&stays, &[]), kept(std::slice::from_ref(&stays), &[])), (0, 1));
+        // The other side has the same, told or not: nothing is left out.
+        for there in [&told, &stays] {
+            let there = std::slice::from_ref(there);
+            assert_eq!((added(&stays, there), kept(std::slice::from_ref(&stays), there)), (0, 0));
+        }
+        assert_eq!(added(&told, std::slice::from_ref(&stays)), 0);
+        assert_eq!(added(&list(Rules::Told("b".to_owned())), &[stays]), 1);
     }
 
     #[test]

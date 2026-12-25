@@ -138,7 +138,7 @@ impl App {
 
     /// Its library says that it is read, if it is.
     fn answer(&mut self) {
-        if unread(&self.model) == 0 {
+        if unread(&self.model.tracks) == 0 {
             for ticket in std::mem::take(&mut self.waiting) {
                 self.library(LibraryEvent::Settled(ticket));
             }
@@ -856,6 +856,118 @@ fn a_device_that_waits_for_a_user_who_is_gone_ends_it_and_one_who_is_there_keeps
     pair.press(PHONE, Message::Waited(turn));
     assert_eq!(pair.apps[PHONE].shown(), Shown::Devices);
     assert!(pair.apps[COMPUTER].model.sync.said().unwrap().0.contains("ended on Phone"));
+}
+
+#[test]
+fn a_library_may_take_longer_to_read_than_a_user_is_waited_for() {
+    for at in [COMPUTER, PHONE] {
+        let mut pair = Pair::new(&["One"], &["Two"]);
+        // The tab is left on the one that chooses: it waits no longer either.
+        pair.compare(COMPUTER);
+        pair.press(COMPUTER, Message::LeavePressed);
+        let leave = AppMessage::Tabs(tabs::Message::Close(tabs::Kind::Sync));
+        pair.apps[at].model.tracks[0].metadata_state = MetadataState::Pending;
+        pair.compare(COMPUTER);
+        pair.send(COMPUTER, leave);
+        pair.run();
+        for app in &pair.apps {
+            assert_eq!(app.model.sync.waits, Waits::Nothing, "{} counts as {at} reads", app.name);
+            assert!(matches!(app.shown(), Shown::Busy(said) if said.contains("still being read") || said.contains("still reading")));
+        }
+        // A break changes nothing of it.
+        pair.meet(false);
+        pair.meet(true);
+        assert!(pair.apps.iter().all(|app| app.model.sync.waits == Waits::Nothing));
+        // Once it is read there is a user to wait for, on both.
+        pair.apps[at].model.tracks[0].metadata_state = MetadataState::Ready;
+        pair.apps[at].answer();
+        pair.run();
+        assert_eq!(pair.apps[COMPUTER].shown(), Shown::Choosing);
+        assert!(matches!(pair.apps[PHONE].shown(), Shown::Busy(said) if said.contains("Choose on Computer")));
+        for app in &pair.apps {
+            assert_eq!((app.model.sync.waits, app.wait.unwrap().1), (Waits::Look, PATIENCE));
+        }
+    }
+}
+
+/// What the device `at` last had the link do with files of the other.
+fn takes(pair: &Pair, at: usize) -> Option<bool> {
+    pair.apps[at].links.iter().rev().find_map(|command| match command {
+        Command::Take { takes, .. } => Some(*takes),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_song_whose_arrival_was_not_heard_of_is_taken_again_until_everything_was_sent() {
+    let mut pair = Pair::new(&["One"], &[]);
+    pair.holds = true;
+    pair.compare(COMPUTER);
+    pair.press(COMPUTER, Message::StartPressed);
+    // It arrives, and the line breaks before the computer hears of that.
+    let (at, one) = pair.held.remove(0);
+    pair.carry(at, one.clone());
+    let is_file = |message: &AppMessage| matches!(message, AppMessage::Sync(Message::Linked(Event::File { .. })));
+    pair.apps[COMPUTER].inbox.retain(|message| !is_file(message));
+    pair.run();
+    assert_eq!(pair.apps[PHONE].over().ended, None);
+    assert_eq!(takes(&pair, PHONE), Some(true));
+    pair.meet(false);
+    pair.meet(true);
+    let phone = pair.apps[PHONE].id;
+    let done = Step::Done { path: None, already: true };
+    pair.tell(COMPUTER, Event::File { device: phone, way: Way::To, file: one.file, step: done });
+    pair.run();
+    let over = pair.apps[COMPUTER].over();
+    assert_eq!((&over.ended, over.failed.len(), over.more), (&None, 0, 0));
+    // Everything was sent: from now on nothing is taken.
+    assert_eq!(takes(&pair, PHONE), Some(false));
+}
+
+#[test]
+fn a_song_that_is_not_taken_as_the_sync_is_over_there_is_not_told_as_failed() {
+    let mut pair = Pair::new(&["One", "Two"], &[]);
+    pair.holds = true;
+    pair.compare(COMPUTER);
+    pair.press(COMPUTER, Message::StartPressed);
+    pair.meet(false);
+    pair.press(PHONE, Message::LeavePressed);
+    // The link offers again as soon as the phone is there, before its app
+    // has said a word.
+    let phone = pair.apps[PHONE].id;
+    for (_, file) in std::mem::take(&mut pair.held) {
+        let step = Step::Failed(Failure::Stopped);
+        pair.tell(COMPUTER, Event::File { device: phone, way: Way::To, file: file.file, step });
+    }
+    pair.run();
+    assert!(matches!(pair.apps[COMPUTER].shown(), Shown::Going { .. }));
+    pair.meet(true);
+    let over = pair.apps[COMPUTER].over();
+    assert!(over.ended.as_ref().unwrap().contains("stopped on Phone"));
+    assert_eq!((over.failed.len(), over.more), (0, 0));
+}
+
+#[test]
+fn a_playlist_whose_rules_no_sync_takes_is_left_out_and_said_to_be() {
+    let mut pair = Pair::new(&["One", "Two"], &["One"]);
+    let smart = |id, rules: String| Playlist { id, name: "Loved".to_owned(), tracks: Vec::new(), smart: Some(Kept::read(rules)) };
+    let long = format!("{{\"later\":\"{}\"}}", "x".repeat(letters::MOST_RULES));
+    pair.apps[COMPUTER].model.playlists.set(vec![smart(50, long.clone()), smart(51, "{\"later\":1}".to_owned())]);
+    pair.compare(COMPUTER);
+    let choice = pair.apps[COMPUTER].choice();
+    let said = "1 playlist of this device that fills itself is left out: a sync takes 200, each with rules of up to 8.0 KB.";
+    assert_eq!(choice.left_out(Way::To, "Phone").as_deref(), Some(said));
+    assert_eq!(choice.left_out(Way::From, "Phone"), None);
+    pair.press(COMPUTER, Message::StartPressed);
+    let made = |command: &&LibraryCommand| matches!(command, LibraryCommand::CreateSmartPlaylist { .. });
+    assert_eq!(pair.apps[PHONE].asked.iter().filter(made).count(), 1);
+
+    // Alone it is no sync, and the two are not said to have the same.
+    pair.apps[COMPUTER].model.playlists.set(vec![smart(50, long)]);
+    pair.compare(PHONE);
+    let (said, is_wrong) = pair.apps[PHONE].model.sync.said().unwrap();
+    assert!(said.contains("1 playlist of Computer that fills itself is left out") && !is_wrong, "{said}");
+    assert!(!said.contains("have the same"));
 }
 
 #[test]
