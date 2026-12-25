@@ -146,7 +146,7 @@ fn devices(store: Store) -> impl IntoElement {
     let typing: Signal<Option<DeviceId>> = signal(None);
 
     // A press on a cell is one also while the keyboard is up.
-    scroll().keyboard_taps(KeyboardTaps::Handled).flex_1().min_h(px(0.0)).child(
+    ui::scroll().flex_1().min_h(px(0.0)).child(
         view()
             .w_full()
             .child(dynamic(move || match over.get() {
@@ -483,7 +483,7 @@ fn choosing(store: Store) -> impl IntoElement {
         let choice = model.sync.choice()?;
         choice.left_out(choice.shown(), model.sync.with())
     });
-    let list = list(move || count.get(), move |at| line(store, at))
+    let list = ui::list(move || count.get(), move |at| line(store, at))
         .estimated_item_size(px(LINE_HEIGHT))
         .flex_1();
     let is_ready = store.select(|model| model.sync.is_ready());
