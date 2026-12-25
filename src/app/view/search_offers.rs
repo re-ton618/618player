@@ -112,6 +112,9 @@ pub(in crate::app) fn search_offers(
                                     },
                                 )
                                 .estimated_item_size(px(look.row_height))
+                                // A tap takes an offer at once, and the
+                                // phone's keyboard stays for what is next.
+                                .keyboard_taps(KeyboardTaps::Handled)
                                 .flex_1()
                                 .element_ref(&rows),
                             )
