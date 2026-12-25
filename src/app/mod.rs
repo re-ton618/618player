@@ -26,6 +26,8 @@ mod media_session;
 mod mixes_tab;
 mod mobile;
 mod mornye;
+mod leaving;
+mod musicbrainz;
 mod opinions;
 #[cfg_attr(
     target_os = "android",
@@ -217,6 +219,9 @@ pub(crate) struct Model {
     playlists: playlists::State,
     /// The tag editor, while it is open.
     tag_editor: tag_editor::State,
+    /// What is looked up on MusicBrainz, while that is open.
+    leaving: leaving::State,
+    musicbrainz: musicbrainz::State,
     /// The last save of tags, while it can be undone.
     tag_saves: tag_saves::State,
     /// What the Albums tab shows, and the album open over the window.
@@ -309,6 +314,8 @@ impl Default for Model {
             day: None,
             playlists: playlists::State::default(),
             tag_editor: tag_editor::State::default(),
+            leaving: leaving::State::default(),
+            musicbrainz: musicbrainz::State::default(),
             tag_saves: tag_saves::State::default(),
             albums: albums::State::default(),
             artists: artists::State::default(),
@@ -694,6 +701,10 @@ enum Message {
     /// The tag editor was asked for or used, or what it asked for came
     /// back.
     TagEditor(tag_editor::Message),
+    /// A song or an album is to be looked up on MusicBrainz, or what that
+    /// asked for came back.
+    Leaving(leaving::Message),
+    MusicBrainz(musicbrainz::Message),
     TagSaves(tag_saves::Message),
     /// The system opened the app with a link.
     Links(links::Message),
@@ -714,6 +725,8 @@ enum Effect {
     LoadLyrics(lyrics::Request),
     /// What looking up lyrics asks for.
     LyricsLookup(lyrics_lookup::Work),
+    /// What looking a song or an album up asks for.
+    MusicBrainz(musicbrainz::Work),
     ScrollToTop(Listing),
     /// Scrolls the listing's list to have this row in its middle.
     ScrollToRow(Listing, usize),
@@ -970,6 +983,14 @@ enum Effect {
     /// Waits a moment for the library to write what it was sent: the app
     /// is closing.
     SyncLibrary,
+    /// The app goes on without its window for tags that are being written,
+    /// ahead of whatever else the library does, and says when it did for
+    /// long: the closing of this turn.
+    StayForTags(u64),
+    /// It has its window again, and ends with that.
+    OpenAgain,
+    /// It ends, with nothing left to wait for.
+    End,
 }
 
 /// Takes `message`, and with it keeps two promises whatever it was: the
@@ -1005,7 +1026,10 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     }
     effects.extend(model.record_listens());
     if closing {
-        effects.push(Effect::SyncLibrary);
+        // The window is not to wait for what the app goes on for.
+        if !model.leaving.is_away() {
+            effects.push(Effect::SyncLibrary);
+        }
         // A move of the equalizer that never ended.
         effects.extend(model.save_equalizer());
     }
@@ -1016,6 +1040,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     smart::sync(model);
     model.sync_listings();
     selection::sync(model);
+    musicbrainz::sync(model);
     effects.extend(model.sync_stats());
     effects.extend(model.sync_duplicates());
     effects.extend(mixes_tab::sync(model));
@@ -1029,9 +1054,12 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     effects.extend(room::watch_rows(model));
     effects.extend(friends::sync(model));
     effects.extend(model.save_session(closing));
-    if leaves_room {
-        effects.push(Effect::AwaitRoomLeft);
+    match leaves_room {
+        true if model.leaving.is_away() => model.leaving.leaves_room(),
+        true => effects.push(Effect::AwaitRoomLeft),
+        false => {}
     }
+    effects.extend(leaving::settle(model));
     effects
 }
 
@@ -1131,17 +1159,21 @@ impl Model {
                     ticket,
                     done,
                     total,
+                    again,
                 } => {
                     tag_editor::writing(self, ticket, done, total);
                     tag_saves::writing(self, ticket, done, total);
+                    musicbrainz::writing(self, ticket, done, total, again);
                 }
                 LibraryEvent::TagsWritten {
                     ticket,
                     written,
                     undoable,
+                    album,
                 } => {
                     tag_editor::written(self, ticket, &written);
-                    return tag_saves::written(self, ticket, &written, undoable);
+                    musicbrainz::written(self, ticket, &written, undoable, album);
+                    return tag_saves::written(self, ticket, &written, undoable, album);
                 }
                 LibraryEvent::LyricsLookup { track, lookup } => {
                     lyrics_lookup::told(self, track, lookup);
@@ -1821,6 +1853,8 @@ impl Model {
             Message::Opinions(message) => return opinions::update(self, message),
             Message::LyricsLookup(message) => return lyrics_lookup::update(self, message),
             Message::TagEditor(message) => return tag_editor::update(self, message),
+            Message::Leaving(message) => return leaving::update(self, message),
+            Message::MusicBrainz(message) => return musicbrainz::update(self, message),
             Message::TagSaves(message) => return tag_saves::update(self, message),
             Message::Links(message) => return links::update(self, message),
             // The session is given out by `update`, which also waits for

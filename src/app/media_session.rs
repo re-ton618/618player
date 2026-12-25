@@ -85,7 +85,10 @@ pub(super) fn bind(store: Store, player: std::sync::mpsc::Sender<audio::Command>
 
 /// What the system shows of the model: the loaded track, its position
 /// left at zero (it changes too often to compare).
-fn shown(model: &Model) -> Option<NowPlaying> {
+pub(super) fn shown(model: &Model) -> Option<NowPlaying> {
+    if model.leaving.is_away() {
+        return None;
+    }
     // A guest that listens to its room: the room's track, by what is
     // known of it here. Its file is another player's, and not handed on.
     if model.room.tuned() {

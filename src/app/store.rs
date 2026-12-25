@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use nsh_base::dock::DockAreaApi;
 use nsh_base::{alert_dialog, DockArea};
+use nsh_core::desktop::QuitMode;
+use nsh_core::element::desktop;
 use nsh_core::file_dialog::{FileDialog, FileFilter};
 use nsh_core::prelude::*;
 use tokio::sync::mpsc::unbounded_channel;
@@ -16,8 +18,8 @@ use super::tabs::Kind;
 use super::thumbnails::{self, Limits, Thumbnails};
 use super::waveform::Waveforms;
 use super::{
-    Effect, Listing, Message, Model, albums, artists, backup, deletion, lyrics, playback, playlists,
-    session, tag_editor, update,
+    Effect, Listing, Message, Model, albums, artists, backup, deletion, leaving, lyrics, playback,
+    playlists, session, tag_editor, update,
 };
 use crate::audio;
 use crate::audio::waveform::Shape;
@@ -67,6 +69,8 @@ pub(crate) struct Store {
     keyed: Stored<Option<Instant>>,
     /// The search field of the top bar.
     search: ElementRef,
+    /// The main window is open.
+    window_open: Signal<bool>,
     player: Stored<audio::Player>,
     library: Stored<Library>,
     session: Stored<session::Writer>,
@@ -127,6 +131,7 @@ impl Store {
             pane_lights: stored(0),
             keyed: stored(None),
             search: element_ref(),
+            window_open: signal(true),
             player: stored(player),
             library: stored(Library::spawn(scans, move |event| {
                 library_events.send(event).is_ok()
@@ -148,6 +153,7 @@ impl Store {
             while let Some(event) = library_reports.recv().await {
                 store.dispatch(Message::LibraryEvent(event));
             }
+            store.dispatch(Message::Leaving(leaving::Message::LibraryEnded));
         });
         spawn(async move {
             while let Some(event) = room_reports.recv().await {
@@ -464,6 +470,63 @@ impl Store {
         self.dispatch(Message::Closing);
     }
 
+    /// The window closes, or the user quits (`quits`): what closing saves is
+    /// saved, once, and the app may go on without a window for tags that are
+    /// being written ([`leaving`]).
+    pub(crate) fn window_closing(&self, quits: bool) {
+        let closed = self.peek(|model| model.leaving.is_closed());
+        self.dispatch(Message::Leaving(leaving::Message::WindowClosed { quits }));
+        if !closed {
+            self.closing();
+        }
+    }
+
+    pub(crate) fn window_open(&self) -> Signal<bool> {
+        self.window_open
+    }
+
+    /// Hears the app be launched again, be quit and end, for as long as it
+    /// runs, whether it has a window or not.
+    pub(crate) fn bind_window(&self) {
+        let store = *self;
+        // The window that is open comes to the front by itself
+        // ([`super::root`]).
+        desktop::on_reopen(move || {
+            store.dispatch(Message::Leaving(leaving::Message::Launched));
+            store.window_open.set(true);
+        });
+        // By its key or the Quit item, which end it without a word to the
+        // window.
+        desktop::on_quit_request(move || store.quit());
+        // However else it ends, as when the user signs out or an update
+        // starts it again: the system does not let it go on, only take its
+        // time. A phone's music plays on without its UI.
+        if cfg!(not(target_os = "android")) {
+            desktop::on_app_quit(move || {
+                store.ending();
+                std::future::ready(())
+            });
+        }
+    }
+
+    /// The app ends now: what closing does is done, if it was not, and tags
+    /// that are being written are waited for. In silence.
+    fn ending(&self) {
+        let (closed, waits) =
+            self.peek(|model| (model.leaving.is_closed(), leaving::waits(model)));
+        if !closed || waits {
+            self.player.with(|player| player.send(audio::Command::Pause));
+            crate::platform::media::show(None);
+        }
+        if !closed {
+            self.dispatch(Message::Leaving(leaving::Message::Ending));
+            self.closing();
+        }
+        if waits {
+            self.library.with(|library| library.finish_tags(leaving::PATIENCE));
+        }
+    }
+
     /// Closes the app as its window's close button does: what closing
     /// saves is saved first (the session, the queue, what was listened
     /// to), and a room is left. Where the app has no window of its own to
@@ -473,8 +536,12 @@ impl Store {
         // Once the update that asked is carried out whole: what it saves is
         // then written before what closing does, which is the last word.
         spawn(async move {
-            store.closing();
-            nsh_core::element::desktop::quit();
+            store.window_closing(true);
+            if store.peek(|model| model.leaving.is_away()) {
+                store.window_open.set(false);
+            } else {
+                desktop::quit();
+            }
         });
     }
 
@@ -509,6 +576,7 @@ impl Store {
                     self.load_lyrics(path, request_id);
                 }
                 Effect::LyricsLookup(work) => super::lyrics_lookup::carry_out(*self, work),
+                Effect::MusicBrainz(work) => super::musicbrainz::carry_out(*self, work),
                 Effect::ScrollToTop(listing) => {
                     self.list(listing).scroll_to_offset(px(0.0), false);
                 }
@@ -777,6 +845,22 @@ impl Store {
                 Effect::CopyPreferences(folders) => self.copy_preferences(folders),
                 Effect::PastePreferences => self.paste_preferences(),
                 Effect::Quit => self.quit(),
+                Effect::StayForTags(turn) => {
+                    // The system ends it with its last window otherwise.
+                    desktop::set_quit_mode(QuitMode::Explicit);
+                    self.library.with(|library| library.leave());
+                    let store = *self;
+                    spawn(async move {
+                        timer(leaving::PATIENCE).await;
+                        store.dispatch(Message::Leaving(leaving::Message::WaitedLong(turn)));
+                    });
+                }
+                Effect::OpenAgain => {
+                    desktop::set_quit_mode(QuitMode::Platform);
+                    self.library.with(|library| library.stay());
+                    self.window_open.set(true);
+                }
+                Effect::End => desktop::quit(),
                 Effect::CheckForUpdates => {
                     use crate::platform::updates::{Feed, Origin};
                     Feed::App.check(Origin::User)

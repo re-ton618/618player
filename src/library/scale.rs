@@ -336,18 +336,18 @@ fn scale_of_a_scan_of_50_000_files() {
         }
     });
     let found = timed("disk: walking 50,000 files, with their identities", || {
-        scanner::scan(&root, &root, &mut |_: &Path, _, _| false)
+        scanner::scan(&root, &root, &mut |_: &Path, _, _| false).unwrap()
     });
     assert_eq!(found.len(), TRACKS);
     assert!(found.iter().all(|file| file.file_identity.is_some()));
     // A launch with nothing changed: no file is opened for its identity.
     let found = timed("disk: walking 50,000 files, every one known", || {
-        scanner::scan(&root, &root, &mut |_: &Path, _, _| true)
+        scanner::scan(&root, &root, &mut |_: &Path, _, _| true).unwrap()
     });
     assert_eq!(found.len(), TRACKS);
     let album = root.join("Artist 0").join("Album 3");
     let found = timed("disk: walking one album folder", || {
-        scanner::scan(&root, &album, &mut |_: &Path, _, _| false)
+        scanner::scan(&root, &album, &mut |_: &Path, _, _| false).unwrap()
     });
     assert_eq!(found.len(), ALBUM_SIZE);
 }
