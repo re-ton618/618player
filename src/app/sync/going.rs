@@ -119,6 +119,11 @@ impl Flow {
             Step::Done { path, already } => {
                 let moving = self.moving.remove(&file);
                 let song = moving.as_ref().map(|moving| moving.song).or((way == Way::To).then_some(file))?;
+                if let Some(moving) = &moving
+                    && !already
+                {
+                    self.speed.add(moving.size.saturating_sub(moving.moved), now_ms);
+                }
                 if self.over.insert(song) {
                     self.done += 1;
                     self.already += usize::from(already);
@@ -227,6 +232,8 @@ pub(super) struct Going {
     pub(super) words: Vec<(u32, Opinion)>,
     /// The files that came, by the numbers the plan knows their songs by.
     pub(super) landed: BTreeMap<u32, PathBuf>,
+    /// The songs here that are thought of in another way since.
+    pub(super) changed: usize,
     /// The other device has the plan, and files may go.
     pub(super) is_begun: bool,
     /// This device said that it has sent all there was, and the other did.
@@ -252,6 +259,7 @@ impl Going {
             gains: plan.gains,
             words: words.collect(),
             landed: BTreeMap::new(),
+            changed: 0,
             is_begun: false,
             has_told: false,
             was_told: false,
@@ -314,6 +322,10 @@ mod tests {
         assert_eq!(flow.step(Way::From, 9, done, 4_000), Some((5, path)));
         assert_eq!(flow.done(), (1, 2_048, 0));
         assert!(!flow.is_over());
+        // One that is across before anything was told of it is some speed too.
+        flow.step(Way::From, 10, begun(6, 2_048), 4_000);
+        flow.step(Way::From, 10, DONE, 4_000);
+        assert_eq!(flow.speed.a_second(), Some(853));
     }
 
     #[test]

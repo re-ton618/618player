@@ -88,7 +88,7 @@ fn warning(said: impl IntoReactive<SharedString>) -> View {
 fn row() -> View {
     view()
         .w_full()
-        .min_h(px(LINE_HEIGHT))
+        .h(px(LINE_HEIGHT))
         .flex_shrink_0()
         .flex_row()
         .border_b_1()
@@ -102,7 +102,7 @@ fn two_lines(title: String, detail: String) -> View {
     view()
         .flex_1()
         .min_w(px(0.0))
-        .min_h(px(LINE_HEIGHT - CHROME_BORDER_WIDTH))
+        .h_full()
         .px(px(CELL_PADDING))
         .justify_center()
         .gap(px(NAMES_GAP))
@@ -211,6 +211,8 @@ fn device_row(store: Store, device: Device, typing: Signal<Option<DeviceId>>) ->
         (true, false, false) => "Paired \u{b7} Not found. Open Sync on it, on the same network.",
         (false, ..) => "Not paired yet",
     };
+    let pairs = store.select(move |model| model.sync.pairing() == Some(id));
+    let is_typing = computed(move || typing.get() == Some(id));
     let line = row().child(two_lines(called(&device), state.to_owned()));
     let line = if device.paired {
         let forget = cell("Forget", move || send(store, SyncMessage::ForgetPressed(id)))
@@ -221,10 +223,12 @@ fn device_row(store: Store, device: Device, typing: Signal<Option<DeviceId>>) ->
             None => line,
         }
     } else {
-        line.child(main_cell("Pair", move || typing.set(Some(id))))
+        // The row its code is typed in has the cell from then on.
+        line.child(when(
+            move || !pairs.get() && !is_typing.get(),
+            move || main_cell("Pair", move || typing.set(Some(id))),
+        ))
     };
-    let pairs = store.select(move |model| model.sync.pairing() == Some(id));
-    let is_typing = computed(move || typing.get() == Some(id));
     view().w_full().child(line).child(dynamic(move || {
         if device.paired {
             view().into_element()
@@ -661,12 +665,20 @@ fn entry_row(store: Store, entry: Entry) -> View {
         .accessibility_label(format!("{title}. {detail}. {says}"))
         .on_press(press);
     if matches!(line, Line::Section(_)) {
-        return row().bg(move || theme().card).child(
+        // As tall as what it says, however narrow the tab: it says why.
+        let line = view()
+            .w_full()
+            .min_h(px(LINE_HEIGHT))
+            .flex_row()
+            .border_b_1()
+            .border_color(border)
+            .bg(move || theme().card);
+        return line.child(
             ticks.child(tick(ticked)).child(
                 view()
                     .flex_1()
                     .min_w(px(0.0))
-                    .pr(px(CELL_PADDING))
+                    .px(px(CELL_PADDING))
                     .py(px(CELL_PADDING / 2.0))
                     .justify_center()
                     .gap(px(NAMES_GAP))
@@ -675,7 +687,6 @@ fn entry_row(store: Store, entry: Entry) -> View {
                             .letter_spacing(AbsoluteLength::from(px(TAG_LETTER_SPACING)))
                             .text_color(move || theme().muted_foreground),
                     )
-                    // Whole, however narrow: it says why.
                     .child(text(detail).text_size(px(TEXT_SIZE)).text_color(tokens::text_faint)),
             ),
         );

@@ -24,6 +24,7 @@ pub(in crate::app) enum Section {
     /// Those of which it has every song in some version.
     Versions,
     Lists,
+    /// The favourites and the ratings, which are one line by themselves.
     Words,
 }
 
@@ -37,8 +38,6 @@ pub(in crate::app) enum Line {
     Song(usize),
     /// What the playlist at this place of its side's list gains.
     List(usize),
-    /// The favourites and the ratings.
-    Words,
 }
 
 /// How many of several are ticked.
@@ -287,7 +286,7 @@ impl Choice {
             }
             Line::List(list) if is_on => drop(heap.unwanted.remove(&list)),
             Line::List(list) => drop(heap.unwanted.insert(list)),
-            Line::Section(Section::Words) | Line::Words => heap.words = is_on,
+            Line::Section(Section::Words) => heap.words = is_on,
         }
         self.recount();
     }
@@ -313,7 +312,7 @@ impl Choice {
                 Ticked::of(heap.lists.iter().map(|list| !heap.unwanted.contains(&list.from)))
             }
             Line::List(list) => Ticked::of(std::iter::once(!heap.unwanted.contains(&list))),
-            Line::Section(Section::Words) | Line::Words => Ticked::of(std::iter::once(heap.words)),
+            Line::Section(Section::Words) => Ticked::of(std::iter::once(heap.words)),
         }
     }
 
@@ -329,6 +328,10 @@ impl Choice {
             ticked,
         };
         match line {
+            Line::Section(Section::Words) => {
+                let said = tally_said(self.tally(way));
+                row(Section::Words.title().to_owned(), format!("{said}. {}", Section::Words.says(there)))
+            }
             Line::Section(section) => row(section.title().to_owned(), section.says(there)),
             Line::Album(album) => {
                 let Some(album) = heap.albums.get(album) else {
@@ -336,9 +339,10 @@ impl Choice {
                 };
                 let size = album.songs.iter().fold(0u64, |sum, song| sum.saturating_add(songs[*song].size));
                 let versions = self.versions(way, &album.songs, there);
-                let detail = [Some(songs_of(album.songs.len())), Some(file_size(size)), versions];
+                let songs = [Some(songs_of(album.songs.len())), versions];
+                let songs = songs.into_iter().flatten().collect::<Vec<_>>().join(", ");
                 let title = format!("{} \u{2014} {}", album.title, album.artist);
-                row(title, detail.into_iter().flatten().collect::<Vec<_>>().join(" \u{b7} "))
+                row(title, format!("{songs} \u{b7} {}", file_size(size)))
             }
             Line::Song(song) => {
                 let Some((entry, has)) = songs.get(song).zip(has.get(song)) else {
@@ -350,8 +354,9 @@ impl Choice {
                 };
                 let has = match *has {
                     There::Apart { at, sure } => {
-                        let form = other.get(at).and_then(form);
-                        let form = form.map(|form| format!(" as {form}")).unwrap_or_default();
+                        // In what form it is there, unless in the same one.
+                        let there_as = other.get(at).and_then(form).filter(|there| Some(there) != form(entry).as_ref());
+                        let form = there_as.map(|form| format!(" as {form}")).unwrap_or_default();
                         Some(match (reason(entry, other.get(at)), sure) {
                             (_, false) => format!("one like it is {there}{form}"),
                             (Apart::Album, true) => format!("{there} from another album{form}"),
@@ -361,7 +366,8 @@ impl Choice {
                     There::Twice(_) => Some("a better copy of it is listed as well".to_owned()),
                     There::Lacks | There::Has(_) => None,
                 };
-                let detail = [entry.song.artist.clone(), form(entry), Some(file_size(entry.size)), has];
+                // Why it is not ticked comes first, as a line may be cut.
+                let detail = [has, form(entry), Some(file_size(entry.size)), entry.song.artist.clone()];
                 let title = entry.song.title.clone();
                 row(title, detail.into_iter().flatten().collect::<Vec<_>>().join(" \u{b7} "))
             }
@@ -381,7 +387,6 @@ impl Choice {
                 };
                 row(list.name.clone(), gains + &left)
             }
-            Line::Words => row("Favourites and ratings".to_owned(), tally_said(self.tally(way))),
         }
     }
 
@@ -409,10 +414,15 @@ impl Choice {
             (albums, format!("{there} from other albums")),
             (formats, format!("{there} in another format")),
             (alike, format!("maybe {there} already")),
-            (copies, "copies of a better one".to_owned()),
+            (copies, "a copy of a better one".to_owned()),
         ];
         let said = said.into_iter().filter(|(count, _)| *count > 0);
-        let said: Vec<String> = said.map(|(many, what)| format!("{} of them {what}", count(many))).collect();
+        let said = said.map(|(many, what)| match (many, songs.len()) {
+            (1, 1) => what,
+            (many, all) if many == all => format!("all of them {what}"),
+            (many, _) => format!("{} of them {what}", count(many)),
+        });
+        let said: Vec<String> = said.collect();
         (!said.is_empty()).then(|| said.join(", "))
     }
 
@@ -483,7 +493,7 @@ impl Heap {
             self.lines.extend(self.lists.iter().map(|list| Line::List(list.from)));
         }
         if !Tally::of(&self.changes).is_nothing() {
-            self.lines.extend([Line::Section(Section::Words), Line::Words]);
+            self.lines.push(Line::Section(Section::Words));
         }
     }
 }
@@ -666,7 +676,7 @@ pub(super) mod tests {
         assert_eq!(choice.lines(Way::To), [NEW, Line::Album(0)]);
         let row = choice.row(Way::To, Line::Album(0), "on Phone");
         assert_eq!(row.title, "Greatest Hits \u{2014} Someone");
-        assert_eq!(row.detail, "3 songs \u{b7} 2.9 KB \u{b7} 2 of them on Phone from other albums");
+        assert_eq!(row.detail, "3 songs, 2 of them on Phone from other albums \u{b7} 2.9 KB");
         assert_eq!((row.ticked, choice.sum(Way::To)), (Ticked::Some, (1, 1_005)));
 
         // The album is ticked whole at once, and let go of whole.
@@ -681,6 +691,10 @@ pub(super) mod tests {
         // The other way it is an album of which every song is here.
         assert_eq!(choice.lines(Way::From), [Line::Section(Section::Versions), Line::Album(0)]);
         assert_eq!(choice.sum(Way::From), (0, 0));
+        assert_eq!(choice.row(Way::From, Line::Album(0), "here").detail, "2 songs, all of them here from other albums \u{b7} 2.0 KB");
+        choice.open(Way::From, 0);
+        let one = choice.row(Way::From, Line::Song(0), "here").detail;
+        assert_eq!(one, "here from another album \u{b7} FLAC 16-bit \u{b7} 1003 bytes \u{b7} Someone");
         choice.tick(Way::From, Line::Section(Section::Versions));
         assert_eq!(choice.sends(Way::From), [0, 1]);
         assert_eq!(choice.sends(Way::To), [2]);
@@ -693,7 +707,7 @@ pub(super) mod tests {
         let mut choice = choice(library(ours, &[]), library(Vec::new(), &[]));
         choice.open(Way::To, 0);
         assert_eq!(choice.lines(Way::To), [NEW, Line::Album(0), Line::Song(1), Line::Song(0)]);
-        assert_eq!(choice.row(Way::To, Line::Song(1), "there").detail, "Someone \u{b7} FLAC 16-bit \u{b7} 1005 bytes");
+        assert_eq!(choice.row(Way::To, Line::Song(1), "there").detail, "FLAC 16-bit \u{b7} 1005 bytes \u{b7} Someone");
         choice.tick(Way::To, Line::Song(1));
         assert_eq!((choice.sends(Way::To), choice.ticked(Way::To, NEW)), (vec![0], Ticked::Some));
         choice.open(Way::To, 0);
@@ -731,12 +745,13 @@ pub(super) mod tests {
         let (here, there) = choice.plans();
         assert!(here.words.is_empty());
         assert_eq!(there.words, [(Item::There(0), rated(5, 9_000 + hour))]);
-        assert_eq!(choice.row(Way::To, Line::Words, "").detail, "1 rating given or changed");
+        let words = Line::Section(Section::Words);
+        assert!(choice.row(Way::To, words, "").detail.starts_with("1 rating given or changed. "));
         // And one said after it holds here, in this one's time.
         let mut choice = Choice::of(ours, theirs(9_500 + hour), 10_000, (true, true));
         assert_eq!(choice.plans().0.words, [(Item::There(0), rated(2, 9_500))]);
         // The user may leave them out.
-        choice.tick(Way::From, Line::Words);
+        choice.tick(Way::From, words);
         assert!(choice.plans().0.words.is_empty() && !choice.has_any());
     }
 

@@ -324,6 +324,8 @@ fn songs_playlists_and_ratings_go_both_ways_and_each_side_is_told_what_came_from
     assert_eq!(over.lines[2], "1 playlist here got songs at its end");
     assert_eq!((&over.ended, over.failed.len()), (&None, 0));
     assert_eq!(pair.apps[COMPUTER].over().lines[0], "1 song came from Phone \u{b7} 1000 bytes");
+    let changed = "Favourites and ratings here are up to date: 1 song changed";
+    assert_eq!((over.lines[3].as_str(), pair.apps[COMPUTER].over().lines[3].as_str()), (changed, changed));
 
     // Once more, there is nothing left to do.
     pair.apps[COMPUTER].asked.clear();
@@ -670,4 +672,109 @@ fn an_app_that_closes_tells_the_other_device_and_opens_nothing_again() {
     assert!(crate::app::update(model, AppMessage::Closing).contains(&Effect::Sync(Work::Finish)));
     let after = crate::app::update(model, AppMessage::Sync(Message::LookPressed));
     assert!(!after.iter().any(|effect| matches!(effect, Effect::Sync(_))));
+}
+
+/// A device without a screen, with its own library and its own link, for the
+/// app to sync with while somebody looks at it: it is told what to do on its
+/// input, a word a line, and says what it shows. Run by hand, on a network
+/// made for it and with `XDG_DATA_HOME` and `XDG_CONFIG_HOME` of its own.
+#[test]
+#[ignore = "a device for an app that is looked at"]
+fn a_device_without_a_screen_to_sync_with() {
+    use std::sync::mpsc::channel;
+
+    let Some(music) = std::env::var_os("SYNC618_MUSIC") else {
+        return;
+    };
+    let (messages, inbox) = channel::<Result<AppMessage, String>>();
+    let mut model = Model::restored();
+    model.tabs = tabs::State::from_node(&nsh_base::dock::DockNode::Tabs {
+        id: None,
+        panels: vec![tabs::Kind::Sync.panel()],
+        active_index: 0,
+    });
+    let told = messages.clone();
+    let library = crate::library::Library::spawn(false, move |event| {
+        told.send(Ok(AppMessage::LibraryEvent(event))).is_ok()
+    });
+    library.send(LibraryCommand::AddFolder(music.into()));
+    let told = messages.clone();
+    let link = spawn_link(move |event| told.send(Ok(AppMessage::Sync(Message::Linked(event)))).is_ok());
+    let said = messages.clone();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines().map_while(Result::ok) {
+            let _ = said.send(Err(line));
+        }
+    });
+    let mut before = String::new();
+    while let Ok(message) = inbox.recv() {
+        let message = match message {
+            Ok(message) => message,
+            Err(said) => {
+                let words: Vec<&str> = said.split(' ').collect();
+                let there = |is: fn(&Device) -> bool| model.sync.devices().iter().find(|it| is(it)).map(|it| it.id);
+                let asked = match words[..] {
+                    ["quit"] => break,
+                    ["show"] => Some(Message::ShowCodePressed),
+                    ["pair", code] => there(|it| !it.paired)
+                        .map(|device| Message::PairPressed { device, code: code.to_owned() }),
+                    ["sync"] => there(|it| it.ready.is_some()).map(Message::SyncPressed),
+                    ["start"] => Some(Message::StartPressed),
+                    ["stop"] => Some(Message::LeavePressed),
+                    ["love", ref title @ ..] => {
+                        let title = title.join(" ");
+                        let tracks = model.tracks.iter().filter(|track| track.title == title).map(|track| track.id);
+                        let loved = opinions::Message::FavouriteChosen { tracks: tracks.collect(), favourite: true };
+                        let _ = messages.send(Ok(AppMessage::Opinions(loved)));
+                        None
+                    }
+                    ["list", name, ref titles @ ..] => {
+                        let titles = titles.join(" ");
+                        let titles: Vec<&str> = titles.split('|').collect();
+                        let song = |title: &&str| model.tracks.iter().find(|track| track.title == *title).map(|track| track.id);
+                        let tracks = titles.iter().filter_map(song).collect();
+                        library.send(LibraryCommand::CreatePlaylist { name: name.to_owned(), tracks });
+                        None
+                    }
+                    _ => None,
+                };
+                match asked {
+                    Some(asked) => AppMessage::Sync(asked),
+                    None => continue,
+                }
+            }
+        };
+        for effect in crate::app::update(&mut model, message) {
+            match effect {
+                Effect::Sync(Work::Link(command)) => link.send(command),
+                Effect::Sync(Work::Wait { .. }) => {}
+                Effect::Sync(asked) => {
+                    if let Some(message) = work(asked) {
+                        let _ = messages.send(Ok(AppMessage::Sync(message)));
+                    }
+                }
+                Effect::Library(command) => library.send(command),
+                _ => {}
+            }
+        }
+        let devices: Vec<String> = model
+            .sync
+            .devices()
+            .iter()
+            .map(|it| format!("{} {} {} {}", it.name, it.paired, it.near, it.ready.is_some()))
+            .collect();
+        let now = format!(
+            "@ {} songs, {devices:?}, code {:?}, {:?}, said {:?}, over {:?}",
+            model.tracks.len(),
+            model.sync.code().map(|code| &code.digits),
+            model.sync.shows(),
+            model.sync.said(),
+            model.sync.over(),
+        );
+        if now != before {
+            println!("{now}");
+            before = now;
+        }
+    }
+    link.finish();
 }

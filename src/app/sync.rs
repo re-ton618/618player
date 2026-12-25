@@ -642,8 +642,10 @@ fn linked(model: &mut Model, event: Event) -> Vec<Effect> {
         Event::Paired(device) => {
             state.pairing = None;
             state.code = None;
-            let name = state.devices.iter().find(|there| there.id == device).map(called);
-            let name = name.unwrap_or_else(|| "the other device".to_owned());
+            // It is known for itself from now on, and needs no mark.
+            let there = state.devices.iter().find(|there| there.id == device);
+            let name = there.map(|there| there.name.as_str()).filter(|name| !name.is_empty());
+            let name = name.unwrap_or("the other device").to_owned();
             state.say(format!("Paired with {name}. Neither needs a code from now on."), false);
         }
         Event::Unpaired { device, why } => {
@@ -953,11 +955,24 @@ fn go(model: &mut Model, plan: Plan) -> Vec<Effect> {
         Item::Comes(_) => None,
     });
     let known: Vec<(i64, Opinion)> = known.collect();
-    let going = Going::of(plan, bytes);
+    let mut going = Going::of(plan, bytes);
+    going.changed = changed(model, &known);
     if let Some(run) = &mut model.sync.run {
         run.stage = Stage::Going(Box::new(going));
     }
     opinions::settle(model, known)
+}
+
+/// How many of the tracks `said` is of are thought of in another way by it.
+fn changed(model: &Model, said: &[(i64, Opinion)]) -> usize {
+    let changes = |(id, word): &&(i64, Opinion)| {
+        model.track(*id).is_some_and(|track| {
+            let known = track.opinion;
+            word.favourite.changed_ms.is_some() && word.favourite.value != known.favourite.value
+                || word.rating.changed_ms.is_some() && word.rating.value != known.rating.value
+        })
+    };
+    said.iter().filter(changes).count()
 }
 
 /// Has the link send the songs that are to go: both devices have the plan.
@@ -1147,14 +1162,16 @@ fn settle(model: &mut Model, tracks: &HashMap<u32, i64>) -> Vec<Effect> {
     }
     let words = going.words.iter().filter_map(|(song, word)| Some((*tracks.get(song)?, *word)));
     let words: Vec<(i64, Opinion)> = words.collect();
+    let thought = going.changed + changed(model, &words);
     effects.extend(opinions::settle(model, words));
-    model.sync.over = Some(told_of(&run.name, &going, grown, made));
+    model.sync.over = Some(told_of(&run.name, &going, (grown, made), thought));
     effects
 }
 
 /// What came of a sync with the device called `name`, in which this many
-/// playlists here grew and were made.
-fn told_of(name: &str, going: &Going, grown: usize, made: usize) -> Over {
+/// playlists here grew and were made, and this many songs are `thought` of
+/// in another way.
+fn told_of(name: &str, going: &Going, (grown, made): (usize, usize), thought: usize) -> Over {
     let moved = |(songs, bytes, already): (usize, u64, usize), way: &str| {
         (songs > 0).then(|| {
             let already = match already {
@@ -1175,6 +1192,7 @@ fn told_of(name: &str, going: &Going, grown: usize, made: usize) -> Over {
         moved(going.to.done(), "went to"),
         lists(made, "is new", "are new"),
         lists(grown, "got songs at its end", "got songs at their ends"),
+        (thought > 0).then(|| format!("Favourites and ratings here are up to date: {} changed", songs_of(thought))),
     ];
     let mut lines: Vec<String> = lines.into_iter().flatten().collect();
     if lines.is_empty() {
