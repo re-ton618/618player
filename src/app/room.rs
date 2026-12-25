@@ -155,6 +155,12 @@ const MOST_NAMED: usize = 8;
 /// The tracks a guest remembers its host's word on how loud they are, at
 /// most: only what plays and what follows is played.
 const MOST_LEVELED: usize = 8;
+/// How far from where the room is a position the engine tells may be for the
+/// track to count as with it, in milliseconds: more than the engine lets it
+/// be and what a position takes to be told; and how many in a row that are
+/// farther are more than a slip.
+const MOST_APART_MS: u64 = 250;
+const APART_IN_A_ROW: u8 = 2;
 const FILE_WRONG: &str = "Not the file the host said";
 const FILE_UNPLAYABLE: &str = "Cannot be played here";
 const FILE_REFUSED: &str = "Too large to send";
@@ -413,6 +419,24 @@ enum Place {
     },
 }
 
+/// Whether a guest hears the room where its host is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sync {
+    /// It does.
+    With,
+    /// It is to, and does not yet, or no longer.
+    Behind,
+}
+
+impl Sync {
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::With => "In sync with the host",
+            Self::Behind => "Catching up with the host",
+        }
+    }
+}
+
 /// What a guest hears of its room, and what it has of the room's tracks.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct Hearing {
@@ -455,6 +479,10 @@ struct Hearing {
     duration_ms: Option<u64>,
     /// The engine waits for what has not arrived of the track.
     waiting: bool,
+    /// The track was heard since the engine last opened it, and how many
+    /// times in a row away from where the room is.
+    heard: bool,
+    apart: u8,
     /// A file was offered: there is a folder to empty.
     offered: bool,
     /// The host lets this player ask for tracks of its own to be queued.
@@ -1662,6 +1690,28 @@ impl State {
         Some(said.to_owned())
     }
 
+    /// Whether the guest hears the room where its host is: none to a host,
+    /// and while a guest is not to hear the room at all, as either paused
+    /// or it is on music of its own.
+    pub(super) fn sync(&self) -> Option<Sync> {
+        let hearing = self.hearing()?;
+        let plays = hearing.timing.is_some_and(|timing| timing.timeline.playing);
+        if !hearing.sound || !hearing.tuned || hearing.paused || !plays {
+            return None;
+        }
+        // One that cannot be heard here is not caught up with.
+        let can = hearing.playing().is_none_or(|copy| copy.arrived != Arrived::Unplayable);
+        let refused = |timing: &Timing| hearing.refused.iter().any(|(track, _)| *track == timing.track);
+        if !can || hearing.timing.as_ref().is_some_and(refused) {
+            return None;
+        }
+        let with = hearing.loaded.is_some()
+            && hearing.heard
+            && !hearing.waiting
+            && hearing.apart < APART_IN_A_ROW;
+        Some(if with { Sync::With } else { Sync::Behind })
+    }
+
     /// What a host is to know of what its guests are sent, when that is
     /// not simply what plays.
     pub(super) fn host_note(&self) -> Option<String> {
@@ -2634,25 +2684,13 @@ impl State {
             }
             hearing.queued = None;
             hearing.waiting = false;
+            hearing.heard = false;
         };
         if !hearing.sound || !hearing.tuned {
             return effects;
         }
-        // An output that is late is given the track that much sooner.
-        let sooner = |timeline: audio::Timeline| {
-            let by = std::time::Duration::from_millis(u64::from(delay_ms.unsigned_abs()));
-            let at = if delay_ms >= 0 {
-                timeline.at.checked_sub(by)
-            } else {
-                timeline.at.checked_add(by)
-            };
-            audio::Timeline {
-                at: at.unwrap_or(timeline.at),
-                ..timeline
-            }
-        };
         let timing = hearing.timing.map(|timing| Timing {
-            timeline: sooner(timing.timeline),
+            timeline: sooner(timing.timeline, delay_ms),
             ..timing
         });
         let Some(Timing { track, timeline }) = timing else {
@@ -2705,6 +2743,7 @@ impl State {
                 hearing.loaded = Some(Loaded::new(track, TICKETS + ticket));
                 hearing.queued = None;
                 hearing.waiting = false;
+                (hearing.heard, hearing.apart) = (false, 0);
                 hearing.position_ms = millis(timeline.position_at(Instant::now()));
                 hearing.duration_ms = None;
                 effects.push(Effect::Player(audio::Command::Stream {
@@ -2760,6 +2799,7 @@ impl State {
     /// given up for the room's: the host is asked for that, and it is
     /// played from where the room is once enough of it is here.
     pub(super) fn report(&mut self, event: audio::Event) -> Vec<Effect> {
+        let delay_ms = self.delay_ms;
         let Some(hearing) = self.hearing_mut() else {
             return Vec::new();
         };
@@ -2791,6 +2831,16 @@ impl State {
                 if let Some(loaded) = &mut hearing.loaded {
                     loaded.settled = true;
                 }
+                hearing.heard = true;
+                // Where the room is in this track; not while the host's word
+                // is still of the one before.
+                let track = hearing.loaded.map(|loaded| loaded.track);
+                let timing = hearing.timing.filter(|timing| Some(timing.track) == track);
+                let apart = timing.is_some_and(|timing| {
+                    let room = sooner(timing.timeline, delay_ms).position_at(Instant::now());
+                    millis(room).abs_diff(hearing.position_ms) > MOST_APART_MS
+                });
+                hearing.apart = if apart { hearing.apart.saturating_add(1) } else { 0 };
             }
             audio::Event::Waiting { ticket, waiting } if loaded(hearing, ticket) => {
                 hearing.waiting = waiting;
@@ -3835,6 +3885,21 @@ pub(super) fn file(
     });
     let _ = std::fs::remove_file(from);
     filed
+}
+
+/// Where the room is for an output that is `delay_ms` late, which is given
+/// the track that much sooner.
+fn sooner(timeline: audio::Timeline, delay_ms: i32) -> audio::Timeline {
+    let by = std::time::Duration::from_millis(u64::from(delay_ms.unsigned_abs()));
+    let at = if delay_ms >= 0 {
+        timeline.at.checked_sub(by)
+    } else {
+        timeline.at.checked_add(by)
+    };
+    audio::Timeline {
+        at: at.unwrap_or(timeline.at),
+        ..timeline
+    }
 }
 
 /// What plays in the room this player is a guest of, when its playback bar
@@ -5591,6 +5656,39 @@ pub(super) mod tests {
         };
         hear(&mut room, silent);
         assert!(!room.asking()[0].sound);
+    }
+
+    #[test]
+    fn a_guest_is_told_whether_it_is_where_the_room_is() {
+        let seconds = std::time::Duration::from_secs;
+        assert_eq!(hosting().sync(), None);
+        let mut room = guest();
+        assert_eq!(room.sync(), None, "nothing plays");
+        let _ = heard(&mut room, timed(1, 30, true));
+        assert_eq!(room.sync(), Some(Sync::Behind), "its file is not here");
+        let (_folder, source) = arriving();
+        let _ = heard(&mut room, Heard::Offered { track: 1, source, next: false });
+        assert_eq!(room.sync(), Some(Sync::Behind), "it is not heard yet");
+        let ticket = room.hearing().unwrap().loaded.unwrap().ticket;
+        let at = |room: &mut State, position| {
+            let _ = room.report(audio::Event::Position { ticket, position: seconds(position) });
+            room.sync()
+        };
+        assert_eq!(at(&mut room, 30), Some(Sync::With));
+        // One measure may be off; two are not where the room is.
+        assert_eq!(at(&mut room, 33), Some(Sync::With));
+        assert_eq!(at(&mut room, 33), Some(Sync::Behind));
+        assert_eq!(at(&mut room, 30), Some(Sync::With));
+
+        let _ = room.report(audio::Event::Waiting { ticket, waiting: true });
+        assert_eq!(room.sync(), Some(Sync::Behind));
+        let _ = room.report(audio::Event::Waiting { ticket, waiting: false });
+        // Where nothing is to be heard, there is nothing to be in step with.
+        let _ = room.toggle();
+        assert_eq!(room.sync(), None, "paused here");
+        let _ = room.toggle();
+        let _ = heard(&mut room, timed(1, 31, false));
+        assert_eq!(room.sync(), None, "the host paused");
     }
 
     #[test]
