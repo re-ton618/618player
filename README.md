@@ -32,48 +32,91 @@
 | --- | --- | --- |
 | Windows | 10 1809+, x86_64 | Installer `.exe` or portable `.zip` from [Releases](https://github.com/re-ton618/618player/releases/latest) |
 | Linux | x86_64, GTK 4.14+ | One-line script, `.deb`, `.rpm`, or AUR — see [Install](#install) |
-| Android | 8.0+, 64-bit | `.apk` |
+| Android | 8.0+, 64-bit, but [not 10](#android-80-64-bit) | `.apk` |
 | macOS | Source only | `cargo run` — no release yet |
 
 ## Why 618player
 
-- **It is small -** Uses Rust on [Native Shell](https://nsh.dev) (NSH), and the downloads are 20 MB for the Windows installer,
-  16 MB for the Linux archive.
+- **It is small -** Uses Rust on [Native Shell](https://nsh.dev) (NSH), and the downloads of 0.1.17 are 26 MB for the Windows installer,
+  18 MB for the Linux archive and 17 MB for Android.
 - **It is local -** You choose the folders, and the library follows what
   changes in them as it happens. No accounts and no streaming.
+  What it uses the internet for is [listed below](#what-goes-online).
 - **It is customizable -** You get to decide how the main window looks and feels. 4x4 setup? 2x2 with different ratios? Just 1 big window?
-- **It is purpose made -** Features are added based on what I personally needed when using a music app. So if it exists, its probably because it bothered me that it didn't at some point in time. 
+  Every view is a tab that goes in any pane: Albums, Artists, Genres, Folders, Queue, Stats and more.
+- **It is purpose made -** Features are added based on what I personally needed when using a music app. So if it exists, it's probably because it bothered me that it didn't at some point in time. 
 
 ## How it compares
 
-Accuracy matters more than looking good, so the gaps stay in the table. Rows where 618player brings its own take come first, and the gaps are at the bottom.
+The gaps stay in the table. Rows where 618player brings its own take come first, and the gaps are at the bottom.
 
-| | 618player 0.1.15 | foobar2000 2.x | MusicBee 3.x | Kopuz 1.2.1 |
+| | 618player | foobar2000 2.26 | MusicBee 3.7 | Kopuz 1.4.0 |
 | --- | --- | --- | --- | --- |
 | Platforms | Windows, Linux, Android (macOS from source, no release) | Windows, macOS, Android, iOS | Windows | Windows, macOS, Linux, Android |
 | Source | Open (GPL-3.0) | Closed, free | Closed, free | Open (EUPL-1.2) |
-| Listen Together | Yes, synced rooms | Not listed | Not listed | Not listed |
+| Listen Together | Rooms by link or code: guests ask for songs, react and vote to skip. Trusted friends join unasked | Not listed | Not listed | Jam rooms, through a Kopuzer server you run |
+| When a room's host leaves | The host can make a guest the host. If the host is lost, the guests are asked in turn. A room of two then closes | Not listed | Not listed | Not listed |
+| Sync between your devices | Songs, playlists, favourites and ratings, both ways, on your own network (a phone needs Android 11 to receive songs) | Copies songs one way, with an add-on | Songs, playlists and podcasts to phones and players; play counts and ratings with its Wi-Fi app | Favourites, play counts and settings through an account, no audio files |
 | Equalizer | 5–31 bands, parametric, AutoEq import | 18-band graphic, DSP chain | 10/15-band, DSP plug-ins | 10-band |
-| Tiling layout | Yes (resize, split, place any view), by mouse or keyboard | No | No | No |
-| Tag editing | Yes (desktop) | Yes | Yes | Not listed |
-| Mixes | Yes (daily playlists) | Not listed | Not listed | Not listed |
-| Duplicates | Yes | Not listed | Not listed | Not listed |
-| Sleep timer | Yes | No | No | No |
-| Visualizer | 9 GPU styles | Spectrum, oscilloscope | Plug-ins | Not listed |
-| Themes | 95 built-in, album-art match | Layout editing, dark mode | Skins | Custom themes |
+| Tiling layout | Resize, split, place any view, by mouse or keyboard | Any number of panes, in its layout editor | Panels can be moved | Not listed |
+| Visualizer | 9 GPU styles | Spectrum, oscilloscope | Add-ons | Not listed |
+| Themes | 95 built-in, or matched to the album art | Layout editing, dark mode | Skins | 24 built-in, custom, from a cover |
+| Mixes | Made each day from your library | Not listed | Auto DJ, playlist mixers | From an album, artist or the queue |
+| Smart playlists | Yes | Yes (autoplaylists) | Yes (auto-playlists) | Named on its site, no details |
+| Favourites and star ratings | Yes | Ratings with an add-on | Yes | Favourites; stars on servers that have them |
+| Tag editing | Yes, with undo (computers only) | Yes | Yes | Yes |
+| Tags looked up online | MusicBrainz (computers only) | MusicBrainz, with an add-on | Yes | Not listed |
+| Duplicates | Finds and removes them (computers only) | Removes them from a playlist | Yes | Not listed |
+| Lyrics | Synced (`.lrc`, tags, LRCLIB if you turn it on) | Add-on | Synced | Synced, word by word |
+| Listening stats | Recap, CSV export | Play counts, with an add-on | Play counts | Week, month, year |
 | Library follows folder changes | Yes (live) | Yes | Yes | On rescan |
-| Lyrics | Synced (`.lrc`, tags) | Plug-in | Yes | Synced |
-| Listening stats | Yes, recap + CSV | Play counts | Play counts | Play counts |
+| ReplayGain | Track or album, scans songs without it | Yes | Yes | Yes |
+| Crossfade | Yes, but not within an album or in a room | Add-on | Yes | Yes (desktop) |
+| Gapless playback | Yes | Yes | Yes | Yes |
+| Sleep timer | Yes | Add-on | Yes (auto-shutdown) | Yes |
+| M3U import / export | Yes | Yes | Yes | Yes |
 | System media controls | Windows, Linux, Android | Yes | Yes | Yes |
-| Discord status | Yes (desktop) | Plug-in | Plug-in | Yes |
-| Gapless playback | Yes | Yes | Yes | Not listed |
-| Crossfade | **No** | Plug-in | Yes | Yes (desktop) |
+| Discord status | Yes (computers only) | Add-on | Add-on | Yes |
+| Output device | Yes (computers only), but **no** exclusive mode | Yes, WASAPI exclusive | Yes, WASAPI and ASIO | Yes, exclusive ALSA on Linux |
 | CUE sheets | **No** | Yes | Yes | Not listed |
-| M3U import / export | **No** | Yes | Yes | Not listed |
-| Scrobbling | **No** | Plug-in | Last.fm | ListenBrainz |
-| Streaming, servers, radio | **No** | Internet radio | Radio, podcasts | Jellyfin, Subsonic, YouTube Music, SoundCloud, Spotify, SMB |
+| Scrobbling | **No** | Add-on | Last.fm | ListenBrainz, Libre.fm, Last.fm with a plug-in |
+| Streaming, servers, radio | **No** | Internet radio, local network | Radio, podcasts, SoundCloud | Jellyfin, Subsonic, Nextcloud, SMB, YouTube Music, Apple Music, Spotify, SoundCloud, radio |
 | CD ripping, converting | **No** | Yes | Yes | CD ripping |
 
+Checked on 25 December 2026. "Not listed" means it was not found in the places
+below, not that it cannot be done. "Add-on" is a separate download.
+Something wrong or out of date? [Open an issue](https://github.com/re-ton618/618player/issues).
+
+- **foobar2000:** its [site](https://www.foobar2000.org/), [change log](https://www.foobar2000.org/changelog), [components](https://www.foobar2000.org/components) (sync: [Onewaysync](https://www.foobar2000.org/components/view/foo_ows)), [autoplaylists](https://wiki.hydrogenaudio.org/index.php?title=Foobar2000:Autoplaylist) and [foo_timesleep](https://github.com/yuki-kanemaru/foo_timesleep)
+- **MusicBee:** its [site](https://getmusicbee.com/) and [wiki](https://musicbee.fandom.com/) (sync: [Devices](https://musicbee.fandom.com/wiki/Devices))
+- **Kopuz:** its [features](https://kopuz.moe/features), [releases](https://github.com/Kopuz-org/kopuz/releases) and the [source of 1.4.0](https://github.com/Kopuz-org/kopuz/tree/v1.4.0)
+
+## What goes online
+
+There is no account and no server of ours. The app connects for these:
+
+| | |
+| --- | --- |
+| Updates | It asks GitHub for a newer version |
+| Listen Together | While you are in a room, its players connect to each other. Where they cannot do so directly, it goes through a relay of [n0](https://n0.computer). The host's app sends the songs. Everyone in the room can learn the others' network addresses, the host's next songs and what each guest may queue, so that the room can go on without its host |
+| Trusted friends | Only once you have some: the app looks whether one of them has a room open. They can tell when your app is open and learn your network address. n0 can tell which addresses belong together |
+| Lyrics | Off until you turn it on: a song's title, artist, album and length go to [LRCLIB](https://lrclib.net) when it has no lyrics |
+| Sync | Nothing goes online. Two devices you paired with a six-digit code talk to each other on your own network, through no server |
+| MusicBrainz | Only when you look a song or album up: its title, artist, album, MusicBrainz ids and number of tracks go to [MusicBrainz](https://musicbrainz.org). The cover comes from the [Cover Art Archive](https://coverartarchive.org) |
+| Discord status | Off until you turn it on: Discord gets what plays, and its cover is looked up on iTunes |
+| Mornye | Only once paired: your searches go to Deezer's catalog, and what you pick goes to your Mornye |
+
+## Mornye
+
+[Mornye](https://mornye.com) is a separate, open-source app by other people. In
+its own words, it "matches a song from a link or a name across music catalogs,
+then fills in cover art, synced lyrics, ISRC and the rest of the tags."
+
+If you run it on a computer of yours, 618player on a computer can pair with it
+over your network, ask it to fetch songs and show how far it is. Which sources
+it uses is set in Mornye. Pairing takes Mornye 5.6.0 or newer: open
+**Mornye on your phone** there, and type its address and code in
+Settings > Library.
 
 ## Keyboard
 
@@ -92,14 +135,16 @@ and changes any single key. These are the Omarchy ones:
 | Ctrl+Shift+= and −, Alt+Shift+= and − | Wider and narrower, taller and shorter, by 5% |
 | Ctrl+Shift+R | A third, a half, two thirds of the width |
 | Ctrl+Shift+B, J, F | All panes equal, turn the split, fill the workspace |
-| Ctrl+Shift+T, Ctrl+Shift+W, Ctrl+Tab | Open a view, close the tab, next tab |
+| Ctrl+Shift+T, Ctrl+Shift+W | Open a view, close the tab |
+| Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab |
 | Space, Ctrl+← and →, Shift+← and → | Play or pause, previous and next, back and forward 5 seconds |
+| Ctrl+A, Escape | Select every song of a list, let go of them. Ctrl and Shift with a click select some |
 | Ctrl+↑ and ↓, Ctrl+S, Ctrl+R, Ctrl+F | Volume, shuffle, repeat, search (Enter goes back to the pane) |
 
 ## Search
 
-Words find songs by any tag or the path. Filters narrow it down, and are
-offered as you type:
+Words find songs by any tag or the path, with or without accents. Filters
+narrow it down, and are offered as you type:
 
 ```text
 artist:bjork year:1990-1999 genre:"post rock" rating:>=4 fav -live
@@ -153,6 +198,13 @@ choose in Settings > Playback is played on through either of them directly
 Open the **`.apk`** on your phone and allow it to install. The app updates
 itself from inside the app.
 
+- **Android 10** does not let the app read the music on the phone, so the
+  library stays empty there. Older and newer versions do.
+- **To receive songs in Sync**, a phone needs Android 11 or newer. Android 8
+  and 9 can only send.
+- **Only on computers:** editing tags, MusicBrainz, Duplicates, deleting files,
+  Mornye, the Discord status and choosing the output device.
+
 ### macOS
 
 The source builds against NSH's macOS backend with `cargo run`. There is no
@@ -179,8 +231,8 @@ player618://join/1?room=618room1-<128 hex digits>&host=Alex
   can ask to be let in. Show it only where its sender did, and do not log it,
   index it or send it to a link preview service.
 - **`host` is a claim, not a fact.** Anyone can write any name into a link.
-- A link only opens the app. It never joins a room by itself, and it stops
-  working when the room closes.
+- A link only opens the app. It never joins a room by itself. It stops
+  working when the room closes or gets another host, who has a new link.
 - Pass a link on as it is. If you write one, percent-encode the name as
   UTF-8 (`Ada%20Lovelace`; `+` is read as a space too). `room` and `host`
   can come in either order.
