@@ -7,6 +7,8 @@
 
 use super::tabs::Kind;
 
+use super::Model;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Listing {
     /// The whole library, sorted as the user chose.
@@ -74,9 +76,59 @@ impl Listing {
     }
 }
 
+/// What the list of `listing` says while it has no song to show: that the
+/// search finds none, or what is to be here. None of those that open over
+/// something or have words of their own (a playlist's, a folder's).
+pub(super) fn notice(model: &Model, listing: Listing) -> Option<&'static str> {
+    if !model.rows(listing).is_empty() {
+        return None;
+    }
+    let searched = !model.search_query.trim().is_empty();
+    match listing {
+        Listing::Library | Listing::RecentlyAdded | Listing::MostPlayed | Listing::Playlist
+            if searched =>
+        {
+            Some("No songs match the search.")
+        }
+        Listing::MostPlayed => Some(
+            "Nothing here yet. The songs you listen to show here, those you play most first.",
+        ),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Listing;
+    use super::{notice, Listing};
+    use crate::app::{tabs, update, Message, Model};
+    use crate::library::{test_track, LibraryEvent};
+
+    #[test]
+    fn a_list_with_no_songs_says_why_and_one_with_any_says_nothing() {
+        let mut app = Model::default();
+        let mut song = test_track(1, "/music/a.flac".into(), None);
+        let told = |app: &mut Model, song| {
+            let changed = LibraryEvent::Changed(vec![song]);
+            let _ = update(app, Message::LibraryEvent(changed));
+        };
+        told(&mut app, song.clone());
+        let open = Message::Tabs(tabs::Message::Open(tabs::Kind::MostPlayed));
+        let _ = update(&mut app, open);
+
+        assert_eq!(notice(&app, Listing::Library), None);
+        assert!(notice(&app, Listing::MostPlayed).unwrap().starts_with("Nothing here yet"));
+        song.play_count = 1;
+        told(&mut app, song);
+        assert_eq!(notice(&app, Listing::MostPlayed), None);
+
+        let _ = update(&mut app, Message::SearchChanged("zzzz".to_owned()));
+        for listing in [Listing::Library, Listing::MostPlayed] {
+            assert_eq!(notice(&app, listing), Some("No songs match the search."));
+        }
+        // These say it themselves.
+        assert_eq!(notice(&app, Listing::Folder), None);
+        assert_eq!(notice(&app, Listing::Request), None);
+    }
 
     #[test]
     fn every_listing_is_in_all_at_its_index() {

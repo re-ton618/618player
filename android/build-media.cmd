@@ -1,6 +1,7 @@
 @echo off
 rem Builds android\media.jar (nsh.json `android.libraries`) from android\java:
-rem the media session, its notification and the playback service, and the
+rem the media session, its notification and the playback service, a sync in
+rem the background, and the
 rem app's own updates. Run it after changing the Java (build-media.sh
 rem elsewhere); `nsh package` turns the jar into dex.
 setlocal

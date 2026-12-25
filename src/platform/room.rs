@@ -46,6 +46,7 @@ mod reactions;
 pub(crate) mod succession;
 mod wire;
 
+pub(super) use link::Pace;
 use friends::{Book, News, Standing, Word};
 pub(crate) use reactions::{Reacted, Reaction, Reactions, MOST_PLAYS, MOST_REACTED};
 

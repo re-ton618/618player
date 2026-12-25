@@ -16,7 +16,8 @@ use crate::app::{smart, tag_editor, Message};
 use crate::library::smart::By;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
-    bar_menu, caption, chrome_glyph, menu_row, strip, subject_menu, warning_strip, Icon, Tone,
+    bar_menu, caption, chrome_glyph, menu_row, scroll, strip, subject_menu, warning_strip, Icon,
+    Tone,
 };
 
 /// The row that writes a playlist to a file: where the user says, or on a
@@ -35,8 +36,6 @@ const TITLE_HEIGHT: f32 = 28.0 + CHROME_BORDER_WIDTH;
 const ADD_ICON_SIZE: f32 = 10.0;
 /// The mark of a playlist that fills itself.
 const SMART_ICON_SIZE: f32 = 10.0;
-/// A row of the menu that adds one, as every menu's are.
-const MENU_ROW_HEIGHT: f32 = 30.0;
 /// A playlist of the column, 36 and its bottom line.
 const ROW_HEIGHT: f32 = 36.0 + CHROME_BORDER_WIDTH;
 const ROW_PADDING: f32 = 12.0;
@@ -120,11 +119,10 @@ fn line(strip: View) -> View {
     strip.border_b_1().border_color(move || theme().border)
 }
 
-/// What adds a playlist, in a menu hanging from `trigger`, its rows this
-/// tall.
-pub(in crate::app) fn add_menu(store: Store, trigger: View, row_height: f32) -> MenuElement {
+/// What adds a playlist, in a menu hanging from `trigger`.
+pub(in crate::app) fn add_menu(store: Store, trigger: View) -> MenuElement {
     let row = move |label: &'static str, message: fn() -> Message| {
-        menu_row(label, move || store.dispatch(message())).h(px(row_height))
+        menu_row(label, move || store.dispatch(message()))
     };
     let searched = store.select(|model| !model.search_query.trim().is_empty());
     bar_menu(trigger)
@@ -151,7 +149,6 @@ pub(in crate::app) fn add_menu(store: Store, trigger: View, row_height: f32) -> 
 pub(in crate::app) fn smart_rows(
     store: Store,
     of: impl Fn() -> Option<i64> + Copy + 'static,
-    row_height: f32,
 ) -> impl IntoElement {
     let row = move |label: &'static str, message: fn(i64) -> smart::Message| {
         menu_row(label, move || {
@@ -159,7 +156,6 @@ pub(in crate::app) fn smart_rows(
                 store.dispatch(Message::Smart(message(id)));
             }
         })
-        .h(px(row_height))
         .into_element()
     };
     dynamic(move || {
@@ -242,7 +238,6 @@ fn column(store: Store) -> View {
                     .h(px(TITLE_HEIGHT - CHROME_BORDER_WIDTH))
                     .border_l_1()
                     .border_color(border),
-                MENU_ROW_HEIGHT,
             ),
         );
 
@@ -329,7 +324,7 @@ fn playlist_row(store: Store, entry: Entry) -> impl IntoElement {
 
     subject_menu(row, move |menu| {
         let name = name.clone();
-        menu.child(smart_rows(store, move || Some(id), MENU_ROW_HEIGHT))
+        menu.child(smart_rows(store, move || Some(id)))
             .child(menu_row("Rename\u{2026}", move || {
                 store.dispatch(Message::RenamePlaylistPressed(id));
             }))

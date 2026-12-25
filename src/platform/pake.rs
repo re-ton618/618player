@@ -6,13 +6,10 @@
 //! middle is found out even when the code is right.
 //!
 //! The rules are Mornye's (`rust_backend/crates/link/src/pake.rs` at
-//! v5.6.0), whose computer the other side is: every byte here is as it has
-//! it. This is the half of the device the code is typed into.
-
-#![cfg_attr(
-    target_os = "android",
-    allow(dead_code, reason = "a phone pairs with nothing yet")
-)]
+//! v5.6.0): every byte here is as it has it. Its two sides are the device
+//! the code is typed into ([`Exchange`]) and the computer that shows it
+//! ([`answer`]). With Mornye this app is always the first; two of its own
+//! that pair to sync ([`super::sync`]) are one each, whatever they are.
 
 use data_encoding::BASE64URL_NOPAD;
 use sha2::{Digest, Sha256};
@@ -28,62 +25,81 @@ pub(crate) const METHOD: &str = "pin";
 pub(crate) struct Parties<'a> {
     /// The name and the version of the exchange, so what is said in one
     /// means nothing in another.
-    pub(crate) protocol: &'a str,
+    pub(crate) protocol: &'static str,
     /// The device the code is typed into.
     pub(crate) device: &'a str,
     /// The computer that shows it.
     pub(crate) computer: &'a str,
-    /// Lowercase hex SHA-256 of the certificate the computer was seen
-    /// behind.
+    /// What each side sees of the line between the two that nobody else's
+    /// line has: with a Mornye, lowercase hex SHA-256 of the certificate
+    /// the computer was seen behind.
     pub(crate) fingerprint: &'a str,
 }
 
 impl Parties<'_> {
-    /// The hash of everything both sides said and took for granted. Each
-    /// field comes after its length, so none can lend its end to the next.
-    fn transcript(&self, device_message: &[u8], computer_message: &[u8]) -> [u8; 32] {
+    /// What both sides take for granted, hashed: the start of the
+    /// transcript.
+    fn granted(&self) -> Sha256 {
         let mut hash = Sha256::new();
         for field in [
-            self.protocol.as_bytes(),
-            METHOD.as_bytes(),
-            self.device.as_bytes(),
-            self.computer.as_bytes(),
-            self.fingerprint.as_bytes(),
-            device_message,
-            computer_message,
+            self.protocol,
+            METHOD,
+            self.device,
+            self.computer,
+            self.fingerprint,
         ] {
-            hash.update((field.len() as u64).to_be_bytes());
-            hash.update(field);
+            write_field(&mut hash, field.as_bytes());
         }
-        hash.finalize().into()
+        hash
     }
-}
 
-/// The device's side, between its message and the computer's.
-pub(crate) struct Exchange<'a> {
-    parties: Parties<'a>,
-    secret: Spake2<Ed25519Group>,
-    message: Vec<u8>,
-}
-
-impl<'a> Exchange<'a> {
-    /// Starts an exchange over `code`: this side of it, and the message for
-    /// the computer.
-    pub(crate) fn start(parties: Parties<'a>, code: &str) -> (Self, String) {
-        let Parties {
+    /// The code as the exchange takes it, and who the two sides are.
+    fn secrets(&self, code: &str) -> (Password, Identity, Identity) {
+        let Self {
             protocol,
             device,
             computer,
             fingerprint,
-        } = parties;
-        let (secret, message) = Spake2::<Ed25519Group>::start_a(
-            &Password::new(format!("{METHOD}:{code}")),
-            &Identity::new(format!("{protocol}:phone:{device}").as_bytes()),
-            &Identity::new(format!("{protocol}:computer:{computer}:{fingerprint}").as_bytes()),
-        );
+        } = self;
+        (
+            Password::new(format!("{METHOD}:{code}")),
+            Identity::new(format!("{protocol}:phone:{device}").as_bytes()),
+            Identity::new(format!("{protocol}:computer:{computer}:{fingerprint}").as_bytes()),
+        )
+    }
+}
+
+/// Each field comes after its length, so none can lend its end to the next.
+fn write_field(hash: &mut Sha256, field: &[u8]) {
+    hash.update((field.len() as u64).to_be_bytes());
+    hash.update(field);
+}
+
+/// The hash of everything both sides said and took for granted.
+fn transcript(mut granted: Sha256, device_message: &[u8], computer_message: &[u8]) -> [u8; 32] {
+    write_field(&mut granted, device_message);
+    write_field(&mut granted, computer_message);
+    granted.finalize().into()
+}
+
+/// The device's side, between its message and the computer's.
+pub(crate) struct Exchange {
+    protocol: &'static str,
+    granted: Sha256,
+    secret: Spake2<Ed25519Group>,
+    message: Vec<u8>,
+}
+
+impl Exchange {
+    /// Starts an exchange over `code`: this side of it, and the message for
+    /// the computer.
+    pub(crate) fn start(parties: Parties<'_>, code: &str) -> (Self, String) {
+        let (password, device, computer) = parties.secrets(code);
+        let (secret, message) = Spake2::<Ed25519Group>::start_a(&password, &device, &computer);
         let said = BASE64URL_NOPAD.encode(&message);
         let exchange = Self {
-            parties,
+            protocol: parties.protocol,
+            granted: parties.granted(),
             secret,
             message,
         };
@@ -95,13 +111,28 @@ impl<'a> Exchange<'a> {
     pub(crate) fn finish(self, message: &str) -> Option<Confirmations> {
         let message = BASE64URL_NOPAD.decode(message.as_bytes()).ok()?;
         let key = self.secret.finish(&message).ok()?;
-        let transcript = self.parties.transcript(&self.message, &message);
-        Some(Confirmations::new(
-            self.parties.protocol,
-            &key,
-            &transcript,
-        ))
+        let transcript = transcript(self.granted, &self.message, &message);
+        Some(Confirmations::new(self.protocol, &key, &transcript))
     }
+}
+
+/// The computer's side, which is whole at once: it shows `code` and answers
+/// the device's `message` with its own; `None` when that is not one. The
+/// answer gives nothing away, and whether the two agree is not known before
+/// [`Confirmations::proves_device`]: until then this side sends nothing
+/// that a wrong code could be tried against.
+pub(crate) fn answer(
+    parties: Parties<'_>,
+    code: &str,
+    message: &str,
+) -> Option<(Confirmations, String)> {
+    let message = BASE64URL_NOPAD.decode(message.as_bytes()).ok()?;
+    let (password, device, computer) = parties.secrets(code);
+    let (secret, said) = Spake2::<Ed25519Group>::start_b(&password, &device, &computer);
+    let key = secret.finish(&message).ok()?;
+    let transcript = transcript(parties.granted(), &message, &said);
+    let confirmations = Confirmations::new(parties.protocol, &key, &transcript);
+    Some((confirmations, BASE64URL_NOPAD.encode(&said)))
 }
 
 /// What each side sends to prove it has the key. Neither gives away the key
@@ -126,18 +157,33 @@ impl Confirmations {
         }
     }
 
-    /// This side's, for the computer.
+    /// The device's, for the computer.
     pub(crate) fn device(&self) -> String {
         BASE64URL_NOPAD.encode(&self.device)
+    }
+
+    /// The computer's, for the device: sent only to one that proved itself.
+    pub(crate) fn computer(&self) -> String {
+        BASE64URL_NOPAD.encode(&self.computer)
     }
 
     /// Whether `said` is the computer's: it knows the code, and showed this
     /// side its own certificate. Takes as long however much of it is right.
     pub(crate) fn proves(&self, said: &str) -> bool {
-        BASE64URL_NOPAD
-            .decode(said.as_bytes())
-            .is_ok_and(|said| said.ct_eq(&self.computer).into())
+        is_same(said, &self.computer)
     }
+
+    /// Whether `said` is the device's: the code was typed into it, and the
+    /// line it came by is the one this side sees.
+    pub(crate) fn proves_device(&self, said: &str) -> bool {
+        is_same(said, &self.device)
+    }
+}
+
+fn is_same(said: &str, proof: &[u8; 32]) -> bool {
+    BASE64URL_NOPAD
+        .decode(said.as_bytes())
+        .is_ok_and(|said| said.ct_eq(proof).into())
 }
 
 /// HMAC-SHA256 (RFC 2104), which sha2 alone does not make.
@@ -198,7 +244,7 @@ mod tests {
         let device = [&b"A"[..], &[1; 32]].concat();
         let computer = [&b"B"[..], &[2; 32]].concat();
         let fingerprint = "ab".repeat(32);
-        let transcript = parties(&fingerprint).transcript(&device, &computer);
+        let transcript = transcript(parties(&fingerprint).granted(), &device, &computer);
         assert_eq!(
             hex(&transcript),
             "7ad81ddf806f4230d7da37ed7725fa570fc8dd4efbad93748cacfc38db0c4bb8"
@@ -235,5 +281,38 @@ mod tests {
         }
         // No two exchanges say the same.
         assert_ne!(start().1, message);
+    }
+
+    #[test]
+    fn both_sides_prove_themselves_only_with_the_same_code_and_the_same_parties() {
+        // What came of it for the side that shows 428113 as `shows`, and
+        // for the one `typed` is typed into as `types`.
+        let pair = |typed: &str, types: Parties<'static>, shows: Parties<'static>| {
+            let (exchange, message) = Exchange::start(types, typed);
+            let (computer, said) = answer(shows, "428113", &message).expect("a message");
+            let device = exchange.finish(&said).expect("an answer");
+            (computer.proves_device(&device.device()), device.proves(&computer.computer()))
+        };
+        let same = parties("ab");
+        assert_eq!(pair("428113", same, same), (true, true));
+        assert_eq!(pair("428114", same, same), (false, false));
+        for other in [
+            Parties { protocol: "another", ..same },
+            Parties { device: "618player-2", ..same },
+            Parties { computer: "server-2", ..same },
+            Parties { fingerprint: "cd", ..same },
+        ] {
+            assert_eq!(pair("428113", other, same), (false, false));
+        }
+
+        // A side's own proof is not the other's, and a message of the
+        // showing side's kind is none to answer.
+        let (exchange, message) = Exchange::start(same, "428113");
+        let (computer, said) = answer(same, "428113", &message).unwrap();
+        assert!(!computer.proves_device(&computer.computer()));
+        assert!(!exchange.finish(&said).unwrap().proves(&computer.device()));
+        for said in [said.as_str(), "", "AAAA", "not base64!"] {
+            assert!(answer(same, "428113", said).is_none(), "{said:?}");
+        }
     }
 }

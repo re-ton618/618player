@@ -11,7 +11,7 @@ use nsh_core::prelude::*;
 use crate::platform::updates::{
     Feed, INSTALL_HINT, INSTALLS_ON_QUIT, LATER, State, Step, Then,
 };
-use crate::ui::{self, chrome_accent_button, chrome_text_button, hint, tracked_dialog};
+use crate::ui::{self, chrome_accent_button, chrome_text_button, hint, scroll, tracked_dialog};
 
 const PANEL_WIDTH: f32 = 460.0;
 /// What the panel leaves of the window around it, on a phone.

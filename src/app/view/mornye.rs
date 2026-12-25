@@ -18,7 +18,7 @@ use crate::app::tabs::{Kind, Message as TabMessage};
 use crate::app::thumbnails::Source;
 use crate::platform::mornye::{Found, Stage};
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
-use crate::ui::{self, hint};
+use crate::ui::{self, hint, scroll};
 
 /// The piece: at most this wide, with this much around it.
 const PIECE_MAX_WIDTH: f32 = 520.0;
@@ -126,6 +126,7 @@ fn manager(store: Store) -> View {
         auto_focus: true,
         select_on_focus: true,
         edged: false,
+        digits: false,
     };
     // As tall as a track's row, its cell as wide as a row's last: the
     // piece's right edge is one column of cells.

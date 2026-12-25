@@ -598,6 +598,49 @@ impl Folded {
         }
     }
 
+    /// What the song is matched by, for who looks many up: its
+    /// identifiers, no two kinds of which are written alike, its key and
+    /// its length.
+    pub(super) fn identifiers(&self) -> impl Iterator<Item = &String> {
+        self.isrc.iter().chain(&self.recording_id)
+    }
+
+    pub(super) fn key(&self) -> Option<&String> {
+        self.key.as_ref()
+    }
+
+    pub(super) fn length(&self) -> Option<u64> {
+        self.duration_ms
+    }
+
+    /// Lets go of an identifier for which `is_wrong` holds.
+    pub(super) fn drop_identifiers(&mut self, is_wrong: impl Fn(&str) -> bool) {
+        self.isrc.take_if(|id| is_wrong(id));
+        self.recording_id.take_if(|id| is_wrong(id));
+    }
+
+    /// Whether anything but an identifier says that the two are one: some
+    /// albums have one ISRC on every song. Either their names do, or the two
+    /// are as long as each other.
+    pub(super) fn is_backed_by(&self, other: &Self) -> bool {
+        let apart = self.duration_ms.zip(other.duration_ms).map(|(left, right)| left.abs_diff(right));
+        self.key.is_some() && self.key == other.key
+            || apart.is_some_and(|apart| apart <= DURATION_SUPPORT_MS)
+    }
+
+    /// Whether the two say that they are of different albums.
+    pub(super) fn is_of_another_album(&self, other: &Self) -> bool {
+        matches!((&self.album, &other.album), (Some(left), Some(right)) if left != right)
+    }
+
+    /// Whether the two may be one recording but for the album they are on:
+    /// as long as each other, and no recording ids that say otherwise.
+    pub(super) fn is_as_long(&self, other: &Self) -> bool {
+        let apart = self.duration_ms.zip(other.duration_ms).map(|(left, right)| left.abs_diff(right));
+        let ids = self.recording_id.as_ref().zip(other.recording_id.as_ref());
+        apart.is_some_and(|apart| apart <= DURATION_SUPPORT_MS) && ids.is_none_or(|(left, right)| left == right)
+    }
+
     /// How surely this and `other` are the same song; nothing when they
     /// are not, as far as can be told.
     pub(crate) fn compare(&self, other: &Self) -> Option<MatchLevel> {

@@ -23,7 +23,7 @@ use crate::app::Message;
 use crate::library::{Activity, Awaited, Rule};
 use crate::theme::CHROME_BORDER_WIDTH;
 use crate::ui::{
-    self, chrome_button, menu_divider, menu_row, progress_fill, progress_line, strip,
+    self, chrome_button, list, menu_divider, menu_row, progress_fill, progress_line, scroll, strip,
     subject_menu, Icon, Tone, ROW_HEIGHT,
 };
 

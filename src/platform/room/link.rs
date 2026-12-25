@@ -1806,7 +1806,7 @@ async fn send_file(
 /// more every `each` from then on, up to as many again. Its frames
 /// ([`MOST_FRAMES`], [`FRAMES_A_SECOND`]), and the songs a host names
 /// ([`NAMED_AT_ONCE`], [`NAMED_EVERY`]).
-struct Pace {
+pub(in crate::platform) struct Pace {
     most: u32,
     each: Duration,
     /// How many may be taken now.
@@ -1816,7 +1816,7 @@ struct Pace {
 }
 
 impl Pace {
-    fn new(most: u32, each: Duration, now: Instant) -> Self {
+    pub(in crate::platform) fn new(most: u32, each: Duration, now: Instant) -> Self {
         Self {
             most,
             each,
@@ -1827,7 +1827,7 @@ impl Pace {
 
     /// Takes one at `now`; or how long the next one waits, when none may
     /// be taken yet.
-    fn take(&mut self, now: Instant) -> Option<Duration> {
+    pub(in crate::platform) fn take(&mut self, now: Instant) -> Option<Duration> {
         let passed = now.saturating_duration_since(self.since);
         let earned = passed.as_nanos() / self.each.as_nanos().max(1);
         let earned = u32::try_from(earned).unwrap_or(u32::MAX);

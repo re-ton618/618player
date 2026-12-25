@@ -2,6 +2,7 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::columns::{self, Width};
+use super::queue_stack::stack;
 use super::selected;
 use super::track_list::COUNT_GAP;
 use super::track_menu::track_menu;
@@ -12,10 +13,10 @@ use crate::app::queue::Entry;
 use crate::app::selection::{Item, Message as SelectionMessage, Place, Press};
 use crate::app::store::{store, Store};
 use crate::app::thumbnails::Source;
-use crate::app::Message;
+use crate::app::{Layout as Screen, Message};
 use crate::library::{Opinion, Track};
 use crate::theme as tokens;
-use crate::ui::{caption, chrome_button, hint, strip, Icon, Tone};
+use crate::ui::{caption, chrome_button, hint, list, strip, Icon, Tone};
 
 /// The column titles: 28 and their bottom line, as the library's are.
 const HEADER_HEIGHT: f32 = 29.0;
@@ -26,16 +27,20 @@ const CELL_TEXT_SIZE: f32 = 12.0;
 const NUMBER_WIDTH: f32 = 32.0;
 const CELL_GAP: f32 = 12.0;
 const HORIZONTAL_PADDING: f32 = 10.0;
+/// The least the columns are side by side in: under it a song's name is
+/// cut to a few letters, and the figures run into the cells beside them.
+const COLUMNS_WIDTH: f32 = 560.0;
 /// Between a column's title and how many are queued.
 const TITLE_GAP: f32 = 6.0;
 /// The cells that move and remove a row: square to it (a library row,
 /// [`row_height`]), with small glyphs.
 const ACTION_ICON_SIZE: f32 = 10.0;
-/// The cell of the guest who asked for the row's track, before those; and
-/// the line under the track's name that has their name where a phone has no
-/// room for the cell.
+/// The cell of the guest who asked for the row's track, before those.
 const ADDED_BY_WIDTH: f32 = 96.0;
-const ADDED_BY_TEXT_SIZE: f32 = 9.0;
+
+/// What the queue says while there is nothing in it.
+pub(super) const EMPTY: &str =
+    "Nothing is queued. Press a song in the library to play it from there.";
 
 /// What a queue row shows of its entry: its place, then a cell a column.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -90,25 +95,40 @@ impl Row {
 /// tab; the current entry marked as in the library. A press on a row
 /// plays it; its cells move it up or down and remove it. While the guests
 /// of this player's room asked for any of it, a cell before those says who
-/// did, and there is none otherwise; a phone says it under the track's
-/// name. Rows of another
+/// did, and there is none otherwise. A phone, and a pane too narrow for
+/// columns, has it in one ([`stack`]). Rows of another
 /// density, or with other columns, are other rows: the list is made again
 /// when the user chooses how it is laid out.
 pub(super) fn queue_list() -> impl IntoElement {
     let store = store();
     let layout = store.select(|model| Layout::of(model, List::Queue));
-    view().flex_1().min_h(px(0.0)).child(dynamic(move || {
-        let layout = layout.get();
-        untracked(move || queue(store, layout).into_element())
-    }))
+    let width = signal(0.0f32);
+    let phone = Screen::current() == Screen::Mobile;
+    let stacked = computed(move || phone || stacks(width.get()));
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))
+        .child(dynamic(move || {
+            if stacked.get() {
+                return untracked(|| stack(store, width).into_element());
+            }
+            let layout = layout.get();
+            untracked(move || queue(store, layout).into_element())
+        }))
+}
+
+/// Whether a pane this wide, once it is laid out, has no room for the
+/// queue's columns side by side: its rows are then of two lines.
+fn stacks(width: f32) -> bool {
+    width > 0.0 && width < COLUMNS_WIDTH
 }
 
 /// The queue laid out as `layout` says: its column titles over its list.
 fn queue(store: Store, layout: Layout) -> View {
     let count = store.select(|model| model.queue.entries().len());
     let empty = computed(move || count.get() == 0);
-    let wide = crate::app::Layout::current() == crate::app::Layout::Desktop;
-    let added = store.select(move |model| wide && model.room.has_added());
+    let added = store.select(|model| model.room.has_added());
     let border = move || theme().border;
     let row_height = row_height(layout.density);
 
@@ -213,7 +233,7 @@ fn queue(store: Store, layout: Layout) -> View {
         .min_h(px(0.0))
         .child(header)
         .child(when(empty, move || {
-            strip("Nothing is queued. Press a track in the library to play it from there.")
+            strip(EMPTY)
                 .border_b_1()
                 .border_color(move || theme().border)
         }))
@@ -247,6 +267,7 @@ fn queue_row(
         density,
         columns: shown,
         dates,
+        ..
     } = layout;
     let row_height = row_height(density);
     let row = {
@@ -275,8 +296,6 @@ fn queue_row(
         let by = row.with(|row| row.as_ref().map(|row| row.added_by.clone()));
         by.unwrap_or_default()
     };
-    let narrow = crate::app::Layout::current() == crate::app::Layout::Mobile;
-    let under = computed(move || narrow && !by().is_empty());
 
     // The cell of column `index`; of none, the entry's place. The first
     // column leads.
@@ -307,16 +326,7 @@ fn queue_row(
                 .text_color(color)
                 .into_element()
         });
-        let cell = width.apply(view().h_full().justify_center().child(said));
-        if !leading {
-            return cell;
-        }
-        cell.child(when(under, move || {
-            text(by)
-                .text_size(px(ADDED_BY_TEXT_SIZE))
-                .number_of_lines(1)
-                .text_color(move || theme().muted_foreground)
-        }))
+        width.apply(view().h_full().justify_center().child(said))
     };
     let cover = cover(store, density, move |model| {
         let (_, track, _) = model.queued_track(at.index())?;

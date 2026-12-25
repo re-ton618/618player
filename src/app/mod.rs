@@ -50,6 +50,7 @@ mod sleep_timer;
 mod smart;
 mod stats_tab;
 mod store;
+mod sync;
 mod tab_store;
 mod tabs;
 mod tag_editor;
@@ -240,6 +241,8 @@ pub(crate) struct Model {
     /// The songs the library has more than one file of, and what is
     /// chosen of them (the Duplicates tab).
     duplicates: duplicates::State,
+    /// The sync with another device of the user's (the Sync tab).
+    sync: sync::State,
     /// The timer that pauses what plays, whether its tab is open or not.
     sleep_timer: sleep_timer::State,
     /// What a call or another app that has the sound left of playback.
@@ -324,6 +327,7 @@ impl Default for Model {
             lyrics_lookup: lyrics_lookup::State::default(),
             stats: stats_tab::State::default(),
             duplicates: duplicates::State::default(),
+            sync: sync::State::default(),
             sleep_timer: sleep_timer::State::default(),
             interruption: interruption::State::default(),
             mixes: mixes_tab::State::default(),
@@ -664,6 +668,8 @@ enum Message {
     Selection(selection::Message),
     /// The Duplicates tab was used, or what it asked for came back.
     Duplicates(duplicates::Message),
+    /// Another device is synced with (the Sync tab).
+    Sync(sync::Message),
     /// What the user thinks of tracks was said: a favourite, or stars.
     Opinions(opinions::Message),
     /// Looking up lyrics was turned on or off (the Settings tab), or what
@@ -959,6 +965,8 @@ enum Effect {
         removals: Vec<crate::library::Removal>,
         mode: deletion::Mode,
     },
+    /// What a sync with another device asks for.
+    Sync(sync::Work),
     /// Shows the system's save dialog and writes a backup of every setting
     /// and these folders where the user chose; what came of it comes back
     /// as [`Message::BackedUp`].
@@ -1043,6 +1051,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     musicbrainz::sync(model);
     effects.extend(model.sync_stats());
     effects.extend(model.sync_duplicates());
+    effects.extend(sync::sync(model));
     effects.extend(mixes_tab::sync(model));
     effects.extend(model.sync_queued());
     effects.extend(leveling::sync(model));
@@ -1080,6 +1089,7 @@ impl Model {
                     return effects;
                 }
                 LibraryEvent::Opinions(told) => opinions::take(self, &told),
+                LibraryEvent::Settled(ticket) => return sync::settled(self, ticket),
                 LibraryEvent::Folders(folders) => {
                     self.folders = folders;
                     self.folder_tab.library_changed();
@@ -1850,6 +1860,7 @@ impl Model {
             Message::FilesDeleted(tracks) => return self.files_deleted(&tracks),
             Message::Selection(message) => return selection::update(self, message),
             Message::Duplicates(message) => return duplicates::update(self, message),
+            Message::Sync(message) => return sync::update(self, message),
             Message::Opinions(message) => return opinions::update(self, message),
             Message::LyricsLookup(message) => return lyrics_lookup::update(self, message),
             Message::TagEditor(message) => return tag_editor::update(self, message),
@@ -2072,6 +2083,7 @@ impl Model {
             deletion: deletion::saved(),
             volume_style: volume_style::saved(),
             crossfade: crossfade::saved(),
+            sync: sync::State::restored(),
             output_device: output_device::State::restored(),
             waveform: waveform::saved(),
             quality: quality::State::restored(quality::saved()),

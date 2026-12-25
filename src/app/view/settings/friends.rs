@@ -13,7 +13,7 @@ use crate::app::store::Store;
 use crate::app::view::room::friends_unwritten;
 use crate::app::Message;
 use crate::platform::room::friends::{Friend, FriendId};
-use crate::ui::{self, label_column_row, section_title, strip, warning_strip, ROW_HEIGHT};
+use crate::ui::{self, choices_row, section_title, strip, warning_strip, ROW_HEIGHT};
 
 const TEXT_SIZE: f32 = 11.0;
 const ROW_PADDING: f32 = 5.0;
@@ -75,9 +75,9 @@ pub(super) fn friends(store: Store) -> View {
     view()
         .w_full()
         .child(section_title("Trusted friends"))
-        .child(label_column_row("Friends can see when I have a room open").children(shown))
+        .child(choices_row("Friends can see when I have a room open", shown))
         .child(strip(LEARNT).border_b_1().border_color(border))
-        .child(label_column_row("When a trusted friend joins").children(joining))
+        .child(choices_row("When a trusted friend joins", joining))
         .child(when(any, move || warning_strip(still).border_b_1().border_color(border)))
         .child(rows)
 }

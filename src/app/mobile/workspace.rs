@@ -9,6 +9,7 @@ use super::now_playing::{self, now_playing};
 use super::pages::Pages;
 use super::playlists::playlists;
 use super::settings::settings;
+use super::song_information::song_information;
 use super::split::Split;
 use super::{BAR_ICON_SIZE, REGION_GAP};
 use crate::app::selection;
@@ -16,7 +17,7 @@ use crate::app::store::{store, Store};
 use crate::app::tabs::{Half, Kind, Message as TabMessage};
 use crate::app::view::content;
 use crate::app::Message;
-use crate::ui::{bar_menu, chrome_button, chrome_glyph, menu_row, Icon, Tone};
+use crate::ui::{bar_menu, chrome_button, chrome_glyph, menu_row, scroll, Icon, Tone};
 
 /// The group's header: its cells are this tall, with its bottom line under.
 const STRIP_HEIGHT: f32 = 44.0;
@@ -28,7 +29,6 @@ const TAB_TEXT_SIZE: f32 = 14.0;
 const CLOSE_WIDTH: f32 = 40.0;
 const CLOSE_ICON_SIZE: f32 = 12.0;
 const ADD_WIDTH: f32 = 48.0;
-const MENU_ROW_HEIGHT: f32 = 44.0;
 /// How far up or down a finger moves on a handle before it takes the
 /// touches.
 const DRAG_SLOP: f32 = 8.0;
@@ -209,6 +209,17 @@ fn tab(deck: Deck, kind: Kind) -> impl IntoElement {
     let shown = store.select(move |model| model.tabs.shows(kind));
     let fixed = store.select(move |model| model.tabs.fixed(kind));
 
+    // The strip scrolls to the tab that comes to show, which one opened
+    // just then is only on the next frame.
+    let cell = element_ref();
+    effect(move || {
+        if shown.get() {
+            request_animation_frame(move |_| {
+                cell.reveal(RevealOptions::default().vertical(ScrollAlignment::Nearest));
+            });
+        }
+    });
+
     let label = view()
         .h_full()
         .px(px(TAB_PADDING))
@@ -249,6 +260,7 @@ fn tab(deck: Deck, kind: Kind) -> impl IntoElement {
     );
 
     view()
+        .element_ref(&cell)
         .h(px(STRIP_HEIGHT))
         .flex_shrink_0()
         .flex_row()
@@ -278,7 +290,6 @@ fn add_menu(deck: Deck, tabs: Memo<Vec<Kind>>) -> impl IntoElement {
             }));
             deck.reveal(Half::Upper);
         })
-        .h(px(MENU_ROW_HEIGHT))
     };
     let offered = Kind::ALL
         .into_iter()
@@ -317,6 +328,7 @@ fn body(deck: Deck, kind: Kind) -> impl IntoElement {
         Kind::Playlists => playlists(pages).into_element(),
         Kind::Settings => settings(pages).into_element(),
         Kind::Folders => folders(pages).into_element(),
+        Kind::SongInformation => song_information().into_element(),
         _ => content(kind),
     };
     match kind {

@@ -8,7 +8,7 @@ use super::{CELL_PADDING, CHOSEN_TINT};
 use crate::app::store::Store;
 use crate::app::Message;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
-use crate::ui::{self, label_column_row, section_title};
+use crate::ui::{self, choices_row, label_column_row, section_title};
 
 /// A ‹ or › cell: square to its row.
 const STEPPER_WIDTH: f32 = ui::ROW_HEIGHT + CHROME_BORDER_WIDTH;
@@ -56,9 +56,7 @@ fn seek_bars(store: Store) -> View {
         .border_l_1()
         .border_color(border)
     };
-    label_column_row("Seek bar")
-        .child(bar("Line", false))
-        .child(bar("Waveform", true))
+    choices_row("Seek bar", [bar("Line", false), bar("Waveform", true)])
 }
 
 /// Whether the playback bar has the box that tells how fine what plays is.
@@ -76,9 +74,7 @@ fn quality_box(store: Store) -> View {
         .border_l_1()
         .border_color(border)
     };
-    label_column_row("Quality box")
-        .child(choice("Off", false))
-        .child(choice("On", true))
+    choices_row("Quality box", [choice("Off", false), choice("On", true)])
 }
 
 /// "Theme", then at the right end, fixed in size: the previous theme, the
@@ -176,9 +172,7 @@ fn adaptive_row(store: Store) -> View {
         .border_l_1()
         .border_color(border)
     };
-    label_column_row("Match album art")
-        .child(choice("Off", false))
-        .child(choice("On", true))
+    choices_row("Match album art", [choice("Off", false), choice("On", true)])
 }
 
 /// `at` moved `by` along a list of `count`, going round at its ends.
@@ -229,11 +223,7 @@ fn volume_styles(store: Store) -> View {
         .border_l_1()
         .border_color(border)
     };
-    Style::ALL
-        .into_iter()
-        .fold(label_column_row("Volume control"), |row, choice| {
-            row.child(style(choice))
-        })
+    choices_row("Volume control", Style::ALL.map(style))
 }
 
 #[cfg(test)]

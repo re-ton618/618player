@@ -73,6 +73,7 @@ use super::{Effect, Model, smart};
 use crate::audio::{self, Arriving};
 use crate::library::received::{About, Received};
 use crate::library::{Gains, LibraryCommand, Lyrics, MOST_LINE, MOST_LINES, Track, TrackIdentity};
+pub(super) use crate::names::shown as kept;
 use crate::platform::room::friends::{FriendId, Proven, Word};
 use crate::platform::room::{
     Command, Entered, Event, Heard, Invite, Member, Programme, Reacted, Reaction, Reactions, Reply,
@@ -4246,23 +4247,6 @@ pub(super) fn hold_files() {
 /// Removes the files of a room that was left.
 pub(super) fn clear_files(folder: &std::path::Path) {
     files::clear(folder);
-}
-
-/// What a player wrote, as this one shows it: on one line, read the way it
-/// is written, and no longer than `most` characters.
-pub(super) fn kept(written: &str, most: usize) -> String {
-    written
-        .chars()
-        .filter(|c| !c.is_control() && !steers(*c))
-        .take(most)
-        .collect()
-}
-
-/// Whether `c` is a mark that turns the way the text after it is read
-/// (those that embed, override or isolate a direction), or that breaks its
-/// line: a name with one reads as another than the one that was written.
-fn steers(c: char) -> bool {
-    matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// What a player that calls itself `name` is called: [`NAMELESS`] when

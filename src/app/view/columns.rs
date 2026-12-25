@@ -7,7 +7,7 @@
 use nsh_core::prelude::*;
 
 use super::format::timestamp;
-use crate::app::dates;
+use crate::app::{dates, Layout};
 use crate::app::lists::Column;
 use crate::library::{Opinion, Rating, SortColumn, Track};
 use crate::theme as tokens;
@@ -30,6 +30,9 @@ const FAVOURITE_SIZE: f32 = 11.0;
 const STAR_SIZE: f32 = 11.0;
 const STAR_GAP: f32 = 2.0;
 
+/// The least a column of names is of use at.
+const LEAST_NAME_WIDTH: f32 = 56.0;
+
 /// A column's width: a share of the free space, or fixed and right-aligned.
 #[derive(Clone, Copy)]
 pub(super) enum Width {
@@ -41,8 +44,23 @@ impl Width {
     pub(super) fn apply(self, element: View) -> View {
         match self {
             Self::Portion(portion) => element.flex_1().flex_grow(portion).min_w(px(0.0)),
-            Self::Fixed(width) => element.w(px(width)).flex_shrink_0().items_end(),
+            // A phone's text is as large as its user has it, and its
+            // figures with it.
+            Self::Fixed(width) => {
+                let phone = Layout::current() == Layout::Mobile;
+                let scale = move || if phone { font_scale().max(1.0) } else { 1.0 };
+                element.w(move || px(width * scale())).flex_shrink_0().items_end()
+            }
         }
+    }
+}
+
+/// The least the column is of use at, at the usual text size: a few letters
+/// of a name, all of a figure.
+pub(super) fn least(column: Column, dates: dates::Format) -> f32 {
+    match width(column, dates) {
+        Width::Portion(_) => LEAST_NAME_WIDTH,
+        Width::Fixed(width) => width,
     }
 }
 

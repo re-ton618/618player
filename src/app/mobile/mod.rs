@@ -2,7 +2,7 @@
 //! (`super::view`), laid out for one screen and touch.
 //!
 //! The bars, the workspace's tab group, the Now Playing sheet under it, and
-//! the Playlists, Folders and Settings tabs are the phone's own; the other tabs'
+//! the Playlists, Folders, Song Information and Settings tabs are the phone's own; the other tabs'
 //! bodies, the settings' sections and the playlist prompt are the
 //! desktop's until theirs are drawn here, never flags in the desktop's
 //! views.
@@ -24,11 +24,12 @@
 //! - A page starts with its bar: the cell that says where it goes back to
 //!   ("‹ Back to Settings"), boxed by its right edge, then the rest of the
 //!   bar, the page's own cells (its ⋯ menu) at its end. The system's back
-//!   button goes back too. Nothing under the bar repeats the index row that
-//!   opened the page. A page whose subject has more than a name (artwork,
-//!   figures) gives it a header under the bar, with the room the desktop's
-//!   column took: its name in full, its artwork, its figures as a row of
-//!   equal cells.
+//!   button goes back too; it shuts the open sheet first, and with nothing
+//!   to go back from it leaves the app, which goes on playing. Nothing
+//!   under the bar repeats the index row that opened the page. A page
+//!   whose subject has more than a name (artwork, figures) gives it a
+//!   header under the bar, with the room the desktop's column took: its
+//!   name in full, its artwork, its figures as a row of equal cells.
 //! - A tab keeps the page it shows while other tabs or the sheet show;
 //!   closing it forgets it.
 //! - A row's menu opens on a long press, as the right button opens it on
@@ -40,6 +41,7 @@ mod pages;
 mod playback;
 mod playlists;
 mod settings;
+mod song_information;
 mod split;
 mod top_bar;
 mod workspace;
@@ -68,6 +70,13 @@ const BAR_ICON_SIZE: f32 = 18.0;
 const SCREEN_PADDING: f32 = 6.0;
 const REGION_GAP: f32 = 6.0;
 
+/// Leaves the app for what was on the screen before it. In a computer's
+/// window, laid out as a phone's, there is nothing to leave it for.
+fn leave_screen() {
+    #[cfg(target_os = "android")]
+    crate::platform::leave_screen();
+}
+
 /// The screen's content, clear of the status and navigation bars: the top
 /// bar, the workspace and the playback bar. No resize edges: the system
 /// owns the window.
@@ -76,6 +85,17 @@ pub(crate) fn root() -> impl IntoElement {
     // The tabs have the room at first; the Now Playing sheet is its bar.
     let split = signal(Split::Upper);
     let pages = Pages::new(split);
+    // Back, once nothing over the tabs or in the one that shows took it:
+    // what listens after this is asked before it. It shuts the open sheet,
+    // else leaves the app where it is, playing and in its room; it never
+    // ends it.
+    on_back_press(move || {
+        match split.get_untracked().back() {
+            Some(shut) => split.set(shut),
+            None => leave_screen(),
+        }
+        true
+    });
     // A link that is to a room of this player's shows it, over the Now
     // Playing sheet too.
     let shown = store().select(|model| model.links.shown());
