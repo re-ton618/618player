@@ -68,6 +68,7 @@ use super::{Effect, Model};
 use crate::audio::{self, Arriving};
 use crate::library::received::{About, Received};
 use crate::library::{LibraryCommand, Lyrics, MOST_LINE, MOST_LINES, Track, TrackIdentity};
+use crate::names::shown as kept;
 use crate::platform::room::{
     Command, Entered, Event, Heard, Invite, Member, Programme, Reply, Requested, Song, Timing,
     MOST_LISTED, MOST_REQUESTS, MOST_TRACK,
@@ -3293,23 +3294,6 @@ pub(super) fn hold_files() {
 /// Removes the files of a room that was left.
 pub(super) fn clear_files(folder: &std::path::Path) {
     files::clear(folder);
-}
-
-/// What a player wrote, as this one shows it: on one line, read the way it
-/// is written, and no longer than `most` characters.
-fn kept(written: &str, most: usize) -> String {
-    written
-        .chars()
-        .filter(|c| !c.is_control() && !steers(*c))
-        .take(most)
-        .collect()
-}
-
-/// Whether `c` is a mark that turns the way the text after it is read
-/// (those that embed, override or isolate a direction): a name with one
-/// reads as another than the one that was written.
-fn steers(c: char) -> bool {
-    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// What a player that calls itself `name` is called: [`NAMELESS`] when
