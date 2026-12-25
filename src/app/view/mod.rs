@@ -23,6 +23,7 @@ mod search_offers;
 mod selected;
 mod settings;
 mod sleep_timer;
+mod smart_editor;
 mod song_information;
 mod stats;
 mod tab_strip;
@@ -49,8 +50,9 @@ pub(super) use mixes::mix_view;
 pub(super) use playback::progress;
 pub(super) use playlist_notice::playlist_notice;
 pub(super) use playlist_prompt::playlist_prompt;
+pub(super) use smart_editor::smart_editor;
 pub(super) use update_prompt::update_prompt;
-pub(super) use playlists::{add_menu, confirm_delete, track_count, year_span, EXPORT};
+pub(super) use playlists::{add_menu, kind_tag, no_songs, smart_rows, confirm_delete, track_count, year_span, EXPORT};
 pub(super) use room_pick::{pick_playlist, pick_song};
 pub(super) use search_offers::{search_offers, Look as OffersLook};
 pub(super) use settings::category_page;
@@ -115,6 +117,7 @@ pub(crate) fn root() -> impl IntoElement {
         .child(open_view::open_view())
         .child(tag_editor::tag_editor())
         .child(playlist_prompt::playlist_prompt())
+        .child(smart_editor::smart_editor())
         .child(playlist_notice::playlist_notice())
         .child(update_prompt::update_prompt())
 }

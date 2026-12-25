@@ -4,7 +4,9 @@
 //! the workspace, how things are shown, the library's folders). Both bundle
 //! the settings' own files as they are kept, and the folders; taking one
 //! up writes its files over the settings' and adds the folders that are on
-//! this computer.
+//! this computer. A backup holds the playlists that fill themselves, too:
+//! they are made of rules, which are for any library; the other playlists
+//! are of this one's songs, and stay with it.
 //!
 //! ```text
 //! 618player-settings-v1
@@ -17,9 +19,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde_json::{Value, json};
+
 use super::{
     albums, artists, crossfade, dates, deletion, equalizer, keybinds, leveling, lists, tabs, volume_style,
 };
+use crate::library::smart::Kept;
 use crate::library::{Leveling, Moment};
 
 const HEADER: &str = "618player-settings-v1";
@@ -27,6 +32,10 @@ const HEADER: &str = "618player-settings-v1";
 const SHARE_PREFIX: &str = "618player-preferences:";
 /// The most of a backup that is read: its files are a few kilobytes.
 const MOST_BYTES: u64 = 4 * 1024 * 1024;
+/// The playlists that fill themselves, as one of a backup's files: each a
+/// line, its name and what it fills itself by. A build from before them
+/// passes it over as a file it does not know.
+const PLAYLISTS: &str = "smart-playlists-v1.txt";
 const LAST_FILE: &str = "backup-v1.txt";
 const LAST_HEADER: &str = "618player-backup-v1";
 
@@ -170,6 +179,28 @@ pub(super) struct Bundle {
     pub(super) kind: Kind,
     files: Vec<(&'static str, String)>,
     folders: Vec<PathBuf>,
+    playlists: Vec<SmartPlaylist>,
+}
+
+/// A playlist that fills itself: its name, and by what.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SmartPlaylist {
+    pub(super) name: String,
+    pub(super) smart: Kept,
+}
+
+impl SmartPlaylist {
+    fn line(&self) -> String {
+        json!({ "name": self.name, "smart": self.smart.text() }).to_string()
+    }
+
+    fn read(line: &str) -> Option<Self> {
+        let kept: Value = serde_json::from_str(line).ok()?;
+        Some(Self {
+            name: kept["name"].as_str()?.to_owned(),
+            smart: Kept::read(kept["smart"].as_str()?.to_owned()),
+        })
+    }
 }
 
 /// When the settings were last backed up, and what came of the last
@@ -227,6 +258,7 @@ pub(super) struct Restored {
     pub(super) keybinds: keybinds::Keybinds,
     pub(super) tabs: Option<tabs::State>,
     pub(super) folders: Vec<PathBuf>,
+    pub(super) playlists: Vec<SmartPlaylist>,
 }
 
 impl std::fmt::Debug for Restored {
@@ -270,6 +302,16 @@ fn collect_from(directory: &Path, kind: Kind, folders: &[PathBuf]) -> String {
     text
 }
 
+/// `playlists` as one of a backup's files; nothing without any.
+fn playlists_file(playlists: &[SmartPlaylist]) -> String {
+    if playlists.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<String> = playlists.iter().map(SmartPlaylist::line).collect();
+    let lines = lines.join("\n");
+    format!("file={PLAYLISTS} {}\n{lines}\n", lines.len())
+}
+
 /// Shared preferences: the settings a friend may take up and `folders`,
 /// on one line to paste.
 pub(super) fn share_code(folders: &[PathBuf]) -> String {
@@ -304,6 +346,7 @@ pub(super) fn read(text: &str) -> Result<Bundle, String> {
         kind,
         files: Vec::new(),
         folders: Vec::new(),
+        playlists: Vec::new(),
     };
     while !rest.is_empty() {
         let line = next_line(&mut rest);
@@ -324,7 +367,9 @@ pub(super) fn read(text: &str) -> Result<Bundle, String> {
         let contents = rest.get(..length).ok_or("Damaged settings")?;
         rest = &rest[length..];
         rest = rest.strip_prefix('\n').unwrap_or(rest);
-        if let Some(file) = FILES
+        if name == PLAYLISTS && kind == Kind::Backup {
+            bundle.playlists.extend(contents.lines().filter_map(SmartPlaylist::read));
+        } else if let Some(file) = FILES
             .iter()
             .find(|file| file.name == name && kind.carries(file))
         {
@@ -341,6 +386,7 @@ impl Bundle {
         if self.kind == Kind::Backup {
             self.files
                 .retain(|(name, _)| FILES.iter().any(|file| file.name == *name && file.shared));
+            self.playlists.clear();
             self.kind = Kind::Share;
         }
         self
@@ -383,6 +429,7 @@ pub(super) fn take_up(bundle: &Bundle) -> Result<Restored, String> {
         keybinds: keybinds::saved(),
         tabs,
         folders: present(&bundle.folders),
+        playlists: bundle.playlists.clone(),
     })
 }
 
@@ -406,10 +453,17 @@ fn write_files(directory: &Path, bundle: &Bundle) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Writes a backup of every setting and `folders` to `path`, and keeps
-/// `at` as when the settings were last backed up.
-pub(super) fn back_up(path: &Path, folders: &[PathBuf], at: Moment) -> Result<(), String> {
-    fs::write(path, collect(Kind::Backup, folders)).map_err(|error| error.to_string())?;
+/// Writes a backup of every setting, `folders` and `playlists` to `path`,
+/// and keeps `at` as when the settings were last backed up.
+pub(super) fn back_up(
+    path: &Path,
+    folders: &[PathBuf],
+    playlists: &[SmartPlaylist],
+    at: Moment,
+) -> Result<(), String> {
+    let mut text = collect(Kind::Backup, folders);
+    text.push_str(&playlists_file(playlists));
+    fs::write(path, text).map_err(|error| error.to_string())?;
     let last = format!(
         "{LAST_HEADER}\nutc_ms={}\noffset_min={}\n",
         at.utc_ms, at.offset_min
@@ -517,6 +571,29 @@ mod tests {
         assert_eq!(decode("TW\nE="), Some(b"Ma".to_vec()));
         assert_eq!(decode("T"), None);
         assert_eq!(decode("TW!="), None);
+    }
+
+    #[test]
+    fn a_backup_holds_the_playlists_that_fill_themselves_and_a_share_does_not() {
+        let home = tempdir().unwrap();
+        let playlist = |name: &str, smart: &str| SmartPlaylist {
+            name: name.to_owned(),
+            smart: Kept::read(smart.to_owned()),
+        };
+        // One that this build cannot read is another's to.
+        let playlists = [playlist("Loved \"90s\"\nold", "{\"version\":9}"), playlist("é", "")];
+        let mut text = collect_from(home.path(), Kind::Backup, &[]);
+        text.push_str(&playlists_file(&playlists));
+        let bundle = read(&text).unwrap();
+        assert_eq!(bundle.playlists, playlists);
+        assert!(bundle.files.is_empty());
+        assert!(bundle.only_shared().playlists.is_empty());
+        // Whoever says it is a share, a share has none.
+        assert!(read(&text.replace("kind=backup", "kind=share")).unwrap().playlists.is_empty());
+        // A line that is none is passed over.
+        let damaged = text.replace("{\"name\":\"é\"", "{\"none\":\"é\"");
+        assert_eq!(read(&damaged).unwrap().playlists, playlists[..1]);
+        assert_eq!(playlists_file(&[]), "");
     }
 
     #[test]

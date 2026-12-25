@@ -110,6 +110,10 @@ artist:bjork year:1990-1999 genre:"post rock" rating:>=4 fav -live
 - `played` and `changed` (the file) take `7d`, `>1y`, `today` or a date: `played:2024-05`. `played:never` finds what was never played.
 - `fav` finds favourites, and a minus leaves out what follows it.
 
+**+** in the Playlists tab makes a smart playlist: one that fills itself by
+such rules, in an order and up to a length you choose. Any search can be
+kept as one, there or with `>save search`.
+
 A `>` runs commands instead: `>stats`, `>theme nord`, or anything the keys do.
 
 ## Install

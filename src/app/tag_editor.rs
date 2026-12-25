@@ -1283,6 +1283,7 @@ mod tests {
                 id: 7,
                 name: "Mix".to_owned(),
                 tracks: vec![3, 99, 1],
+                smart: None,
             }])),
         );
 

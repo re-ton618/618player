@@ -12,9 +12,12 @@ use super::track_list::track_list;
 use crate::app::listing::Listing;
 use crate::app::playlists::{Message as PlaylistsMessage, Summary};
 use crate::app::store::{store, Store};
-use crate::app::{tag_editor, Message};
+use crate::app::{smart, tag_editor, Message};
+use crate::library::smart::By;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
-use crate::ui::{bar_menu, caption, chrome_glyph, menu_row, strip, subject_menu, Icon, Tone};
+use crate::ui::{
+    bar_menu, caption, chrome_glyph, menu_row, strip, subject_menu, warning_strip, Icon, Tone,
+};
 
 /// The row that writes a playlist to a file: where the user says, or on a
 /// phone, which has no dialog to say it in, in the shared folder.
@@ -30,6 +33,8 @@ const COLUMN_WIDTH: f32 = 160.0;
 /// The column's title, 28 and its bottom line, as section titles are.
 const TITLE_HEIGHT: f32 = 28.0 + CHROME_BORDER_WIDTH;
 const ADD_ICON_SIZE: f32 = 10.0;
+/// The mark of a playlist that fills itself.
+const SMART_ICON_SIZE: f32 = 10.0;
 /// A row of the menu that adds one, as every menu's are.
 const MENU_ROW_HEIGHT: f32 = 30.0;
 /// A playlist of the column, 36 and its bottom line.
@@ -58,6 +63,8 @@ struct Entry {
     id: i64,
     name: SharedString,
     count: usize,
+    /// It fills itself.
+    smart: bool,
 }
 
 /// The Playlists tab: the playlists in a column on the left, and on the
@@ -65,11 +72,10 @@ struct Entry {
 pub(super) fn playlists() -> impl IntoElement {
     let store = store();
     let any = store.select(|model| !model.playlists.list().is_empty());
+    // Which one it is, too: each says why it is empty.
     let empty = store.select(|model| {
-        model
-            .playlists
-            .chosen()
-            .is_some_and(|playlist| playlist.tracks.is_empty())
+        let empty = model.playlists.chosen().filter(|playlist| playlist.tracks.is_empty());
+        empty.map(|playlist| (playlist.id, playlist.smart.clone()))
     });
 
     let page = view()
@@ -88,8 +94,9 @@ pub(super) fn playlists() -> impl IntoElement {
                 .min_h(px(0.0))
                 .child(header(store))
                 .child(dynamic(move || {
-                    if empty.get() {
-                        line(strip(
+                    if empty.with(Option::is_some) {
+                        line(no_songs(
+                            store,
                             "This playlist is empty. Right-click a track and choose Add to Playlist to put it here.",
                         ))
                         .into_element()
@@ -119,13 +126,72 @@ pub(in crate::app) fn add_menu(store: Store, trigger: View, row_height: f32) -> 
     let row = move |label: &'static str, message: fn() -> Message| {
         menu_row(label, move || store.dispatch(message())).h(px(row_height))
     };
+    let searched = store.select(|model| !model.search_query.trim().is_empty());
     bar_menu(trigger)
         .child(row("New Playlist\u{2026}", || {
             Message::NewPlaylistPressed(Vec::new())
         }))
+        .child(row("New Smart Playlist\u{2026}", || {
+            Message::Smart(smart::Message::NewPressed)
+        }))
+        // What is searched for, kept as one.
+        .child(when(searched, move || {
+            row("Save Search as Smart Playlist\u{2026}", || {
+                Message::Smart(smart::Message::FromSearchPressed)
+            })
+        }))
         .child(row("Import Playlist File\u{2026}", || {
             Message::Playlists(PlaylistsMessage::ImportPressed)
         }))
+}
+
+/// The rows of a playlist's menu that are of one that fills itself: they
+/// change its rules, and draw another random order. `of` tells which
+/// playlist it is.
+pub(in crate::app) fn smart_rows(
+    store: Store,
+    of: impl Fn() -> Option<i64> + Copy + 'static,
+    row_height: f32,
+) -> impl IntoElement {
+    let row = move |label: &'static str, message: fn(i64) -> smart::Message| {
+        menu_row(label, move || {
+            if let Some(id) = of() {
+                store.dispatch(Message::Smart(message(id)));
+            }
+        })
+        .h(px(row_height))
+        .into_element()
+    };
+    dynamic(move || {
+        let (rules, random) = of()
+            .and_then(|id| {
+                store.peek(|model| {
+                    let smart = model.playlists.find(id)?.smart.as_ref()?.smart()?;
+                    Some((true, matches!(smart.by, By::Random(_))))
+                })
+            })
+            .unwrap_or_default();
+        let edit = rules.then(|| row("Edit Rules\u{2026}", smart::Message::EditPressed));
+        let shuffle = random.then(|| row("Shuffle Again", smart::Message::ShufflePressed));
+        edit.into_iter().chain(shuffle).collect::<Vec<_>>()
+    })
+}
+
+/// What stands where the songs of a playlist that has none would be: of
+/// one that fills itself, that its rules find none, or why they cannot be
+/// read; else `by_hand`.
+pub(in crate::app) fn no_songs(store: Store, by_hand: &'static str) -> View {
+    let smart = store.peek(|model| {
+        let smart = model.playlists.chosen()?.smart.as_ref()?;
+        Some(smart.why().map(str::to_owned))
+    });
+    match smart {
+        None => strip(by_hand),
+        Some(None) => strip("No song is what this playlist\u{2019}s rules ask for now."),
+        Some(Some(why)) => warning_strip(format!(
+            "This playlist\u{2019}s rules cannot be read: {why}. They are kept as they are."
+        )),
+    }
 }
 
 /// The column of playlists on `card`, under its title whose cell adds
@@ -142,6 +208,7 @@ fn column(store: Store) -> View {
                 id: playlist.id,
                 name: playlist.name.clone().into(),
                 count: playlist.tracks.len(),
+                smart: playlist.smart.is_some(),
             })
             .collect::<Vec<_>>()
     });
@@ -206,7 +273,7 @@ fn column(store: Store) -> View {
 /// on a tint of it. The secondary button opens the menu that renames,
 /// exports or deletes it.
 fn playlist_row(store: Store, entry: Entry) -> impl IntoElement {
-    let Entry { id, name, count } = entry;
+    let Entry { id, name, count, smart } = entry;
     let chosen =
         store.select(move |model| model.playlists.chosen().map(|playlist| playlist.id) == Some(id));
     let tone = move |hovered: bool| {
@@ -238,7 +305,10 @@ fn playlist_row(store: Store, entry: Entry) -> impl IntoElement {
         .active(|s| s.bg(move || theme().border))
         .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
         .selected(chosen)
-        .accessibility_label(format!("{name}, {count} tracks"))
+        .accessibility_label(format!(
+            "{name}, {}{count} tracks",
+            if smart { "smart playlist, " } else { "" }
+        ))
         .on_press(move || store.dispatch(Message::PlaylistChosen(id)))
         .child(
             text(name.clone())
@@ -249,6 +319,7 @@ fn playlist_row(store: Store, entry: Entry) -> impl IntoElement {
                 .text_color(move || tone(false))
                 .group_hover(move |s| s.text_color(move || tone(true))),
         )
+        .children(smart.then(|| Icon::Smart.view(SMART_ICON_SIZE).text_color(tokens::text_faint)))
         .child(
             text(count.to_string())
                 .text_size(px(COUNT_TEXT_SIZE))
@@ -258,7 +329,7 @@ fn playlist_row(store: Store, entry: Entry) -> impl IntoElement {
 
     subject_menu(row, move |menu| {
         let name = name.clone();
-        menu
+        menu.child(smart_rows(store, move || Some(id), MENU_ROW_HEIGHT))
             .child(menu_row("Rename\u{2026}", move || {
                 store.dispatch(Message::RenamePlaylistPressed(id));
             }))
@@ -338,7 +409,7 @@ fn header(store: Store) -> View {
             }),
         );
 
-    let identity = view().w_full().gap(px(4.0)).child(tag("PLAYLIST")).child(
+    let identity = view().w_full().gap(px(4.0)).child(tag(kind_tag(store))).child(
         text(read(|summary| summary.name.clone()))
             .text_size(px(NAME_TEXT_SIZE))
             .font_weight(FontWeight::SEMIBOLD)
@@ -379,8 +450,16 @@ fn header(store: Store) -> View {
         )
 }
 
+/// What the header calls the shown playlist.
+pub(in crate::app) fn kind_tag(store: Store) -> impl Fn() -> SharedString + 'static {
+    let smart = store.select(|model| {
+        model.playlists.chosen().is_some_and(|playlist| playlist.smart.is_some())
+    });
+    move || if smart.get() { "SMART PLAYLIST" } else { "PLAYLIST" }.into()
+}
+
 /// A 9pt tag, semibold and spaced, muted.
-fn tag(label: &'static str) -> Text {
+fn tag(label: impl IntoReactive<SharedString>) -> Text {
     caption(label, TAG_TEXT_SIZE)
         .letter_spacing(AbsoluteLength::from(px(TAG_LETTER_SPACING)))
         .text_color(move || theme().muted_foreground)

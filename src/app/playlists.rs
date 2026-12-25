@@ -4,15 +4,17 @@
 //! one and what is told of a playlist file read or written are the app's
 //! own.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nsh_core::prelude::SharedString;
 
-use super::{Effect, Model};
+use super::{Effect, Model, smart};
 use crate::library::m3u::{Imported, Told};
-use crate::library::{LibraryCommand, Playlist, Track};
+use crate::library::rules::Field;
+use crate::library::smart::{Kept, Smart};
+use crate::library::{LibraryCommand, Moment, Playlist, Track};
 
 #[derive(Debug, Clone)]
 pub(super) enum Message {
@@ -137,6 +139,7 @@ impl Notice {
 
 const IMPORT_TITLE: &str = "Import Playlist File";
 const EXPORT_TITLE: &str = "Export Playlist";
+const SMART_TITLE: &str = "Smart Playlist";
 
 /// `count` and what it is of: `one` of it, or `more`.
 fn counted(count: usize, one: &str, more: &str) -> String {
@@ -295,6 +298,11 @@ pub(super) struct State {
     /// The one the tab shows; while it is none or gone, the first.
     chosen: Option<i64>,
     pub(super) prompt: Option<Prompt>,
+    /// The editor of a playlist that fills itself, while it is open.
+    pub(super) editor: Option<smart::Editor>,
+    /// Those that fill themselves and may hold other songs by now than
+    /// they were last filled with.
+    behind: HashSet<i64>,
     /// What there is to tell of the playlist files read and written, the
     /// first first: each until it is closed.
     notices: VecDeque<Notice>,
@@ -340,6 +348,11 @@ impl State {
         &self.list
     }
 
+    /// Those that songs are put in by hand.
+    pub(super) fn by_hand(&self) -> impl Iterator<Item = &Playlist> {
+        self.list.iter().filter(|playlist| playlist.smart.is_none())
+    }
+
     pub(super) fn find(&self, id: i64) -> Option<&Playlist> {
         self.list.iter().find(|playlist| playlist.id == id)
     }
@@ -362,11 +375,86 @@ impl State {
                     .map(|playlist| playlist.id)
             })
             .flatten();
-        self.list = list;
+        let before = std::mem::replace(&mut self.list, list);
         self.loaded = true;
+        // The library tells what fills one, not what it holds.
+        self.behind.retain(|id| self.list.iter().any(|playlist| playlist.id == *id));
+        for playlist in self.list.iter_mut().filter(|playlist| playlist.smart.is_some()) {
+            let known = before.iter().find(|known| known.id == playlist.id);
+            match known.filter(|known| known.smart == playlist.smart) {
+                Some(known) => playlist.tracks.clone_from(&known.tracks),
+                None => drop(self.behind.insert(playlist.id)),
+            }
+        }
         if made.is_some() {
             self.chosen = made;
         }
+    }
+
+    /// Those that fill themselves are behind where `changed` says so of
+    /// what does.
+    fn left_behind(&mut self, changed: impl Fn(&Smart) -> bool) {
+        let behind = self.list.iter().filter(|playlist| {
+            let smart = playlist.smart.as_ref().and_then(Kept::smart);
+            smart.is_some_and(&changed)
+        });
+        self.behind.extend(behind.map(|playlist| playlist.id));
+    }
+
+    /// The library's tracks are others.
+    pub(super) fn tracks_changed(&mut self) {
+        self.left_behind(|_| true);
+    }
+
+    /// Something of `fields` changed of some tracks.
+    pub(super) fn fields_changed(&mut self, fields: &[Field]) {
+        self.left_behind(|smart| smart.follows(fields));
+    }
+
+    pub(super) fn day_passed(&mut self) {
+        self.left_behind(Smart::follows_the_day);
+    }
+
+    /// Whether any fills itself with others the next day.
+    pub(super) fn follow_the_day(&self) -> bool {
+        let mut smart = self.list.iter().filter_map(|playlist| playlist.smart.as_ref()?.smart());
+        smart.any(Smart::follows_the_day)
+    }
+
+    /// Fills those that are behind with what they hold of `tracks` at
+    /// `now`; whether the one shown holds others than before.
+    pub(super) fn fill(&mut self, tracks: &[Track], now: Moment) -> bool {
+        if self.behind.is_empty() {
+            return false;
+        }
+        let chosen = self.chosen().map(|playlist| playlist.id);
+        let mut changed = false;
+        for id in std::mem::take(&mut self.behind) {
+            let Some(playlist) = self.list.iter_mut().find(|playlist| playlist.id == id) else {
+                continue;
+            };
+            if let Some(smart) = playlist.smart.as_ref().and_then(Kept::smart) {
+                let holds = smart.fill(tracks, now);
+                changed |= chosen == Some(id) && holds != playlist.tracks;
+                playlist.tracks = holds;
+            }
+        }
+        changed
+    }
+
+    /// Whether the playlist of `id` fills itself, and says so: it takes no
+    /// songs by hand, and none is taken out of it.
+    pub(super) fn refuses(&mut self, id: i64) -> bool {
+        let Some(playlist) = self.find(id).filter(|playlist| playlist.smart.is_some()) else {
+            return false;
+        };
+        let said = format!(
+            "\u{201c}{}\u{201d} fills itself by its rules: songs are not added to it or removed \
+             from it by hand. Edit Rules in its menu changes what it holds.",
+            playlist.name
+        );
+        self.tell(SMART_TITLE, true, said);
+        true
     }
 
     /// Shows the playlist of `id`; false when it already was, or is not.
@@ -622,6 +710,7 @@ mod tests {
             id,
             name: name.to_owned(),
             tracks: tracks.to_vec(),
+            smart: None,
         }
     }
 
