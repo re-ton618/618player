@@ -14,7 +14,7 @@ use nsh_core::platform::Lifecycle;
 use nsh_core::prelude::*;
 
 use super::room::Known;
-use super::{Effect, Model, Store};
+use super::{tabs, Effect, Model, Store};
 use crate::platform::room::friends::{Command, Event, Friend, FriendId, Proven, Word};
 use crate::platform::room::{self, Heard, Invite};
 
@@ -99,6 +99,8 @@ pub(super) struct State {
     /// others, each with its invite.
     open: Vec<(FriendId, Invite)>,
     in_front: bool,
+    /// Their rooms are on screen, as the friends' thread was last told.
+    near: bool,
     /// The invite friends were last given to see.
     showing: Option<Invite>,
 }
@@ -307,8 +309,16 @@ pub(super) fn lets_in(model: &Model, event: &room::Event) -> Option<u64> {
 }
 
 /// Has friends see the room this player hosts for as long as it does and the
-/// user wants them to.
-pub(super) fn sync(model: &mut Model) -> Option<Effect> {
+/// user wants them to, and their rooms asked after closely while they are on
+/// screen.
+pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
+    let near = model.friends.in_front && model.tabs.shows(tabs::Kind::Room);
+    let was = std::mem::replace(&mut model.friends.near, near);
+    let nears = (near != was).then_some(Effect::Friends(Command::Near(near)));
+    nears.into_iter().chain(shows(model)).collect()
+}
+
+fn shows(model: &mut Model) -> Option<Effect> {
     let shown = model.friends.choices.shown;
     let room = model.room.invite().filter(|_| shown);
     if room == model.friends.showing.as_ref() {
@@ -496,6 +506,21 @@ mod tests {
         let _ = send(&mut app, open(&ada));
         assert_eq!(send(&mut app, Message::InFront(false)), looks(false));
         assert_eq!(app.friends.open().count(), 0);
+    }
+
+    #[test]
+    fn friends_rooms_are_asked_after_closely_only_while_they_are_on_screen() {
+        let mut app = Model::default();
+        let near = |near| Effect::Friends(Command::Near(near));
+        let show = |kind| AppMessage::Tabs(tabs::Message::Open(kind));
+        // The tab alone is not enough: the app may be behind another.
+        assert!(!update(&mut app, show(tabs::Kind::Room)).contains(&near(true)));
+        let effects = send(&mut app, Message::InFront(true));
+        assert_eq!(effects, [Effect::Friends(Command::Look(true)), near(true)]);
+        assert!(!send(&mut app, Message::InFront(true)).contains(&near(true)));
+        assert!(update(&mut app, show(tabs::Kind::Settings)).contains(&near(false)));
+        assert!(update(&mut app, show(tabs::Kind::Room)).contains(&near(true)));
+        assert!(send(&mut app, Message::InFront(false)).contains(&near(false)));
     }
 
     #[test]

@@ -749,6 +749,68 @@ async fn a_friend_sees_a_room_that_is_open_and_shown_and_that_it_is_closed() {
     assert!(sam.is_silent(Duration::from_secs(14)).await);
 }
 
+/// Passes on what comes for `door`, from whom it comes and back, and holds it
+/// for `slow` whenever nothing came for a while: where it is reached.
+async fn passes_on(door: std::net::SocketAddr, slow: Duration) -> std::net::SocketAddr {
+    let outside = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let inside = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let at = outside.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut from, mut last) = (None, None::<Instant>);
+        let (mut out, mut back) = ([0; 2048], [0; 2048]);
+        loop {
+            tokio::select! {
+                Ok((many, who)) = outside.recv_from(&mut out) => {
+                    if last.is_none_or(|last| last.elapsed() > Duration::from_secs(1)) {
+                        tokio::time::sleep(slow).await;
+                    }
+                    (from, last) = (Some(who), Some(Instant::now()));
+                    let _ = inside.send_to(&out[..many], door).await;
+                }
+                Ok((many, _)) = inside.recv_from(&mut back) => {
+                    if let Some(from) = from {
+                        let _ = outside.send_to(&back[..many], from).await;
+                    }
+                }
+            }
+        }
+    });
+    at
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_on_screen_is_gone_within_ten_seconds_and_stays_while_its_door_is_only_slow() {
+    let (ada, sam) = (Player::new(), Player::new());
+    befriend(&ada, &sam);
+    let ada_id = ada.id();
+    let sign = sam.book.get(ada_id).unwrap().sign_of(ada_id).public().to_z32();
+    let (told, seen) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ada = Side::new(ada, told.path());
+    ada.friends.send(Command::Show(Some(test_invite())));
+    until(|| written(told.path()).iter().any(|said| said.contains("door1"))).await;
+    // Her door is reached another way, which takes its time.
+    let said = std::fs::read_to_string(told.path().join(&sign)).unwrap();
+    let is_address = |line: &&str| line.starts_with("addr=");
+    let door = said.lines().find(is_address).unwrap().trim_start_matches("addr=").to_owned();
+    let slow = passes_on(door.parse().unwrap(), Duration::from_millis(2500)).await;
+    let board = seen.path().join(&sign);
+    std::fs::write(&board, said.replace(&door, &slow.to_string())).unwrap();
+
+    let mut sam = Side::new(sam, seen.path());
+    let _ = sam.heard().await;
+    sam.friends.send(Command::Look(true));
+    assert!(matches!(sam.heard().await, Event::Open { .. }));
+    // Nothing more is read of where the door is: it says there is none.
+    std::fs::remove_file(&board).unwrap();
+    sam.friends.send(Command::Near(true));
+    assert!(sam.is_silent(Duration::from_secs(20)).await);
+
+    ada.friends.send(Command::Show(None));
+    let closed = Instant::now();
+    assert_eq!(sam.heard().await, Event::Shut(ada_id));
+    assert!(closed.elapsed() < Duration::from_secs(10), "{:?}", closed.elapsed());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn who_was_let_go_of_finds_no_door_and_gets_nothing_at_one_it_knows() {
     let (ada, sam, eve) = (Player::new(), Player::new(), Player::new());
