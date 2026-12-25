@@ -17,7 +17,7 @@ use nsh_core::prelude::SharedString;
 
 use super::tag_saves::{self, Save, refusal};
 use super::view::file_name;
-use super::{Effect, Model, room};
+use super::{Effect, Model, room, smart};
 use crate::library::tag_writer::{
     Change, Cover, CoverKind, Date, Edit, Inspected, Outcome, Tags, WriteError,
 };
@@ -356,6 +356,7 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
             return open(model, heading, tracks, true);
         }
         Message::PlaylistPressed(playlist) => {
+            smart::fill(model, playlist);
             let found = model
                 .playlists
                 .find(playlist)
@@ -1292,6 +1293,7 @@ mod tests {
                 id: 7,
                 name: "Mix".to_owned(),
                 tracks: vec![3, 99, 1],
+                smart: None,
             }])),
         );
 

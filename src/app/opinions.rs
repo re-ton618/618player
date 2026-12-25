@@ -71,10 +71,10 @@ pub(super) fn take(model: &mut Model, told: &[(i64, Opinion)]) {
         }
     }
     if favourites {
-        model.search_follows(&[Field::Favourite]);
+        model.fields_changed(&[Field::Favourite]);
     }
     if ratings {
-        model.search_follows(&[Field::Rating]);
+        model.fields_changed(&[Field::Rating]);
     }
     // The lists in the order the user chose are in another one now, where
     // that is the order of what changed.

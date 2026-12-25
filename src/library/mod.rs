@@ -30,16 +30,13 @@ mod opinion;
 pub(crate) mod mixes;
 mod query;
 pub(crate) mod received;
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "how rules are kept is for playlists that fill themselves")
-)]
 pub(crate) mod rules;
 #[cfg(test)]
-mod scale;
+pub(crate) mod scale;
 mod scanner;
 mod search;
 mod service;
+pub(crate) mod smart;
 mod stats;
 pub(crate) mod tag_writer;
 mod track;
@@ -70,7 +67,10 @@ pub(crate) use mixes::{Awaited, Mix, Mixes, Rule};
 pub(crate) use opinion::{Opinion, Rating};
 #[cfg(test)]
 pub(crate) use opinion::Said;
-pub(crate) use query::{FILTERS, Search, Typing, quoted, unfinished, unread};
+pub(crate) use query::{
+    FILTERS, Search, Typing, asked, quoted, rules as search_rules, typed, unfinished, unread,
+    unread_filters,
+};
 pub(crate) use search::Words;
 pub(crate) use service::Library;
 pub(crate) use stats::{Bar, Entry, Period, Report};
@@ -87,12 +87,16 @@ pub(crate) struct Folder {
 
 /// A list of tracks the user named, in the order they were added. A track
 /// is in it once; one that goes absent stays in it, to be there again
-/// when its file is back.
+/// when its file is back. One that fills itself ([`smart`]) holds what its
+/// rules let through: the library keeps those alone and tells no tracks,
+/// which the app works out where it shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Playlist {
     pub(crate) id: i64,
     pub(crate) name: String,
     pub(crate) tracks: Vec<i64>,
+    /// What it fills itself by; none of one that is filled by hand.
+    pub(crate) smart: Option<smart::Kept>,
 }
 
 /// What the app asks of the library.
@@ -116,13 +120,24 @@ pub(crate) enum LibraryCommand {
         name: String,
         tracks: Vec<i64>,
     },
+    /// Makes a playlist of this name that fills itself.
+    CreateSmartPlaylist {
+        name: String,
+        smart: smart::Kept,
+    },
+    /// What the playlist, one that fills itself, fills itself by from now
+    /// on.
+    SetSmartPlaylist {
+        playlist: i64,
+        smart: smart::Kept,
+    },
     RenamePlaylist {
         playlist: i64,
         name: String,
     },
     DeletePlaylist(i64),
     /// Adds the tracks to the end of the playlist, those it holds already
-    /// left where they are.
+    /// left where they are. One that fills itself takes none.
     AddToPlaylist {
         playlist: i64,
         tracks: Vec<i64>,
