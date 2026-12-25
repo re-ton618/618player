@@ -22,8 +22,8 @@ use crate::library::musicbrainz::cover::Picture;
 use crate::library::musicbrainz::matching::Sureness;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
-    self, caption, chrome_accent_button, chrome_button, hint, list, strip, warning_strip,
-    window_panel, Icon, PanelFit, Tone,
+    self, caption, chrome_accent_button, Edge, hint, Icon, list, PanelFit, sign_button, strip,
+    tick_cell, Tone, warning_strip, window_panel,
 };
 
 const LABEL: &str = "Look up on MusicBrainz";
@@ -52,9 +52,7 @@ const NAME_TEXT_SIZE: f32 = 12.0;
 const TAG_TEXT_SIZE: f32 = 10.0;
 const NAMES_GAP: f32 = 2.0;
 /// The cell with the tick of what is taken, and the name of the field.
-const TICK_WIDTH: f32 = 32.0;
-const TICK_SIZE: f32 = 11.0;
-const LABEL_WIDTH: f32 = 96.0;
+const LABEL_END: f32 = 128.0;
 /// The cell at the end of a change that shows it under each song: every
 /// row leaves its room, so that what is there now and what would be stand
 /// under their titles.
@@ -143,12 +141,14 @@ fn panel(store: Store) -> impl IntoElement {
                             .child(heading(title.to_uppercase())),
                     )
                     .child(
-                        chrome_button(Icon::Close, BAR_ICON_SIZE, "Close", Tone::Danger, close)
-                            .w(px(TITLE_CELL))
-                            .h_full()
-                            .flex_shrink_0()
-                            .border_l_1()
-                            .border_color(border),
+                        sign_button(
+                            Icon::Close,
+                            BAR_ICON_SIZE,
+                            "Close",
+                            Tone::Danger,
+                            Edge::Left,
+                            close,
+                        ),
                     ),
             )
             .child(strip(SENT).border_b_1().border_color(border))
@@ -550,9 +550,19 @@ fn no_split() -> View {
     view().w(px(SPLIT_WIDTH)).flex_shrink_0()
 }
 
-/// The half of a row that says what is there now, after its name.
-fn now_half(label: impl IntoElement, was: View) -> View {
-    view().flex_1().min_w(px(0.0)).h_full().flex_row().items_center().child(label).child(was)
+/// The half of a row that says what is there now, after its tick and its
+/// name. The tick is in it, so that the halves meet at one place however
+/// tall the rows are, and their ticks wide.
+fn now_half(tick: impl IntoElement, label: impl IntoElement, was: View) -> View {
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .flex_row()
+        .items_center()
+        .child(tick)
+        .child(label)
+        .child(was)
 }
 
 /// A row of the list, `height` tall with the line under it.
@@ -612,21 +622,6 @@ fn pressable(label: String, on_press: impl Fn() + 'static) -> ButtonElement {
         .on_press(on_press)
 }
 
-/// The cell at the start of a row, with a tick when it is taken.
-fn tick(taken: bool) -> View {
-    view()
-        .w(px(TICK_WIDTH))
-        .h_full()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .border_r_1()
-        .border_color(move || theme().border)
-        .when_some(taken.then_some(()), |cell, ()| {
-            cell.child(Icon::Check.view(TICK_SIZE).text_color(move || theme().primary))
-        })
-}
-
 /// One line of text that fills what its row leaves it, told whole on
 /// hover.
 fn cell(says: String, size: f32, tone: impl Fn() -> AdaptiveColor + 'static) -> View {
@@ -678,7 +673,7 @@ fn release(
     let row = pressable(label, move || {
         send(store, LookMessage::ReleasePressed(id.clone()));
     });
-    framed(RELEASE_HEIGHT).child(row.child(tick(picked)).child(names).child(said))
+    framed(RELEASE_HEIGHT).child(row.child(tick_cell(move || picked.into())).child(names).child(said))
 }
 
 /// A song that was not saved: its title over the reason, which wraps.
@@ -711,17 +706,23 @@ fn changes() -> View {
     framed(TITLE_HEIGHT)
         .bg(move || theme().card)
         .items_center()
-        .child(view().w(px(TICK_WIDTH)).flex_shrink_0())
         .child(now_half(
-            view().w(px(LABEL_WIDTH)).flex_shrink_0().px(px(PADDING)).child(heading("CHANGES")),
+            beside_ticks(CHANGE_HEIGHT),
+            view().w(px(LABEL_END - CHANGE_HEIGHT)).flex_shrink_0().px(px(PADDING)).child(heading("CHANGES")),
             title("NOW"),
         ))
         .child(title("MUSICBRAINZ"))
         .child(no_split())
 }
 
-fn label_cell(says: &'static str) -> View {
-    view().w(px(LABEL_WIDTH)).flex_shrink_0().px(px(PADDING)).child(
+/// The room of the tick of a row `height` tall, in one that has none.
+fn beside_ticks(height: f32) -> View {
+    view().w(px(height)).flex_shrink_0()
+}
+
+/// The name of what a row `height` tall changes, behind its tick.
+fn label_cell(says: &'static str, height: f32) -> View {
+    view().w(px(LABEL_END - height)).flex_shrink_0().px(px(PADDING)).child(
         text(says)
             .text_size(px(TEXT_SIZE))
             .number_of_lines(1)
@@ -751,9 +752,10 @@ fn change(
         Some(why) if taken => cell(why.to_owned(), TEXT_SIZE, move || theme().muted_foreground),
         _ => cell(now, TEXT_SIZE, move || theme().foreground),
     };
-    row.child(tick(taken && withheld.is_none()))
-        .child(now_half(
-            label_cell(label),
+    let taken_up = taken && withheld.is_none();
+    row.child(now_half(
+            tick_cell(move || taken_up.into()),
+            label_cell(label, CHANGE_HEIGHT),
             cell(was, TEXT_SIZE, move || theme().muted_foreground),
         ))
         .child(now.opacity(strength(taken)))
@@ -762,21 +764,21 @@ fn change(
 /// A song, over its changes: a press leaves all of it as it is.
 fn song(store: Store, line: Changed, title: String, said: String, taken: Option<bool>) -> View {
     let row = framed(SONG_HEIGHT).bg(move || theme().card.opacity(0.5));
-    let name = now_half(
-        view(),
-        cell(title.clone(), NAME_TEXT_SIZE, move || theme().foreground),
-    );
+    let name = cell(title.clone(), NAME_TEXT_SIZE, move || theme().foreground);
     let about = cell(said, TEXT_SIZE, move || theme().muted_foreground);
     let Some(taken) = taken else {
-        return row.items_center().child(tick(false)).child(name).child(about).child(no_split());
+        return row
+            .items_center()
+            .child(now_half(beside_ticks(SONG_HEIGHT), view(), name))
+            .child(about)
+            .child(no_split());
     };
     let does = if taken { "press to leave it as it is" } else { "left as it is; press to change it" };
     row.child(
         pressable(format!("{title}: {does}"), move || {
             send(store, LookMessage::ChangePressed(line));
         })
-        .child(tick(taken))
-        .child(name.opacity(strength(taken)))
+        .child(now_half(tick_cell(move || taken.into()), view(), name.opacity(strength(taken))))
         .child(about)
         .child(no_split()),
     )
@@ -820,7 +822,6 @@ fn cover(
     let row = pressable(format!("Cover: {does}"), move || {
         send(store, LookMessage::ChangePressed(line));
     });
-    row.child(tick(taken))
-        .child(now_half(label_cell("Cover"), shown(was)))
+    row.child(now_half(tick_cell(move || taken.into()), label_cell("Cover", COVER_HEIGHT), shown(was)))
         .child(shown(now).opacity(strength(taken)))
 }

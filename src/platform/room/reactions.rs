@@ -19,7 +19,7 @@ pub(crate) const MOST_REACTED: usize = 64;
 
 /// A reaction. Its number is its place in [`Self::ALL`], from 1 on: a later
 /// version may have more of them, at the end.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Reaction {
     Like,
     Love,

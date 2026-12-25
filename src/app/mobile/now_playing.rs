@@ -23,7 +23,9 @@ use crate::app::view::{current_artwork, current_details, favourite, rating, Deta
 use crate::app::Message;
 use crate::library::Lyrics;
 use crate::theme as tokens;
-use crate::ui::{bar_menu, caption, chrome_glyph, list, menu_divider, menu_row, strip, Icon, Tone};
+use crate::ui::{
+    bar_menu, caption, Edge, Icon, list, menu_divider, menu_row, sign_glyph, strip, Tone,
+};
 
 /// The shut sheet, its lines included.
 pub(super) const BAR_HEIGHT: f32 = ROW_HEIGHT + 2.0;
@@ -40,9 +42,6 @@ const BADGE_HEIGHT: f32 = 18.0;
 const BADGE_PADDING: f32 = 6.0;
 const BADGE_GAP: f32 = 4.0;
 const BADGES_PADDING: f32 = 10.0;
-/// The add to playlist cell: a square as tall as the bar inside its lines,
-/// and its left line.
-const ADD_WIDTH: f32 = ROW_HEIGHT + 1.0;
 const ADD_ICON_SIZE: f32 = 18.0;
 /// The least room the track's name, who made it, its album and its format
 /// are left under the artwork, however little they need of it; they fill
@@ -286,11 +285,7 @@ fn track_menu(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
     };
 
     bar_menu(
-        chrome_glyph(Icon::Add, ADD_ICON_SIZE, "Add to playlist or rate", Tone::Quiet)
-            .w(px(ADD_WIDTH))
-            .h_full()
-            .border_l_1()
-            .border_color(move || theme().border),
+        sign_glyph(Icon::Add, ADD_ICON_SIZE, "Add to playlist or rate", Tone::Quiet, Edge::Left),
     )
     .child(
         menu_row("New Playlist\u{2026}", move || {

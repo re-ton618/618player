@@ -61,13 +61,26 @@ pub(super) enum Message {
 
 /// What waits for the user's answer, in a notification of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Question {
+pub(super) struct Question {
     session: u64,
-    who: u64,
-    title: String,
-    text: String,
-    yes: &'static str,
-    no: &'static str,
+    /// Who asks to be let in, or [`HOST_PEER`].
+    pub(super) who: u64,
+    pub(super) title: String,
+    /// What the user is to know before.
+    pub(super) text: String,
+    pub(super) yes: &'static str,
+    pub(super) no: &'static str,
+}
+
+impl Question {
+    /// The answer to it, given where it is told apart from any other.
+    pub(super) fn answered(&self, yes: bool) -> room::Message {
+        match (self.who, yes) {
+            (HOST_PEER, yes) => room::Message::HostAnswered(yes),
+            (peer, true) => room::Message::AcceptPressed(peer),
+            (peer, false) => room::Message::DeclinePressed(peer),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,11 +117,10 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
         Message::Answered { who, yes, .. } => {
             // Its button is of this one alone, wherever the app's rows are.
             model.room.settled(who);
-            model.handle(super::Message::Room(match (who, yes) {
-                (HOST_PEER, yes) => room::Message::HostAnswered(yes),
-                (peer, true) => room::Message::AcceptPressed(peer),
-                (peer, false) => room::Message::DeclinePressed(peer),
-            }))
+            match asked_now(model) {
+                Some(asked) => model.handle(super::Message::Room(asked.answered(yes))),
+                None => Vec::new(),
+            }
         }
         Message::Rested(turn) => {
             model.room_shade.rests &= model.room_shade.turn != turn;
@@ -137,26 +149,32 @@ fn alone(model: &Model) -> Option<u64> {
 }
 
 /// What the user is asked, the first first: whether to host, or to let
-/// somebody in.
-fn question(model: &Model) -> Option<Question> {
+/// each of those in who ask.
+pub(super) fn questions(model: &Model) -> Vec<Question> {
     let room = &model.room;
     let session = room.session();
-    if let Some(title) = room.host_question() {
+    let hosts = room.host_question().map(|title| {
         let text = what_hosting_means(model);
-        return Some(Question { session, who: HOST_PEER, title, text, yes: "Host", no: "No" });
-    }
-    let person = room.asking().first()?;
-    let name = person.called();
-    let title = match room.asks_again(person) {
-        true => format!("{name} is already in the room and asks again"),
-        false => format!("{name} asks to be let in"),
-    };
-    let remarks: Vec<String> = (person.trust.remarks(name).into_iter())
-        .map(|remark| match remark {
-            Remark::Beware(said) | Remark::Says(said) => said,
-        })
-        .collect();
-    Some(Question { session, who: person.id, title, text: remarks.join(" "), yes: "Let in", no: "Decline" })
+        Question { session, who: HOST_PEER, title, text, yes: "Host", no: "No" }
+    });
+    let asks = room.asking().iter().map(|person| {
+        let name = person.called();
+        let title = match room.asks_again(person) {
+            true => format!("{name} is already in the room and asks again"),
+            false => format!("{name} asks to be let in"),
+        };
+        let remarks: Vec<String> = (person.trust.remarks(name).into_iter())
+            .map(|remark| match remark {
+                Remark::Beware(said) | Remark::Says(said) => said,
+            })
+            .collect();
+        Question { session, who: person.id, title, text: remarks.join(" "), yes: "Let in", no: "Decline" }
+    });
+    hosts.into_iter().chain(asks).collect()
+}
+
+fn question(model: &Model) -> Option<Question> {
+    questions(model).into_iter().next()
 }
 
 /// After any message: the question that pops up went, or is another's now, and
@@ -178,11 +196,6 @@ pub(super) fn watch(model: &mut Model) -> Option<Effect> {
 /// The question that pops up now, or waits there for its answer.
 fn asked_now(model: &Model) -> Option<Question> {
     question(model).filter(|asked| model.room_shade.about == Some((asked.session, asked.who)))
-}
-
-/// What the user is asked in a line, for the cell that is there wherever one is in the app.
-pub(super) fn waits_for_answer(model: &Model) -> Option<String> {
-    question(model).map(|asked| asked.title)
 }
 
 /// What there is to show: nothing outside any room.
@@ -536,7 +549,7 @@ mod tests {
             })
         };
         assert_eq!(asks(&app), None);
-        assert_eq!(waits_for_answer(&app).unwrap(), "Bo asks to be let in");
+        assert_eq!(questions(&app)[0].title, "Bo asks to be let in");
         for who in [4, 5] {
             let _ = update_app(&mut app, answered(who, true));
         }

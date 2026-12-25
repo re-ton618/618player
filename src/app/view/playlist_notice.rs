@@ -8,14 +8,14 @@ use std::sync::Arc;
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
-use super::room_pick::{bar, titled, HEADER_HEIGHT};
+use super::room_pick::{bar, titled};
 use super::BAR_ICON_SIZE;
 use crate::app::playlists::{Message as PlaylistsMessage, Notice};
 use crate::app::store::{store, Store};
 use crate::app::Message;
 use crate::library::m3u::{Told, Why};
 use crate::theme::CHROME_BORDER_WIDTH;
-use crate::ui::{chrome_button, list, strip, warning_strip, window_panel, Icon, PanelFit, Tone};
+use crate::ui::{Edge, Icon, list, PanelFit, sign_button, strip, Tone, warning_strip, window_panel};
 
 const MAX_WIDTH: f32 = 520.0;
 const MAX_HEIGHT: f32 = 560.0;
@@ -51,10 +51,7 @@ fn panel(store: Store, notice: Notice) -> impl IntoElement {
     } else {
         strip(said)
     };
-    let closing = chrome_button(Icon::Close, BAR_ICON_SIZE, "Close", Tone::Danger, close)
-        .w(px(HEADER_HEIGHT))
-        .border_l_1()
-        .border_color(border);
+    let closing = sign_button(Icon::Close, BAR_ICON_SIZE, "Close", Tone::Danger, Edge::Left, close);
 
     let panel = move |PanelFit { width, height, .. }: PanelFit| {
         view()

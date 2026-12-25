@@ -364,6 +364,19 @@ pub(super) struct Editor {
     left_out: Option<String>,
     /// What the playlist would hold: how many songs, and how long they play.
     holds: (usize, u64),
+    /// What it said when it opened.
+    opened: Opened,
+}
+
+/// What the editor says, but for the keys of its rules: one that was taken
+/// out and made again is no change.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Opened {
+    name: String,
+    all: bool,
+    rules: Vec<(Field, Ask, String)>,
+    by: Option<(By, bool)>,
+    limit: Option<(Limits, String)>,
 }
 
 impl Editor {
@@ -397,7 +410,33 @@ impl Editor {
             limit,
             left_out: None,
             holds: (0, 0),
+            opened: Opened::default(),
         }
+        .just_opened()
+    }
+
+    /// Takes what it says now for what it opened with.
+    fn just_opened(mut self) -> Self {
+        self.opened = self.says();
+        self
+    }
+
+    fn says(&self) -> Opened {
+        let rule = |rule: &Rule| (rule.field, rule.ask, rule.value.trim().to_owned());
+        Opened {
+            name: self.name.trim().to_owned(),
+            all: self.all,
+            rules: self.rules.iter().map(rule).collect(),
+            by: Some((self.by, self.descending)),
+            // How many of what it is not cut at is nothing it says.
+            limit: (self.limits != Limits::None)
+                .then(|| (self.limits, self.limit.trim().to_owned())),
+        }
+    }
+
+    /// Whether closing it now loses something the user changed.
+    pub(super) fn unsaved(&self) -> bool {
+        self.says() != self.opened
     }
 
     pub(super) const fn title(&self) -> &'static str {
@@ -516,7 +555,7 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
             let smart = plain(model, Vec::new());
             let mut editor = Editor::open(None, String::new(), &smart);
             editor.add();
-            model.playlists.editor = Some(editor);
+            model.playlists.editor = Some(editor.just_opened());
         }
         Message::FromSearchPressed => {
             let typed = model.search_query.trim().to_owned();
@@ -1124,6 +1163,36 @@ mod tests {
         assert_eq!((editor(&app).holds.0, editor(&app).name.as_str()), (99, "Rock"));
         let _ = send(&mut app, Message::AllChosen(false));
         assert_eq!(editor(&app).holds.0, 2);
+    }
+
+    #[test]
+    fn closing_loses_something_only_where_it_says_something_else_than_when_it_opened() {
+        let mut app = app();
+        keep(&mut app, &[smart("genre:rock", By::Title)]);
+        let _ = send(&mut app, Message::EditPressed(1));
+        assert!(!editor(&app).unsaved());
+        let mut then = |change| {
+            let _ = send(&mut app, change);
+            editor(&app).unsaved()
+        };
+        assert!(then(Message::NameChanged("Other".into())));
+        assert!(!then(Message::NameChanged("List 1".into())));
+        assert!(then(Message::DescendingChosen(true)));
+        assert!(!then(Message::DescendingChosen(false)));
+        // Chosen and chosen back, whatever the number that came with it.
+        assert!(then(Message::LimitChosen(Limits::Songs)));
+        assert!(!then(Message::LimitChosen(Limits::None)));
+        // A rule more, and that one taken out again.
+        assert!(then(Message::RuleAdded));
+        assert!(!then(Message::RuleRemoved(1)));
+        assert!(then(Message::RuleRemoved(0)));
+
+        // The rule a new one starts with is none the user made.
+        let _ = send(&mut app, Message::NewPressed);
+        assert!(!editor(&app).unsaved());
+        let key = editor(&app).rules()[0].key;
+        let _ = send(&mut app, Message::ValueChanged(key, "rock".into()));
+        assert!(editor(&app).unsaved());
     }
 
     #[test]

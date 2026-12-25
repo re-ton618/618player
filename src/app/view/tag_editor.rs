@@ -4,7 +4,8 @@
 //! will change is marked in the accent. Once something is changed, a row
 //! under the fields says how many changes Save makes and to what, with
 //! Save at its end. Nothing is written before Save; Escape, a press
-//! outside it and the closing cell close it with nothing written. A save
+//! outside it and the closing cell close it with nothing written, but once
+//! something is changed Escape asks first and a press outside does nothing. A save
 //! that did not write every file stays, to say which were written and why
 //! the others were not.
 
@@ -14,11 +15,12 @@ use nsh_core::prelude::*;
 use crate::app::store::{store, Store};
 use crate::app::tag_editor::{Editor, Field, Line, Message as EditorMessage, Stage};
 use crate::app::Message;
+use super::edit_panel::edit_panel;
 use super::BAR_ICON_SIZE;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
-    caption, chrome_accent_button, chrome_button, chrome_text_button, hint, scroll, selection,
-    strip, warning_strip, window_panel, Icon, PanelFit, Tone,
+    caption, chrome_accent_button, chrome_text_button, Edge, hint, Icon, PanelFit, scroll,
+    selection, sign_button, strip, Tone, warning_strip,
 };
 
 const LABEL: &str = "Edit tags";
@@ -183,12 +185,14 @@ fn editor(store: Store) -> impl IntoElement {
                             ),
                     )
                     .child(
-                        chrome_button(Icon::Close, BAR_ICON_SIZE, "Close", Tone::Danger, close)
-                            .w(px(TITLE_CELL))
-                            .h_full()
-                            .flex_shrink_0()
-                            .border_l_1()
-                            .border_color(border),
+                        sign_button(
+                            Icon::Close,
+                            BAR_ICON_SIZE,
+                            "Close",
+                            Tone::Danger,
+                            Edge::Left,
+                            close,
+                        ),
                     ),
             )
             .child(
@@ -211,7 +215,8 @@ fn editor(store: Store) -> impl IntoElement {
             .child(when(changed, save))
     };
     let most = (PANEL_MAX_WIDTH, PANEL_MAX_HEIGHT);
-    window_panel((LABEL, "Cancel"), close, most, panel)
+    let unsaved = move || now(store, false, Editor::unsaved);
+    edit_panel(store, LABEL, unsaved, close, most, panel)
 }
 
 /// What cannot be written, the fields, and the cover's line.

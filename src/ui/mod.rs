@@ -5,6 +5,25 @@
 //! the whole cell on hover (`background`) and press (`border`). Lines are
 //! the cells' own edges, drawn by whoever owns the seam.
 
+/// The bars' cell look: `background` on hover, `border` while pressed, a
+/// ring on keyboard focus. A macro, as views and components take state
+/// styles through different traits.
+macro_rules! chrome_states {
+    ($element:expr) => {{
+        $element
+            .group()
+            .h_full()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .transition_colors()
+            .hover(|s| s.bg(move || theme().background))
+            .active(|s| s.bg(move || theme().border))
+            .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
+    }};
+}
+
 mod dialogs;
 mod dropdown;
 mod icons;
@@ -15,6 +34,7 @@ mod question;
 mod rows;
 mod scrollbar;
 mod scrolling;
+mod signs;
 
 use nsh_base::{theme, ButtonElement};
 use nsh_core::prelude::*;
@@ -24,18 +44,21 @@ pub(crate) use dropdown::dropdown;
 pub(crate) use icons::Icon;
 pub(crate) use menus::{
     bar_menu, close_menu, menu_choice, menu_divider, menu_line, menu_row, menu_submenu,
-    menu_submenu_showing, subject_menu, MenuRows, SHOW_IN_FOLDER,
+    menu_submenu_showing, row_text_size as menu_text_size, subject_menu, MenuRows, SHOW_IN_FOLDER,
 };
-pub(crate) use panel::{window_panel, window_view, PanelFit};
+pub(crate) use panel::{kept_panel, window_panel, window_view, PanelFit};
 pub(crate) use progress::{progress_fill, progress_line};
 pub(crate) use question::{ask, asking, questions, tell, Question};
 pub(crate) use rows::{
-    accent_button, button, choice, choices_row, field, label_column_row, section_title,
+    accent_button, asked_row, button, choice, choices_row, field, label_column_row, section_title,
     select_once_open, select_text, wrap, Field,
-    LABEL_COLUMN_WIDTH, ROW_HEIGHT,
+    LABEL_COLUMN_WIDTH, named_page, ROW_HEIGHT,
 };
 pub(crate) use scrollbar::use_app_scrollbars;
 pub(crate) use scrolling::{list, put_keyboard_away, scroll};
+pub(crate) use signs::{
+    help_cell, sign_button, sign_cell, sign_glyph, tick_cell, Edge, Tick,
+};
 
 use crate::theme as tokens;
 
@@ -71,25 +94,6 @@ pub(crate) enum Tone {
     /// …the success color (the maximize button; none on macOS).
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     Success,
-}
-
-/// The bars' cell look: `background` on hover, `border` while pressed, a
-/// ring on keyboard focus. A macro, as views and components take state
-/// styles through different traits.
-macro_rules! chrome_states {
-    ($element:expr) => {{
-        $element
-            .group()
-            .h_full()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .transition_colors()
-            .hover(|s| s.bg(move || theme().background))
-            .active(|s| s.bg(move || theme().border))
-            .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
-    }};
 }
 
 /// A square, borderless cell of the top and playback bars and the tab
@@ -173,6 +177,22 @@ pub(crate) fn chrome_text_glyph(label: &'static str) -> View {
         .role(AccessibilityRole::Button)
         .label(label)
         .child(cell_label(label))
+}
+
+/// The same whose label has a color of its own while `tint` gives one.
+pub(crate) fn chrome_tinted_glyph(
+    label: &'static str,
+    tint: impl Fn() -> Option<AdaptiveColor> + Copy + 'static,
+) -> View {
+    chrome_states!(view())
+        .px(px(LABEL_CELL_PADDING))
+        .role(AccessibilityRole::Button)
+        .label(label)
+        .child(
+            cell_label(label)
+                .text_color(move || tint().unwrap_or(theme().muted_foreground))
+                .group_hover(move |s| s.text_color(move || tint().unwrap_or(theme().foreground))),
+        )
 }
 
 fn cell_label(label: impl Into<SharedString>) -> Text {

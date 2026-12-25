@@ -11,7 +11,8 @@ use crate::app::store::Store;
 use crate::app::Message;
 use crate::theme::CHROME_BORDER_WIDTH;
 use crate::ui::{
-    self, caption, choices_row, chrome_button, chrome_text_button, section_title, Icon, Tone,
+    self, caption, choices_row, chrome_text_button, Edge, Icon, section_title, sign_button,
+    Tone,
 };
 
 /// A column's line, 28 and its bottom line; the cells that move it are
@@ -152,16 +153,20 @@ pub(super) fn columns(store: Store, fixed: Option<List>) -> impl IntoElement {
 fn column_row(store: Store, list: List, column: Column, shown: bool) -> View {
     let border = move || theme().border;
     let shift = move |icon, label, earlier: bool| {
-        chrome_button(icon, MOVE_ICON_SIZE, label, Tone::Quiet, move || {
-            store.dispatch(Message::ListColumnMoved {
-                list,
-                column,
-                earlier,
-            })
-        })
-        .w(px(COLUMN_ROW_HEIGHT))
-        .border_l_1()
-        .border_color(border)
+        sign_button(
+            icon,
+            MOVE_ICON_SIZE,
+            label,
+            Tone::Quiet,
+            Edge::Left,
+            move || {
+                store.dispatch(Message::ListColumnMoved {
+                    list,
+                    column,
+                    earlier,
+                })
+            },
+        )
     };
     let toggle = nsh_base::button()
         .group()

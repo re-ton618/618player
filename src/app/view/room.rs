@@ -15,7 +15,7 @@
 //! is left. A track of it has a menu of what can be done with it: its file
 //! kept, in the room it came in, as what is not kept goes with the room; or
 //! the song had from the user's own Mornye; and what everybody makes of it,
-//! which shows under it. A guest its host
+//! which lies over its row. A guest its host
 //! lets has, over what played, the cells that ask for a track of its own
 //! or a playlist to be queued, and a row for each thing it asked for,
 //! which says what became of it and goes a moment after the host's last
@@ -48,7 +48,8 @@ use crate::app::store::{store, Store};
 use crate::app::{Layout, Message};
 use crate::platform::room::friends::{Friend, FriendId, Word};
 use crate::platform::room::{Reaction, Song, Tally, HOST_PEER};
-use crate::ui::{self, hint, scroll, Icon, Tone};
+use crate::theme::CHROME_BORDER_WIDTH;
+use crate::ui::{self, hint, scroll, Edge, Icon, Tone};
 
 /// A piece: at most this wide and, beside another, at least this wide;
 /// with this much around the pieces and between two.
@@ -70,20 +71,31 @@ const SONG_HEIGHT: f32 = 44.0;
 const TITLE_HEIGHT: f32 = 28.0;
 const TITLE_TEXT_SIZE: f32 = 10.0;
 const TITLE_LETTER_SPACING: f32 = 0.8;
-/// The cell that opens a song's menu.
-const MENU_CELL_WIDTH: f32 = 36.0;
-/// A song's reactions under its row, each an emoji beside how many have it,
-/// and the tint of the user's own: 12% of the accent.
-const BADGE_HEIGHT: f32 = 26.0;
-const BADGE_EMOJI_SIZE: f32 = 13.0;
-const BADGE_GAP: f32 = 5.0;
+/// The cell that opens a song's menu: a square and its line.
+const SONG_MENU_WIDTH: f32 = SONG_HEIGHT + CHROME_BORDER_WIDTH;
+/// A song's reactions over its row, each a square with an emoji and, small in
+/// its corner, how many have it: half the row, under the line that says how it
+/// stands; a finger may press a little over them. They are faint until they are pointed at, or for a while
+/// after a tap. The tint of the user's own: 12% of the accent.
+const BADGE_SIZE: f32 = 22.0;
+const BADGE_REACH: f32 = 12.0;
+const BADGE_EMOJI_SIZE: f32 = 10.0;
+const BADGE_COUNT_SIZE: f32 = 8.0;
+const BADGE_COUNT_INSET: f32 = 2.0;
+const BADGES_OPACITY: f32 = 0.3;
+const BADGES_AWAKE: std::time::Duration = std::time::Duration::from_secs(4);
 const MINE_TINT: f32 = 0.12;
+/// The two lines at the end of a song's row, as those of its name.
+const STANDING_GAP: f32 = 4.0;
+/// The line of a song's menu that says who has a reaction.
+const WHO_EMOJI_SIZE: f32 = 13.0;
+const WHO_PADDING: f32 = 5.0;
 /// The reactions in a song's menu, and the lines there of who has one.
 const REACT_HEIGHT: f32 = 32.0;
 const REACT_EMOJI_SIZE: f32 = 15.0;
 const WHO_LINES: u32 = 3;
 /// The glyph of a request's cell, and the mark that says a guest's cell
-/// opens a menu, with the room between it and what the cell says.
+/// opens a menu, in a square at its end.
 const REQUEST_ICON_SIZE: f32 = 12.0;
 /// The mark of a trusted friend under their name, and what is above and
 /// below the two.
@@ -93,8 +105,7 @@ const FRIEND_GAP: f32 = 3.0;
 /// A cell that says yes, until it takes a press.
 const UNREADY_OPACITY: f32 = 0.35;
 const NAME_PADDING: f32 = 5.0;
-const MENU_MARK_SIZE: f32 = 8.0;
-const MENU_MARK_GAP: f32 = 4.0;
+const MENU_MARK_SIZE: f32 = 10.0;
 /// The tint of a row whose request failed: 12% of the destructive color.
 const FAILED_TINT: f32 = 0.12;
 /// What the fields take: a join code and what a message put around it, and
@@ -566,25 +577,23 @@ fn hosting(store: Store) -> View {
     view()
         .w_full()
         .child(title("Room open for other listeners"))
+        .child(when(stood, move || said_over(ui::strip(stands))))
+        .child(when(may_go_on, go_on))
+        .child(when(noted, move || said_over(ui::warning_strip(said))))
+        .child(when(failed, move || said_over(ui::warning_strip(why))))
         .child(playing)
         .child(code)
         .child(close)
-        .child(when(stood, move || {
-            ui::strip(stands)
-                .border_t_1()
-                .border_color(move || theme().border)
-        }))
-        .child(when(may_go_on, go_on))
-        .child(when(noted, move || {
-            ui::warning_strip(said)
-                .border_t_1()
-                .border_color(move || theme().border)
-        }))
-        .child(when(failed, move || {
-            ui::warning_strip(why)
-                .border_t_1()
-                .border_color(move || theme().border)
-        }))
+}
+
+/// What there is to know of a room, right under the heading of its piece, and
+/// as tall as that where it is a line.
+fn said_over(strip: View) -> View {
+    strip
+        .min_h(px(TITLE_HEIGHT + 1.0))
+        .justify_center()
+        .border_t_1()
+        .border_color(move || theme().border)
 }
 
 /// The cell that puts what `written` gives on the clipboard, and says so
@@ -813,10 +822,8 @@ fn person_menu(store: Store, peer: u64, trust: &Trust, offer: Option<HostingOffe
     if offers.is_empty() && offer.is_none() {
         return None;
     }
-    let trigger = ui::chrome_glyph(Icon::SortDescending, REQUEST_ICON_SIZE, "More about this person", Tone::Quiet)
-        .w(px(MENU_CELL_WIDTH))
-        .border_l_1()
-        .border_color(move || theme().border);
+    let trigger =
+        ui::sign_glyph(Icon::SortDescending, REQUEST_ICON_SIZE, "More about this person", Tone::Quiet, Edge::Left);
     let menu = ui::bar_menu(trigger).children(offer.map(|(says, to)| {
         ui::menu_row(says, move || store.dispatch(Message::Room(RoomMessage::OfferPressed(to))))
     }));
@@ -869,8 +876,6 @@ fn queueing_cell(store: Store, id: u64, queueing: Queueing) -> impl IntoElement 
         .h_full()
         .flex_row()
         .items_center()
-        .gap(px(MENU_MARK_GAP))
-        .px(px(CELL_PADDING))
         .border_l_1()
         .border_color(move || theme().border)
         .transition_colors()
@@ -880,6 +885,7 @@ fn queueing_cell(store: Store, id: u64, queueing: Queueing) -> impl IntoElement 
         .label("What this guest may queue")
         .child(
             text(queueing.label())
+                .px(px(CELL_PADDING))
                 .text_size(px(TEXT_SIZE))
                 .number_of_lines(1)
                 .text_color(move || {
@@ -891,9 +897,11 @@ fn queueing_cell(store: Store, id: u64, queueing: Queueing) -> impl IntoElement 
                 }),
         )
         .child(
-            Icon::SortDescending
-                .view(MENU_MARK_SIZE)
-                .text_color(move || theme().muted_foreground),
+            ui::sign_cell(Edge::Left).child(
+                Icon::SortDescending
+                    .view(MENU_MARK_SIZE)
+                    .text_color(move || theme().muted_foreground),
+            ),
         );
     let menu = Queueing::ALL
         .into_iter()
@@ -994,10 +1002,7 @@ fn icon_cell(
     tone: Tone,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    ui::chrome_button(icon, REQUEST_ICON_SIZE, label, tone, on_press)
-        .w(px(SONG_HEIGHT))
-        .border_l_1()
-        .border_color(move || theme().border)
+    ui::sign_button(icon, REQUEST_ICON_SIZE, label, tone, Edge::Left, on_press)
 }
 
 /// What is said of someone, or of a track, at the end of their row: muted,
@@ -1090,14 +1095,10 @@ fn guest(store: Store, joining: Signal<bool>, beside: bool) -> View {
             delay => format!("{delay} ms"),
         })
     });
-    let nudge = move |says, by: i32| {
-        action(says, false, move || {
+    let nudge = move |icon, says, by: i32| {
+        ui::sign_button(icon, REQUEST_ICON_SIZE, says, Tone::Quiet, Edge::Left, move || {
             store.dispatch(Message::Room(RoomMessage::DelayNudged(by)));
         })
-        .w(px(ui::ROW_HEIGHT))
-        .h_full()
-        .border_l_1()
-        .border_color(move || theme().border)
     };
     let delayed = move || {
         let step = crate::app::room::DELAY_STEP;
@@ -1121,8 +1122,8 @@ fn guest(store: Store, joining: Signal<bool>, beside: bool) -> View {
                             .text_color(move || theme().foreground),
                     ),
             )
-            .child(nudge("−", -step))
-            .child(nudge("+", step))
+            .child(nudge(Icon::Less, "Less delay", -step))
+            .child(nudge(Icon::Add, "More delay", step))
     };
 
     // That there is no host, and what the user is asked then: over the
@@ -1143,20 +1144,14 @@ fn guest(store: Store, joining: Signal<bool>, beside: bool) -> View {
 
     listing()
         .child(title("Room participants"))
-        .child(when(is_away, move || {
-            ui::warning_strip(waits).border_t_1().border_color(move || theme().border)
-        }))
+        .child(when(is_away, move || said_over(ui::warning_strip(waits))))
+        .child(when(noted, move || said_over(ui::warning_strip(said))))
         .child(asks)
         .child(when(is_not, move || {
-            ui::warning_strip(whose).border_t_1().border_color(move || theme().border)
+            said_over(ui::warning_strip(whose))
         }))
         .child(list(rows, (!beside).then_some(PEOPLE_OVER)))
         .child(when(hears, delayed))
-        .child(when(noted, move || {
-            ui::warning_strip(said)
-                .border_t_1()
-                .border_color(move || theme().border)
-        }))
         .child(when(elsewhere, listen))
         .child(leave)
 }
@@ -1268,63 +1263,116 @@ fn played_row(store: Store, songs: Memo<Vec<Row>>, key: u64) -> View {
 
 /// A track a room plays or played: its name over its tags and the guest who
 /// asked for it, whether it plays now, what became of its file or how far
-/// it is on its way from Mornye, and at the end the menu of what can be
-/// done with it. Under those, once anybody reacted to it, the reactions.
+/// it is on its way from Mornye, over how many want it skipped, and at the end
+/// the menu of what can be done with it. The reactions lie over it.
 fn song_row(store: Store, shown: Memo<Option<Row>>) -> View {
     let said = computed(move || {
         let named = |row: &Row| (row.song.title.clone(), byline(&row.song, row.by.as_deref()));
         shown.with(|row| row.as_ref().map(named).unwrap_or_default())
     });
     let stood = computed(move || shown.with(|row| row.as_ref().map(standing).unwrap_or_default()));
+    let votes = computed(move || shown.with(|row| row.as_ref().and_then(to_skip)));
+    let badges = computed(move || shown.with(|row| row.as_ref().map_or(0, |row| row.badges.len())));
     let of_it = row(SONG_HEIGHT)
         .child(dynamic(move || {
             let (title, byline) = said.get();
             names(title, byline).into_element()
         }))
         .child(dynamic(move || {
-            let labels = stood.get().into_iter().map(|(says, why)| match why {
-                Some(why) => label_cell(says).tooltip(hint(why)),
-                None => label_cell(says),
+            let (stood, votes) = (stood.get(), votes.get());
+            if stood.is_empty() && votes.is_none() {
+                return view().into_element();
+            }
+            let labels = stood.into_iter().map(|(says, why)| {
+                let label = small(says);
+                match why {
+                    Some(why) => view().tooltip(hint(why)).child(label),
+                    None => view().child(label),
+                }
             });
-            let labels = view().h_full().flex_shrink_0().flex_row().children(labels.collect::<Vec<_>>());
-            labels.into_element()
+            // Left of the reactions, which would lie over it.
+            let beside = BADGE_SIZE * badges.get() as f32;
+            view()
+                .h_full()
+                .flex_shrink_0()
+                .px(px(CELL_PADDING))
+                .items_end()
+                .justify_center()
+                .gap(px(STANDING_GAP))
+                .child(view().flex_row().gap(px(2.0 * CELL_PADDING)).children(labels.collect::<Vec<_>>()))
+                .child(view().mr(px(beside)).children(votes.map(small).or_else(|| Some(small("")))))
+                .into_element()
         }))
         .child(song_menu(store, shown));
-    view().w_full().flex_shrink_0().child(of_it).child(reactions(store, shown))
+    let named = narrow();
+    let menu = computed(move || shown.with(|row| row.as_ref().is_some_and(|row| has_menu(row, named))));
+    let over = view()
+        .absolute()
+        .bottom(px(0.0))
+        .right(move || px(if menu.get() { SONG_MENU_WIDTH } else { 0.0 }))
+        .child(reactions(store, shown));
+    view().w_full().flex_shrink_0().relative().child(of_it).child(over)
 }
 
-/// What everybody makes of a track: its reactions, a cell each, with how
-/// many have it, tinted where the user is among them; and at the end how
-/// many want it skipped. Who reacted shows on hover; a press adds the same
-/// reaction, or takes it back, while the room takes them. Where they do not
-/// fit beside each other they go on below; there is nothing while there
-/// are none.
+/// What is said at the end of a song's row, on one line.
+fn small(says: impl Into<SharedString>) -> Text {
+    let says: SharedString = says.into();
+    text(says)
+        .text_size(px(TEXT_SIZE))
+        .number_of_lines(1)
+        .text_color(move || theme().muted_foreground)
+}
+
+/// What everybody makes of a track: its reactions, a square each, joined, with
+/// how many have it, tinted where the user is among them. Who reacted shows on
+/// hover; a press adds the same reaction, or takes it back, while the room
+/// takes them. They are faint, as they lie over the row, until the mouse or
+/// the keyboard is at any of them. On a phone a first tap only brings them
+/// out, for a while.
 fn reactions(store: Store, shown: Memo<Option<Row>>) -> impl IntoElement {
-    let made = computed(move || {
+    let reacted = computed(move || {
         shown.with(|row| {
-            let row = row.as_ref()?;
-            let votes = to_skip(row);
-            (votes.is_some() || !row.badges.is_empty()).then(|| (row.badges.clone(), row.reacts, votes))
+            let badges = row.iter().flat_map(|row| &row.badges);
+            badges.map(|badge| badge.reaction).collect::<Vec<_>>()
         })
     });
-    when(computed(move || made.with(Option::is_some)), move || {
-        dynamic(move || {
-            let (badges, reacts, votes) = made.get().unwrap_or_default();
-            let badges = badges.into_iter().map(|badge| badge_cell(store, badge, reacts));
-            let line = view()
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .border_t_1()
-                .border_color(move || theme().border)
-                .children(badges.collect::<Vec<_>>())
-                .when_some(votes, |line, votes| {
-                    let votes = label_cell(votes).h(px(BADGE_HEIGHT));
-                    line.child(view().flex_grow(1.0).flex_row().justify_end().child(votes))
-                });
-            line.into_element()
-        })
-    })
+    let touched = narrow();
+    // Until when they are out, by the number of the last tap.
+    let taps = signal(0_u64);
+    let awake = signal(false);
+    let wake = move || {
+        taps.update(|taps| *taps += 1);
+        awake.set(true);
+        let tap = taps.get_untracked();
+        set_timeout(BADGES_AWAKE, move || {
+            if taps.get_untracked() == tap {
+                awake.set(false);
+            }
+        });
+    };
+    let press = move |reaction: Reaction| {
+        let was_awake = awake.get_untracked();
+        if touched {
+            wake();
+            if !was_awake {
+                return;
+            }
+        }
+        if let Some(play) = shown.with_untracked(|row| row.as_ref()?.reacts) {
+            store.dispatch(Message::Room(RoomMessage::ReactPressed { play, reaction }));
+        }
+    };
+    view()
+        .flex_row()
+        .opacity(move || if awake.get() { 1.0 } else { BADGES_OPACITY })
+        .transition_opacity()
+        .hover(|s| s.opacity(1.0))
+        .focus_within(|s| s.opacity(1.0))
+        .child(each(
+            reacted,
+            |reaction: &Reaction| *reaction,
+            move |reaction, _| badge_cell(shown, reaction.get_untracked(), press),
+        ))
 }
 
 /// How many want a track skipped, once anybody does.
@@ -1333,43 +1381,59 @@ fn to_skip(row: &Row) -> Option<String> {
     Some(format!("{has} of {needs} to skip"))
 }
 
-fn badge_cell(store: Store, badge: Badge, reacts: Option<u64>) -> impl IntoElement {
-    let Badge { reaction, mine, .. } = badge;
-    let count = badge.count();
+fn badge_cell(
+    shown: Memo<Option<Row>>,
+    reaction: Reaction,
+    press: impl Fn(Reaction) + Copy + 'static,
+) -> impl IntoElement {
+    let of = move |row: &Option<Row>| {
+        let badge = row.as_ref()?.badges.iter().find(|badge| badge.reaction == reaction)?;
+        Some((badge.count(), badge.mine, badge.says()))
+    };
+    let badge = computed(move || shown.with(of).unwrap_or_default());
+    let mine = move || badge.with(|(_, mine, _)| *mine);
+    let count = move || badge.with(|(count, ..)| SharedString::from(count.to_string()));
+    let reach = if narrow() { BADGE_REACH } else { 0.0 };
     button()
-        .h(px(BADGE_HEIGHT))
-        .flex_row()
-        .items_center()
-        .gap(px(BADGE_GAP))
-        .px(px(CELL_PADDING))
-        .border_r_1()
-        .border_color(move || theme().border)
-        .when(mine, |cell| cell.bg(move || theme().primary.opacity(MINE_TINT)))
-        .when(reacts.is_some(), |cell| {
-            cell.transition_colors()
-                .hover(|s| s.bg(move || theme().background))
-                .active(|s| s.bg(move || theme().border))
-        })
-        .disabled(reacts.is_none())
-        .accessibility_label(format!("{}, {count}", reaction.label()))
-        .on_press(move || {
-            if let Some(play) = reacts {
-                store.dispatch(Message::Room(RoomMessage::ReactPressed { play, reaction }));
-            }
-        })
-        .tooltip(hint(badge.says()))
-        .child(text(reaction.emoji()).text_size(px(BADGE_EMOJI_SIZE)))
+        .group()
+        .w(px(BADGE_SIZE))
+        .pt(px(reach))
+        .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
+        .accessibility_label(move || SharedString::from(format!("{}, {}", reaction.label(), count())))
+        .on_press(move || press(reaction))
+        .tooltip(hint(move || badge.with(|(.., says)| SharedString::from(says.clone()))))
         .child(
-            text(count.to_string())
-                .text_size(px(TEXT_SIZE))
-                .tabular_nums()
-                .text_color(move || {
-                    if mine {
-                        theme().primary
-                    } else {
-                        theme().muted_foreground
-                    }
-                }),
+            view()
+                .w(px(BADGE_SIZE))
+                .h(px(BADGE_SIZE))
+                .border_l_1()
+                .border_t_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().card)
+                .group_hover(|s| s.bg(move || theme().background))
+                .child(
+                    view()
+                        .size_full()
+                        .style_when(mine, |s| s.bg(move || theme().primary.opacity(MINE_TINT)))
+                        // The two beside each other, neither over the other.
+                        .child(
+                            text(reaction.emoji())
+                                .absolute()
+                                .left(px(BADGE_COUNT_INSET))
+                                .top(px(BADGE_COUNT_INSET / 2.0))
+                                .text_size(px(BADGE_EMOJI_SIZE)),
+                        )
+                        .child(
+                            text(count)
+                                .absolute()
+                                .right(px(BADGE_COUNT_INSET))
+                                .bottom(px(0.0))
+                                .text_size(px(BADGE_COUNT_SIZE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .tabular_nums()
+                                .text_color(move || if mine() { theme().primary } else { theme().foreground }),
+                        ),
+                ),
         )
 }
 
@@ -1384,17 +1448,20 @@ fn standing(row: &Row) -> Vec<(String, Option<String>)> {
         Got::Had => ("Had it already".to_owned(), None),
         Got::Failed(why) => ("Not fetched".to_owned(), Some(why.clone())),
     });
+    let own = row.cell == Cell::Own;
     let kept = match &row.cell {
         Cell::None | Cell::Keep(_) => None,
         // Its way from Mornye is what the user asked for.
         Cell::Receiving if got.is_some() => None,
         Cell::Receiving => says("Receiving"),
+        // Said with that it plays.
+        Cell::Own if row.plays => None,
         Cell::Own => says("From your library"),
         Cell::Keeping => says("Keeping"),
         Cell::Kept => says("Kept"),
         Cell::Failed(_, why) => Some(("Not kept".to_owned(), Some(why.clone()))),
     };
-    let plays = row.plays.and_then(says);
+    let plays = row.plays.then_some(if own { "Playing from your library" } else { "Playing" }).and_then(says);
     plays.into_iter().chain(kept).chain(got).collect()
 }
 
@@ -1413,22 +1480,8 @@ fn song_menu(store: Store, shown: Memo<Option<Row>>) -> impl IntoElement {
     let named = narrow();
     let any = computed(move || shown.with(|row| row.as_ref().is_some_and(|row| has_menu(row, named))));
     when(any, move || {
-        let trigger = button()
-            .w(px(MENU_CELL_WIDTH))
-            .h_full()
-            .items_center()
-            .justify_center()
-            .border_l_1()
-            .border_color(move || theme().border)
-            .transition_colors()
-            .hover(|s| s.bg(move || theme().background))
-            .active(|s| s.bg(move || theme().border))
-            .accessibility_label("Song actions")
-            .child(
-                Icon::SortDescending
-                    .view(REQUEST_ICON_SIZE)
-                    .text_color(move || theme().muted_foreground),
-            );
+        let trigger =
+            ui::sign_glyph(Icon::SortDescending, REQUEST_ICON_SIZE, "Song actions", Tone::Quiet, Edge::Left);
         // The reactions side by side, over the rest; and on a phone, which
         // has nothing to hover with, who has each.
         let react = move |reaction: Reaction| {
@@ -1519,8 +1572,8 @@ fn who_line(badge: &Badge) -> View {
         .flex_row()
         .gap(px(CELL_PADDING))
         .px(px(CELL_PADDING))
-        .py(px(BADGE_GAP))
-        .child(text(badge.reaction.emoji()).text_size(px(BADGE_EMOJI_SIZE)))
+        .py(px(WHO_PADDING))
+        .child(text(badge.reaction.emoji()).text_size(px(WHO_EMOJI_SIZE)))
         .child(
             text(badge.says())
                 .flex_1()
@@ -1627,7 +1680,7 @@ mod tests {
             key: 1,
             song,
             by: None,
-            plays: None,
+            plays: false,
             reacts: None,
             badges: Vec::new(),
             votes: None,
@@ -1708,14 +1761,19 @@ mod tests {
         assert_eq!(says(Cell::Keep(1), None), []);
         assert_eq!(says(Cell::Receiving, None), [said("Receiving")]);
         let playing = Row {
-            plays: Some("Playing"),
+            plays: true,
             votes: Some(Tally { has: 0, needs: 2 }),
             cell: Cell::Kept,
             ..song("One", "Someone", "", None)
         };
         assert_eq!(standing(&playing), [said("Playing"), said("Kept")]);
+        // The two in one, and nothing of one that is paused, which is said
+        // over the list.
+        let of_own = Row { cell: Cell::Own, ..song("One", "Someone", "", None) };
+        assert_eq!(standing(&of_own), [said("From your library")]);
+        assert_eq!(standing(&Row { plays: true, ..of_own }), [said("Playing from your library")]);
         // How many want it skipped is not among them, which would leave its
-        // name no room: it is with the reactions.
+        // name no room: it is under them.
         assert_eq!(to_skip(&playing), None);
         let voted = Row {
             votes: Some(Tally { has: 1, needs: 2 }),

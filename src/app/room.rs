@@ -137,8 +137,6 @@ const NAMELESS: &str = "Someone";
 /// What this player is called where it is the one who asked for a track.
 const YOU: &str = "you";
 /// What is said of the track that plays in a room.
-const PLAYING: &str = "Playing";
-const PAUSED: &str = "Paused";
 const NO_SOUND: &str = "This room's host runs an older 618 Player: you see what plays, without \
                         sound.";
 const NOT_PLAYABLE: &str = "This track cannot be played here.";
@@ -635,7 +633,7 @@ pub(super) struct Row {
     pub(super) song: Song,
     pub(super) by: Option<String>,
     /// What is said of it while it is what plays in the room.
-    pub(super) plays: Option<&'static str>,
+    pub(super) plays: bool,
     /// The number of the play it can be reacted to by.
     pub(super) reacts: Option<u64>,
     pub(super) badges: Vec<Badge>,
@@ -1623,17 +1621,17 @@ impl State {
     }
 
     /// Who is in the room this player hosts or is a guest of, the host
-    /// first, each with what is said of them; nobody outside a room.
+    /// first, each with what is said of them; nobody outside a room. Not who
+    /// asks to be let in, which is a question ([`super::room_shade::questions`]).
     pub(super) fn people(&self) -> Vec<(String, &'static str)> {
         match &self.place {
-            Place::Hosting { asking, guests, .. } => {
+            Place::Hosting { guests, .. } => {
                 let host = [("You".to_owned(), "Host")];
-                let asking = asking.iter().map(|person| (person.called().to_owned(), "Asks to join"));
                 let guests = guests.iter().map(|person| {
                     let said = if person.sound { "" } else { "No sound" };
                     (person.called().to_owned(), said)
                 });
-                host.into_iter().chain(asking).chain(guests).collect()
+                host.into_iter().chain(guests).collect()
             }
             Place::Guest { host, trust, told, .. } => {
                 let host = [(trust.called(host).to_owned(), "Host")];
@@ -4467,6 +4465,7 @@ pub(super) fn watch_rows(model: &mut Model) -> Option<Effect> {
         model.room.not_of().is_some(),
         model.room.has_requests(),
         model.room.host_note().is_some(),
+        (model.room.note().is_some(), model.room.host_away().is_some()),
         matches!(&model.room.place, Place::Hosting { told: Some(told), .. } if told.playing.is_some()),
     );
     model.room.watch_rows(above, Instant::now())
@@ -4495,7 +4494,7 @@ pub(super) fn rows(model: &Model) -> Vec<Row> {
             key: played.key,
             song: played.song.clone(),
             by: played.by.clone(),
-            plays: (at == Some(index)).then_some(if model.room.goes_on() { PLAYING } else { PAUSED }),
+            plays: at == Some(index) && model.room.goes_on(),
             reacts: played.play.filter(|&play| takes(play)),
             badges: reacting::badges(&played.reacted, me, played.mine, |member| model.room.called(member)),
             votes: votes.filter(|_| index == 0),
@@ -4530,7 +4529,7 @@ pub(super) fn hosted(model: &Model) -> Option<Row> {
         key: play.map_or(0, |(play, _)| play),
         song: told.playing.clone()?,
         by: told.by.as_ref().map(|by| model.room.called(by)),
-        plays: Some(if sounding(model) { PLAYING } else { PAUSED }),
+        plays: sounding(model),
         reacts: play.map(|(play, _)| play),
         badges: play.map_or_else(Vec::new, |(_, by)| {
             reacting::badges(by, Some(*me), None, |member| model.room.called(member))
@@ -5339,10 +5338,12 @@ pub(super) mod tests {
         };
         let shown = |model: &Model| -> Vec<(u64, String, bool)> {
             let rows = rows(model).into_iter();
-            rows.map(|row| (row.key, row.song.title, row.plays.is_some())).collect()
+            rows.map(|row| (row.key, row.song.title, row.plays)).collect()
         };
         let row = |key, title: &str, playing| (key, title.to_owned(), playing);
         hear(&mut model.room, Heard::Told(programme("One", &[])));
+        // The room plays, and its own row says so.
+        let _ = heard(&mut model.room, timed(1, 0, true));
         hear(&mut model.room, Heard::Told(programme("Two", &[])));
         hear(&mut model.room, Heard::Told(programme("One", &[])));
         let all = [row(3, "One", true), row(2, "Two", false), row(1, "One", false)];

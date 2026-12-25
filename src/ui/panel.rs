@@ -43,6 +43,18 @@ pub(crate) fn window_panel(
     panel_in(tracked_dialog(), labels, close, close, most, content)
 }
 
+/// A [`window_panel`] that has a say in whether it closes: Escape, and a
+/// phone's Back, `leave` it, and a press outside does `press_outside`.
+pub(crate) fn kept_panel(
+    labels: (&'static str, &'static str),
+    leave: impl Fn() + Copy + 'static,
+    press_outside: impl Fn() + Copy + 'static,
+    most: (f32, f32),
+    content: impl FnOnce(PanelFit) -> View,
+) -> impl IntoElement {
+    panel_in(tracked_dialog(), labels, leave, press_outside, most, content)
+}
+
 /// A list that opens as a [`window_panel`] does, but is browsed and no
 /// dialog: the app's keys go on working. Escape, and a phone's Back, `leave` rather than
 /// close it: there may be something in it to leave first.

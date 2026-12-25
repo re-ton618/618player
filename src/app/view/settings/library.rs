@@ -13,13 +13,17 @@ use crate::app::Message;
 use crate::library::Folder;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
-    self, caption, chrome_button, chrome_text_button, hint, section_title, Icon, Tone,
+    self, caption, chrome_text_button, Edge, hint, Icon, section_title, sign_button, Tone,
 };
 
 /// A folder line, 28 and its bottom line; its remove cell is square to it.
 const FOLDER_ROW_HEIGHT: f32 = 28.0 + CHROME_BORDER_WIDTH;
 const FOLDER_TEXT_SIZE: f32 = 11.0;
 const REMOVE_ICON_SIZE: f32 = 10.0;
+/// What looking lyrics up does.
+const LOOKED_UP: &str = "When on, playing a song without lyrics sends its title, artist, album and length \
+    to lrclib.net. Lyrics that are found are saved as an .lrc file beside the song, or in the app where \
+    that cannot be done.";
 /// What is to be known of a folder an older version copied into the app.
 const COPIED: &str = "An older version of 618 Player copied a folder into the app instead of reading the \
     real one: songs added to that since are not in it. You can add the real folder and remove the copy. \
@@ -105,17 +109,10 @@ fn lyrics(store: Store) -> View {
         .w_full()
         .child(section_title("Lyrics"))
         .child(
-            ui::choices_row("Look up missing lyrics online", [
+            ui::asked_row("Look up missing lyrics online", LOOKED_UP, [
                 look_up("Off", false),
                 look_up("On", true),
             ]),
-        )
-        .child(
-            ui::strip(
-                "When on, playing a song without lyrics sends its title, artist, album and length to lrclib.net. Lyrics that are found are saved as an .lrc file beside the song, or in the app where that cannot be done.",
-            )
-            .border_b_1()
-            .border_color(border),
         )
 }
 
@@ -231,15 +228,13 @@ fn folder_row(store: Store, folder: Folder) -> View {
             )
         })
         .child(
-            chrome_button(
+            sign_button(
                 Icon::Close,
                 REMOVE_ICON_SIZE,
                 "Remove folder from library",
                 Tone::Danger,
+                Edge::Left,
                 move || store.dispatch(Message::RemoveFolderPressed(id)),
-            )
-            .w(px(FOLDER_ROW_HEIGHT))
-            .border_l_1()
-            .border_color(border),
+            ),
         )
 }

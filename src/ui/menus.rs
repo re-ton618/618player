@@ -49,7 +49,7 @@ fn row_height() -> f32 {
 }
 
 /// How large what they say is.
-fn row_text_size() -> f32 {
+pub(crate) fn row_text_size() -> f32 {
     match Layout::current() {
         Layout::Desktop => ROW_TEXT_SIZE,
         Layout::Mobile => TOUCHED_ROW_TEXT_SIZE,

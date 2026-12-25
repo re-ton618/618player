@@ -7,14 +7,13 @@ use crate::app::keybinds::Action;
 use crate::app::store::Store;
 use crate::app::tabs::{Kind, Message as TabMessage};
 use crate::app::Message;
-use crate::ui::{chrome_button, Icon, Tone};
+use crate::ui::{Edge, Icon, sign_button, Tone};
 
 /// A tab, its right edge included.
 const TAB_WIDTH: f32 = 160.0;
 const TAB_PADDING: f32 = 12.0;
 const TAB_TEXT_SIZE: f32 = 11.0;
-/// The tab's inline close cell, and the room before it.
-const CLOSE_WIDTH: f32 = 24.0;
+/// The room before the tab's close cell.
 const CLOSE_GAP: f32 = 6.0;
 const CLOSE_ICON_SIZE: f32 = 10.0;
 /// How far from the pointer a dragged tab's name follows it.
@@ -48,6 +47,7 @@ pub(super) fn tab(store: Store, kind: Kind, shown: bool) -> impl IntoElement {
         .min_w(px(0.0))
         .h_full()
         .pl(px(TAB_PADDING))
+        .pr(px(CLOSE_GAP))
         .justify_center()
         .overflow_hidden()
         .child(
@@ -78,7 +78,6 @@ pub(super) fn tab(store: Store, kind: Kind, shown: bool) -> impl IntoElement {
         .h(px(TAB_STRIP_HEIGHT))
         .flex_shrink_0()
         .flex_row()
-        .gap(px(CLOSE_GAP))
         .bg(move || {
             if shown {
                 theme().background
@@ -91,30 +90,28 @@ pub(super) fn tab(store: Store, kind: Kind, shown: bool) -> impl IntoElement {
         .on_mouse_up(move |_: &MouseEvent| tabs(TabMessage::Focus(kind)))
         .child(label)
         .child(
-            chrome_button(
+            sign_button(
                 Icon::Close,
                 CLOSE_ICON_SIZE,
                 "Close tab",
                 Tone::Danger,
+                Edge::None,
                 move || tabs(TabMessage::Close(kind)),
-            )
-            .w(px(CLOSE_WIDTH)),
+            ),
         )
 }
 
 /// The cell of a pane that fills the workspace, which gives the others
 /// their room back.
 pub(super) fn unzoom(store: Store) -> impl IntoElement {
-    chrome_button(
+    sign_button(
         Icon::Maximize,
         CLOSE_ICON_SIZE,
         "Show all panes",
         Tone::Accent,
+        Edge::Right,
         move || store.press(Action::Zoom),
     )
-    .w(px(TAB_STRIP_HEIGHT + 1.0))
-    .border_r_1()
-    .border_color(move || theme().border)
 }
 
 /// A dragged tab's name, following the pointer.

@@ -23,8 +23,8 @@ use crate::app::Message;
 use crate::library::{Activity, Awaited, Rule};
 use crate::theme::CHROME_BORDER_WIDTH;
 use crate::ui::{
-    self, chrome_button, list, menu_divider, menu_row, progress_fill, progress_line, scroll, strip,
-    subject_menu, Icon, Tone, ROW_HEIGHT,
+    self, Edge, Icon, list, menu_divider, menu_row, progress_fill, progress_line, ROW_HEIGHT,
+    scroll, sign_button, strip, subject_menu, Tone,
 };
 
 /// The least a tile's side is: the grid has as many columns as fit at it.
@@ -460,12 +460,14 @@ fn header(store: Store, close: impl Fn() + Copy + 'static) -> View {
         .border_color(border)
         .child(identity)
         .child(
-            chrome_button(Icon::Close, BAR_ICON_SIZE, "Close mix", Tone::Danger, close)
-                .w(px(HEADER_ROW_HEIGHT))
-                .h_full()
-                .flex_shrink_0()
-                .border_l_1()
-                .border_color(border),
+            sign_button(
+                Icon::Close,
+                BAR_ICON_SIZE,
+                "Close mix",
+                Tone::Danger,
+                Edge::Left,
+                close,
+            ),
         );
     let actions = view()
         .w_full()

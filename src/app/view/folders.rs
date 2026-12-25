@@ -15,8 +15,8 @@ use crate::app::store::{store, Store};
 use crate::app::Message;
 use crate::theme::CHROME_BORDER_WIDTH;
 use crate::ui::{
-    bar_menu, chrome_button, chrome_glyph, hint, menu_divider, menu_row, strip, subject_menu,
-    Icon, Tone, SHOW_IN_FOLDER,
+    bar_menu, Edge, hint, Icon, menu_divider, menu_row, SHOW_IN_FOLDER, sign_button, sign_cell,
+    sign_glyph, strip, subject_menu, Tone,
 };
 
 /// The bar: 28 and its bottom line, as column titles are.
@@ -112,16 +112,14 @@ fn bar(store: Store) -> View {
                     return cells;
                 };
                 cells.push(
-                    chrome_button(
+                    sign_button(
                         Icon::Back,
                         BAR_ICON_SIZE,
                         "Up a folder",
                         Tone::Quiet,
+                        Edge::Right,
                         move || store.dispatch(Message::Folders(FoldersMessage::UpPressed)),
                     )
-                    .w(px(BAR_HEIGHT))
-                    .border_r_1()
-                    .border_color(border)
                     .into_element(),
                 );
                 cells.push(back("Library folders".into(), None).into_element());
@@ -129,16 +127,14 @@ fn bar(store: Store) -> View {
                     let earlier = steps.into_iter().map(|step| {
                         menu_row(step.name, move || open(Some(step.path.clone())))
                     });
-                    let more = chrome_glyph(
+                    let more = sign_glyph(
                         Icon::More,
                         BAR_ICON_SIZE,
                         "Folders on the way",
                         Tone::Quiet,
+                        Edge::Right,
                     )
-                    .w(px(BAR_HEIGHT))
-                    .h(px(BAR_HEIGHT))
-                    .border_r_1()
-                    .border_color(border);
+                    .h(px(BAR_HEIGHT));
                     cells.push(bar_menu(more).children(earlier).into_element());
                 }
                 cells.extend(
@@ -150,11 +146,8 @@ fn bar(store: Store) -> View {
                 if entries.is_empty() {
                     return cells;
                 }
-                let menu = chrome_glyph(Icon::More, BAR_ICON_SIZE, "Folder menu", Tone::Quiet)
-                    .w(px(BAR_HEIGHT))
-                    .h(px(BAR_HEIGHT))
-                    .border_l_1()
-                    .border_color(border);
+                let menu = sign_glyph(Icon::More, BAR_ICON_SIZE, "Folder menu", Tone::Quiet, Edge::Left)
+                    .h(px(BAR_HEIGHT));
                 cells.push(
                     bar_menu(menu)
                         .children(folder_menu(store, &path, &entries))
@@ -323,12 +316,14 @@ fn row(store: Store, row: Row, density: Density) -> AnyElement {
                     Some(whole) => muted(whole).flex_1().min_w(px(0.0)).into_element(),
                     None => view().flex_1().into_element(),
                 })
-                .child(muted(held.into()).tabular_nums().flex_shrink_0())
-                .child(
-                    Icon::Open
-                        .view(OPEN_ICON_SIZE)
-                        .text_color(move || theme().muted_foreground),
-                ),
+                .child(muted(held.into()).tabular_nums().flex_shrink_0()),
+        )
+        .child(
+            sign_cell(Edge::Left).child(
+                Icon::Open
+                    .view(OPEN_ICON_SIZE)
+                    .text_color(move || theme().muted_foreground),
+            ),
         );
 
     let entries = folders::menu(songs, missing, SHOW_IN_FOLDER);

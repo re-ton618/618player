@@ -17,7 +17,7 @@ use crate::app::store::{store, Store};
 use crate::app::tabs::{Half, Kind, Message as TabMessage};
 use crate::app::view::content;
 use crate::app::Message;
-use crate::ui::{bar_menu, chrome_button, chrome_glyph, menu_row, scroll, Icon, Tone};
+use crate::ui::{bar_menu, Edge, Icon, menu_row, scroll, sign_button, sign_glyph, Tone};
 
 /// The group's header: its cells are this tall, with its bottom line under.
 const STRIP_HEIGHT: f32 = 44.0;
@@ -25,10 +25,7 @@ const STRIP_HEIGHT: f32 = 44.0;
 const HEADER_HEIGHT: f32 = STRIP_HEIGHT + 2.0;
 const TAB_PADDING: f32 = 14.0;
 const TAB_TEXT_SIZE: f32 = 14.0;
-/// A tab's close cell and the + cell: touch targets.
-const CLOSE_WIDTH: f32 = 40.0;
 const CLOSE_ICON_SIZE: f32 = 12.0;
-const ADD_WIDTH: f32 = 48.0;
 /// How far up or down a finger moves on a handle before it takes the
 /// touches.
 const DRAG_SLOP: f32 = 8.0;
@@ -245,17 +242,17 @@ fn tab(deck: Deck, kind: Kind) -> impl IntoElement {
     let close = when(
         move || !fixed.get(),
         move || {
-            chrome_button(
+            sign_button(
                 Icon::Close,
                 CLOSE_ICON_SIZE,
                 "Close tab",
                 Tone::Danger,
+                Edge::None,
                 move || {
                     store.dispatch(Message::Tabs(TabMessage::Close(kind)));
                     deck.pages.back(kind);
                 },
             )
-            .w(px(CLOSE_WIDTH))
         },
     );
 
@@ -296,11 +293,7 @@ fn add_menu(deck: Deck, tabs: Memo<Vec<Kind>>) -> impl IntoElement {
         .filter(|&kind| kind != Kind::NowPlaying && kind.offered());
 
     bar_menu(
-        chrome_glyph(Icon::Add, BAR_ICON_SIZE, "Open tab", Tone::Quiet)
-            .w(px(ADD_WIDTH))
-            .h(px(STRIP_HEIGHT))
-            .border_r_1()
-            .border_color(move || theme().border),
+        sign_glyph(Icon::Add, BAR_ICON_SIZE, "Open tab", Tone::Quiet, Edge::Right).h(px(STRIP_HEIGHT)),
     )
     .children(offered.map(row))
 }

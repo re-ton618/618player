@@ -3,15 +3,13 @@
 use nsh_base::{SelectElement, SelectEntry, SelectEvent, SelectItem, select, theme};
 use nsh_core::prelude::*;
 
-use super::Icon;
+use super::{sign_cell, Edge, Icon};
 use super::menus::{open_changed, open_state};
 use crate::app::Layout;
-use crate::theme::text_faint;
 
 const CELL_PADDING: f32 = 10.0;
-/// What says that the cell opens, and the room before it.
-const CHEVRON_SIZE: f32 = 9.0;
-const CHEVRON_GAP: f32 = 4.0;
+/// What says that the cell opens, in a square at its end.
+const CHEVRON_SIZE: f32 = 10.0;
 const TEXT_SIZE: f32 = 11.0;
 /// The list: a row, as tall as a finger presses on a phone, its inset
 /// above and below them, and the most of it shown before it scrolls.
@@ -43,8 +41,6 @@ pub(crate) fn dropdown(
         .size_full()
         .flex_row()
         .items_center()
-        .gap(px(CHEVRON_GAP))
-        .px(px(CELL_PADDING))
         .transition_colors()
         .hover(|s| s.bg(move || theme().card))
         .active(|s| s.bg(move || theme().border))
@@ -52,11 +48,15 @@ pub(crate) fn dropdown(
             text(shown)
                 .flex_1()
                 .min_w(px(0.0))
+                .px(px(CELL_PADDING))
                 .text_size(px(TEXT_SIZE))
                 .number_of_lines(1)
                 .text_color(move || theme().foreground),
         )
-        .child(Icon::SortDescending.view(CHEVRON_SIZE).text_color(text_faint));
+        .child(
+            sign_cell(Edge::Left)
+                .child(Icon::SortDescending.view(CHEVRON_SIZE).text_color(move || theme().muted_foreground)),
+        );
     let list = select()
         .items(items)
         .value(chosen)

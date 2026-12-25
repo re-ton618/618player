@@ -8,7 +8,7 @@ use nsh_base::theme;
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
-use super::queue_list::EMPTY;
+use super::queue_list::{opens_at_current, EMPTY};
 use super::selected;
 use super::track_menu::track_menu;
 use crate::app::lists::Density;
@@ -17,7 +17,7 @@ use crate::app::store::Store;
 use crate::app::thumbnails::Source;
 use crate::app::{Layout, Message, Model};
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
-use crate::ui::{caption, chrome_button, hint, list, put_keyboard_away, strip, Icon, Tone};
+use crate::ui::{caption, Edge, hint, Icon, list, put_keyboard_away, sign_button, strip, Tone};
 
 /// How large its parts are: as a finger presses them, or a pointer.
 #[derive(Debug, Clone, Copy)]
@@ -31,18 +31,15 @@ struct Look {
     cover: f32,
     name: f32,
     byline: f32,
-    /// A cell that moves a row or takes it out.
-    action: f32,
 }
 
 impl Look {
     const TOUCHED: Self = Self {
         title: 48.0,
         title_padding: 16.0,
-        cover: 56.0,
+        cover: 48.0,
         name: 14.0,
         byline: 12.0,
-        action: 40.0,
     };
     const POINTED: Self = Self {
         title: 28.0,
@@ -50,7 +47,6 @@ impl Look {
         cover: 42.0,
         name: 12.0,
         byline: 11.0,
-        action: 32.0,
     };
 
     fn current() -> Self {
@@ -61,15 +57,15 @@ impl Look {
     }
 
     /// Whether a pane `room` wide has the cells that move a row beside its
-    /// name: while that keeps half of the row. The cell that takes a row
+    /// name: while that keeps two fifths of the row. The cell that takes a row
     /// out is always there.
     fn moves(self, room: f32) -> bool {
-        self.name_width(room, 3.0) >= room / 2.0
+        self.name_width(room, 3.0) >= room * 0.4
     }
 
     /// What a row's name has beside `actions` cells.
     fn name_width(self, room: f32, actions: f32) -> f32 {
-        room - self.cover - 2.0 * NAMES_PADDING - actions * self.action
+        room - self.cover - 2.0 * NAMES_PADDING - actions * (self.cover + CHROME_BORDER_WIDTH)
     }
 }
 
@@ -138,7 +134,8 @@ pub(super) fn stack(store: Store, width: Signal<f32>) -> View {
         .child(dynamic(move || {
             let covers = covers.get();
             untracked(move || {
-                list(move || count.get(), move |at| row(store, look, covers, moves, at))
+                let list = list(move || count.get(), move |at| row(store, look, covers, moves, at));
+                opens_at_current(store, list)
                     .estimated_item_size(px(look.cover + CHROME_BORDER_WIDTH))
                     .flex_1()
                     .into_element()
@@ -158,16 +155,14 @@ fn title(store: Store, look: Look, count: Memo<usize>) -> View {
         })
     };
     let clear = when(move || count.get() > 0, move || {
-        chrome_button(
+        sign_button(
             Icon::Close,
             ACTION_ICON_SIZE,
             "Clear queue",
             Tone::Danger,
+            Edge::Left,
             move || store.dispatch(Message::QueueClearPressed),
         )
-        .w(px(look.title))
-        .border_l_1()
-        .border_color(border)
     });
     view()
         .w_full()
@@ -320,15 +315,18 @@ fn row(
         .child(names);
 
     let action = move |icon, label, tone, message: fn(u64, usize) -> Message| {
-        chrome_button(icon, ACTION_ICON_SIZE, label, tone, move || {
-            if let Some((key, index)) = place() {
-                store.dispatch(message(key, index));
-            }
-        })
-        .h(Length::Auto)
-        .w(px(look.action))
-        .border_l_1()
-        .border_color(border)
+        sign_button(
+            icon,
+            ACTION_ICON_SIZE,
+            label,
+            tone,
+            Edge::Left,
+            move || {
+                if let Some((key, index)) = place() {
+                    store.dispatch(message(key, index));
+                }
+            },
+        )
     };
     let line = view()
         .w_full()
@@ -403,7 +401,7 @@ mod tests {
 
     #[test]
     fn a_songs_name_is_readable_however_narrow_the_pane() {
-        // A phone's has half its row beside every cell.
+        // A phone's has two fifths of its row beside every cell.
         assert!(Look::TOUCHED.moves(398.0));
         // A computer's gives up the cells that move a row for it.
         let look = Look::POINTED;

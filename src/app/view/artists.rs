@@ -10,8 +10,8 @@ use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
 use super::albums::{
-    cover_square, least_side, overlay, stat, stats_row, tag,
-    Grid, ARTISTS_TEXT_SIZE, ARTIST_TEXT_SIZE, CLOSE_CELL_SIZE, HEADER_HEIGHT, HEADER_PADDING_X, HEADER_PADDING_Y, INFO_GAP,
+    corner, cover_square, least_side, overlay, stat, stats_row, tag,
+    Grid, ARTISTS_TEXT_SIZE, ARTIST_TEXT_SIZE, HEADER_HEIGHT, HEADER_PADDING_X, HEADER_PADDING_Y, INFO_GAP,
     INFO_HEIGHT, INFO_PADDING, NAME_TEXT_SIZE, TILE_EXTRA, TITLE_TEXT_SIZE,
 };
 use super::format::total_duration;
@@ -23,7 +23,7 @@ use crate::app::store::{store, Store};
 use crate::app::{Message, Model};
 use crate::library::Track;
 use crate::theme::CHROME_BORDER_WIDTH;
-use crate::ui::{chrome_button, list, menu_divider, menu_row, strip, subject_menu, Icon, Tone};
+use crate::ui::{Edge, Icon, list, menu_divider, menu_row, sign_button, strip, subject_menu, Tone};
 
 /// What the tab shows tiles of, and opens over the window.
 #[derive(Clone, Copy)]
@@ -347,18 +347,12 @@ fn header(store: Store, shelf: Shelf, close: impl Fn() + Copy + 'static) -> View
                 .child(identity)
                 .child(stats),
         )
-        .child(
-            chrome_button(
-                Icon::Close,
-                BAR_ICON_SIZE,
-                shelf.close_label,
-                Tone::Danger,
-                close,
-            )
-            .w(px(CLOSE_CELL_SIZE))
-            .h(px(CLOSE_CELL_SIZE + CHROME_BORDER_WIDTH))
-            .border_l_1()
-            .border_b_1()
-            .border_color(border),
-        )
+        .child(corner(sign_button(
+            Icon::Close,
+            BAR_ICON_SIZE,
+            shelf.close_label,
+            Tone::Danger,
+            Edge::Left,
+            close,
+        )))
 }

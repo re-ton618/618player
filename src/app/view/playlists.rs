@@ -16,8 +16,8 @@ use crate::app::{smart, tag_editor, Message};
 use crate::library::smart::By;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
-    bar_menu, caption, chrome_glyph, menu_row, scroll, strip, subject_menu, warning_strip, Icon,
-    Question, Tone,
+    bar_menu, caption, Edge, Icon, menu_row, Question, scroll, sign_glyph, strip, subject_menu,
+    Tone, warning_strip,
 };
 
 /// The row that writes a playlist to a file: where the user says, or on a
@@ -233,11 +233,8 @@ fn column(store: Store) -> View {
         .child(
             add_menu(
                 store,
-                chrome_glyph(Icon::Add, ADD_ICON_SIZE, "Add playlist", Tone::Quiet)
-                    .w(px(TITLE_HEIGHT))
-                    .h(px(TITLE_HEIGHT - CHROME_BORDER_WIDTH))
-                    .border_l_1()
-                    .border_color(border),
+                sign_glyph(Icon::Add, ADD_ICON_SIZE, "Add playlist", Tone::Quiet, Edge::Left)
+                    .h(px(TITLE_HEIGHT - CHROME_BORDER_WIDTH)),
             ),
         );
 

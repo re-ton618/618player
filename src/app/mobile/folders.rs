@@ -13,7 +13,7 @@ use crate::app::store::{store, Store};
 use crate::app::tabs::Kind;
 use crate::app::view::{folder_list, folder_menu, folder_notice, with_folder_menu};
 use crate::app::Message;
-use crate::ui::{bar_menu, chrome_glyph, Icon, Tone, SHOW_IN_FOLDER};
+use crate::ui::{bar_menu, Edge, Icon, SHOW_IN_FOLDER, sign_glyph, Tone};
 
 const ICON_SIZE: f32 = 18.0;
 /// The header: inset 16 across and 14 down, as a playlist's is.
@@ -68,11 +68,7 @@ fn top(store: Store, pages: Pages, mut trail: Vec<Step>) -> Option<AnyElement> {
     let entries = folders::menu(songs, missing, SHOW_IN_FOLDER);
     let menu = (!entries.is_empty()).then(|| {
         bar_menu(
-            chrome_glyph(Icon::More, ICON_SIZE, "Folder menu", Tone::Quiet)
-                .w(px(BAR_HEIGHT))
-                .h(px(BAR_HEIGHT))
-                .border_l_1()
-                .border_color(border),
+            sign_glyph(Icon::More, ICON_SIZE, "Folder menu", Tone::Quiet, Edge::Left).h(px(BAR_HEIGHT)),
         )
         .children(folder_menu(store, &path, &entries))
     });

@@ -15,7 +15,7 @@ use crate::app::store::{store, Store};
 use crate::app::Message;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
-    caption, chrome_button, scroll, selection, strip, window_panel, Icon, PanelFit, Tone,
+    caption, Edge, Icon, PanelFit, scroll, selection, sign_button, strip, Tone, window_panel,
 };
 
 const SONG_TITLE: &str = "Choose a song to have the host queue";
@@ -270,14 +270,5 @@ pub(super) fn titled(says: &'static str) -> View {
 /// The cell that closes a panel with nothing picked: square, at its
 /// header's end.
 fn closing(store: Store) -> impl IntoElement {
-    chrome_button(
-        Icon::Close,
-        BAR_ICON_SIZE,
-        "Close",
-        Tone::Danger,
-        close(store),
-    )
-    .w(px(HEADER_HEIGHT))
-    .border_l_1()
-    .border_color(move || theme().border)
+    sign_button(Icon::Close, BAR_ICON_SIZE, "Close", Tone::Danger, Edge::Left, close(store))
 }

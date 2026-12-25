@@ -101,6 +101,9 @@ pub(super) struct State {
     /// Counts every change, so that who saves the queue can tell that
     /// there is something to save.
     revision: u64,
+    /// Counts the queues that were made in place of another, so that who
+    /// shows it can tell another queue from a change to it.
+    made: u64,
 }
 
 impl Default for State {
@@ -121,6 +124,7 @@ impl State {
             last_key: 0,
             seed: seed.max(1),
             revision: 0,
+            made: 0,
         }
     }
 
@@ -195,6 +199,18 @@ impl State {
         self.revision
     }
 
+    /// Another number for every queue that takes the place of one, and the
+    /// same whatever is done to it.
+    pub(super) fn made(&self) -> u64 {
+        self.made
+    }
+
+    /// The entry a list of the queue opens at: the one before the current
+    /// one, so that it is seen what plays and what came before it.
+    pub(super) fn opens_at(&self) -> usize {
+        self.current.map_or(0, |current| current.saturating_sub(1))
+    }
+
     /// Makes the queue `tracks`, with the one at `start` current. While
     /// shuffled that one plays first and the rest follow in a new shuffle.
     pub(super) fn replace(&mut self, tracks: impl IntoIterator<Item = i64>, start: usize) {
@@ -213,6 +229,7 @@ impl State {
             self.shuffle_from(self.current.map_or(0, |current| current + 1));
         }
         self.revision += 1;
+        self.made += 1;
     }
 
     /// Makes the queue `tracks`, shuffled whether it was or not: the one
@@ -224,6 +241,7 @@ impl State {
         self.up_next.clear();
         self.current = (!self.order.is_empty()).then_some(0);
         self.revision += 1;
+        self.made += 1;
     }
 
     /// Puts `tracks` up next, in their order: behind what was put there
@@ -581,6 +599,32 @@ mod tests {
         assert_eq!(current_id(&queue), Some(20));
         assert_eq!(queue.upcoming(ANY), Some(2));
         assert_eq!(queue.preceding(ANY), Some(0));
+    }
+
+    #[test]
+    fn a_list_of_it_opens_one_before_what_plays_and_again_only_for_another_queue() {
+        assert_eq!(State::seeded(7).opens_at(), 0);
+        let mut queue = queue(&[10, 20, 30, 40], 0);
+        assert_eq!(queue.opens_at(), 0);
+        queue.replace([10, 20, 30, 40], 3);
+        assert_eq!(queue.opens_at(), 2);
+
+        // What is done to the queue, and playing on, leaves the list where
+        // it was scrolled to.
+        let made = queue.made();
+        queue.add(50);
+        queue.play_next([60]);
+        queue.move_to(key_of(&queue, 60), 0);
+        queue.remove(key_of(&queue, 50));
+        queue.go_to(1);
+        queue.set_shuffle(true);
+        queue.clear(true);
+        assert_eq!(queue.made(), made);
+        queue.replace([10, 20], 1);
+        assert_ne!(queue.made(), made);
+        let made = queue.made();
+        queue.replace_shuffled([10, 20]);
+        assert_ne!(queue.made(), made);
     }
 
     #[test]
