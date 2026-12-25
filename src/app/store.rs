@@ -807,6 +807,13 @@ impl Store {
                         store.dispatch(Message::Room(RoomMessage::Settled(turn)));
                     });
                 }
+                Effect::RestQuestions { turn, after } => {
+                    let store = *self;
+                    spawn(async move {
+                        let _ = blocking(move || std::thread::sleep(after)).await;
+                        store.dispatch(Message::RoomShade(super::room_shade::Message::Rested(turn)));
+                    });
+                }
                 Effect::WatchRoomStill { session, after } => {
                     let store = *self;
                     spawn(async move {

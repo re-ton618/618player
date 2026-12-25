@@ -92,6 +92,21 @@ pub(super) fn shown(model: &Model) -> Option<NowPlaying> {
     // A guest that listens to its room: the room's track, by what is
     // known of it here. Its file is another player's, and not handed on.
     if model.room.tuned() {
+        // Nothing plays there, and it goes on by itself once something does: a
+        // phone hears of headphones that go until then only while it holds on.
+        if model.room.silent() {
+            return cfg!(any(target_os = "android", test)).then(|| NowPlaying {
+                title: super::room::NOTHING_PLAYS.to_owned(),
+                album: None,
+                artist: None,
+                path: std::path::PathBuf::new(),
+                modified_ns: 0,
+                duration_ms: None,
+                position_ms: 0,
+                playing: false,
+                waiting: model.interruption.waiting() || model.room.listening(),
+            });
+        }
         let song = model.room.playing()?;
         let named = |value: &String| Some(value.clone()).filter(|name| !name.trim().is_empty());
         // Paused by its host the room is silent, and plays on by itself: a
@@ -185,7 +200,7 @@ mod tests {
     #[test]
     fn a_guest_whose_host_paused_is_shown_silent_and_holds_on_to_the_sound() {
         use super::super::{room, update};
-        use crate::platform::room::{Entered, Event, Heard, Programme, Song, Timing, test_invite};
+        use crate::platform::room::{Entered, Event, Heard, Member, Programme, Song, Timing, test_invite};
 
         let mut app = Model::default();
         let tell = |app: &mut Model, heard| {
@@ -224,5 +239,13 @@ mod tests {
         let _ = update(&mut app, Message::PlayPausePressed);
         tell(&mut app, timed(true));
         assert_eq!(state(&app), (true, false));
+        // So it does while nothing plays there, which may begin any moment.
+        let people = vec![Member { id: Some(1), name: "Me".to_owned() }];
+        tell(&mut app, Heard::Told(Programme { people, ..Programme::default() }));
+        tell(&mut app, Heard::Timed(None));
+        assert_eq!(shown(&app).unwrap().title, "Nothing is playing.");
+        assert_eq!(state(&app), (false, true));
+        let _ = update(&mut app, message(Remote::Lost).unwrap());
+        assert_eq!((app.room.listening(), state(&app)), (false, (false, false)));
     }
 }

@@ -2836,6 +2836,10 @@ impl State {
                 }
                 return self.drive();
             }
+            (Heard::Follows(next), Place::Guest { hearing, .. }) => {
+                hearing.following = next;
+                return self.drive();
+            }
             (Heard::Gains { track, gains }, Place::Guest { hearing, .. }) => {
                 hearing.gains.retain(|(of, _)| *of != track);
                 // Not that of what is played, or is about to be.
@@ -3202,7 +3206,10 @@ impl State {
         let playable = |copy: &&Copy| copy.arrived != Arrived::Unplayable && copy.whose != Whose::Asked;
         let following = hearing.following.filter(|&next| next != track);
         let queued = hearing.queued.map(|queued| queued.track);
-        if following != queued {
+        // The host is in another play, and says what follows that one before
+        // where it is: what is queued here may be that play, a moment before
+        // the engine goes on to it without a gap.
+        if following != queued && !(hearing.again && queued.is_some()) {
             let source = following
                 .and_then(|next| hearing.copy(next).filter(playable))
                 .map(Copy::played);
@@ -3865,7 +3872,6 @@ impl State {
             play,
             plays,
             votes,
-            standing,
             ..
         } = &mut self.place
         else {
@@ -3878,7 +3884,6 @@ impl State {
                 *play = Some((listen, number));
                 plays.begins(number);
                 *votes = voting::Votes::default();
-                standing.plays(number);
                 Some(number)
             }
         }
@@ -4080,6 +4085,12 @@ pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
     let by = current.and_then(|entry| model.room.adder(entry.key)).cloned();
     let listen = model.playback.listen().filter(|_| playing.is_some());
     let play = listen.and_then(|listen| model.room.play_of(listen));
+    // One that is only there, paused, makes nothing old news.
+    if let Some(play) = play.filter(|_| model.playback.transport() == Transport::Playing)
+        && let Place::Hosting { standing, .. } = &mut model.room.place
+    {
+        standing.plays(play);
+    }
     let guests = model.room.guests().iter();
     let now = Programme {
         playing,
@@ -5652,6 +5663,70 @@ pub(super) mod tests {
         assert_eq!(commands(&effects), [&audio::Command::Stop]);
         assert!(!room.holds_engine());
         assert_eq!(heard(&mut room, Heard::Timed(None)), []);
+    }
+
+    #[test]
+    fn a_guest_whose_host_goes_back_a_song_hears_the_right_one_after_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let source = |name: &str| Arriving::create(folder.path().join(name), 1_000).unwrap();
+        let (one, two, three) = (source("1"), source("2"), source("3"));
+        let mut room = guest();
+        hear(&mut room, Heard::Told(programme("Two", &["Ada"])));
+        let offered = |track, source: &Arriving, next| Heard::Offered { track, source: source.clone(), next };
+        let _ = heard(&mut room, offered(2, &two, false));
+        let _ = heard(&mut room, offered(3, &three, true));
+        let _ = heard(&mut room, timed(2, 5, true));
+        // Back to the one before, as the link tells it.
+        let _ = heard(&mut room, Heard::Follows(None));
+        let _ = heard(&mut room, offered(4, &one, false));
+        let _ = heard(&mut room, Heard::Follows(Some(2)));
+        hear(&mut room, Heard::Told(programme("One", &["Ada"])));
+        let effects = heard(&mut room, timed(4, 0, true));
+        let [
+            audio::Command::Stream { source: plays, .. },
+            audio::Command::QueueStream { source: follows, ticket },
+        ] = commands(&effects)[..]
+        else {
+            panic!("not both: {effects:?}");
+        };
+        assert_eq!((plays, follows), (&one, &two));
+        // The engine goes on to it by itself, and nothing is loaded for it.
+        let ticket = *ticket;
+        let started = audio::Event::Started { ticket, duration: None };
+        assert_eq!(room.report(started), []);
+        let effects = heard(&mut room, timed(2, 0, true));
+        assert!(matches!(
+            commands(&effects)[..],
+            [audio::Command::Follow { ticket: follows, .. }] if *follows == ticket
+        ));
+    }
+
+    #[test]
+    fn a_guest_whose_host_is_a_moment_ahead_goes_on_to_the_next_song_without_a_gap() {
+        let folder = tempfile::tempdir().unwrap();
+        let source = |name: &str| Arriving::create(folder.path().join(name), 1_000).unwrap();
+        let mut room = guest();
+        let told = |title: &str, play| Heard::Told(Programme { play: Some(play), ..programme(title, &["Ada"]) });
+        let offered = |track: u32, next| Heard::Offered { track, source: source(&track.to_string()), next };
+        hear(&mut room, told("One", 1));
+        let _ = heard(&mut room, offered(1, false));
+        let _ = heard(&mut room, offered(2, true));
+        let effects = heard(&mut room, timed(1, 24, true));
+        let Some(audio::Command::QueueStream { ticket, .. }) = commands(&effects).last() else {
+            panic!("not queued: {effects:?}");
+        };
+        let second = *ticket;
+        // The host is in the second already, and here the first still ends.
+        hear(&mut room, told("Two", 2));
+        let effects = heard(&mut room, offered(3, true));
+        assert!(matches!(commands(&effects)[..], [audio::Command::Follow { .. }]), "{effects:?}");
+        let started = audio::Event::Started { ticket: second, duration: None };
+        assert_eq!(room.report(started), []);
+        let effects = heard(&mut room, timed(2, 0, true));
+        assert!(matches!(
+            commands(&effects)[..],
+            [audio::Command::Follow { ticket, .. }, audio::Command::QueueStream { .. }] if *ticket == second
+        ));
     }
 
     #[test]

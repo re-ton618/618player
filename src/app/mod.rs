@@ -863,6 +863,9 @@ enum Effect {
     /// The cells that say yes to somebody in the room take a press once this
     /// much time went by ([`room::Message::Settled`]).
     SettleRoom { turn: u64, after: std::time::Duration },
+    /// The next question to a phone's user may be shown once this much time
+    /// went by ([`room_shade::Message::Rested`]).
+    RestQuestions { turn: u64, after: std::time::Duration },
     /// The room of this session stands still, and is looked at again once
     /// this much time went by ([`room::Message::StoodStill`]).
     WatchRoomStill { session: u64, after: std::time::Duration },
@@ -1096,6 +1099,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     effects.extend(model.sync_mornye());
     effects.extend(room::sync(model));
     effects.extend(room::watch_rows(model));
+    effects.extend(room_shade::watch(model));
     effects.extend(friends::sync(model));
     effects.extend(model.save_session(closing));
     match leaves_room {
@@ -2390,16 +2394,17 @@ impl Model {
     fn hear_room(&mut self, event: crate::platform::room::Event) -> Vec<Effect> {
         let friend = friends::lets_in(self, &event);
         let mut effects = friends::sees_gone(self, &event);
-        let before = self.room.stage();
+        let (before, gave) = (self.room.stage(), self.room.is_given_away());
         effects.extend(self.room.update(room::Message::Linked(event)));
         if self.room.stage() != before {
             // What the notification asked was of the guest, or the host.
-            self.room_shade = room_shade::State::default();
+            self.room_shade.forgets();
         }
         let hosted = before == room::Stage::Hosting;
         if hosted && self.room.stage() == room::Stage::Guest {
             let playing = self.playback.transport() == playback::Transport::Playing;
-            self.room.tune_in_after(playing);
+            // One who only lost the room asked for no sound.
+            self.room.tune_in_after(playing, gave && self.interruption.lets_sound());
         }
         friends::recognise(self);
         let waits = |peer: &u64| self.room.asking().iter().any(|person| person.id == *peer);
@@ -5226,7 +5231,7 @@ mod tests {
     #[test]
     fn a_host_whose_room_is_anothers_hears_its_own_song_to_the_end_and_then_the_room() {
         use crate::audio::{Arriving, Timeline};
-        use crate::platform::room::{test_invite, Entered, Heard, Timing};
+        use crate::platform::room::{test_invite, Entered, Hands, Heard, Timing};
 
         let folder = tempfile::tempdir().unwrap();
         for playing in [true, false] {
@@ -5237,6 +5242,7 @@ mod tests {
             }
             let _ = update(&mut app, Message::Room(room::Message::CreatePressed));
             let _ = update(&mut app, in_room(Heard::Opened(Ok(test_invite()))));
+            let _ = update(&mut app, in_room(Heard::Hands(Hands::Gave(1))));
             let entered = Entered { member: 1, me: Some(0), ..Entered::test("Sam") };
             let effects = update(&mut app, in_room(Heard::Followed(entered)));
             assert_eq!(app.room.stage(), room::Stage::Guest);
@@ -5268,6 +5274,56 @@ mod tests {
             let effects = update(&mut app, ended);
             assert!(app.room.listening() && !loads_own(&effects));
             assert_eq!(streamed(&effects).len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_paused_host_hears_the_room_of_another_only_if_it_gave_it_away_itself() {
+        use crate::audio::{Arriving, Timeline};
+        use crate::platform::room::{test_invite, Entered, Hands, Heard, Timing};
+
+        let pressed = || Message::PlayPausePressed;
+        let taken = || Message::Interruption(interruption::Message::StayPaused);
+        let call = || Message::Interruption(interruption::Message::Interrupted);
+        let folder = tempfile::tempdir().unwrap();
+        for (index, (gives, before, listens)) in [
+            (true, vec![pressed()], true),
+            // It lost the room.
+            (false, vec![pressed()], false),
+            // Its headphones went, or a sleep timer ran out, also after it had
+            // paused itself; or there is a call.
+            (true, vec![taken()], false),
+            (true, vec![pressed(), taken()], false),
+            (true, vec![pressed(), call()], false),
+            // It played since.
+            (true, vec![taken(), pressed(), pressed()], true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut app = app_with_tracks(3);
+            let _ = update(&mut app, Message::TrackPressed(Listing::Library, 1));
+            let _ = update(&mut app, Message::Room(room::Message::CreatePressed));
+            let _ = update(&mut app, in_room(Heard::Opened(Ok(test_invite()))));
+            for message in before {
+                let _ = update(&mut app, message);
+            }
+            assert_eq!(app.playback.transport(), playback::Transport::Paused);
+            if gives {
+                let _ = update(&mut app, in_room(Heard::Hands(Hands::Gave(1))));
+            }
+            let entered = Entered { member: 1, me: Some(0), ..Entered::test("Sam") };
+            let _ = update(&mut app, in_room(Heard::Followed(entered)));
+            let source = Arriving::create(folder.path().join(index.to_string()), 1_000).unwrap();
+            let _ = update(&mut app, in_room(Heard::Offered { track: 1, source, next: false }));
+            let timeline = Timeline {
+                position: Duration::from_secs(30),
+                at: std::time::Instant::now(),
+                playing: true,
+            };
+            let effects = update(&mut app, in_room(Heard::Timed(Some(Timing { track: 1, timeline }))));
+            assert_eq!(streamed(&effects).len(), usize::from(listens), "{index}");
+            assert_eq!((app.room.listening(), app.room.can_listen()), (listens, !listens), "{index}");
         }
     }
 
@@ -5535,6 +5591,32 @@ mod tests {
     }
 
     #[test]
+    fn a_host_is_told_whether_the_guest_it_asked_said_no_or_is_gone() {
+        use crate::platform::room::{test_invite, Hands, Heard};
+
+        let mut app = app_with_tracks(3);
+        let _ = update(&mut app, Message::Room(room::Message::CreatePressed));
+        let _ = update(&mut app, in_room(Heard::Opened(Ok(test_invite()))));
+        let _ = update(&mut app, in_room(Heard::Asked {
+            peer: 1,
+            name: "Ada".to_owned(),
+            sound: true,
+            votes: true,
+            hands: true,
+            standing: Default::default(),
+        }));
+        settle_rows(&mut app);
+        let _ = update(&mut app, Message::Room(room::Message::AcceptPressed(1)));
+        for (news, says) in [
+            (Hands::NotTaken(1), "Ada does not take the room. You are still the host."),
+            (Hands::Vanished(1), "Ada is not there any more. You are still the host."),
+        ] {
+            let _ = update(&mut app, in_room(Heard::Hands(news)));
+            assert_eq!(app.room.standing_note().as_deref(), Some(says));
+        }
+    }
+
+    #[test]
     fn whether_one_hosts_is_asked_in_front_until_it_is_answered_or_put_away() {
         use crate::platform::room::{Hands, Heard, HOST_PEER};
 
@@ -5579,6 +5661,19 @@ mod tests {
             let note = app.room.standing_note().unwrap();
             assert!(note.ends_with(said), "{note}");
         }
+
+        // Its own song, which is only paused, makes that no old news.
+        let folder = folder.path().join("own");
+        std::fs::create_dir(&folder).unwrap();
+        let mut app = hears_a_room(&folder);
+        let _ = update(&mut app, Message::TrackPressed(Listing::Library, 2));
+        let _ = update(&mut app, Message::PlayPausePressed);
+        let _ = comes_to_host_with(&mut app, plays_the_room(), &[None, None]);
+        let _ = update(&mut app, Message::VolumeChanged(40));
+        let note = app.room.standing_note().unwrap();
+        assert!(note.starts_with("You host this room now.") && note.ends_with("Play something for the room."), "{note}");
+        let _ = update(&mut app, Message::PlayPausePressed);
+        assert_eq!(app.room.standing_note(), None);
     }
 
     #[test]

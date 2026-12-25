@@ -25,6 +25,22 @@ pub(super) const CLOSED: (&str, &str) =
 pub(super) struct State {
     /// The room it asks about.
     asks: Option<u64>,
+    /// Whom the notification that pops up is about, and of which room.
+    about: Option<(u64, u64)>,
+    /// None is shown since the last one went; and how often that was.
+    rests: bool,
+    turn: u64,
+}
+
+/// How long there is no question after one that was answered or went by
+/// itself: a second tap on that one is none on the next.
+const REST: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl State {
+    /// What it asked before the room is left is not asked any more.
+    pub(super) fn forgets(&mut self) {
+        self.asks = None;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +55,8 @@ pub(super) enum Message {
     /// What a notification asked of this room was answered there: whether who
     /// asks as `who` is let in, or this player hosts ([`HOST_PEER`]).
     Answered { session: u64, who: u64, yes: bool },
+    /// No question was shown for long enough, since the one of this turn.
+    Rested(u64),
 }
 
 /// What waits for the user's answer, in a notification of its own.
@@ -79,7 +97,7 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
         }
         // It was of a room, or of somebody, that is no more.
         Message::Answered { session, who, .. }
-            if question(model).is_none_or(|asked| (asked.session, asked.who) != (session, who)) =>
+            if asked_now(model).is_none_or(|asked| (asked.session, asked.who) != (session, who)) =>
         {
             Vec::new()
         }
@@ -91,6 +109,10 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
                 (peer, true) => room::Message::AcceptPressed(peer),
                 (peer, false) => room::Message::DeclinePressed(peer),
             }))
+        }
+        Message::Rested(turn) => {
+            model.room_shade.rests &= model.room_shade.turn != turn;
+            Vec::new()
         }
         // Somebody came, or it is another room, since.
         Message::AloneLong(session) if alone(model) != Some(session) => Vec::new(),
@@ -137,7 +159,28 @@ fn question(model: &Model) -> Option<Question> {
     Some(Question { session, who: person.id, title, text: remarks.join(" "), yes: "Let in", no: "Decline" })
 }
 
-/// The same in a line, for the cell that is there wherever one is in the app.
+/// After any message: the question that pops up went, or is another's now, and
+/// the next waits for a moment.
+pub(super) fn watch(model: &mut Model) -> Option<Effect> {
+    let about = question(model).map(|asked| (asked.session, asked.who));
+    let state = &mut model.room_shade;
+    if state.about.is_some() && state.about != about {
+        (state.about, state.rests) = (None, true);
+        state.turn += 1;
+        return Some(Effect::RestQuestions { turn: state.turn, after: REST });
+    }
+    if !state.rests {
+        state.about = about;
+    }
+    None
+}
+
+/// The question that pops up now, or waits there for its answer.
+fn asked_now(model: &Model) -> Option<Question> {
+    question(model).filter(|asked| model.room_shade.about == Some((asked.session, asked.who)))
+}
+
+/// What the user is asked in a line, for the cell that is there wherever one is in the app.
 pub(super) fn waits_for_answer(model: &Model) -> Option<String> {
     question(model).map(|asked| asked.title)
 }
@@ -258,7 +301,7 @@ pub(super) fn bind(store: super::Store) {
         });
     });
 
-    let asked = store.select(question);
+    let asked = store.select(asked_now);
     let asks = std::cell::Cell::new(false);
     effect(move || {
         asked.with(|asked| match asked {
@@ -462,7 +505,7 @@ mod tests {
         use crate::platform::room::Hands;
 
         let answered = |who, yes| App::RoomShade(Message::Answered { session: 1, who, yes });
-        let asks = |app: &Model| question(app).map(|asked| (asked.title, asked.yes, asked.no));
+        let asks = |app: &Model| asked_now(app).map(|asked| (asked.title, asked.yes, asked.no));
 
         let mut app = Model::default();
         let _ = update_app(&mut app, App::Room(room::Message::CreatePressed));
@@ -485,7 +528,20 @@ mod tests {
         assert!(app.room.guests().is_empty());
         let effects = update_app(&mut app, answered(4, true));
         assert!(effects.contains(&Effect::Room(Command::Answer { peer: 4, accepted: true })));
-        // Then the next.
+        // Then the next, but not where a second tap on the first would land.
+        let rest = |effects: &[Effect]| {
+            effects.iter().find_map(|effect| match effect {
+                Effect::RestQuestions { turn, .. } => Some(App::RoomShade(Message::Rested(*turn))),
+                _ => None,
+            })
+        };
+        assert_eq!(asks(&app), None);
+        assert_eq!(waits_for_answer(&app).unwrap(), "Bo asks to be let in");
+        for who in [4, 5] {
+            let _ = update_app(&mut app, answered(who, true));
+        }
+        assert_eq!(app.room.guests().len(), 1);
+        let _ = update_app(&mut app, rest(&effects).unwrap());
         assert_eq!(asks(&app).unwrap().0, "Bo asks to be let in");
         let effects = update_app(&mut app, answered(5, false));
         assert!(effects.contains(&Effect::Room(Command::Answer { peer: 5, accepted: false })));
@@ -497,10 +553,12 @@ mod tests {
             let _ = update_app(&mut app, linked(Heard::Joined(Ok(Entered::test("Sam")))));
             let _ = update_app(&mut app, linked(Heard::Hands(Hands::OfferedMe)));
             assert_eq!(asks(&app), Some(("Sam asks you to host this room.".to_owned(), "Host", "No")));
-            let _ = update_app(&mut app, linked(Heard::Hands(Hands::OfferedNoMore)));
+            let gone = update_app(&mut app, linked(Heard::Hands(Hands::OfferedNoMore)));
             assert_eq!(asks(&app), None);
             assert!(update_app(&mut app, answered(HOST_PEER, yes)).is_empty());
             let _ = update_app(&mut app, linked(Heard::Hands(Hands::OfferedMe)));
+            assert_eq!(asks(&app), None);
+            let _ = update_app(&mut app, rest(&gone).unwrap());
             let effects = update_app(&mut app, answered(HOST_PEER, yes));
             assert!(effects.contains(&Effect::Room(Command::Host(yes))));
             assert_eq!(asks(&app), None);
