@@ -6,7 +6,11 @@
   "icon": {
     "windows": "icon.png",
     "linux": "icon.png",
-    "android": "icon-android.png"
+    "android": {
+      "foreground": "icon-android.png",
+      "background": "#0D0E10",
+      "monochrome": "icon-android-monochrome.png"
+    }
   },
   "appearance": "dark",
   "theme": "themes/dark-modern.json",
