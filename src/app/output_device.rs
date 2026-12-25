@@ -65,18 +65,6 @@ impl State {
         self.opened.as_ref()
     }
 
-    /// What the output that plays is called: as the list has it.
-    pub(super) fn called(&self) -> &str {
-        let Some(opened) = &self.opened else {
-            return SYSTEM_DEFAULT;
-        };
-        match (&opened.chosen, &self.chosen) {
-            (None, _) => SYSTEM_DEFAULT,
-            (Some(id), Some(chosen)) if *id == chosen.id => &chosen.name,
-            (Some(id), _) => opened.device.as_deref().unwrap_or(id),
-        }
-    }
-
     /// The devices to choose from: the ones there are, and the chosen one
     /// also while it is not there.
     pub(super) fn offered(&self) -> Vec<Device> {
@@ -321,10 +309,8 @@ mod tests {
         // two songs no longer overlap: it plays on where it was until then.
         assert_eq!(app.output_device.note(), None);
         assert!(app.output_device.opened().is_some_and(|opened| opened.chosen.is_none()));
-        assert_eq!(app.output_device.called(), SYSTEM_DEFAULT);
         let _ = app_update(&mut app, told(Some("b")));
         assert_eq!(app.output_device.note(), None);
-        assert_eq!(app.output_device.called(), "Headphones");
 
         // Gone in a pause, of which the player tells nothing.
         assert_eq!(send(&mut app, Message::Listed(Some(vec![speakers]))), []);
@@ -336,7 +322,6 @@ mod tests {
             [Effect::ListOutputDevices]
         );
         assert_eq!(app.output_device.note(), missing);
-        assert_eq!(app.output_device.called(), SYSTEM_DEFAULT);
 
         // Back, it plays from the next track or Play on.
         let _ = send(&mut app, Message::Listed(Some(both.clone())));
