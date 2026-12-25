@@ -32,6 +32,11 @@ pub(crate) enum Field {
     /// What the file is coded as ([`Track::format`]).
     Format,
     Year,
+    /// How many stars the user gave it. One without any has none of them:
+    /// a condition finds it when it asks from 0 on.
+    Rating,
+    /// It is one of the user's favourites.
+    Favourite,
     /// How many times it was listened to.
     Plays,
     /// How long it is, in whole seconds.
@@ -49,10 +54,12 @@ pub(crate) enum Kind {
     Text,
     Number,
     Time,
+    /// It is so or not.
+    Flag,
 }
 
 impl Field {
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 13] = [
         Self::Artist,
         Self::AlbumArtist,
         Self::Album,
@@ -60,6 +67,8 @@ impl Field {
         Self::Genre,
         Self::Format,
         Self::Year,
+        Self::Rating,
+        Self::Favourite,
         Self::Plays,
         Self::Length,
         Self::LastPlayed,
@@ -74,7 +83,8 @@ impl Field {
             | Self::Title
             | Self::Genre
             | Self::Format => Kind::Text,
-            Self::Year | Self::Plays | Self::Length => Kind::Number,
+            Self::Year | Self::Rating | Self::Plays | Self::Length => Kind::Number,
+            Self::Favourite => Kind::Flag,
             Self::LastPlayed | Self::FileChanged => Kind::Time,
         }
     }
@@ -89,6 +99,8 @@ impl Field {
             Self::Genre => "genre",
             Self::Format => "format",
             Self::Year => "year",
+            Self::Rating => "rating",
+            Self::Favourite => "favourite",
             Self::Plays => "plays",
             Self::Length => "length",
             Self::LastPlayed => "last-played",
@@ -112,6 +124,7 @@ impl Field {
     fn number(self, track: &Track) -> Option<u32> {
         match self {
             Self::Year => track.year,
+            Self::Rating => Some(track.opinion.rating.value.map_or(0, |rating| rating.stars().into())),
             Self::Plays => Some(track.play_count),
             // As the lists show it.
             Self::Length => track
@@ -156,6 +169,8 @@ pub(crate) enum Test {
     },
     /// It never was.
     Never,
+    /// It is so.
+    Yes,
 }
 
 impl Test {
@@ -164,6 +179,7 @@ impl Test {
             Self::Has(_) | Self::Is(_) => Kind::Text,
             Self::Between { .. } => Kind::Number,
             Self::Within(_) | Self::Before(_) | Self::Dates { .. } | Self::Never => Kind::Time,
+            Self::Yes => Kind::Flag,
         }
     }
 }
@@ -239,6 +255,7 @@ impl Condition {
                 put("last", last.as_ref().map(day).into());
             }
             Test::Never => put("never", true.into()),
+            Test::Yes => put("yes", true.into()),
         }
         Value::Object(value)
     }
@@ -280,6 +297,8 @@ impl Condition {
             }
         } else if value["never"] == true {
             Test::Never
+        } else if value["yes"] == true {
+            Test::Yes
         } else {
             return None;
         };
@@ -309,6 +328,7 @@ enum ReadyTest {
     /// In milliseconds since 1970: from the first, before the second.
     Times(i64, i64),
     Never,
+    Yes,
 }
 
 impl Sieve {
@@ -324,7 +344,9 @@ impl Sieve {
                     Test::Has(text) => ReadyTest::Has(Words::of(text)),
                     Test::Is(text) => ReadyTest::Is(Words::of(text)),
                     Test::Between { least, most } => {
-                        ReadyTest::Between(least.unwrap_or(0), most.unwrap_or(u32::MAX))
+                        // Two stars or fewer are one or two.
+                        let lowest = u32::from(condition.field == Field::Rating);
+                        ReadyTest::Between(least.unwrap_or(lowest), most.unwrap_or(u32::MAX))
                     }
                     // A clock that was set back leaves files changed in
                     // what is the future now: lately, all the same.
@@ -335,6 +357,7 @@ impl Sieve {
                         last.and_then(|day| day.succ_opt()).map_or(i64::MAX, starts),
                     ),
                     Test::Never => ReadyTest::Never,
+                    Test::Yes => ReadyTest::Yes,
                 },
             }
         });
@@ -369,11 +392,9 @@ impl Sieve {
         })
     }
 
-    /// Whether what it lets through changes as songs are listened to.
-    pub(crate) fn follows_plays(&self) -> bool {
-        self.conditions
-            .iter()
-            .any(|condition| matches!(condition.field, Field::Plays | Field::LastPlayed))
+    /// Whether what it lets through changes with any of `fields`.
+    pub(crate) fn follows(&self, fields: &[Field]) -> bool {
+        self.conditions.iter().any(|condition| fields.contains(&condition.field))
     }
 }
 
@@ -398,6 +419,7 @@ impl Ready {
             ReadyTest::Never => {
                 field == Field::LastPlayed && track.last_played_ms.is_none() && track.play_count == 0
             }
+            ReadyTest::Yes => field == Field::Favourite && track.opinion.favourite.value,
         };
         holds != self.not
     }
@@ -415,6 +437,7 @@ fn starts_ms(local: NaiveDateTime) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::Rating;
     use crate::library::track::Metadata;
     use crate::library::track::tests::track_at;
 
@@ -502,6 +525,23 @@ mod tests {
     }
 
     #[test]
+    fn a_song_without_stars_is_found_only_when_asked_from_none_on() {
+        let mut track = song(|_| {});
+        let rated = |least: Option<u32>, most: Option<u32>, track: &Track| {
+            lets(Field::Rating, between(least, most), track)
+        };
+        assert!(rated(Some(0), Some(0), &track) && rated(Some(0), Some(2), &track));
+        assert!(!rated(None, Some(2), &track) && !rated(Some(1), None, &track));
+        track.opinion.rating.value = Rating::of(2);
+        assert!(rated(None, Some(2), &track) && rated(Some(2), None, &track));
+        assert!(!rated(Some(0), Some(0), &track) && !rated(Some(3), None, &track));
+
+        assert!(!lets(Field::Favourite, Test::Yes, &track));
+        track.opinion.favourite.value = true;
+        assert!(lets(Field::Favourite, Test::Yes, &track));
+    }
+
+    #[test]
     fn times_are_told_from_now_and_by_the_days_here() {
         let mut track = song(|_| {});
         track.last_played_ms = Some(NOW.utc_ms - 10 * DAY_MS);
@@ -561,6 +601,8 @@ mod tests {
             (Field::Year, between(1_990, None)),
             (Field::Plays, between(None, 0)),
             (Field::Length, between(None, None)),
+            (Field::Rating, between(4, 5)),
+            (Field::Favourite, Test::Yes),
             (Field::LastPlayed, Test::Within(30)),
             (Field::LastPlayed, Test::Never),
             (Field::FileChanged, Test::Before(7)),

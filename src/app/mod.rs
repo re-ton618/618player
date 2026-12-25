@@ -23,6 +23,7 @@ mod media_session;
 mod mixes_tab;
 mod mobile;
 mod mornye;
+mod opinions;
 #[cfg_attr(
     target_os = "android",
     allow(dead_code, reason = "a phone's system switches its outputs")
@@ -59,6 +60,7 @@ use nsh_core::geometry::{Points, Size};
 use nsh_core::prelude::SharedString;
 
 use crate::audio;
+use crate::library::rules::Field;
 use crate::library::{
     Catalog, Folder, LibraryCommand, LibraryEvent, Listen, Moment, Period, SortColumn,
     SortDirection, Track,
@@ -609,6 +611,8 @@ enum Message {
     FileDeleted(i64),
     /// The Duplicates tab was used, or what it asked for came back.
     Duplicates(duplicates::Message),
+    /// What the user thinks of tracks was said: a favourite, or stars.
+    Opinions(opinions::Message),
     /// Looking up lyrics was turned on or off (the Settings tab), or what
     /// it asked for came back.
     LyricsLookup(lyrics_lookup::Message),
@@ -961,6 +965,7 @@ impl Model {
                     effects.extend(room::take_in(self));
                     return effects;
                 }
+                LibraryEvent::Opinions(told) => opinions::take(self, &told),
                 LibraryEvent::Folders(folders) => {
                     self.folders = folders;
                     self.folder_tab.library_changed();
@@ -1710,6 +1715,7 @@ impl Model {
             }
             Message::FileDeleted(track_id) => return self.file_deleted(track_id),
             Message::Duplicates(message) => return duplicates::update(self, message),
+            Message::Opinions(message) => return opinions::update(self, message),
             Message::LyricsLookup(message) => return lyrics_lookup::update(self, message),
             Message::TagEditor(message) => return tag_editor::update(self, message),
             Message::TagSaves(message) => return tag_saves::update(self, message),
@@ -2261,7 +2267,19 @@ impl Model {
         if known.last_played_ms > track.last_played_ms {
             track.last_played_ms = known.last_played_ms;
         }
+        // Nor does it take back what was said of the track since.
+        let latest = track.opinion.latest(self.tracks[position].opinion);
+        if latest != track.opinion {
+            track.opinion = latest;
+        }
         self.tracks[position] = track;
+    }
+
+    /// The track of this id, whether its file is there or not.
+    fn track(&self, track_id: i64) -> Option<&Track> {
+        self.track_positions
+            .get(&track_id)
+            .map(|&position| &self.tracks[position])
     }
 
     /// Where the track of this id is in `tracks`, when its file is there.
@@ -2514,7 +2532,13 @@ impl Model {
     /// that is searched when the search asks for it.
     fn plays_changed(&mut self) {
         self.mark_stale(Listing::MostPlayed);
-        if crate::library::Search::of(&self.search_query).follows_plays() {
+        self.search_follows(&[Field::Plays, Field::LastPlayed]);
+    }
+
+    /// Something of `fields` changed: all that is searched is behind when
+    /// the search asks for it.
+    fn search_follows(&mut self, fields: &[Field]) {
+        if crate::library::Search::of(&self.search_query).follows(fields) {
             self.mark_searched_stale();
         }
     }
@@ -4814,8 +4838,8 @@ mod tests {
             assert_eq!(room::added_by(app).as_deref(), Some(by));
             let details = view::current_details(app).unwrap();
             assert_eq!(details.added.as_deref(), Some(format!("Added by {by}").as_str()));
-            let (song, adder) = room::hosted(app).unwrap();
-            assert_eq!((song.title.as_str(), adder.as_deref()), ("Track 005", Some(by)));
+            let row = room::hosted(app).unwrap();
+            assert_eq!((row.song.title.as_str(), row.by.as_deref()), ("Track 005", Some(by)));
             told(&effects).unwrap()
         };
         let member = |id, name: &str| Some(Member { id: Some(id), name: name.to_owned() });

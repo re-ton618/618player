@@ -266,8 +266,10 @@ fn completions(tracks: &[Track], typed: &str) -> Vec<Offer> {
             .iter()
             .filter(|filter| !word.is_empty() && filter.begins(word))
             .map(|filter| {
-                let label = format!("{}:", filter.name);
-                let text = format!("{before}{label}");
+                // One that says all without a value is done.
+                let (colon, space) = if filter.alone() { ("", " ") } else { (":", "") };
+                let label = format!("{}{colon}", filter.name);
+                let text = format!("{before}{label}{space}");
                 Offer::types(label, filter.finds, text)
             })
             .collect(),
@@ -321,6 +323,13 @@ fn known(field: Field, tracks: &[Track]) -> Vec<(String, String)> {
                 .map(|decade| (format!("{decade}0-{decade}9"), format!("{decade}0s")))
                 .collect()
         }
+        Field::Rating => fixed(&[
+            ("5", "5 stars"),
+            (">=4", "4 stars or more"),
+            (">=3", "3 stars or more"),
+            ("<=2", "2 stars or fewer"),
+            ("0", "Not rated"),
+        ]),
         Field::Plays => fixed(&[
             ("0", "Never played"),
             (">10", "More than 10 times"),
@@ -391,8 +400,8 @@ mod tests {
     use nsh_core::prelude::px;
 
     use super::*;
-    use crate::app::update as update_app;
-    use crate::library::{LibraryEvent, test_track, test_update};
+    use crate::app::{opinions, update as update_app};
+    use crate::library::{LibraryEvent, Rating, test_track, test_update};
 
     fn song(id: i64, artist: &str, genre: &str, year: u32) -> Track {
         let mut track = test_track(id, PathBuf::from(format!("/music/{id}.flac")), None);
@@ -562,6 +571,30 @@ mod tests {
         let _ = type_in(&mut app, "nothing begins so");
         let _ = update_app(&mut app, AppMessage::Bar(Message::Stepped { forward: true }));
         assert_eq!(app.bar.at(), None);
+    }
+
+    #[test]
+    fn a_list_filtered_by_what_is_thought_of_songs_follows_it() {
+        let mut app = app();
+        let _ = type_in(&mut app, "song -fa");
+        let _ = take(&mut app, "fav");
+        assert_eq!((text(&app), listed(&app)), ("song -fav ", vec![1, 2, 3, 4]));
+        assert!(labels(&app).is_empty());
+        let say = |app: &mut Model, message| {
+            let _ = update_app(app, AppMessage::Opinions(message));
+            app.sync_listings();
+        };
+        let loved = opinions::Message::FavouriteChosen { tracks: vec![2], favourite: true };
+        say(&mut app, loved);
+        assert_eq!(listed(&app), [1, 3, 4]);
+
+        let _ = type_in(&mut app, "rating:4");
+        assert_eq!(labels(&app), ["4 stars or more"]);
+        let _ = take(&mut app, "4 stars or more");
+        assert!(listed(&app).is_empty());
+        let rated = opinions::Message::RatingChosen { tracks: vec![3], rating: Rating::of(5) };
+        say(&mut app, rated);
+        assert_eq!(listed(&app), [3]);
     }
 
     #[test]

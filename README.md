@@ -96,6 +96,22 @@ and changes any single key. These are the Omarchy ones:
 | Space, Ctrl+← and →, Shift+← and → | Play or pause, previous and next, back and forward 5 seconds |
 | Ctrl+↑ and ↓, Ctrl+S, Ctrl+R, Ctrl+F | Volume, shuffle, repeat, search (Enter goes back to the pane) |
 
+## Search
+
+Words find songs by any tag or the path. Filters narrow it down, and are
+offered as you type:
+
+```text
+artist:bjork year:1990-1999 genre:"post rock" rating:>=4 fav -live
+```
+
+- `artist`, `albumartist`, `album`, `title`, `genre` and `format` ask for text, or for all of it with `=`: `genre:=rock`.
+- `year`, `rating`, `plays` and `length` take `5`, `>5`, `<=5` or `5-10`: `length:>5:00`.
+- `played` and `changed` (the file) take `7d`, `>1y`, `today`, `never` or a date: `played:2024-05`.
+- `fav` finds favourites, and a minus leaves out what follows it.
+
+A `>` runs commands instead: `>stats`, `>theme nord`, or anything the keys do.
+
 ## Install
 
 Every release has its builds on

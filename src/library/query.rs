@@ -1,14 +1,15 @@
 //! What is typed into a search: words, and filters among them.
 //!
 //! ```text
-//! artist:bjork year:1990-1999 genre:"post rock" -live plays:0
+//! artist:bjork year:1990-1999 genre:"post rock" rating:>=4 fav -live
 //! ```
 //!
 //! Words that follow one another are looked for as they are typed, one
 //! after the other in one tag ([`Words`]). A filter asks one field
 //! ([`Field`]) for text, a number or a time, and everything typed has to
 //! hold. A minus before a word or a filter leaves out what it finds. A name
-//! before a colon that is no filter's is a word like any other.
+//! before a colon that is no filter's is a word like any other; `fav` is a
+//! filter without one, and in quotes a word.
 //!
 //! A list is searched at every key, so what is not typed to its end holds
 //! back nothing: `artist:` alone finds everything, and `year:199` the
@@ -33,12 +34,14 @@ pub(crate) struct Filter {
 }
 
 /// Every filter, in the order they are offered.
-pub(crate) const FILTERS: [Filter; 11] = [
+pub(crate) const FILTERS: [Filter; 13] = [
     filter("artist", &[], Field::Artist, "By an artist"),
     filter("album", &[], Field::Album, "Of an album"),
     filter("title", &[], Field::Title, "By its title"),
     filter("genre", &[], Field::Genre, "Of a genre"),
     filter("year", &[], Field::Year, "From a year or some years"),
+    filter("rating", &["stars"], Field::Rating, "With so many stars"),
+    filter("fav", &["favourite", "favorite"], Field::Favourite, "A favourite"),
     filter("plays", &[], Field::Plays, "Listened to so often"),
     filter("played", &["lastplayed", "last-played"], Field::LastPlayed, "Last played then"),
     filter("changed", &["filechanged", "file-changed"], Field::FileChanged, "File changed then"),
@@ -67,6 +70,11 @@ impl Filter {
             let mut names = [filter.name].into_iter().chain(filter.also.iter().copied());
             names.any(|known| known.eq_ignore_ascii_case(name))
         })
+    }
+
+    /// Whether it says all without a value.
+    pub(crate) fn alone(&self) -> bool {
+        self.field.kind() == Kind::Flag
     }
 
     /// Whether `name` is the beginning of what it is called.
@@ -110,7 +118,12 @@ fn tokens(typed: &str) -> Vec<Token<'_>> {
         let word = until_space(&typed[from..]);
         let named = word
             .split_once(':')
-            .and_then(|(name, _)| Some((name.len() + 1, Filter::called(name)?)));
+            .and_then(|(name, _)| Some((name.len() + 1, Filter::called(name)?)))
+            .or_else(|| {
+                // By its short name alone: "favorite" is in titles.
+                let alone = |filter: &&Filter| filter.alone() && filter.name.eq_ignore_ascii_case(word);
+                Some((word.len(), FILTERS.iter().find(alone)?))
+            });
         let (filter, value) = match named {
             Some((name, filter)) => (Some(filter), from + name),
             None => (None, from),
@@ -278,15 +291,16 @@ impl Search {
         self.filters.as_ref().is_none_or(|filters| filters.lets_name(field, name))
     }
 
-    /// Whether what it finds changes as songs are listened to.
-    pub(crate) fn follows_plays(&self) -> bool {
-        self.filters.as_ref().is_some_and(Sieve::follows_plays)
+    /// Whether what it finds changes with any of `fields`.
+    pub(crate) fn follows(&self, fields: &[Field]) -> bool {
+        self.filters.as_ref().is_some_and(|filters| filters.follows(fields))
     }
 }
 
 /// What a filter asks for; nothing while its value says nothing yet.
 fn condition(filter: &Filter, token: &Token<'_>, now: Moment) -> Option<Condition> {
     let text = token.text.trim();
+    let mut not = token.not;
     let test = match filter.field.kind() {
         Kind::Text if text.is_empty() => return None,
         Kind::Text if token.whole => Test::Is(text.to_owned()),
@@ -301,10 +315,18 @@ fn condition(filter: &Filter, token: &Token<'_>, now: Moment) -> Option<Conditio
             Test::Between { least, most }
         }
         Kind::Time => time(text, now)?,
+        Kind::Flag => {
+            match text.to_ascii_lowercase().as_str() {
+                "" | "yes" => {}
+                "no" => not = !not,
+                _ => return None,
+            }
+            Test::Yes
+        }
     };
     Some(Condition {
         field: filter.field,
-        not: token.not,
+        not,
         test,
     })
 }
@@ -482,6 +504,7 @@ fn digits(text: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::Rating;
     use crate::library::track::Metadata;
     use crate::library::track::tests::track_at;
 
@@ -515,6 +538,9 @@ mod tests {
             song(5, "Re: Hunter", "Dido", "Pop", 1999),
         ];
         songs[3].play_count = 12;
+        songs[0].opinion.rating.value = Rating::of(5);
+        songs[3].opinion.rating.value = Rating::of(2);
+        songs[1].opinion.favourite.value = true;
         songs
     }
 
@@ -549,6 +575,24 @@ mod tests {
     }
 
     #[test]
+    fn stars_and_favourites_are_asked_for() {
+        assert_eq!(found("rating:5"), [1]);
+        assert_eq!(found("rating:>=2"), [1, 4]);
+        // Few stars are not none.
+        assert_eq!(found("stars:<=4"), [4]);
+        assert_eq!(found("rating:0"), [2, 3, 5]);
+        assert_eq!(found("-rating:5"), [2, 3, 4, 5]);
+        for favourites in ["fav", "FAV year:1999", "fav:", "fav:yes", "favourite:yes", "-fav:no"] {
+            assert_eq!(found(favourites), [2], "{favourites}");
+        }
+        assert_eq!(found("-fav hunter"), [1, 3, 5]);
+        assert_eq!(found("hunter favorite:no"), [1, 3, 5]);
+        // On its way to another word, or in quotes, it is a word.
+        assert!(found("favo").is_empty() && found("\"fav\"").is_empty());
+        assert!(found("favourite").is_empty());
+    }
+
+    #[test]
     fn a_minus_leaves_out_a_word_a_phrase_or_a_filter() {
         assert_eq!(found("hunter -live"), [1, 5]);
         assert_eq!(found("-artist:bjork -genre:pop"), [2, 4]);
@@ -577,7 +621,7 @@ mod tests {
         for typed in [
             "artist:", "-artist:", "artist:\"", "genre:=", "year:", "year:>", "year:>=", "year:x",
             "plays:<", "plays:-", "played:", "played:x", "played:>", "length:>", "-", "\"", "-\"",
-            "length::", "changed:20x",
+            "length::", "changed:20x", "rating:", "rating:>", "rating:x", "fav:x",
         ] {
             assert_eq!(found(typed).len(), all, "{typed}");
         }
@@ -665,9 +709,9 @@ mod tests {
         assert!(!Search::at("-rock", NOW).finds_in("Pop"));
         assert!(Search::at("anything", NOW).lets_name(Field::Genre, "Pop"));
 
-        assert!(Search::at("hunter plays:0", NOW).follows_plays());
-        assert!(Search::at("played:7d", NOW).follows_plays());
-        assert!(!Search::at("plays year:1999", NOW).follows_plays());
+        let follows = |typed: &str| Search::at(typed, NOW).follows(&[Field::Plays, Field::LastPlayed]);
+        assert!(follows("hunter plays:0") && follows("played:7d"));
+        assert!(!follows("plays year:1999"));
     }
 
     #[test]

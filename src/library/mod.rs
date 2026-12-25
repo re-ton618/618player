@@ -23,6 +23,7 @@ mod lyrics;
 pub(crate) mod m3u;
 mod metadata;
 mod migrations;
+mod opinion;
 /// The day's mixes, made of the library, the listens and the analysis.
 pub(crate) mod mixes;
 mod query;
@@ -64,6 +65,9 @@ pub(crate) use leveling::{Gains, Leveling};
 pub(crate) use listens::{Listen, ListenEnd, Moment};
 pub(crate) use scanner::modified_ns;
 pub(crate) use mixes::{Awaited, Mix, Mixes, Rule};
+pub(crate) use opinion::{Opinion, Rating};
+#[cfg(test)]
+pub(crate) use opinion::Said;
 pub(crate) use query::{FILTERS, Search, Typing, quoted, unfinished};
 pub(crate) use service::Library;
 pub(crate) use stats::{Bar, Entry, Period, Report};
@@ -128,6 +132,9 @@ pub(crate) enum LibraryCommand {
     /// The first word of it that says it counted counts a play of its
     /// track.
     RecordListen(Listen),
+    /// Keeps what the user said of these tracks, each of the two (a
+    /// favourite, the rating) where it is the later word.
+    KeepOpinions(Vec<(i64, Opinion)>),
     /// Works out the listening stats of the period, told back as
     /// [`LibraryEvent::Stats`].
     Stats(Period),
@@ -246,6 +253,9 @@ pub(crate) enum LibraryEvent {
     Changed(Vec<Track>),
     /// Tracks whose tags were just read.
     MetadataBatch(Vec<Track>),
+    /// What is thought of these tracks now, for another reason than the
+    /// app having said it of them: copies of a song were merged.
+    Opinions(Vec<(i64, Opinion)>),
     /// Every playlist, by name: at once, and whenever one changes.
     Playlists(Vec<Playlist>),
     /// The playlist of a [`LibraryCommand::ImportPlaylist`] was made, or why
