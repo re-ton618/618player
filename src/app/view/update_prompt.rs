@@ -5,13 +5,13 @@
 //! a press outside close it and answer nothing; the version's row in
 //! Settings > About opens it again.
 
-use nsh_base::{button, dialog, theme};
+use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
 use crate::platform::updates::{
     Feed, INSTALL_HINT, INSTALLS_ON_QUIT, LATER, State, Step, Then,
 };
-use crate::ui::{self, chrome_accent_button, chrome_text_button, hint};
+use crate::ui::{self, chrome_accent_button, chrome_text_button, hint, tracked_dialog};
 
 const PANEL_WIDTH: f32 = 460.0;
 /// What the panel leaves of the window around it, on a phone.
@@ -235,7 +235,7 @@ fn prompt(feed: Feed) -> impl IntoElement {
         .child(notes)
         .child(buttons);
 
-    dialog()
+    tracked_dialog()
         .animation(ModalAnimation::Fade)
         .label("Software Update")
         .on_cancel(move || feed.dismiss())

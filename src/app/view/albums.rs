@@ -5,7 +5,7 @@
 
 use std::ops::RangeInclusive;
 
-use nsh_base::{button, theme};
+use nsh_base::{button, theme, ButtonElement};
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
@@ -22,7 +22,7 @@ use crate::app::{musicbrainz, tag_editor, Layout, Message};
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
     caption, chrome_button, menu_divider, menu_row, strip, subject_menu,
-    window_panel_leaving, Icon, PanelFit, Tone, SHOW_IN_FOLDER,
+    window_view, Icon, PanelFit, Tone, SHOW_IN_FOLDER,
 };
 
 /// The block under a tile's cover: the album's name over who is on it,
@@ -72,9 +72,83 @@ pub(super) fn columns_in(width: f32, least: f32) -> u32 {
     ((width / least).floor() as u32).max(1)
 }
 
-/// How wide each of `columns` tiles is in `width`: they take all of it.
-pub(super) fn side_in(width: f32, columns: u32) -> f32 {
-    (width / columns.max(1) as f32).max(0.0)
+/// `length` as the screen can draw it: a whole number of its pixels, of
+/// which a point has `ratio`.
+fn on_pixels(length: f32, ratio: f32) -> f32 {
+    (length * ratio).round() / ratio
+}
+
+/// Where the tile in `column` of a row of `columns` in `width` is, and how
+/// wide: how far from the even share of the row its cell is at, and its
+/// width. The tiles take all of the row, and each edge is on a pixel, so
+/// that no tile covers the line of the one before.
+fn on_the_row(width: f32, columns: u32, column: u32, ratio: f32) -> (f32, f32) {
+    let edge = |column: u32| width * column as f32 / columns as f32;
+    let (left, right) = (edge(column), edge(column + 1));
+    let start = on_pixels(left, ratio);
+    (start - left, on_pixels(right, ratio) - start)
+}
+
+/// A grid of tiles that fills the width it is laid out in, each against
+/// the next with only their lines between them.
+#[derive(Clone, Copy)]
+pub(super) struct Grid {
+    width: Signal<f32>,
+    pub(super) columns: Memo<u32>,
+    /// How wide a tile is, give or take a pixel.
+    side: Memo<f32>,
+}
+
+impl Grid {
+    /// A grid of tiles at least `least` wide.
+    pub(super) fn new(least: impl Fn() -> f32 + 'static) -> Self {
+        let width = signal(0.0f32);
+        let columns = computed(move || columns_in(width.get(), least()));
+        let side = computed(move || {
+            on_pixels(width.get() / columns.get() as f32, pixel_ratio())
+        });
+        Self {
+            width,
+            columns,
+            side,
+        }
+    }
+
+    /// It was laid out in `frame`.
+    pub(super) fn laid_out(self, frame: &Bounds<Points>) {
+        self.width.set(frame.size.width.0);
+    }
+
+    /// Whether it was laid out.
+    pub(super) fn measured(self) -> bool {
+        self.width.get() > 0.0
+    }
+
+    /// How tall a tile is that is `extra` taller than wide.
+    pub(super) fn tall(self, extra: f32) -> Points {
+        px(self.side.get() + extra)
+    }
+
+    /// `face` as the tile `at`, `extra` taller than wide. It owns its right
+    /// and bottom lines, the last of a row only its bottom one: that meets
+    /// the tab's own edge.
+    pub(super) fn tile(self, face: ButtonElement, at: Position, extra: f32) -> ButtonElement {
+        let placed = computed(move || {
+            let columns = self.columns.get();
+            let column = at.index() as u32 % columns;
+            let (shift, wide) = on_the_row(self.width.get(), columns, column, pixel_ratio());
+            (shift, wide, column + 1 == columns)
+        });
+        face.ml(move || px(placed.get().0))
+            .w(move || px(placed.get().1))
+            .h(move || self.tall(extra))
+            .border_r(move || {
+                let last = placed.get().2;
+                AbsoluteLength::from(px(if last { 0.0 } else { CHROME_BORDER_WIDTH }))
+            })
+            .border_b_1()
+            .border_color(move || theme().border)
+    }
 }
 
 /// The Albums tab: the albums the search finds, in the order the user
@@ -96,15 +170,12 @@ pub(super) fn albums() -> impl IntoElement {
             Some("No albums match the search.")
         }
     });
-    let width = signal(0.0f32);
-    let measured = computed(move || width.get() > 0.0);
-    let columns = computed(move || columns_in(width.get(), least_side(size.get())));
-    let side = computed(move || side_in(width.get(), columns.get()));
+    let grid = Grid::new(move || least_side(size.get()));
 
     view()
         .flex_1()
         .min_h(px(0.0))
-        .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))
+        .on_layout(move |frame: &Bounds<Points>| grid.laid_out(frame))
         .child(dynamic(move || match notice.get() {
             Some(said) => strip(said)
                 .border_b_1()
@@ -112,13 +183,13 @@ pub(super) fn albums() -> impl IntoElement {
                 .into_element(),
             None => view().into_element(),
         }))
-        .child(when(measured, move || {
+        .child(when(move || grid.measured(), move || {
             list(
                 move || count.get(),
-                move |at| tile(store, at, side, columns),
+                move |at| tile(store, at, grid),
             )
-            .columns(move || columns.get())
-            .estimated_item_size(move || px(side.get() + TILE_EXTRA))
+            .columns(move || grid.columns.get())
+            .estimated_item_size(move || grid.tall(TILE_EXTRA))
             .on_prefetch(move |tiles: &RangeInclusive<usize>| {
                 store.prefetch_album_covers(|model| {
                     let shown = model.albums.tiles();
@@ -134,13 +205,11 @@ pub(super) fn albums() -> impl IntoElement {
         }))
 }
 
-/// A cell of the grid: it shows whichever album it is given. A tile
-/// `side` wide that owns its right and bottom lines, the last of a row of
-/// `columns` only its bottom one: the album's cover, square, over its name
-/// and, in smaller muted text, who is on it, each cut to a line. The album
+/// A cell of the `grid`: it shows whichever album it is given. A tile: the
+/// album's cover, square, over its name and, in smaller muted text, who is on it, each cut to a line. The album
 /// that plays has its name in the accent. A press opens it; the secondary
 /// button opens the menu that plays or queues it, or shows its folder.
-fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl IntoElement {
+fn tile(store: Store, at: Position, grid: Grid) -> impl IntoElement {
     let shown = store.select(move |model| model.albums.tiles().get(at.index()).cloned());
     let playing = store.select(move |model| {
         let album = model.albums.tiles().get(at.index());
@@ -209,17 +278,8 @@ fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl
                 .text_color(move || theme().muted_foreground),
         );
 
-    // The last tile of a row meets the tab's own edge.
-    let right_line = move || {
-        let last = (at.index() as u32 + 1).is_multiple_of(columns.get().max(1));
-        AbsoluteLength::from(px(if last { 0.0 } else { CHROME_BORDER_WIDTH }))
-    };
-    let face = button()
-        .w_full()
-        .h(move || px(side.get() + TILE_EXTRA))
-        .border_r(right_line)
-        .border_b_1()
-        .border_color(border)
+    let face = grid
+        .tile(button(), at, TILE_EXTRA)
         .transition_colors()
         .style_when(playing, |s| s.bg(move || theme().card))
         .hover(|s| s.bg(move || theme().card))
@@ -315,7 +375,7 @@ pub(super) fn overlay(
     };
     // Escape and a phone's Back let go of what is selected first.
     let cancel = move || leave_or(store, listing, close);
-    window_panel_leaving(labels, cancel, close, most, panel)
+    window_view(labels, cancel, close, most, panel)
 }
 
 /// What the open album tells of itself, on `card` with its bottom line:
@@ -508,9 +568,25 @@ mod tests {
         let fits = |columns: f32| columns * least;
         assert_eq!(columns_in(fits(3.0), least), 3);
         assert_eq!(columns_in(fits(3.0) - 1.0, least), 2);
-        assert_eq!(side_in(fits(3.0), 3), least);
-        // The room left over is the tiles'.
-        assert!(side_in(fits(3.0) + 30.0, 3) > least);
         assert!(least_side(Size::Small) < least && least < least_side(Size::Large));
+    }
+
+    #[test]
+    fn the_tiles_of_a_row_share_it_and_every_line_is_on_a_pixel() {
+        for (width, columns, ratio) in
+            [(1_582.0, 9, 1.0), (1_000.0, 3, 1.0), (411.5, 2, 2.625), (1_333.0, 7, 1.25)]
+        {
+            let mut end = 0.0;
+            for column in 0..columns {
+                let (shift, wide) = on_the_row(width, columns, column, ratio);
+                let cell = width * column as f32 / columns as f32;
+                // Where the one before ended.
+                assert!((cell + shift - end).abs() < 0.01, "{width}: {column}");
+                end = cell + shift + wide;
+                assert!((end * ratio - (end * ratio).round()).abs() < 0.01, "{width}: {column}");
+                assert!((wide - width / columns as f32).abs() <= 1.0 / ratio + 0.01);
+            }
+            assert!((end - width).abs() <= 0.5 / ratio + 0.01);
+        }
     }
 }

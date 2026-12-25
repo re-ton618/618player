@@ -136,6 +136,28 @@ impl JoinLink {
     }
 }
 
+/// The invite in what was pasted where a room is joined: a link to it or its
+/// join code, alone or in a message, which may have broken the code over
+/// lines. Why the link in it is none to a room, when it has one; no reason
+/// when it has nothing of the kind.
+pub(in crate::app) fn pasted(text: &str) -> Result<Invite, Option<Refusal>> {
+    let start = text.char_indices().map(|(at, _)| at).find(|&at| {
+        text.get(at..at + START.len()).is_some_and(|start| start.eq_ignore_ascii_case(START))
+    });
+    let link = start.map(|at| {
+        let ends = |c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"');
+        let link = text[at..].split(ends).next().unwrap_or_default();
+        JoinLink::read(link)
+    });
+    let refusal = match link {
+        Some(Ok(link)) => return Ok(link.invite),
+        Some(Err(refusal)) => Some(refusal),
+        None => None,
+    };
+    // The code itself is as good, however what is around it is written.
+    Invite::find(text).ok_or(refusal)
+}
+
 /// As [`JoinLink::read`] reads it.
 impl fmt::Display for JoinLink {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -347,5 +369,35 @@ mod tests {
     fn what_is_logged_of_a_link_never_has_its_secret() {
         let link = JoinLink::new(invite(), "Alex");
         assert_eq!(format!("{link:?}"), r#"JoinLink { invite: Invite(..), host: Some("Alex") }"#);
+    }
+
+    #[test]
+    fn a_link_or_a_code_is_found_in_what_was_pasted() {
+        let invite = crate::platform::room::test_invite();
+        let (code, link) = (invite.to_string(), JoinLink::new(invite.clone(), "Ada B").to_string());
+        let (one, two) = code.split_at(70);
+        for text in [
+            code.clone(),
+            link.clone(),
+            format!("  {code}\n"),
+            format!("\n{link}  "),
+            format!("{one}\n  {two}"),
+            format!("Join me: {link} see you there"),
+            format!("Join me: <{link}>, or paste {code}."),
+            format!("here ({code})!"),
+            format!("Ünï \u{1f525} {}", code.to_uppercase()),
+            // A link that was cut or broken has its code all the same.
+            format!("player618://join/1?host=Ada&room={one}\n{two}"),
+            format!("({}).", link.split('&').next().unwrap()),
+        ] {
+            assert_eq!(pasted(&text), Ok(invite.clone()), "{text}");
+        }
+        assert_eq!(pasted("see you there"), Err(None));
+        assert_eq!(pasted(""), Err(None));
+        assert_eq!(pasted(&code[..code.len() - 1]), Err(None));
+        // One digit too many is no code, and not one cut short either.
+        assert_eq!(pasted(&format!("{code}0")), Err(None));
+        assert_eq!(pasted("player618://join/9?x=1"), Err(Some(Refusal::Newer)));
+        assert_eq!(pasted("player618://join/1?room=618room1-12"), Err(Some(Refusal::Invite)));
     }
 }

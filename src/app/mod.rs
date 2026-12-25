@@ -2313,7 +2313,8 @@ impl Model {
     /// is, and nobody is called to answer for that.
     fn hear_room(&mut self, event: crate::platform::room::Event) -> Vec<Effect> {
         let friend = friends::lets_in(self, &event);
-        let mut effects = self.room.update(room::Message::Linked(event));
+        let mut effects = friends::sees_gone(self, &event);
+        effects.extend(self.room.update(room::Message::Linked(event)));
         friends::recognise(self);
         let waits = |peer: &u64| self.room.asking().iter().any(|person| person.id == *peer);
         if let Some(peer) = friend.filter(waits) {

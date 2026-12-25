@@ -1,7 +1,7 @@
 //! The rows of a form and the cells in them: a name in a fixed column,
 //! then cells that fill the rest, each with its left edge.
 
-use nsh_base::{theme, ButtonElement};
+use nsh_base::{theme, ButtonElement, Input};
 use nsh_core::prelude::*;
 
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
@@ -202,6 +202,19 @@ pub(crate) fn field<P: IntoReactive<String>>(
     };
     cell.focus_within(|s| s.bg(move || theme().background))
         .child(input)
+}
+
+/// A `field` that is typed in as soon as it opens, over the `value` it has
+/// then: that is selected. GTK is given the value once the field has the
+/// focus, which leaves the caret at its end, so it is selected again when
+/// both are there.
+pub(crate) fn select_once_open(field: Input, value: Memo<String>) -> Input {
+    let at = element_ref();
+    request_animation_frame(move |_| {
+        let end = value.with_untracked(|value| value.encode_utf16().count());
+        at.set_selection(0, end as u32);
+    });
+    field.value(value).element_ref(&at).auto_focus(true).select_text_on_focus(true)
 }
 
 /// The title of a section of a page: 28 and its bottom line on `card`, a

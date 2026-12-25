@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use iroh::{Endpoint, EndpointId};
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{broadcast, Mutex, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -67,14 +67,23 @@ struct Watched {
     due: Instant,
     /// It is being looked at.
     looking: bool,
+    /// What the look at it comes to is of before it was found to have no
+    /// room open.
+    stale: bool,
     open: Option<Invite>,
     missed: u32,
     dead: Option<Dead>,
 }
 
 /// Looks for the rooms of the friends in `book` until it is stopped, and
-/// tells what it sees.
-pub(super) async fn look(book: Book, board: Board, tell: UnboundedSender<Event>) {
+/// tells what it sees. A friend heard of by `unseen` has no room open after
+/// all, whatever was seen.
+pub(super) async fn look(
+    book: Book,
+    board: Board,
+    tell: UnboundedSender<Event>,
+    mut unseen: broadcast::Receiver<FriendId>,
+) {
     let mut changes = book.changes();
     let mut watched: HashMap<FriendId, Watched> = HashMap::new();
     let mut looks: JoinSet<(FriendId, Option<EndpointId>, Seen)> = JoinSet::new();
@@ -98,6 +107,7 @@ pub(super) async fn look(book: Book, board: Board, tell: UnboundedSender<Event>)
             let watched = watched.entry(friend.id()).or_insert_with(|| Watched {
                 due: now + part_of(FIRST_LOOK),
                 looking: false,
+                stale: false,
                 open: None,
                 missed: 0,
                 dead: None,
@@ -129,6 +139,11 @@ pub(super) async fn look(book: Book, board: Board, tell: UnboundedSender<Event>)
                     return;
                 }
             }
+            Ok(friend) = unseen.recv() => {
+                if let Some(watched) = watched.get_mut(&friend) {
+                    watched.gone();
+                }
+            }
             () = tokio::time::sleep_until(next.unwrap_or(now)), if next.is_some() => {}
             Some(looked) = looks.join_next() => {
                 let Ok((id, door, seen)) = looked else { continue };
@@ -138,11 +153,13 @@ pub(super) async fn look(book: Book, board: Board, tell: UnboundedSender<Event>)
                 let friends = book.kept();
                 let Some(watched) = watched.get_mut(&id) else { continue };
                 watched.looking = false;
+                let stale = std::mem::take(&mut watched.stale);
                 if let Some(door) = door {
                     watched.knocked(door, &seen, Instant::now());
                 }
                 watched.due = Instant::now() + wait(&friends, id, seconds());
-                if let Some(event) = watched.take(id, seen)
+                if !stale
+                    && let Some(event) = watched.take(id, seen)
                     && tell.send(event).is_err()
                 {
                     return;
@@ -153,6 +170,12 @@ pub(super) async fn look(book: Book, board: Board, tell: UnboundedSender<Event>)
 }
 
 impl Watched {
+    /// Its room is not there: seen from now on, it is news again.
+    fn gone(&mut self) {
+        (self.open, self.missed) = (None, 0);
+        self.stale = self.looking;
+    }
+
     /// The door that is not knocked at, if it is still the one there is.
     fn left_alone(&self, now: Instant) -> Option<EndpointId> {
         self.dead.as_ref().filter(|dead| now < dead.until).map(|dead| dead.door)
@@ -341,6 +364,7 @@ mod tests {
         let mut watched = Watched {
             due: Instant::now(),
             looking: false,
+            stale: false,
             open: None,
             missed: 0,
             dead: None,
@@ -366,12 +390,38 @@ mod tests {
     }
 
     #[test]
+    fn a_room_found_to_be_gone_is_told_of_again_once_it_is_seen_anew() {
+        let id = FriendId([1; 32]);
+        let mut watched = Watched {
+            due: Instant::now(),
+            looking: true,
+            stale: false,
+            open: Some(test_invite()),
+            missed: 1,
+            dead: None,
+        };
+        watched.gone();
+        assert!(watched.stale, "the look that was on its way tells of before");
+        watched.looking = false;
+        assert_eq!(watched.take(id, Seen::Shut), None);
+        let news = Event::Open {
+            friend: id,
+            invite: test_invite(),
+        };
+        assert_eq!(watched.take(id, Seen::Open(test_invite())), Some(news));
+        watched.gone();
+        watched.gone();
+        assert!(watched.open.is_none());
+    }
+
+    #[test]
     fn a_door_that_does_not_answer_is_left_alone_ever_longer_until_there_is_another() {
         let door = |n: u8| iroh::SecretKey::from_bytes(&[n; 32]).public();
         let mut now = Instant::now();
         let mut watched = Watched {
             due: now,
             looking: false,
+            stale: false,
             open: None,
             missed: 0,
             dead: None,

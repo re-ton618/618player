@@ -34,11 +34,17 @@ pub(super) fn choose(model: &mut Model, seconds: u8) -> Vec<Effect> {
     vec![Effect::SaveCrossfade(seconds)]
 }
 
+/// Whether a room keeps songs from coming in over each other, and with
+/// that the choice from doing anything.
+pub(super) fn off_in_a_room(model: &Model) -> bool {
+    model.room.stage() != room::Stage::Outside
+}
+
 /// What Settings shows of the choice.
 pub(super) fn said(model: &Model) -> String {
     match model.crossfade {
+        _ if off_in_a_room(model) => "Off in a room".to_owned(),
         0 => "Off".to_owned(),
-        _ if model.room.stage() != room::Stage::Outside => "Off in a room".to_owned(),
         seconds => format!("{seconds} s"),
     }
 }
@@ -46,7 +52,7 @@ pub(super) fn said(model: &Model) -> String {
 /// How long `next` is to come in over the end of the track that plays.
 pub(super) fn over_end(model: &Model, next: &Track) -> Duration {
     let overlaps = model.crossfade > 0
-        && model.room.stage() == room::Stage::Outside
+        && !off_in_a_room(model)
         && model.current_track().is_some_and(|current| {
             let album = current.album_identity();
             current.id != next.id
@@ -198,12 +204,18 @@ mod tests {
         let mut app = app();
         assert_eq!(fades(&mut app, 1, 3), 6);
         assert_eq!(said(&app), "6 s");
+        assert!(!off_in_a_room(&app));
         // From when it is being opened.
         let effects = update(&mut app, Message::Room(room::Message::CreatePressed));
         assert_ne!(app.room.stage(), room::Stage::Outside);
         assert_eq!(queued(&effects), Some(("3".to_owned(), 0)));
         assert_eq!(said(&app), "Off in a room");
         assert_eq!(app.crossfade, 6);
+        // Its buttons do nothing there, whatever was chosen.
+        assert!(off_in_a_room(&app));
+        app.crossfade = 0;
+        assert_eq!(said(&app), "Off in a room");
+        app.crossfade = 6;
 
         let effects = update(&mut app, Message::Room(room::Message::LeavePressed));
         assert_eq!(app.room.stage(), room::Stage::Outside);

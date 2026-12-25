@@ -4,13 +4,13 @@
 //! no room. Escape and a press outside say no, and nothing but the cell that
 //! says yes does.
 
-use nsh_base::{button, dialog, theme, ButtonElement};
+use nsh_base::{button, theme, ButtonElement};
 use nsh_core::prelude::*;
 
 use crate::app::links::{Asked, Message as LinksMessage};
 use crate::app::store::{store, Store};
 use crate::app::Message;
-use crate::ui::{chrome_accent_button, chrome_text_button};
+use crate::ui::{chrome_accent_button, chrome_text_button, tracked_dialog};
 
 const PANEL_WIDTH: f32 = 400.0;
 /// What the panel leaves of the window around it, on a phone.
@@ -98,7 +98,7 @@ fn prompt(store: Store, asked: &Asked) -> impl IntoElement {
         .bg(move || theme().background.opacity(BACKDROP_OPACITY))
         .accessibility_label("Cancel")
         .on_press(close);
-    dialog()
+    tracked_dialog()
         .animation(ModalAnimation::Fade)
         .label(title)
         .on_cancel(close)

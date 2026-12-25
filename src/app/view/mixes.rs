@@ -11,7 +11,7 @@ use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
 use super::albums::{
-    columns_in, overlay, side_in, tag, ARTISTS_TEXT_SIZE, HEADER_HEIGHT, HEADER_PADDING_X,
+    overlay, tag, Grid, ARTISTS_TEXT_SIZE, HEADER_HEIGHT, HEADER_PADDING_X,
     INFO_GAP, INFO_PADDING, NAME_TEXT_SIZE, TITLE_TEXT_SIZE,
 };
 use super::BAR_ICON_SIZE;
@@ -51,15 +51,12 @@ pub(super) fn mixes() -> impl IntoElement {
     let store = store();
     let count = store.select(|model| model.mixes.tiles().len());
     let made = store.select(|model| model.mixes.made());
-    let width = signal(0.0f32);
-    let measured = computed(move || width.get() > 0.0);
-    let columns = computed(move || columns_in(width.get(), LEAST_SIDE));
-    let side = computed(move || side_in(width.get(), columns.get()));
+    let grid = Grid::new(|| LEAST_SIDE);
 
     view()
         .flex_1()
         .min_h(px(0.0))
-        .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))
+        .on_layout(move |frame: &Bounds<Points>| grid.laid_out(frame))
         .child(analysis(store))
         .child(dynamic(move || match (made.get(), count.get()) {
             (false, _) => strip("Making today's mixes…")
@@ -70,14 +67,14 @@ pub(super) fn mixes() -> impl IntoElement {
             (true, _) => view().into_element(),
         }))
         .child(when(
-            move || measured.get() && count.get() > 0,
+            move || grid.measured() && count.get() > 0,
             move || {
                 list(
                     move || count.get(),
-                    move |at| tile(store, at, side, columns),
+                    move |at| tile(store, at, grid),
                 )
-                .columns(move || columns.get())
-                .estimated_item_size(move || px(side.get() + TILE_EXTRA))
+                .columns(move || grid.columns.get())
+                .estimated_item_size(move || grid.tall(TILE_EXTRA))
                 .flex_1()
             },
         ))
@@ -288,7 +285,7 @@ fn collage(
 /// made of and how much of it there is. The mix the open one is has its
 /// name in the accent. A press opens it; the secondary button opens the
 /// menu that plays, queues or keeps it.
-fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl IntoElement {
+fn tile(store: Store, at: Position, grid: Grid) -> impl IntoElement {
     let shown = store.select(move |model| model.mixes.tiles().get(at.index()).map(Shown::of));
     let read = move |of: fn(&Shown) -> SharedString| {
         move || shown.with(|mix| mix.as_ref().map(of).unwrap_or_default())
@@ -335,17 +332,8 @@ fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl
         .child(line(|mix| mix.about.clone()))
         .child(line(|mix| mix.detail.clone()));
 
-    // The last tile of a row meets the tab's own edge.
-    let right_line = move || {
-        let last = (at.index() as u32 + 1).is_multiple_of(columns.get().max(1));
-        AbsoluteLength::from(px(if last { 0.0 } else { CHROME_BORDER_WIDTH }))
-    };
-    let face = button()
-        .w_full()
-        .h(move || px(side.get() + TILE_EXTRA))
-        .border_r(right_line)
-        .border_b_1()
-        .border_color(border)
+    let face = grid
+        .tile(button(), at, TILE_EXTRA)
         .transition_colors()
         .hover(|s| s.bg(move || theme().card))
         .active(|s| s.bg(move || theme().border))
