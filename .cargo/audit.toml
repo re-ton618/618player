@@ -1,0 +1,9 @@
+# What `cargo audit` (.github/workflows/audit.yml) lets pass, and why.
+[advisories]
+ignore = [
+    # A wrong result in curve25519-dalek's AVX-512 code. Version 4.1.3 has that
+    # code in builds by a nightly compiler only, and ours are by a stable one.
+    # spake2 0.4.0 needs 4.1.3, and Mornye pairs with exactly that spake2
+    # (Cargo.toml); everything else here is on 5.1.0, which is fixed.
+    "RUSTSEC-2026-0620",
+]
