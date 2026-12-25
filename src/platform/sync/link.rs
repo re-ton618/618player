@@ -396,6 +396,7 @@ struct Syncing<'a> {
     _held: keys::Held,
     paired: Paired,
     shelf: Arc<Shelf>,
+    #[cfg_attr(not(test), allow(dead_code, reason = "what a test runs with"))]
     setting: &'a Setting,
     met: Sender<Met>,
     emit: &'a mut dyn FnMut(Event) -> bool,
@@ -1849,14 +1850,14 @@ mod tests {
         syncing.searching = true;
         syncing.met(Met::Seen(Seen::Here(near.clone())));
         syncing.dial(later);
-        syncing.dial(later);
+        syncing.dial(later + SECOND_DIAL);
         assert!(is_dialing(&syncing));
         // The search ends, and only then nobody answers.
         syncing.seen.clear();
         syncing.met(Met::Unreached(device(1)));
         syncing.met(Met::Seen(Seen::Here(near)));
         syncing.dial(later);
-        syncing.dial(later);
+        syncing.dial(later + SECOND_DIAL);
         assert!(is_dialing(&syncing), "it is not dialed any more");
     }
 }

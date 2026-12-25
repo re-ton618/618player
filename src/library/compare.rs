@@ -620,19 +620,16 @@ mod tests {
 
     #[test]
     fn thousands_of_songs_of_one_name_keep_nobody_busy() {
-        let many = |count: i64| -> Vec<Entry> {
-            let alike = |id: i64| {
-                with(entry(id, "Untitled", flac()), |song| {
-                    song.isrc = Some("USRC17607839".to_owned());
-                    song.duration_ms = (id % 3 != 0).then_some(200_000 + id.unsigned_abs());
-                })
-            };
-            (0..count).map(alike).collect()
+        let alike = |id: i64| {
+            with(entry(id, "Untitled", flac()), |song| {
+                song.isrc = Some("USRC17607839".to_owned());
+                song.duration_ms = (id % 3 != 0).then_some(200_000 + id.unsigned_abs());
+            })
         };
-        let begun = std::time::Instant::now();
-        let compared = songs(&many(20_000), &many(20_000));
-        assert_eq!(compared.ours.len(), 20_000);
-        assert!(begun.elapsed() < std::time::Duration::from_secs(20), "{:?}", begun.elapsed());
+        let many: Vec<Entry> = (0..20_000).map(alike).collect();
+        let side = Side::of(&many);
+        assert!(side.folded.iter().all(|folded| side.matches(folded).len() <= 3 * MOST_ALIKE));
+        assert_eq!(songs(&many, &many[..1]).ours.len(), 20_000);
 
         // An honest one of them is still found, by its length.
         let named = |id: i64| {
