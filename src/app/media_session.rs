@@ -124,15 +124,16 @@ fn shown(model: &Model) -> Option<NowPlaying> {
 
 /// What goes straight to the engine, before the store hears of it: the
 /// store may have gone with the UI, and an output that breaks as the
-/// headphones go must not be opened again on the speaker first.
+/// headphones go must not be opened again on the speaker first. A pause is
+/// one of them, as a Linux desktop asks for one when the output goes; the
+/// store then pauses what is paused, and is right about it by itself.
 fn at_once(remote: Remote) -> Option<audio::Command> {
     match remote {
-        Remote::Stop | Remote::Lost => Some(audio::Command::Pause),
+        Remote::Pause | Remote::Stop | Remote::Lost => Some(audio::Command::Pause),
         Remote::Interrupted => Some(audio::Command::Hush(Hush::Silent)),
         Remote::Lowered => Some(audio::Command::Hush(Hush::Lowered)),
         Remote::Restored => Some(audio::Command::Hush(Hush::Off)),
         Remote::Play
-        | Remote::Pause
         | Remote::Toggle
         | Remote::Next
         | Remote::Previous
@@ -155,5 +156,22 @@ fn message(remote: Remote) -> Option<Message> {
         Remote::Next => Some(Message::NextPressed),
         Remote::Previous => Some(Message::PreviousPressed),
         Remote::Seek(position_ms) => Some(Message::PositionChanged(position_ms)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pause_goes_straight_to_the_engine_and_a_play_waits_for_the_store() {
+        for remote in [Remote::Pause, Remote::Stop, Remote::Lost] {
+            assert_eq!(at_once(remote), Some(audio::Command::Pause));
+            // The store hears of it all the same.
+            assert!(message(remote).is_some());
+        }
+        for remote in [Remote::Play, Remote::Toggle, Remote::Next] {
+            assert_eq!(at_once(remote), None);
+        }
     }
 }

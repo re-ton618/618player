@@ -93,8 +93,9 @@ impl Store {
         let player = audio::Player::spawn(move |event| events.send(event).is_ok());
         // A room this player hosts tells its guests where what is heard is.
         let heard = player.clock();
-        // The volume and the equalizer of the last run, before anything
-        // sounds.
+        // The output device, the volume and the equalizer of the last run,
+        // before anything sounds.
+        player.send(audio::Command::Output(model.output_device.chosen_id()));
         player.send(audio::Command::Volume(model.playback.volume()));
         player.send(audio::Command::Equalizer(model.equalizer.curve()));
         let player_for_media = player.sender();
@@ -495,10 +496,17 @@ impl Store {
                 Effect::ScrollToTop(listing) => {
                     self.list(listing).scroll_to_offset(px(0.0), false);
                 }
+                Effect::ScrollToRow(listing, row) => {
+                    let middle = percentage(0.5);
+                    self.list(listing)
+                        .scroll_to_index(row as u32, middle, px(0.0), false);
+                }
                 Effect::Player(command) => self.player.with(|player| player.send(command)),
                 Effect::Chime(chime) => {
-                    let volume = self.model.with_untracked(|model| model.playback.volume());
-                    audio::play_chime(chime, volume);
+                    let (volume, output) = self.model.with_untracked(|model| {
+                        (model.playback.volume(), model.output_device.chosen_id())
+                    });
+                    audio::play_chime(chime, volume, output);
                 }
                 Effect::PlaylistFile(playlists::FileRequest::Import) => self.import_playlist(),
                 Effect::PlaylistFile(playlists::FileRequest::Export(playlist)) => {
@@ -675,8 +683,11 @@ impl Store {
                 Effect::SaveDates(format) => super::dates::save(format),
                 Effect::SaveDeletion(mode) => super::deletion::save(mode),
                 Effect::SaveVolumeStyle(style) => super::volume_style::save(style),
+                Effect::ListOutputDevices => self.list_output_devices(),
+                Effect::SaveOutputDevice(device) => super::output_device::save(device.as_ref()),
                 Effect::SaveLeveling(leveling) => super::leveling::save(leveling),
                 Effect::SaveWaveform(shown) => super::waveform::save(shown),
+                Effect::SaveQualityBox(shown) => super::quality::save(shown),
                 Effect::SaveKeybinds(keybinds) => super::keybinds::save(&keybinds),
                 Effect::FocusPane(kind) => self.focus_pane(kind),
                 Effect::LightPane(kind) => self.light_pane(kind),
@@ -1109,6 +1120,17 @@ impl Store {
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()));
             store.dispatch(Message::BackedUp(done.map(|()| at)));
+        });
+    }
+
+    /// Asks the system for its output devices, off the UI thread.
+    fn list_output_devices(&self) {
+        let store = *self;
+        spawn(async move {
+            let devices = blocking(audio::output_devices).await.unwrap_or_default();
+            store.dispatch(Message::OutputDevice(
+                super::output_device::Message::Listed(devices),
+            ));
         });
     }
 

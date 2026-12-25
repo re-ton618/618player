@@ -17,6 +17,7 @@ use super::arriving::Arriving;
 use super::convert::Converter;
 use super::decoder::{Decoder, Lack};
 use super::equalizer::Curve;
+use super::device::Look;
 use super::output::{Feed, Output};
 use super::{Clock, Command, Event, Format, Heard, Hush, Timeline};
 
@@ -28,6 +29,9 @@ const POSITION_STEP: Duration = Duration::from_millis(200);
 const REST_DELAY: Duration = Duration::from_millis(250);
 /// An output that breaks again this soon after it was opened is given up.
 const REOPEN_INTERVAL: Duration = Duration::from_secs(1);
+/// How often it is looked, while it plays, whether a chosen output device
+/// is still there, where nothing else tells.
+const LOOK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How far ahead of now a room's track is opened: the time it takes to
 /// open it, and for the output to say when it hears it.
@@ -93,28 +97,9 @@ pub(super) fn run(commands: Receiver<Command>, emit: impl FnMut(Event) -> bool, 
             },
         };
 
-        // Everything asked so far. A seek that another seek or a load
-        // follows is skipped: dragging the position asks for many.
+        // Everything asked so far.
         let pending: Vec<Command> = command.into_iter().chain(commands.try_iter()).collect();
-        let last_move = pending.iter().rposition(|command| {
-            matches!(
-                command,
-                Command::Seek { .. }
-                    | Command::Load { .. }
-                    | Command::Cue { .. }
-                    | Command::Stream { .. }
-            )
-        });
-        for (index, command) in pending.into_iter().enumerate() {
-            let superseded = matches!(command, Command::Seek { .. })
-                && last_move.is_some_and(|last| index < last);
-            if !superseded {
-                engine.handle(command);
-            } else if let Command::Seek { ticket, .. } = command {
-                // What follows it names the file by it all the same.
-                engine.rename(ticket);
-            }
-        }
+        engine.handle_all(pending);
 
         engine.advance();
     }
@@ -126,6 +111,15 @@ struct Engine<E> {
     listening: bool,
     /// Opened with the first file, and again when it breaks.
     output: Option<Output>,
+    /// The output device the user chose: none for the system's default,
+    /// which also stands in while the chosen one is not there.
+    device: Option<String>,
+    /// Opens an output: [`Output::open`], but in the tests.
+    open_output: fn(Option<&str>) -> Result<Output, String>,
+    /// When the chosen device was last looked for.
+    looked_at: Option<Instant>,
+    /// That look did not find it.
+    missed: bool,
     session: Option<Session>,
     /// The room's track that is followed, while one is: the session is
     /// then of it.
@@ -320,6 +314,10 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             emit,
             listening: true,
             output: None,
+            device: None,
+            open_output: Output::open,
+            looked_at: None,
+            missed: false,
             session: None,
             stream: None,
             playing: false,
@@ -357,6 +355,39 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             Some(FILL_INTERVAL)
         } else {
             rest
+        }
+    }
+
+    /// Handles all that was asked, in order. A seek that another seek or a
+    /// load follows is skipped: dragging the position asks for many.
+    fn handle_all(&mut self, pending: Vec<Command>) {
+        let last_move = pending.iter().rposition(|command| {
+            matches!(
+                command,
+                Command::Seek { .. }
+                    | Command::Load { .. }
+                    | Command::Cue { .. }
+                    | Command::Stream { .. }
+            )
+        });
+        // As is an output that another is chosen after: each takes a moment
+        // to open.
+        let last_output = pending
+            .iter()
+            .rposition(|command| matches!(command, Command::Output(_)));
+        for (index, command) in pending.into_iter().enumerate() {
+            let last = match command {
+                Command::Seek { .. } => last_move,
+                Command::Output(_) => last_output,
+                _ => None,
+            };
+            let superseded = last.is_some_and(|last| index < last);
+            if !superseded {
+                self.handle(command);
+            } else if let Command::Seek { ticket, .. } = command {
+                // What follows it names the file by it all the same.
+                self.rename(ticket);
+            }
         }
     }
 
@@ -438,6 +469,10 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             }
             Command::Follow { ticket, timeline } => self.told(ticket, timeline),
             Command::Play => {
+                // The chosen device may be back, or have gone in the pause.
+                if !self.playing && !self.leave_lost_device() {
+                    self.settle_output();
+                }
                 if let Some(stream) = &mut self.stream {
                     // Back where the room is by now, not where it was left.
                     if !self.playing {
@@ -450,7 +485,12 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                     self.set_playing(true);
                 }
             }
-            Command::Pause => self.set_playing(false),
+            Command::Pause => {
+                self.set_playing(false);
+                // A desktop pauses what plays when its device goes: nothing
+                // looks for that in the pause.
+                self.leave_lost_device();
+            }
             Command::Seek { ticket, position } => {
                 // A room's track is where its host has it.
                 if self.stream.is_none() {
@@ -472,6 +512,22 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                     output.set_equalizer(curve);
                 }
             }
+            Command::Output(device) => {
+                let changed = self.device != device;
+                self.device = device;
+                if changed {
+                    // A new choice, whatever the output did before it.
+                    self.opened_at = None;
+                }
+                // Always answered: by the output that is opened, or by the
+                // one there is, which is the right one already.
+                if !(changed && self.settle_output())
+                    && let Some(output) = &self.output
+                {
+                    let opened = output.opened().clone();
+                    self.emit(Event::Output(opened));
+                }
+            }
             Command::Stop => {
                 self.session = None;
                 self.stream = None;
@@ -486,6 +542,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
         self.stream = None;
         let decoder = Decoder::open(path)?;
         let duration = decoder.duration();
+        self.settle_output();
         let feed = self.ensure_output()?.begin();
         let mut session = Session::new(ticket, decoder, feed);
         session.level = level;
@@ -669,7 +726,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
     /// Fills the ring, reports the position and the end, and looks after
     /// the output.
     fn advance(&mut self) {
-        if self.output.as_ref().is_some_and(Output::failed) {
+        if self.output.as_ref().is_some_and(Output::failed) || self.device_left() {
             self.reopen_output();
         }
         self.make_again();
@@ -680,13 +737,19 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             self.stream = Some(stream);
         }
 
+        let mut went_on = false;
         if let (Some(session), Some(output)) = (&mut self.session, &self.output) {
             let events = session.advance(output.format());
             for event in events.into_iter().flatten() {
+                went_on |= matches!(event, Event::Started { .. });
                 self.emit(event);
             }
         }
         self.hand_over();
+        // The next track began: the chosen device may be back.
+        if went_on {
+            self.settle_output();
+        }
         self.tell_clock();
         crate::diagnostics::audio_tick();
 
@@ -844,7 +907,8 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
             Err(Lack::Failed(error)) => return self.give_up(stream, error),
         };
         let duration = decoder.duration();
-        if !std::mem::replace(&mut stream.started, true) {
+        let first = !std::mem::replace(&mut stream.started, true);
+        if first {
             let ticket = stream.ticket;
             self.emit(Event::Started { ticket, duration });
         }
@@ -877,6 +941,11 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                 return true;
             }
         };
+        // Not each time it is opened again, which a device that breaks is
+        // one cause of.
+        if first {
+            self.settle_output();
+        }
         let output = match self.ensure_output() {
             Ok(output) => output,
             Err(error) => return self.give_up(stream, error),
@@ -983,16 +1052,132 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
     /// The output, opened when there is none or it broke.
     fn ensure_output(&mut self) -> Result<&Output, String> {
         if self.output.as_ref().is_none_or(Output::failed) {
-            self.output = None;
-            let output = Output::open()?;
-            output.set_gain(self.loudness());
-            output.set_equalizer(self.curve);
-            self.opened_at = Some(Instant::now());
-            self.output = Some(output);
+            self.close_output();
+            let output = self.open_somewhere()?;
+            self.adopt(output);
         }
         self.output
             .as_ref()
             .ok_or_else(|| "no audio output".to_owned())
+    }
+
+    /// An output on the chosen device or, when that is not there, on the
+    /// system's default.
+    fn open_somewhere(&self) -> Result<Output, String> {
+        if let Some(device) = &self.device {
+            match (self.open_output)(Some(device)) {
+                Ok(output) => return Ok(output),
+                Err(error) => note(format_args!("the chosen output is not there: {error}")),
+            }
+        }
+        (self.open_output)(None)
+    }
+
+    /// `output` is the one from now on.
+    fn adopt(&mut self, output: Output) {
+        self.close_output();
+        output.set_gain(self.loudness());
+        output.set_equalizer(self.curve);
+        let now = Instant::now();
+        self.opened_at = Some(now);
+        self.looked_at = Some(now);
+        self.missed = false;
+        let opened = output.opened().clone();
+        self.output = Some(output);
+        self.emit(Event::Output(opened));
+    }
+
+    fn close_output(&mut self) {
+        if let Some(output) = self.output.take() {
+            output.close();
+        }
+    }
+
+    /// The chosen device is gone and the output was not told: looked for
+    /// now and then while it plays. It is left once two looks in a row do
+    /// not find it, as a headset that changes its profile is gone for a
+    /// moment: the sound server has the sound play elsewhere meanwhile, and
+    /// a desktop that pauses for a device that goes has done so by then.
+    fn device_left(&mut self) -> bool {
+        let Some(output) = &self.output else {
+            return false;
+        };
+        let due = self
+            .looked_at
+            .is_none_or(|at| at.elapsed() >= LOOK_INTERVAL);
+        if !self.playing || !due {
+            return false;
+        }
+        self.looked_at = Some(Instant::now());
+        match output.look() {
+            Look::There => {
+                self.missed = false;
+                false
+            }
+            Look::Back => true,
+            Look::Gone => std::mem::replace(&mut self.missed, true),
+        }
+    }
+
+    /// Goes to another output when the chosen device is not found, at one
+    /// look: nothing sounds meanwhile, and what plays next is to be heard.
+    /// True when it did.
+    fn leave_lost_device(&mut self) -> bool {
+        let lost = self
+            .output
+            .as_ref()
+            .is_some_and(|output| output.look() != Look::There);
+        if lost {
+            self.reopen_output();
+        }
+        lost
+    }
+
+    /// Has the output, once there is one, on the device it is to be on, and
+    /// what is loaded go on there. A chosen device that is not there leaves
+    /// the system's default playing. True when it told which output it is,
+    /// as it does unless that was the right one.
+    fn settle_output(&mut self) -> bool {
+        let Some(output) = &self.output else {
+            return false;
+        };
+        if output.failed() {
+            self.reopen_output();
+            return true;
+        }
+        if output.opened().chosen == self.device {
+            return false;
+        }
+        // Opened before the one there is goes, which plays on when it fails.
+        let settled = match (self.open_output)(self.device.as_deref()) {
+            // On a device that was chosen before this one.
+            Err(_) if self.device.is_some() && output.opened().chosen.is_some() => {
+                (self.open_output)(None)
+            }
+            settled => settled,
+        };
+        match settled {
+            Ok(output) => {
+                let position = self.position();
+                self.adopt(output);
+                self.go_on(Ok(()), position);
+            }
+            Err(error) => {
+                note(format_args!("the output stays where it is: {error}"));
+                let opened = output.opened().clone();
+                self.emit(Event::Output(opened));
+            }
+        }
+        true
+    }
+
+    /// Where in the loaded file the output is.
+    fn position(&self) -> Duration {
+        self.session
+            .as_ref()
+            .zip(self.output.as_ref())
+            .map(|(session, output)| session.position(output.format()))
+            .unwrap_or_default()
     }
 
     /// Opens the output again after it broke, and has the loaded file go
@@ -1001,42 +1186,61 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
         let unstable = self
             .opened_at
             .is_some_and(|at| at.elapsed() < REOPEN_INTERVAL);
+        let was_chosen = self
+            .output
+            .as_ref()
+            .is_some_and(|output| output.opened().chosen.is_some());
+        let position = self.position();
+        // First: some systems let one output at a time have a device.
+        self.close_output();
+        if self.session.is_none() && self.stream.is_none() {
+            return;
+        }
+        let reopened = if !unstable {
+            self.open_somewhere()
+        } else if was_chosen {
+            // The chosen device is going, or does not work: not again now.
+            (self.open_output)(None)
+        } else {
+            Err("audio output keeps failing".to_owned())
+        };
+        let reopened = reopened.map(|output| {
+            let fell_back = was_chosen && output.opened().chosen.is_none();
+            self.adopt(output);
+            if fell_back {
+                // It was the device that broke, not this output: one that
+                // breaks as the system still settles is opened again.
+                self.opened_at = None;
+            }
+        });
+        self.go_on(reopened, position);
+    }
+
+    /// Has what is loaded go on, the file from `position`, on the output
+    /// that was just `opened`; or gives it up when none was.
+    fn go_on(&mut self, opened: Result<(), String>, position: Duration) {
         // A room's track is opened again where the room is by then.
         if let Some(stream) = &mut self.stream {
-            note(format_args!("the output failed under a room's track"));
-            self.output = None;
+            note(format_args!("the output changed under a room's track"));
             self.session = None;
-            if unstable {
-                let ticket = stream.ticket;
-                self.stream = None;
-                self.set_playing(false);
-                let error = "audio output keeps failing".to_owned();
-                self.emit(Event::Failed { ticket, error });
-            } else {
-                stream.seek();
+            match opened {
+                Ok(()) => stream.seek(),
+                Err(error) => {
+                    let ticket = stream.ticket;
+                    self.stream = None;
+                    self.set_playing(false);
+                    self.emit(Event::Failed { ticket, error });
+                }
             }
             return;
         }
-        let position = self
-            .session
-            .as_ref()
-            .zip(self.output.as_ref())
-            .map(|(session, output)| session.position(output.format()));
-        self.output = None;
         let Some(session) = &mut self.session else {
             return;
         };
         // The new output may differ in rate and channels.
         session.converter = None;
         let ticket = session.ticket;
-
-        let reopened = if unstable {
-            Err("audio output keeps failing".to_owned())
-        } else {
-            self.ensure_output().map(|_| ())
-        };
-        let resumed = reopened.and_then(|()| {
-            let position = position.unwrap_or_default();
+        let resumed = opened.and_then(|()| {
             if self.seek(ticket, position) {
                 Ok(())
             } else {
@@ -1575,6 +1779,7 @@ fn frames_of(time: Duration, format: Format) -> u64 {
 pub(super) mod tests {
     use std::path::{Path, PathBuf};
 
+    use super::super::Opened;
     use super::super::output::Source;
     use super::*;
 
@@ -1593,6 +1798,385 @@ pub(super) mod tests {
         engine.advance();
 
         assert_eq!(engine.wait(), None);
+    }
+
+    thread_local! {
+        /// The output devices a test has: the system's default is one of
+        /// them, as [`DEFAULT`].
+        static CONNECTED: std::cell::RefCell<Vec<&'static str>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        /// Those that were opened.
+        static OPENED: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    const DEFAULT: &str = "default";
+    const HEADPHONES: &str = "headphones";
+
+    fn connect(devices: &[&'static str]) {
+        CONNECTED.set(devices.to_vec());
+    }
+
+    /// Opens one of the test's devices; the chosen ones have a rate of
+    /// their own.
+    fn open_connected(chosen: Option<&str>) -> Result<Output, String> {
+        let device = chosen.unwrap_or(DEFAULT);
+        if !CONNECTED.with_borrow(|connected| connected.contains(&device)) {
+            return Err(format!("no {device}"));
+        }
+        OPENED.with_borrow_mut(|opened| opened.push(device.to_owned()));
+        Ok(Output::unheard(Opened {
+            device: chosen.map(str::to_owned),
+            chosen: chosen.map(str::to_owned),
+            rate: if chosen.is_some() { 48_000 } else { RATE },
+            channels: 1,
+            sample: cpal::SampleFormat::F32,
+        }))
+    }
+
+    /// An engine on the test's devices, and what it reports.
+    fn engine_on_devices() -> (Engine<impl FnMut(Event) -> bool>, Receiver<Event>) {
+        let (sender, events) = std::sync::mpsc::channel();
+        let mut engine = Engine::new(move |event| sender.send(event).is_ok(), Clock::default());
+        engine.open_output = open_connected;
+        (engine, events)
+    }
+
+    /// The engine playing five seconds of tone.
+    fn load_tone<E: FnMut(Event) -> bool>(engine: &mut Engine<E>, folder: &Path, ticket: u64) {
+        let path = folder.join("tone.wav");
+        wav(&path, RATE, &tone(RATE as usize * 5, RATE));
+        engine.handle(Command::Load { ticket, path, level: 0 });
+    }
+
+    /// The device takes `seconds` of sound, a tenth at a time, and the
+    /// engine keeps up: the loudest sample of it.
+    fn hear<E: FnMut(Event) -> bool>(engine: &mut Engine<E>, seconds: f64) -> f32 {
+        let output = engine.output.as_ref().expect("an output is open");
+        let tenth = output.format().rate as usize / 10;
+        let mut loudest = 0.0_f32;
+        for _ in 0..(seconds * 10.0).round() as usize {
+            engine.advance();
+            let output = engine.output.as_ref().expect("an output is open");
+            let mut taken = vec![0.0; tenth];
+            output.take(&mut taken);
+            loudest = taken.iter().fold(loudest, |most, sample| most.max(sample.abs()));
+        }
+        loudest
+    }
+
+    fn playing_on<E>(engine: &Engine<E>) -> &str {
+        let opened = engine.output.as_ref().expect("an output is open").opened();
+        opened.chosen.as_deref().unwrap_or(DEFAULT)
+    }
+
+    fn output_breaks<E: FnMut(Event) -> bool>(engine: &mut Engine<E>) {
+        engine.output.as_ref().expect("an output is open").break_off();
+        engine.advance();
+    }
+
+    /// The devices the engine told of, and that no file failed.
+    fn devices_told(events: &Receiver<Event>) -> Vec<String> {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Output(opened) => Some(opened.chosen.unwrap_or(DEFAULT.to_owned())),
+                Event::Failed { error, .. } => panic!("a file failed: {error}"),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn assert_at<E: FnMut(Event) -> bool>(engine: &Engine<E>, seconds: f64) {
+        let at = engine.position().as_secs_f64();
+        assert!((at - seconds).abs() < 0.03, "at {at}, not {seconds}");
+    }
+
+    #[test]
+    fn a_device_chosen_as_a_file_plays_takes_it_over_where_it_is() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT, HEADPHONES]);
+        let (mut engine, events) = engine_on_devices();
+        load_tone(&mut engine, folder.path(), 1);
+        assert!(hear(&mut engine, 1.0) > 0.4);
+
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        assert_eq!(playing_on(&engine), HEADPHONES);
+        assert_at(&engine, 1.0);
+        assert!(hear(&mut engine, 1.0) > 0.4);
+        assert_at(&engine, 2.0);
+
+        engine.handle(Command::Output(None));
+        assert_eq!(playing_on(&engine), DEFAULT);
+        assert!(hear(&mut engine, 1.0) > 0.4);
+        assert_at(&engine, 3.0);
+        assert_eq!(devices_told(&events), [DEFAULT, HEADPHONES, DEFAULT]);
+    }
+
+    #[test]
+    fn a_device_chosen_in_a_pause_leaves_the_file_paused_where_it_is() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT, HEADPHONES]);
+        let (mut engine, _events) = engine_on_devices();
+        load_tone(&mut engine, folder.path(), 1);
+        hear(&mut engine, 1.0);
+        engine.handle(Command::Pause);
+        hear(&mut engine, 0.1);
+        let paused = engine.position();
+
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        assert_eq!(playing_on(&engine), HEADPHONES);
+        assert_eq!(hear(&mut engine, 0.5), 0.0);
+        assert_at(&engine, paused.as_secs_f64());
+
+        engine.handle(Command::Play);
+        assert!(hear(&mut engine, 0.5) > 0.4);
+    }
+
+    #[test]
+    fn a_chosen_device_that_goes_leaves_the_file_playing_on_the_systems_default() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT, HEADPHONES]);
+        let (mut engine, events) = engine_on_devices();
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        load_tone(&mut engine, folder.path(), 1);
+        hear(&mut engine, 1.0);
+
+        // Broken a moment after it was opened, which gives a default up.
+        connect(&[DEFAULT]);
+        output_breaks(&mut engine);
+        assert_eq!(playing_on(&engine), DEFAULT);
+        assert_at(&engine, 1.0);
+        assert!(hear(&mut engine, 1.0) > 0.4);
+        assert_at(&engine, 2.0);
+
+        // The system is still settling: the default breaks as well, once.
+        output_breaks(&mut engine);
+        assert_eq!(playing_on(&engine), DEFAULT);
+        assert!(hear(&mut engine, 1.0) > 0.4);
+        assert_at(&engine, 3.0);
+        assert_eq!(devices_told(&events), [HEADPHONES, DEFAULT, DEFAULT]);
+    }
+
+    #[test]
+    fn a_chosen_device_that_breaks_at_once_each_time_is_not_opened_again_and_again() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT, HEADPHONES]);
+        let (mut engine, events) = engine_on_devices();
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        load_tone(&mut engine, folder.path(), 1);
+        output_breaks(&mut engine);
+        assert!(hear(&mut engine, 0.5) > 0.4);
+        assert_eq!(devices_told(&events), [HEADPHONES, DEFAULT]);
+    }
+
+    #[test]
+    fn a_default_output_that_keeps_breaking_is_given_up() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT]);
+        let (mut engine, events) = engine_on_devices();
+        load_tone(&mut engine, folder.path(), 1);
+        output_breaks(&mut engine);
+        let failed = |event: Event| matches!(event, Event::Failed { ticket: 1, .. });
+        assert!(events.try_iter().any(failed));
+        // The next file has another try.
+        load_tone(&mut engine, folder.path(), 2);
+        assert!(hear(&mut engine, 0.5) > 0.4);
+        assert_eq!(devices_told(&events), [DEFAULT]);
+    }
+
+    #[test]
+    fn a_chosen_device_that_is_back_plays_from_the_next_play_or_track_and_not_before() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT]);
+        let (mut engine, events) = engine_on_devices();
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        load_tone(&mut engine, folder.path(), 1);
+        hear(&mut engine, 1.0);
+        assert_eq!(playing_on(&engine), DEFAULT);
+
+        // In the middle of a file nothing is tried.
+        connect(&[DEFAULT, HEADPHONES]);
+        hear(&mut engine, 1.0);
+        assert_eq!(playing_on(&engine), DEFAULT);
+        engine.handle(Command::Pause);
+        engine.handle(Command::Play);
+        assert_eq!(playing_on(&engine), HEADPHONES);
+        assert_at(&engine, 2.0);
+
+        // Gone and back again, a file that is loaded is on it,
+        connect(&[DEFAULT]);
+        output_breaks(&mut engine);
+        assert_eq!(playing_on(&engine), DEFAULT);
+        connect(&[DEFAULT, HEADPHONES]);
+        load_tone(&mut engine, folder.path(), 2);
+        assert_eq!(playing_on(&engine), HEADPHONES);
+
+        // and so is the one that was queued, from its start.
+        connect(&[DEFAULT]);
+        output_breaks(&mut engine);
+        let path = folder.path().join("tone.wav");
+        engine.handle(Command::Queue { ticket: 3, path, level: 0 });
+        connect(&[DEFAULT, HEADPHONES]);
+        hear(&mut engine, 4.9);
+        assert_eq!(playing_on(&engine), DEFAULT);
+        hear(&mut engine, 0.2);
+        engine.advance();
+        assert_eq!(playing_on(&engine), HEADPHONES);
+        assert_eq!(engine.session.as_ref().unwrap().ticket, 3);
+        assert!(engine.position() < Duration::from_millis(200));
+        assert!(hear(&mut engine, 0.5) > 0.4);
+        let _ = devices_told(&events);
+    }
+
+    #[test]
+    fn a_desktop_that_pauses_as_the_chosen_device_goes_is_obeyed_and_play_goes_on() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT, HEADPHONES]);
+        let (mut engine, events) = engine_on_devices();
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        load_tone(&mut engine, folder.path(), 1);
+        hear(&mut engine, 1.0);
+
+        // The sound server moved the stream, then the desktop paused.
+        connect(&[DEFAULT]);
+        engine.output.as_ref().unwrap().have_found(Look::Gone);
+        engine.handle(Command::Pause);
+        assert_eq!(playing_on(&engine), DEFAULT);
+        assert_eq!(hear(&mut engine, 0.5), 0.0);
+        assert_at(&engine, 1.0);
+        // Still missing, the default plays from where it was,
+        engine.handle(Command::Play);
+        assert_eq!(playing_on(&engine), DEFAULT);
+        assert!(hear(&mut engine, 0.5) > 0.4);
+        assert_at(&engine, 1.5);
+        // and back, the chosen one does.
+        connect(&[DEFAULT, HEADPHONES]);
+        engine.handle(Command::Pause);
+        engine.handle(Command::Play);
+        assert_eq!(playing_on(&engine), HEADPHONES);
+        assert!(hear(&mut engine, 0.5) > 0.4);
+        assert_at(&engine, 2.0);
+        let told = devices_told(&events);
+        assert_eq!(told.first().map(String::as_str), Some(HEADPHONES));
+        assert_eq!(told.last().map(String::as_str), Some(HEADPHONES));
+    }
+
+    #[test]
+    fn an_output_that_is_chosen_is_always_told_of_also_when_it_plays_already() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT]);
+        let (mut engine, events) = engine_on_devices();
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        load_tone(&mut engine, folder.path(), 1);
+        hear(&mut engine, 0.5);
+        assert_eq!(devices_told(&events), [DEFAULT]);
+
+        // The default stands in for the headphones, and is chosen itself.
+        engine.handle(Command::Output(None));
+        assert_eq!(devices_told(&events), [DEFAULT]);
+        // As after another choice that was skipped for this one.
+        engine.handle(Command::Output(None));
+        assert_eq!(devices_told(&events), [DEFAULT]);
+        assert_at(&engine, 0.5);
+    }
+
+    /// Has the engine look for the chosen device now, and find this.
+    fn look<E: FnMut(Event) -> bool>(engine: &mut Engine<E>, finds: Look) {
+        engine.output.as_ref().unwrap().have_found(finds);
+        engine.looked_at = None;
+        engine.advance();
+    }
+
+    #[test]
+    fn a_device_that_one_look_does_not_find_is_kept_and_left_after_two_in_a_row() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT, HEADPHONES]);
+        let (mut engine, events) = engine_on_devices();
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        load_tone(&mut engine, folder.path(), 1);
+        hear(&mut engine, 0.5);
+        connect(&[DEFAULT]);
+
+        // Missed, found, missed: never two in a row.
+        for finds in [Look::Gone, Look::There, Look::Gone] {
+            look(&mut engine, finds);
+            assert_eq!(playing_on(&engine), HEADPHONES);
+        }
+        assert_eq!(devices_told(&events), [HEADPHONES]);
+
+        look(&mut engine, Look::Gone);
+        assert_eq!(playing_on(&engine), DEFAULT);
+        assert_at(&engine, 0.5);
+        assert!(hear(&mut engine, 0.5) > 0.4);
+        assert_eq!(devices_told(&events), [DEFAULT]);
+    }
+
+    #[test]
+    fn a_device_that_is_back_as_another_one_is_opened_again_at_the_first_look() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT, HEADPHONES]);
+        let (mut engine, events) = engine_on_devices();
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        load_tone(&mut engine, folder.path(), 1);
+        hear(&mut engine, 0.5);
+        // Opened a while ago, as a device that changes its profile was.
+        engine.opened_at = Instant::now().checked_sub(REOPEN_INTERVAL);
+
+        look(&mut engine, Look::Gone);
+        look(&mut engine, Look::Back);
+        assert_eq!(playing_on(&engine), HEADPHONES);
+        assert_at(&engine, 0.5);
+        assert!(hear(&mut engine, 0.5) > 0.4);
+        assert_eq!(devices_told(&events), [HEADPHONES, HEADPHONES]);
+    }
+
+    #[test]
+    fn of_the_outputs_chosen_in_a_row_only_the_last_is_opened() {
+        const SPEAKERS: &str = "speakers";
+        connect(&[DEFAULT, HEADPHONES, SPEAKERS]);
+        let folder = tempfile::tempdir().unwrap();
+        let (mut engine, _events) = engine_on_devices();
+        load_tone(&mut engine, folder.path(), 1);
+        OPENED.set(Vec::new());
+
+        let chosen = |device: &str| Command::Output(Some(device.to_owned()));
+        engine.handle_all(vec![
+            chosen(HEADPHONES),
+            Command::Volume(50),
+            Command::Output(None),
+            chosen(SPEAKERS),
+        ]);
+        assert_eq!(playing_on(&engine), SPEAKERS);
+        assert_eq!(OPENED.take(), [SPEAKERS]);
+        assert!((engine.gain - crate::audio::gain(50)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_rooms_track_goes_on_when_the_chosen_device_goes() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("tone.wav");
+        wav(&path, RATE, &tone(RATE as usize * 30, RATE));
+        connect(&[DEFAULT, HEADPHONES]);
+        let (mut engine, events) = engine_on_devices();
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        engine.handle(Command::Stream {
+            ticket: 1,
+            source: Arriving::whole(path).unwrap(),
+            timeline: Timeline {
+                position: Duration::from_secs(5),
+                at: Instant::now(),
+                playing: true,
+            },
+        });
+        engine.advance();
+        assert_eq!(playing_on(&engine), HEADPHONES);
+
+        connect(&[DEFAULT]);
+        output_breaks(&mut engine);
+        assert_eq!(playing_on(&engine), DEFAULT);
+        engine.advance();
+        assert!(engine.stream.is_some() && engine.session.is_some());
+        assert_eq!(devices_told(&events), [HEADPHONES, DEFAULT]);
     }
 
     #[test]
