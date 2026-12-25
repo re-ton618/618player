@@ -15,14 +15,14 @@ use super::track_rows::{
 };
 use crate::app::dates;
 use crate::app::folders;
-use crate::app::listing::{notice, Listing};
+use crate::app::listing::{notice, Listing, Notice};
 use crate::app::lists::{Column, Density, List};
 use crate::app::store::{store, Store};
 use crate::app::thumbnails::Source;
 use crate::app::selection::{Item, Message as SelectionMessage, Place, Press};
-use crate::app::Message;
+use crate::app::{Layout as Screen, Message};
 use crate::library::{Opinion, SortDirection, Track};
-use crate::ui::{caption, list, put_keyboard_away, strip, Icon};
+use crate::ui::{accent_button, caption, list, put_keyboard_away, strip, Icon};
 
 /// The column titles: 28 and their bottom line.
 pub(super) const HEADER_HEIGHT: f32 = 29.0;
@@ -30,6 +30,8 @@ const HEADER_TEXT_SIZE: f32 = 10.0;
 const HEADER_LETTER_SPACING: f32 = 0.8;
 const SORT_ICON_SIZE: f32 = 8.0;
 const CELL_TEXT_SIZE: f32 = 12.0;
+/// The cell that adds a folder, as a finger presses it.
+const TOUCHED_HEIGHT: f32 = 48.0;
 /// Between a column's title and how many rows are selected.
 pub(super) const COUNT_GAP: f32 = 8.0;
 
@@ -113,14 +115,37 @@ fn rows(listing: Listing, folder: Option<FolderRow>) -> impl IntoElement {
                 .min_h(px(0.0))
                 .child(header)
                 .child(dynamic(move || {
-                    let said = notice.get();
-                    said.map(|said| strip(said).border_b_1().border_color(move || theme().border))
-                        .map(IntoElement::into_element)
+                    notice.get().map(|notice| said(store, notice).into_element())
                 }))
                 .child(list)
                 .into_element()
         })
     }))
+}
+
+/// What the list says in place of rows, and at its end the cell that adds a
+/// folder where that is what it takes; under it on a phone, whose width the
+/// words need.
+fn said(store: Store, notice: Notice) -> View {
+    let border = move || theme().border;
+    let row = view().w_full().flex_shrink_0().border_b_1().border_color(border);
+    if !notice.adds_folder {
+        return row.child(strip(notice.said));
+    }
+    let add = accent_button("Add folder", move || store.dispatch(Message::AddFolderPressed));
+    match Screen::current() {
+        Screen::Desktop => row
+            .flex_row()
+            .child(view().flex_1().min_w(px(0.0)).child(strip(notice.said)))
+            .child(add.h(Length::Auto).border_l_1().border_color(border)),
+        Screen::Mobile => row.child(strip(notice.said)).child(
+            add.justify_center()
+                .w_full()
+                .h(px(TOUCHED_HEIGHT))
+                .border_t_1()
+                .border_color(border),
+        ),
+    }
 }
 
 /// A cell of the Folders tab's list: a folder, or a track under them. It
