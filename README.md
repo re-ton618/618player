@@ -37,43 +37,80 @@
 
 ## Why 618player
 
-- **It is small -** Uses Rust on [Native Shell](https://nsh.dev) (NSH), and the downloads are 20 MB for the Windows installer,
-  16 MB for the Linux archive.
+- **It is small -** Uses Rust on [Native Shell](https://nsh.dev) (NSH), and the downloads of 0.1.17 are 26 MB for the Windows installer,
+  18 MB for the Linux archive and 17 MB for Android.
 - **It is local -** You choose the folders, and the library follows what
-  changes in them as it happens. No accounts and no streaming.
+  changes in them as it happens. No accounts and no streaming. What it uses the internet for is [listed below](#what-goes-online).
 - **It is customizable -** You get to decide how the main window looks and feels. 4x4 setup? 2x2 with different ratios? Just 1 big window?
 - **It is purpose made -** Features are added based on what I personally needed when using a music app. So if it exists, its probably because it bothered me that it didn't at some point in time. 
 
 ## How it compares
 
-Accuracy matters more than looking good, so the gaps stay in the table. Rows where 618player brings its own take come first, and the gaps are at the bottom.
+The gaps stay in the table. Rows where 618player brings its own take come first, and the gaps are at the bottom.
 
-| | 618player 0.1.15 | foobar2000 2.x | MusicBee 3.x | Kopuz 1.2.1 |
+| | 618player | foobar2000 2.26 | MusicBee 3.7 | Kopuz 1.4.0 |
 | --- | --- | --- | --- | --- |
 | Platforms | Windows, Linux, Android (macOS from source, no release) | Windows, macOS, Android, iOS | Windows | Windows, macOS, Linux, Android |
 | Source | Open (GPL-3.0) | Closed, free | Closed, free | Open (EUPL-1.2) |
-| Listen Together | Yes, synced rooms | Not listed | Not listed | Not listed |
+| Listen Together | Rooms by invite or link: ask for songs, react, vote to skip | Not listed | Not listed | Jam rooms, through a Kopuzer server you run |
 | Equalizer | 5–31 bands, parametric, AutoEq import | 18-band graphic, DSP chain | 10/15-band, DSP plug-ins | 10-band |
-| Tiling layout | Yes (resize, split, place any view), by mouse or keyboard | No | No | No |
-| Tag editing | Yes (desktop) | Yes | Yes | Not listed |
-| Mixes | Yes (daily playlists) | Not listed | Not listed | Not listed |
-| Duplicates | Yes | Not listed | Not listed | Not listed |
-| Sleep timer | Yes | No | No | No |
-| Visualizer | 9 GPU styles | Spectrum, oscilloscope | Plug-ins | Not listed |
-| Themes | 95 built-in, album-art match | Layout editing, dark mode | Skins | Custom themes |
+| Tiling layout | Resize, split, place any view, by mouse or keyboard | Any number of panes, in its layout editor | Panels can be moved | Not listed |
+| Visualizer | 9 GPU styles | Spectrum, oscilloscope | Add-ons | Not listed |
+| Themes | 95 built-in, album-art match | Layout editing, dark mode | Skins | 24 built-in, custom, from a cover |
+| Mixes | Made each day from your library | Not listed | Auto DJ, playlist mixers | From an album, artist or the queue |
+| Smart playlists | Yes | Yes (autoplaylists) | Yes (auto-playlists) | Named on its site, no details |
+| Favourites and star ratings | Yes | Ratings with an add-on | Yes | Favourites; stars on servers that have them |
+| Tag editing | Yes, with undo (desktop) | Yes | Yes | Yes |
+| Tags looked up online | MusicBrainz (desktop) | MusicBrainz, with an add-on | Yes | Not listed |
+| Duplicates | Finds and removes them (desktop) | Removes them from a playlist | Yes | Not listed |
+| Lyrics | Synced (`.lrc`, tags, LRCLIB if you turn it on) | Add-on | Synced | Synced, word by word |
+| Listening stats | Recap, CSV export | Play counts, with an add-on | Play counts | Week, month, year |
 | Library follows folder changes | Yes (live) | Yes | Yes | On rescan |
-| Lyrics | Synced (`.lrc`, tags) | Plug-in | Yes | Synced |
-| Listening stats | Yes, recap + CSV | Play counts | Play counts | Play counts |
+| ReplayGain | Track or album, scans songs without it | Yes | Yes | Yes |
+| Crossfade | Yes, not within an album | Add-on | Yes | Yes (desktop) |
+| Gapless playback | Yes | Yes | Yes | Yes |
+| Sleep timer | Yes | Add-on | Yes (auto-shutdown) | Yes |
+| M3U import / export | Yes | Yes | Yes | Yes |
 | System media controls | Windows, Linux, Android | Yes | Yes | Yes |
-| Discord status | Yes (desktop) | Plug-in | Plug-in | Yes |
-| Gapless playback | Yes | Yes | Yes | Not listed |
-| Crossfade | **No** | Plug-in | Yes | Yes (desktop) |
+| Discord status | Yes (desktop) | Add-on | Add-on | Yes |
+| Output device | Yes (desktop), but **no** exclusive mode | Yes, WASAPI exclusive | Yes, WASAPI and ASIO | Yes, exclusive ALSA on Linux |
 | CUE sheets | **No** | Yes | Yes | Not listed |
-| M3U import / export | **No** | Yes | Yes | Not listed |
-| Scrobbling | **No** | Plug-in | Last.fm | ListenBrainz |
-| Streaming, servers, radio | **No** | Internet radio | Radio, podcasts | Jellyfin, Subsonic, YouTube Music, SoundCloud, Spotify, SMB |
+| Scrobbling | **No** | Add-on | Last.fm | ListenBrainz, Libre.fm, Last.fm with a plug-in |
+| Streaming, servers, radio | **No** | Internet radio, local network | Radio, podcasts, SoundCloud | Jellyfin, Subsonic, Nextcloud, SMB, YouTube Music, Apple Music, Spotify, SoundCloud, radio |
 | CD ripping, converting | **No** | Yes | Yes | CD ripping |
 
+Checked on 25 December 2026. "Not listed" means it was not found in the places
+below, not that it cannot be done. "Add-on" is a separate download.
+Something wrong or out of date? [Open an issue](https://github.com/re-ton618/618player/issues).
+
+- **foobar2000:** its [site](https://www.foobar2000.org/), [change log](https://www.foobar2000.org/changelog), [components](https://www.foobar2000.org/components), [autoplaylists](https://wiki.hydrogenaudio.org/index.php?title=Foobar2000:Autoplaylist) and [foo_timesleep](https://github.com/yuki-kanemaru/foo_timesleep)
+- **MusicBee:** its [site](https://getmusicbee.com/) and [wiki](https://musicbee.fandom.com/)
+- **Kopuz:** its [features](https://kopuz.moe/features), [releases](https://github.com/Kopuz-org/kopuz/releases) and the [source of 1.4.0](https://github.com/Kopuz-org/kopuz/tree/v1.4.0)
+
+## What goes online
+
+There is no account and no server of ours. The app connects for these:
+
+| | |
+| --- | --- |
+| Updates | It asks GitHub for a newer version |
+| Listen Together | While you are in a room, its players connect to each other, through a relay where they cannot do so directly, and the host's app sends the songs to the others. With trusted friends, the app also looks whether one of them has a room open |
+| Lyrics | Off until you turn it on: a song's title, artist, album and length go to [LRCLIB](https://lrclib.net) when it has no lyrics |
+| MusicBrainz | Only when you look a song or album up: its title, artist, album and MusicBrainz ids go to [MusicBrainz](https://musicbrainz.org). Covers come from the [Cover Art Archive](https://coverartarchive.org) |
+| Discord status | Off until you turn it on: Discord gets what plays, and its cover is looked up on iTunes |
+| Mornye | Only once paired: your searches go to Deezer's catalog, and what you pick goes to your Mornye |
+
+## Mornye
+
+[Mornye](https://mornye.com) is a separate, open-source app by other people. In
+its own words, it "matches a song from a link or a name across music catalogs,
+then fills in cover art, synced lyrics, ISRC and the rest of the tags."
+
+If you run it on a computer of yours, 618player (desktop) can pair with it
+over your network, ask it to fetch songs and show how far it is. Which sources
+it uses is set in Mornye. Pairing takes Mornye 5.6.0 or newer: open
+**Mornye on your phone** there, and type its address and code in
+Settings > Library.
 
 ## Keyboard
 
@@ -94,11 +131,12 @@ and changes any single key. These are the Omarchy ones:
 | Ctrl+Shift+B, J, F | All panes equal, turn the split, fill the workspace |
 | Ctrl+Shift+T, Ctrl+Shift+W, Ctrl+Tab | Open a view, close the tab, next tab |
 | Space, Ctrl+← and →, Shift+← and → | Play or pause, previous and next, back and forward 5 seconds |
+| Ctrl+A, Escape | Select every song of a list, let go of them. Ctrl and Shift with a click select some |
 | Ctrl+↑ and ↓, Ctrl+S, Ctrl+R, Ctrl+F | Volume, shuffle, repeat, search (Enter goes back to the pane) |
 
 ## Search
 
-Words find songs by any tag or the path. Filters narrow it down, and are
+Words find songs by any tag or the path, with or without accents. Filters narrow it down, and are
 offered as you type:
 
 ```text
