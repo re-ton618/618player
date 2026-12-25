@@ -11,7 +11,7 @@
 //! Whole, it counts once its hash is the one the other device has, and
 //! only then goes into the library ([`Spot::put`]).
 
-use std::collections::HashMap;
+use std::collections::hash_map::{Entry, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
@@ -344,12 +344,21 @@ impl Shelf {
     /// Holds the file at `path`, once whoever does lets go of it: one that
     /// was on a line that broke is a moment behind.
     async fn hold(&self, path: PathBuf) -> Holding<'_> {
-        loop {
-            if !self.held().contains_key(&path) {
-                self.held().insert(path.clone(), 0);
-                return Holding { shelf: self, path };
-            }
+        // Looked for and taken under one lock: two that came at once would
+        // both write to it.
+        while !self.takes(&path) {
             tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Holding { shelf: self, path }
+    }
+
+    fn takes(&self, path: &Path) -> bool {
+        match self.held().entry(path.to_path_buf()) {
+            Entry::Vacant(free) => {
+                free.insert(0);
+                true
+            }
+            Entry::Occupied(_) => false,
         }
     }
 
@@ -636,4 +645,38 @@ async fn receive(
     }
     block_in_place(|| file.sync_all()).map_err(&unwritten)?;
     Ok(Received::Whole)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_that_arrives_is_held_by_one_at_a_time() {
+        let shelf = Arc::new(Shelf::new("arriving".into(), None, Arc::new(|_| Ok(0))));
+        let within = Arc::new(AtomicU32::new(0));
+        for _ in 0..3_000 {
+            let start = Arc::new(tokio::sync::Barrier::new(2));
+            let both = [0, 1].map(|_| {
+                let (shelf, within, start) = (Arc::clone(&shelf), Arc::clone(&within), Arc::clone(&start));
+                tokio::spawn(async move {
+                    start.wait().await;
+                    let held = tokio::time::timeout(Duration::from_micros(200), shelf.hold("one".into()));
+                    let Ok(_held) = held.await else {
+                        return 0;
+                    };
+                    let others = within.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_micros(50));
+                    within.fetch_sub(1, Ordering::SeqCst);
+                    others
+                })
+            });
+            for one in both {
+                assert_eq!(one.await.unwrap(), 0, "two hold one file");
+            }
+        }
+    }
 }
