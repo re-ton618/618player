@@ -42,6 +42,7 @@ use crate::app::room::{
 };
 use crate::app::friends::Message as FriendsMessage;
 use crate::app::links::Message as LinksMessage;
+use crate::app::room::handing::asked_to_host;
 use crate::app::room::getting::{Got, Message as GetMessage};
 use crate::app::store::{store, Store};
 use crate::app::{Layout, Message};
@@ -1123,7 +1124,7 @@ fn guest(store: Store, joining: Signal<bool>, beside: bool) -> View {
     let away = store.select(|model| model.room.host_away());
     let is_away = computed(move || away.with(Option::is_some));
     let waits = move || SharedString::from(away.get().unwrap_or_default());
-    let question = store.select(|model| model.room.asked_to_host());
+    let question = store.select(asked_to_host);
     let asks = dynamic(move || {
         let answer = move |yes| move || store.dispatch(Message::Room(RoomMessage::HostAnswered(yes)));
         let asked = question.get().map(|asked| {

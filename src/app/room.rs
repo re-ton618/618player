@@ -78,7 +78,7 @@ use crate::audio::{self, Arriving};
 use crate::library::received::{About, Received};
 use crate::library::{Gains, LibraryCommand, Lyrics, MOST_LINE, MOST_LINES, Track, TrackIdentity};
 pub(super) use crate::names::shown as kept;
-use crate::platform::room::friends::{FriendId, Proven, Word};
+use crate::platform::room::friends::{FriendId, Proven, PutOut, Word};
 use crate::platform::room::{
     Command, Entered, Estate, Event, Heard, Invite, Member, Programme, Reacted, Reaction, Reactions, Reply,
     Requested, Song, Tally, Timing, HOST_PEER, KEY_LENGTH, MOST_LISTED, MOST_PLAYS, MOST_REACTED, MOST_REQUESTS, MOST_TRACK,
@@ -433,9 +433,9 @@ enum Place {
         /// What the guests asked to have queued and the library is still
         /// to say what it holds of, the first first: taken once it has.
         sought: Vec<Sought>,
-        /// The friends its user turned away or put out: the user is asked
-        /// about them, whatever they chose for friends.
-        turned_out: Vec<FriendId>,
+        /// Whom its user turned away or put out, or the host before did: the
+        /// user is asked about them, whatever they chose for friends.
+        turned_out: PutOut,
     },
     Asking,
     Guest {
@@ -489,7 +489,7 @@ impl Place {
             gains: Vec::new(),
             named: Vec::new(),
             sought: Vec::new(),
-            turned_out: Vec::new(),
+            turned_out: PutOut::default(),
         }
     }
 }
@@ -530,6 +530,8 @@ struct Hearing {
     again: bool,
     /// The play this player's user wants skipped: the one that is on.
     voted: Option<u64>,
+    /// The host does not know that, being another or on another connection.
+    votes_again: bool,
     /// The files the room sent, the first first.
     copies: Vec<Copy>,
     /// The tracks whose files are too long to be sent, and their bytes.
@@ -1368,6 +1370,9 @@ impl State {
         let decline = |peer| Effect::Room(Command::Answer { peer, accepted: false });
         let mut effects: Vec<Effect> = declined.into_iter().map(decline).collect();
         for peer in removed {
+            if let Place::Hosting { standing, .. } = &mut self.place {
+                standing.forgets(peer);
+            }
             effects.push(Effect::Room(Command::Remove(peer)));
             effects.extend(self.gone(peer));
         }
@@ -1382,7 +1387,9 @@ impl State {
         };
         let friend = asking.iter().chain(&*guests).find(|person| person.id == peer);
         let friend = friend.and_then(Person::proven);
-        turned_out.extend(friend);
+        if let Some(friend) = friend {
+            turned_out.add(friend);
+        }
         self.put_out(|person| person.id == peer || friend.is_some() && person.proven() == friend)
     }
 
@@ -1507,7 +1514,7 @@ impl State {
     /// Whether the user turned the friend away from the room they have open,
     /// or put it out: it is not let in there again without their word.
     pub(super) fn turned_out(&self, friend: FriendId) -> bool {
-        matches!(&self.place, Place::Hosting { turned_out, .. } if turned_out.contains(&friend))
+        matches!(&self.place, Place::Hosting { turned_out, .. } if turned_out.has(friend))
     }
 
     /// Has everybody in the room looked at anew, `known` telling who it is
@@ -1811,7 +1818,7 @@ impl State {
 
     /// Whether the engine has a track of the room.
     pub(super) fn holds_engine(&self) -> bool {
-        self.takes_over() || self.hearing().is_some_and(|hearing| hearing.loaded.is_some())
+        self.takes_over_sounding() || self.hearing().is_some_and(|hearing| hearing.loaded.is_some())
     }
 
     /// Whether `ticket` is one a room's track was loaded with.
@@ -2429,7 +2436,8 @@ impl State {
                 }
                 return self.thin_out(peer);
             }
-            (Heard::Left(peer), Place::Hosting { asking, guests, .. }) => {
+            (Heard::Left(peer), Place::Hosting { asking, guests, standing, .. }) => {
+                standing.forgets(peer);
                 asking.retain(|person| person.id != peer);
                 let before = guests.len();
                 guests.retain(|person| person.id != peer);
@@ -2566,8 +2574,13 @@ impl State {
                 }
                 hearing.again = play.is_some() && play != hearing.last_play;
                 hearing.last_play = play.or(hearing.last_play);
-                hearing.voted = hearing.voted.filter(|_| told.votes.is_some());
-                hearing.voted = hearing.voted.filter(|&voted| Some(voted) == play);
+                let counts = told.votes.is_some();
+                let voted = hearing.voted.filter(|&voted| Some(voted) == play);
+                hearing.voted = voted.filter(|_| counts || hearing.votes_again);
+                // Said again as soon as this host takes votes.
+                let again = hearing.voted.filter(|_| counts && hearing.votes_again);
+                hearing.votes_again &= hearing.voted.is_some() && again.is_none();
+                let votes = again.map(|play| Effect::Room(Command::Vote { play, skip: true }));
                 let by = told.by.as_ref().map(|by| hearing.called(by));
                 // What plays joins what was played as it starts.
                 if let Some(song) = told.playing.clone() {
@@ -2611,6 +2624,7 @@ impl State {
                         }
                     }
                 }
+                return votes.into_iter().collect();
             }
             (
                 Heard::Reacted {

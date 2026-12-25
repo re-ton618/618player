@@ -47,7 +47,7 @@ pub(crate) mod succession;
 mod wire;
 
 pub(super) use link::Pace;
-use friends::{Book, News, Standing, Word};
+use friends::{Book, News, PutOut, Standing, Word};
 pub(crate) use reactions::{Reacted, Reaction, Reactions, MOST_PLAYS, MOST_REACTED};
 
 use std::fmt;
@@ -262,11 +262,12 @@ pub(crate) struct Estate {
     pub(crate) play: u64,
     /// What each guest, by its number, may have queued: as the app counts it.
     pub(crate) rights: Vec<(u64, u8)>,
-    /// How many votes it takes to skip, as the app counts it; and who voted
-    /// what plays to be skipped, by their numbers.
+    /// How many votes it takes to skip, as the app counts it. The votes there
+    /// are each guest says again itself.
     pub(crate) threshold: u8,
-    pub(crate) voted: Vec<u64>,
     pub(crate) keeping: bool,
+    /// Whom the host put out, for whoever hosts next to know them by.
+    pub(crate) out: PutOut,
     /// The highest number any member was given: the link's to say.
     pub(crate) given: u64,
 }
@@ -296,10 +297,12 @@ pub(crate) enum Hands {
     /// To a guest: this member is asked whether it hosts.
     Asking(u64),
     /// To a guest: its user is asked whether to host in the lost host's place,
-    /// or offered the room by the host; or no longer.
+    /// or offered the room by the host; or no longer, which it also hears
+    /// after it said yes: that of an offer says that it came to nothing.
     AskMe,
     OfferedMe,
     AskedNoMore,
+    OfferedNoMore,
     /// To the host: the guest it offered the room to does not take it; or
     /// would, and too many others could not follow it.
     NotTaken(u64),

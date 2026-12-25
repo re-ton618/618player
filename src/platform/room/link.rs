@@ -552,8 +552,9 @@ async fn joined(
     let mut visits = Visits::default();
     match guest(Err(endpoint), To::Room(asking), (&places, &me), &mut visits, commands, emit).await {
         (seat, Turn::Left(next)) => {
-            if let Err(endpoint) = seat {
-                endpoint.close().await;
+            match seat {
+                Ok(seat) => seat.endpoint.close().await,
+                Err(endpoint) => endpoint.close().await,
             }
             next
         }
@@ -1583,6 +1584,14 @@ async fn host(
             // The room ends for everybody with its host, unless that gave it
             // to another: then only its own part does.
             handing.step(Input::Closes);
+            // It may have been given away just now.
+            while let Ok(turn) = seat.turns.try_recv() {
+                gave = match turn {
+                    Turns::Gave(_) => true,
+                    Turns::GoesOn => false,
+                    _ => gave,
+                };
+            }
             tokio::time::sleep(FLUSH_TIME).await;
             let (code, why): (u32, &[u8]) = if gave { (0, b"") } else { (CLOSED, b"closed") };
             for peer in peers.values() {
@@ -2790,7 +2799,8 @@ async fn guest(
                     Turns::Asking(member) => Some(Hands::Asking(member)),
                     Turns::AskMe => Some(Hands::AskMe),
                     Turns::OfferedMe => Some(Hands::OfferedMe),
-                    Turns::AskNoMore | Turns::OfferedNoMore => Some(Hands::AskedNoMore),
+                    Turns::AskNoMore => Some(Hands::AskedNoMore),
+                    Turns::OfferedNoMore => Some(Hands::OfferedNoMore),
                     Turns::Follows(member) => {
                         note(format_args!("member {member} hosts the room from here on"));
                         (host, silent) = (Some(member), false);
@@ -2871,6 +2881,17 @@ async fn guest(
                             seat.handing.step(Input::Closes);
                         }
                         emit(Heard::Ended(HOST_REMOVED.to_owned()));
+                        // Its goodbye is on its way, and the host closes the
+                        // connection once it has that: without it the host
+                        // counts on nobody new for as long as it might be back.
+                        let says_goodbye = async {
+                            while let Some((_, visited)) = hears.recv().await {
+                                if matches!(visited, Visited::Over(..)) {
+                                    break;
+                                }
+                            }
+                        };
+                        let _ = timeout(GOODBYE_TIME, says_goodbye).await;
                         break Turn::Over;
                     }
                     Visited::Moved(invite, pass) => {
@@ -4697,6 +4718,86 @@ mod tests {
             let frame = Frame::read(&frame);
             assert!(!matches!(frame, Some(Frame::Hand(_) | Frame::Estate(_))), "{frame:?}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_whose_yes_comes_to_nothing_is_told_so() {
+        let folder = tempfile::tempdir().unwrap();
+        let endpoint = local(true).await;
+        let address = endpoint.addr();
+        let invite = Invite {
+            host: *endpoint.id().as_bytes(),
+            secret: SECRET,
+        };
+        let mut host = hosting(endpoint, invite);
+        assert!(matches!(host.heard().await, Heard::Opened(Ok(_))));
+        let mut ada = visiting_with(&address, SECRET, "Ada", folder.path().join("Ada")).await;
+        let peer = host.asked("Ada").await;
+        host.send(Command::Answer { peer, accepted: true });
+        assert_eq!(ada.heard().await, Heard::Joined(Ok(entered())));
+        // Two of an older version, who could not follow her: they are half.
+        let mut older = Vec::new();
+        for _ in 0..2 {
+            let (endpoint, connection, send, mut recv) = outsider(&address, |_, _| String::new()).await;
+            let peer = host.asked("Ada").await;
+            host.send(Command::Answer { peer, accepted: true });
+            let accepted = read(&mut recv, wire::MOST_FRAME).await.unwrap();
+            assert!(matches!(Frame::read(&accepted), Some(Frame::Accepted { .. })));
+            older.push((endpoint, connection, send, recv));
+        }
+        host.send(Command::Offer(Some(1)));
+        until(&mut ada, hands(Hands::OfferedMe)).await;
+        ada.send(Command::Host(true));
+        until(&mut host, hands(Hands::NotGiven(1))).await;
+        until(&mut ada, hands(Hands::OfferedNoMore)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_that_is_put_out_says_goodbye_though_nobody_else_is_there() {
+        // A host that is no player, whose other guest is out of reach: that
+        // the one it puts out will not be back it knows by her word alone.
+        let endpoint = local(true).await;
+        let address = endpoint.addr();
+        let mut ada = visiting(&address, SECRET, "Ada").await;
+        let connection = endpoint.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+        let ask = read(&mut recv, MOST_ASK).await.unwrap();
+        assert!(matches!(Frame::read(&ask), Some(Frame::Ask { hands: true, .. })));
+        let member = |id, standby| succession::Member {
+            id,
+            standby,
+            trusted: false,
+            able: true,
+        };
+        let term = succession::Term { round: 1, host: 0 };
+        let roster = Roster {
+            stamp: succession::Stamp { term, number: 1 },
+            members: vec![
+                member(0, standby(endpoint.id())),
+                member(1, standby(connection.remote_id())),
+                member(2, succession::Standby([2; 32])),
+            ],
+        };
+        let accepted = Frame::Accepted {
+            host: "Studio".to_owned(),
+            sound: true,
+            keeping: true,
+            me: Some(1),
+            reacts: true,
+            friends: true,
+            roster: Some((roster, 0)),
+        };
+        send.write_all(&accepted.written()).await.unwrap();
+        assert!(matches!(ada.heard().await, Heard::Joined(Ok(_))));
+        send.write_all(&Frame::TurnedOut.written()).await.unwrap();
+        loop {
+            let frame = read(&mut recv, MOST_ASK).await.expect("a goodbye before the connection ends");
+            if let Some(Frame::Hand(Say::With { how: Stance::Over, .. })) = Frame::read(&frame) {
+                break;
+            }
+        }
+        connection.close(VarInt::from_u32(REMOVED), b"removed");
+        assert_eq!(ada.heard().await, Heard::Ended(HOST_REMOVED.to_owned()));
     }
 
     #[tokio::test(flavor = "multi_thread")]

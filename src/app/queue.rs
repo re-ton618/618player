@@ -248,6 +248,26 @@ impl State {
         entry
     }
 
+    /// Puts `tracks` right behind the current entry, in their order, ahead of
+    /// everything else, in the queued order as in the play order.
+    pub(super) fn follow_with(&mut self, tracks: impl IntoIterator<Item = i64>) -> Vec<Entry> {
+        let entries: Vec<Entry> = tracks.into_iter().map(|id| self.entry(id)).collect();
+        if entries.is_empty() {
+            return entries;
+        }
+        let current = self.current();
+        let behind = |order: &[Entry]| {
+            let at = current.and_then(|current| order.iter().position(|entry| *entry == current));
+            at.map_or(0, |at| at + 1)
+        };
+        for order in self.unshuffled.iter_mut().chain([&mut self.order]) {
+            let at = behind(order);
+            order.splice(at..at, entries.iter().copied());
+        }
+        self.revision += 1;
+        entries
+    }
+
     /// Puts `entries` in either order at its [`place_behind`] `waiting`.
     fn insert_behind(&mut self, entries: &[Entry], waiting: &[u64]) {
         let current = self.current();

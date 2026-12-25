@@ -124,11 +124,14 @@ fn shade(model: &Model) -> Option<Shade> {
                 1 => format!("{} is in it too.", listed(&others)),
                 _ => format!("{} are in it too.", listed(&others)),
             };
+            // That there is no host comes before anything else.
+            let host = room.host_question().map(|question| format!("{question} Open the app to answer."));
+            let host = host.or_else(|| room.host_away());
             // Why nothing is heard, but not that a track is on its way,
             // which it is for a moment with each.
             let silent = !room.listening() || !room.host_plays();
             let why = room.note().filter(|_| silent);
-            let text: Vec<String> = why.into_iter().chain(Some(who)).filter(|said| !said.is_empty()).collect();
+            let text: Vec<String> = host.into_iter().chain(why).chain(Some(who)).filter(|said| !said.is_empty()).collect();
             shade(title, text.join(" "), "Leave")
         }
     }
@@ -230,6 +233,7 @@ mod tests {
                 name: name.to_owned(),
                 sound: true,
                 votes: true,
+                hands: true,
                 standing: crate::platform::room::friends::Standing::default(),
             };
             let _ = update_app(&mut app, linked(asked));
@@ -272,6 +276,7 @@ mod tests {
             name: "Ada".to_owned(),
             sound: true,
             votes: true,
+            hands: true,
             standing: crate::platform::room::friends::Standing::default(),
         };
         let _ = update_app(&mut app, linked(asked));
@@ -331,6 +336,28 @@ mod tests {
         let effects = press(&mut app);
         assert!(effects.contains(&Effect::Room(Command::Leave)), "{effects:?}");
         assert_eq!(shade(&app), None);
+    }
+
+    #[test]
+    fn a_room_is_shown_all_the_while_as_another_comes_to_host_it() {
+        use crate::platform::room::{Estate, Hands};
+
+        let mut app = Model::default();
+        let _ = update_app(&mut app, App::Room(room::Message::JoinPressed(test_invite().to_string())));
+        let entered = |host: &str, member| Entered { member, ..Entered::test(host) };
+        let _ = update_app(&mut app, linked(Heard::Joined(Ok(entered("Sam", 0)))));
+        for (heard, title, says, leave) in [
+            (Heard::Hands(Hands::Waiting), "In Sam\u{2019}s room", "Waiting for Sam", "Leave"),
+            (Heard::Hands(Hands::AskMe), "In Sam\u{2019}s room", "Open the app to answer.", "Leave"),
+            (Heard::Estate(Estate::default()), "In Sam\u{2019}s room", "Do you want to host", "Leave"),
+            (Heard::Hosts(test_invite()), "Room open", "Nobody is in it yet.", "Close the room"),
+            (Heard::Followed(entered("Bo", 2)), "In Bo\u{2019}s room", "", "Leave"),
+        ] {
+            let _ = update_app(&mut app, linked(heard));
+            let shown = shade(&app).expect("the service has something to show, or it ends");
+            assert_eq!((shown.title.as_str(), shown.leave), (title, leave));
+            assert!(shown.text.contains(says), "{}", shown.text);
+        }
     }
 
     #[test]

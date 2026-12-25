@@ -6,6 +6,7 @@
 
 use serde_json::{json, Value};
 
+use super::super::friends::{PutOut, MOST_MARKS};
 use super::super::succession::{Member, Roster, Stamp, Stand, Standby, Term, Word};
 use super::super::{hex, unhex, Due, Estate, Member as Named, MOST_DUE};
 use super::{identity, read_identity, tellable, MOST_PEOPLE};
@@ -24,14 +25,14 @@ fn stamp(stamp: Stamp) -> Value {
     json!([stamp.term.round, stamp.term.host, stamp.number])
 }
 
+/// The members in the order they are asked in to host, and nothing of why:
+/// those who go first, and then the others, each by their numbers.
 pub(super) fn roster(roster: &Roster) -> Value {
-    let member = |member: &Member| {
-        let flags = u8::from(member.trusted) | u8::from(member.able) << 1;
-        json!([member.id, hex(&member.standby.0), flags])
-    };
+    let member = |member: &Member| json!([member.id, hex(&member.standby.0), u8::from(member.able)]);
+    let of = |first: bool| roster.members.iter().filter(move |member| member.trusted == first);
     json!({
         "stamp": stamp(roster.stamp),
-        "members": roster.members.iter().map(member).collect::<Vec<_>>(),
+        "members": of(true).chain(of(false)).map(member).collect::<Vec<_>>(),
     })
 }
 
@@ -111,22 +112,29 @@ fn read_stamp(said: &Value) -> Option<Stamp> {
 
 pub(super) fn read_roster(said: &Value) -> Option<Roster> {
     let member = |said: &Value| {
-        let [id, standby, flags] = said.as_array()?.as_slice() else { return None };
-        let flags = flags.as_u64()?;
+        let [id, standby, able] = said.as_array()?.as_slice() else { return None };
         Some(Member {
             id: id.as_u64()?,
             standby: Standby(unhex(standby.as_str()?)?),
-            trusted: flags & 1 != 0,
-            able: flags & 2 != 0,
+            trusted: false,
+            able: able.as_u64()? != 0,
         })
     };
     let members = said.get("members")?.as_array()?;
     if members.len() > MOST_MEMBERS {
         return None;
     }
+    let mut members: Vec<Member> = members.iter().map(member).collect::<Option<_>>()?;
+    // Where the numbers begin anew the others do. Where they never do, those
+    // who go first are the first anyway.
+    let first = members.windows(2).position(|two| two[1].id < two[0].id).map_or(0, |last| last + 1);
+    for member in &mut members[..first] {
+        member.trusted = true;
+    }
+    members.sort_by_key(|member| member.id);
     Some(Roster {
         stamp: read_stamp(said.get("stamp")?)?,
-        members: members.iter().map(member).collect::<Option<_>>()?,
+        members,
     })
 }
 
@@ -220,9 +228,18 @@ pub(super) fn estate(estate: &Estate) -> Value {
         "rights": estate.rights,
         "votes": estate.threshold,
         "keeping": estate.keeping,
-        "voted": estate.voted,
+        "out": estate.out.tells().map(|(salt, marks)| json!({
+            "salt": hex(salt),
+            "marks": marks.iter().map(|mark| hex(mark)).collect::<Vec<_>>(),
+        })),
         "given": estate.given,
     })
+}
+
+fn read_out(said: &Value) -> Option<PutOut> {
+    let marks = said.get("marks")?.as_array()?.iter().take(MOST_MARKS);
+    let marks = marks.map(|mark| unhex(mark.as_str()?)).collect::<Option<_>>()?;
+    Some(PutOut::told(unhex(said.get("salt")?.as_str()?)?, marks))
 }
 
 pub(super) fn read_estate(said: &Value) -> Option<Estate> {
@@ -252,7 +269,7 @@ pub(super) fn read_estate(said: &Value) -> Option<Estate> {
         rights: list("rights")?.iter().take(MOST_PEOPLE).filter_map(right).collect(),
         threshold: small("votes")?,
         keeping: said.get("keeping")?.as_bool()?,
-        voted: list("voted")?.iter().take(MOST_PEOPLE).filter_map(Value::as_u64).collect(),
+        out: said.get("out").and_then(read_out).unwrap_or_default(),
         given: said.get("given")?.as_u64()?,
     })
 }
@@ -266,7 +283,7 @@ mod tests {
         let member = |id| Member {
             id,
             standby: Standby([id as u8; 32]),
-            trusted: id % 2 == 0,
+            trusted: id % 2 == 1,
             able: id != 3,
         };
         Roster {
@@ -338,6 +355,21 @@ mod tests {
     }
 
     #[test]
+    fn a_roster_says_who_goes_first_and_not_why() {
+        for first in [vec![], vec![1], vec![0, 1], vec![2, 4], vec![0, 1, 2, 3, 4, 5], vec![5]] {
+            let mut told = of(6);
+            for member in &mut told.members {
+                member.trusted = first.contains(&member.id);
+            }
+            let written = roster(&told);
+            let read = read_roster(&written).unwrap();
+            assert_eq!(read.line(), told.line(), "{first:?}");
+            // Whoever tells it on tells the same.
+            assert_eq!(roster(&read), written);
+        }
+    }
+
+    #[test]
     fn what_the_next_host_takes_over_is_read_as_it_was_written_as_far_as_there_is_room() {
         let due = |title: String, by: Option<u64>| Due {
             song: TrackIdentity {
@@ -359,9 +391,10 @@ mod tests {
             rights: vec![(1, 0), (4, 3)],
             threshold: 2,
             keeping: true,
-            voted: vec![4],
+            out: PutOut::default(),
             given: 6,
         };
+        told.out.add(crate::platform::room::friends::test_friend(1, "Ada").id);
         assert_eq!(read_estate(&estate(&told)), Some(told.clone()));
         told.songs = (0..300).map(|_| due("n".repeat(1000), None)).collect();
         let written = estate(&told);

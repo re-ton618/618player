@@ -129,7 +129,9 @@ pub(crate) struct Standby(pub(crate) [u8; 32]);
 pub(crate) struct Member {
     pub(crate) id: MemberId,
     pub(crate) standby: Standby,
-    /// The host trusts it as a friend: it goes before others in line.
+    /// It goes before others in line: to the host, as a friend it trusts. The
+    /// others are told the order alone, and one that is in it anyway counts as
+    /// no such here.
     pub(crate) trusted: bool,
     /// Its player knows of all this. One that does not cannot host, nor
     /// find who does.
@@ -303,7 +305,8 @@ pub(crate) enum News {
     /// This user is asked whether to host, or no more.
     AskMe,
     AskNoMore,
-    /// This user is offered the room, or no more.
+    /// This user is offered the room, or no more: also once it said yes, when
+    /// that came to nothing.
     OfferedMe,
     OfferedNoMore,
     /// The guest does not take the room, or did not answer.
@@ -563,6 +566,13 @@ struct Follow {
     /// The room is offered to this user, and what it answered to which offer.
     offer: Option<u64>,
     takes: Option<(u64, bool)>,
+}
+
+impl Follow {
+    /// Whether the user looks to an end of the offer: it did not say no.
+    fn is_offered(&self) -> bool {
+        self.offer.is_some() && !matches!(self.takes, Some((_, false)))
+    }
 }
 
 #[derive(Debug)]
@@ -1078,7 +1088,7 @@ impl Room {
         self.books = Books::default();
         follow.waiting = false;
         if follow.offer != offer {
-            if follow.offer.is_some() && follow.takes.is_none() {
+            if follow.is_offered() {
                 step.news.push(News::OfferedNoMore);
             }
             if offer.is_some() {
@@ -1200,7 +1210,8 @@ impl Room {
         self.spoke = None;
         if let State::Follows(follow) = &self.state {
             let takes = follow.takes.filter(|_| next == Some(self.me));
-            if follow.offer.is_some() && follow.takes.is_none() {
+            // It said yes, and the room is another's or nobody's; or nothing.
+            if follow.is_offered() && takes.is_none() {
                 step.news.push(News::OfferedNoMore);
             }
             if next.is_none() {
@@ -1339,7 +1350,7 @@ impl Room {
                     step.news.push(News::Waiting(followed.host));
                 }
                 if now >= followed.at + WAIT {
-                    if follow.offer.is_some() && follow.takes.is_none() {
+                    if follow.is_offered() {
                         step.news.push(News::OfferedNoMore);
                     }
                     self.spoke = None;
@@ -1588,7 +1599,7 @@ impl Room {
                 }
                 refused.extend(&search.refused);
             }
-            State::Follows(follow) if follow.offer.is_some() && follow.takes.is_none() => {
+            State::Follows(follow) if follow.is_offered() => {
                 step.news.push(News::OfferedNoMore);
             }
             _ => {}

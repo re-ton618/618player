@@ -11,7 +11,16 @@
 //! **Two ways to talk.** What members say to each other about hosting goes
 //! between the other frames of the room's connection where there is one, and
 //! over a line of its own ([`ALPN`]) where there is none. Such a line carries
-//! those words alone, and is taken only from a member that proves to be one.
+//! those words alone, and is taken only from a member that proves to be one,
+//! for as long as it is one.
+//!
+//! **What members learn of each other by it.** The roster has every member's
+//! key for this room, by which its addresses can be looked up, as a guest
+//! could look up its host's before; and the order they are asked in to host,
+//! which begins with whom the host trusts, though it does not say why. With
+//! it come the host's next songs, what each guest may queue, and marks of who
+//! was put out, which tell only somebody who has that friend in their own
+//! list who it is.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -241,10 +250,10 @@ impl Handing {
                 let _ = line.says.try_send(word);
             }
         }
-        drop(inner);
         if closes && step.news.contains(&News::Over) {
             self.closed.store(true, Ordering::Relaxed);
         }
+        // Before anyone else's step: it is told in the order it came about.
         for news in step.news {
             let _ = self.news.send(news);
         }
@@ -360,6 +369,17 @@ impl Handing {
         Some(words)
     }
 
+    /// Closes the lines to who is not in the room any more, or not under that
+    /// key: what they say counts for nothing.
+    fn parts(&self) {
+        let mut inner = self.inner();
+        let Inner { room, lines, .. } = &mut *inner;
+        let is_in = |line: &Line| room.who(standby(line.connection.remote_id()));
+        for (_, line) in lines.extract_if(|member, line| is_in(line) != Some(*member)) {
+            line.connection.close(VarInt::from_u32(REFUSED), b"refused");
+        }
+    }
+
     /// Has no line to anybody from here on: one that is no longer in the room
     /// and answered on would count as there.
     pub(super) fn leaves(&self) {
@@ -444,6 +464,7 @@ pub(super) async fn goes_on(endpoint: Endpoint, handing: Arc<Handing>, places: P
     loop {
         ticks.tick().await;
         handing.step(Input::Tick);
+        handing.parts();
         for (member, key) in handing.misses() {
             let (endpoint, handing) = (endpoint.clone(), Arc::clone(&handing));
             let at = places.at(key);
@@ -497,6 +518,10 @@ async fn talks(
                 }
                 frame = frames.recv() => {
                     let Some(frame) = frame else { break };
+                    // It may have been put out since.
+                    if handing.who(connection.remote_id()) != Some(member) {
+                        break;
+                    }
                     if let Some(Frame::Hand(word)) = Frame::read(&frame) {
                         handing.step(Input::Said(member, word));
                     }
@@ -513,4 +538,74 @@ async fn talks(
 pub(super) fn standby(key: EndpointId) -> Standby {
     let key: [u8; KEY_LENGTH] = *key.as_bytes();
     Standby(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use iroh::endpoint::{presets, ConnectionError};
+    use iroh::RelayMode;
+
+    use super::super::super::succession::{Stamp, Term};
+    use super::*;
+
+    async fn local() -> Endpoint {
+        let builder = Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled);
+        builder.alpns(vec![ALPN.to_vec()]).bind().await.unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_line_ends_with_the_member_that_is_put_out() {
+        let [host, me, other] = [local().await, local().await, local().await];
+        let member = |id, endpoint: &Endpoint| Member {
+            id,
+            standby: standby(endpoint.id()),
+            trusted: false,
+            able: true,
+        };
+        let term = Term { round: 1, host: 0 };
+        let mut roster = Roster {
+            stamp: Stamp { term, number: 1 },
+            members: vec![member(0, &host), member(1, &me), member(2, &other)],
+        };
+        let (handing, _news) = Handing::entered(1, roster.clone());
+        let at = me.addr();
+        let taking = tokio::spawn({
+            // The endpoint is there until its last word went out.
+            let (handing, me) = (Arc::clone(&handing), me.clone());
+            async move {
+                let connection = me.accept().await.unwrap().await.unwrap();
+                talks(handing, connection, 2, None).await;
+            }
+        });
+        let connection = other.connect(at, ALPN).await.unwrap();
+        let (mut send, _recv) = connection.open_bi().await.unwrap();
+        send.write_all(&Frame::Hello.written()).await.unwrap();
+        timeout(ASK_TIME, async {
+            while handing.inner().lines.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        handing.parts();
+        assert_eq!(handing.inner().lines.len(), 1);
+
+        roster.members.pop();
+        roster.stamp.number += 1;
+        let base = roster.stamp;
+        let pulse = Word::Pulse {
+            number: 1,
+            term,
+            hosts: true,
+            base,
+            roster: Some(roster),
+            offer: None,
+        };
+        handing.step(Input::Said(0, pulse));
+        handing.parts();
+        let closed = timeout(ASK_TIME, connection.closed()).await.unwrap();
+        assert!(matches!(closed, ConnectionError::ApplicationClosed(_)), "{closed:?}");
+        timeout(ASK_TIME, taking).await.unwrap().unwrap();
+        assert!(handing.inner().lines.is_empty());
+    }
 }

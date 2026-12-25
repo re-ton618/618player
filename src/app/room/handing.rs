@@ -9,7 +9,9 @@
 //! host's library are its queue from then on ([`take_over`]), the one that
 //! plays going on where it was; the others are left out, as nobody is there
 //! to send them. What each guest may do and who asked for what come along
-//! too, by the members' numbers, which they keep.
+//! too, by the members' numbers, which they keep. One that listens to music of
+//! its own goes on with that, which is what the room hears from then on: the
+//! room's songs come right behind it, and nothing of its own queue goes.
 //!
 //! **The last host** is a guest from then on, and its own song plays to its
 //! end before it hears the room: nothing of what somebody listens to ends
@@ -25,6 +27,7 @@ use super::{
     called, kept, reacting, voting, Answer, Hearing, Person, Place, Queueing, State, Threshold, Trust,
     ANSWER_SHOWN, MOST_NAME,
 };
+use crate::app::playback::Transport;
 use crate::app::{Effect, Model};
 use crate::audio;
 use crate::library::LibraryCommand;
@@ -36,6 +39,9 @@ const STANDS_LONG: Duration = Duration::from_secs(120);
 
 /// What it means to host, wherever somebody is asked to.
 const MEANS: &str = "Your library plays from then on, and songs in the queue that you do not have are skipped.";
+/// And to one who listens to music of its own.
+const KEEPS_ON: &str = "Your music plays from then on, then the room's queue. Songs in it that you do not have \
+                        are skipped.";
 const TAKING_OVER: &str = "The room is coming over to you\u{2026}";
 const OTHERS_AWAY: &str = "The room waits for others who lost their connection. What you hear plays on.";
 const STANDS: &str = "Most of the others are out of reach, so the room waits for them. Your music plays on.";
@@ -65,8 +71,9 @@ pub(super) enum Question {
     Lost,
     /// The host offers the room.
     Offered,
-    /// Asked no more: the user said yes, and the room is coming over.
-    Taken,
+    /// Asked no more: the user said yes, and the room is coming over; when it
+    /// was `offered`, as long as it is.
+    Taken { offered: bool },
 }
 
 /// Where a host's room is with whom it goes to, and whether it goes on.
@@ -89,8 +96,6 @@ pub(super) struct Standing {
     /// What each member may have queued who was in the room before this
     /// player hosted it, or before it was opened anew, by its number.
     rights: Vec<(u64, Queueing)>,
-    /// The votes there were for the play that is on as the room came over.
-    voted: Vec<u64>,
 }
 
 /// The queue of the room a guest hosts from here on, while its library is
@@ -105,12 +110,22 @@ pub(super) struct Taking {
     /// How long that song is, when it is known.
     long: Option<u64>,
     play: u64,
+    /// It listened to music of its own, or to none.
+    own: bool,
+    /// The engine has a track of the room, which is heard until then.
+    holds_engine: bool,
 }
 
 impl Standing {
+    /// The guest is out, or out of reach for good: nothing is offered to it.
+    pub(super) fn forgets(&mut self, peer: u64) {
+        if !self.gave {
+            self.offered.take_if(|offered| *offered == peer);
+        }
+    }
+
     /// The play of this number begins.
     pub(super) fn plays(&mut self, play: u64) {
-        self.voted.clear();
         self.news.take_if(|(_, until)| until.is_some_and(|until| play >= until));
     }
 }
@@ -194,8 +209,13 @@ impl State {
                         *asked = Some(Question::Offered);
                         true
                     }
+                    // It is asked no more as it said yes, too.
                     Hands::AskedNoMore => {
-                        *asked = None;
+                        asked.take_if(|asked| *asked != Question::Taken { offered: false });
+                        false
+                    }
+                    Hands::OfferedNoMore => {
+                        asked.take_if(|asked| *asked != Question::Lost);
                         false
                     }
                     Hands::NotTaken(_) | Hands::NotGiven(_) | Hands::Gave(_) | Hands::Paused | Hands::GoesOn => false,
@@ -214,7 +234,7 @@ impl State {
                     Hands::Gave(peer) => (standing.offered, standing.gave) = (Some(peer), true),
                     Hands::Paused if standing.still.is_none() => {
                         standing.still = Some(Instant::now());
-                        standing.news = None;
+                        (standing.offered, standing.news) = (None, None);
                         return vec![Effect::WatchRoomStill {
                             session: self.session,
                             after: STANDS_LONG,
@@ -223,6 +243,8 @@ impl State {
                     Hands::GoesOn => {
                         (standing.still, standing.long) = (None, false);
                         (standing.offered, standing.gave) = (None, false);
+                        // The link opens no other then.
+                        standing.reopening = false;
                     }
                     _ => {}
                 }
@@ -251,6 +273,14 @@ impl State {
         self.stands_long();
     }
 
+    /// The engine went on to the next song a good while ago.
+    #[cfg(test)]
+    pub(in crate::app) fn went_on_long_ago(&mut self) {
+        if let Some(hearing) = self.hearing_mut() {
+            hearing.advanced = Instant::now().checked_sub(STANDS_LONG);
+        }
+    }
+
     /// The host offers the room to this guest, or to nobody any more.
     pub(super) fn offer(&mut self, to: Option<u64>) -> Vec<Effect> {
         let Place::Hosting { guests, standing, .. } = &mut self.place else {
@@ -270,10 +300,12 @@ impl State {
         let Place::Guest { asked, .. } = &mut self.place else {
             return Vec::new();
         };
-        if !matches!(asked, Some(Question::Lost | Question::Offered)) {
-            return Vec::new();
-        }
-        *asked = yes.then_some(Question::Taken);
+        let offered = match asked {
+            Some(Question::Lost) => false,
+            Some(Question::Offered) => true,
+            Some(Question::Taken { .. }) | None => return Vec::new(),
+        };
+        *asked = yes.then_some(Question::Taken { offered });
         vec![Effect::Room(Command::Host(yes))]
     }
 
@@ -377,7 +409,6 @@ impl State {
             plays,
             added,
             standing,
-            votes,
             ..
         } = &mut self.place
         else {
@@ -391,9 +422,6 @@ impl State {
             for by in added.values_mut().filter(|by| by.id == Some(was)) {
                 by.id = Some(now);
             }
-        }
-        if standing.voted.contains(&was) {
-            votes.cast(peer, true);
         }
         let queueing = match guests.iter_mut().find(|guest| guest.id == peer) {
             Some(guest) => {
@@ -489,12 +517,12 @@ impl State {
                         after: ANSWER_SHOWN,
                     });
                 }
-                // So may what its user made of the last plays, and voted.
+                // So may what its user made of the last plays, and voted: that
+                // is said once the host tells of the play.
+                hearing.votes_again = hearing.voted.is_some();
                 let mine = self.played.iter().filter_map(|row| Some((row.play?, row.mine?)));
                 let taken = mine.filter(|(play, _)| hearing.takes_reactions_to(*play));
                 effects.extend(taken.map(|(play, reactions)| Effect::Room(Command::React { play, reactions })));
-                let voted = hearing.voted.map(|play| Command::Vote { play, skip: true });
-                effects.extend(voted.map(Effect::Room));
                 self.picking = None;
                 effects
             }
@@ -516,7 +544,9 @@ impl State {
         let playing = hearing.timing.is_some_and(|timing| timing.timeline.playing);
         let behind = hearing.loaded.filter(|loaded| hearing.timing.is_none_or(|timing| timing.track != loaded.track));
         let is_playing = estate.as_ref().is_some_and(|estate| estate.playing) && told.playing.is_some();
-        let at = match (hearing.loaded.filter(|_| hearing.tuned), hearing.timing) {
+        // Paused here, it stands still where the room does not.
+        let heard = hearing.loaded.filter(|_| hearing.tuned && !hearing.paused);
+        let at = match (heard, hearing.timing) {
             (Some(_), _) => Some((usize::from(behind.is_some()), audio::Timeline {
                 position: Duration::from_millis(hearing.position_ms),
                 at: now,
@@ -525,7 +555,8 @@ impl State {
             (None, Some(timing)) => Some((0, timing.timeline)),
             (None, None) => None,
         };
-        let long = match behind {
+        let (own, holds_engine) = (!hearing.tuned, hearing.loaded.is_some());
+        let long = match behind.filter(|_| heard.is_some()) {
             Some(loaded) => hearing.copy(loaded.track).and_then(|copy| copy.long),
             None => hearing.playing().and_then(|copy| copy.long),
         };
@@ -557,6 +588,7 @@ impl State {
             threshold,
             keeping,
             taking,
+            turned_out,
             ..
         } = &mut place
         {
@@ -565,9 +597,10 @@ impl State {
             // the room's.
             *play = Some((u64::MAX, last_play));
             *threshold = threshold_of(estate.threshold);
-            *keeping = Some(estate.keeping);
+            // The files are this player's from here on: it is asked too.
+            *keeping = Some(estate.keeping && self.keeping);
             standing.rights = estate.rights.iter().map(|&(member, right)| (member, queueing_of(right))).collect();
-            standing.voted = estate.voted;
+            *turned_out = estate.out;
             standing.news = Some(for_a_while(HOSTS_NOW.to_owned(), last_play));
             *taking = Some(Taking {
                 ticket,
@@ -575,6 +608,8 @@ impl State {
                 at: at.filter(|_| is_playing),
                 long,
                 play: last_play,
+                own,
+                holds_engine,
             });
         }
         self.place = place;
@@ -592,6 +627,11 @@ impl State {
     /// room's yet.
     pub(super) fn takes_over(&self) -> bool {
         matches!(self.place, Place::Hosting { taking: Some(_), .. })
+    }
+
+    /// Whether the engine has what the room played, meanwhile.
+    pub(super) fn takes_over_sounding(&self) -> bool {
+        matches!(&self.place, Place::Hosting { taking: Some(taking), .. } if taking.holds_engine)
     }
 
     /// The host may make this guest the host.
@@ -624,10 +664,9 @@ impl State {
         if standing.reopening {
             return Some(REOPENING.to_owned());
         }
-        if standing.still.is_some() {
-            return Some(STANDS.to_owned());
-        }
-        standing.news.as_ref().map(|(said, _)| said.clone())
+        // What there is to say meanwhile is why no other room was opened.
+        let news = standing.news.as_ref().map(|(said, _)| said.clone());
+        news.or_else(|| standing.still.map(|_| STANDS.to_owned()))
     }
 
     /// Whether the host may go on without those who are out of reach.
@@ -636,17 +675,17 @@ impl State {
             if standing.long && !standing.gave && !standing.reopening)
     }
 
-    /// What this player's user is asked: whether to host the room.
-    pub(in crate::app) fn asked_to_host(&self) -> Option<String> {
+    /// What this player's user is asked, alone: whether to host the room.
+    pub(in crate::app) fn host_question(&self) -> Option<String> {
         let Place::Guest { asked, .. } = &self.place else {
             return None;
         };
         let host = self.host().unwrap_or_default();
-        Some(match asked.as_ref()? {
-            Question::Lost => format!("{host} is gone. Do you want to host this room? {MEANS}"),
-            Question::Offered => format!("{host} asks you to host this room. {MEANS}"),
-            Question::Taken => return None,
-        })
+        match asked.as_ref()? {
+            Question::Lost => Some(format!("{host} is gone. Do you want to host this room?")),
+            Question::Offered => Some(format!("{host} asks you to host this room.")),
+            Question::Taken { .. } => None,
+        }
     }
 
     /// What a guest is to know of its host, when that is not simply there.
@@ -654,7 +693,7 @@ impl State {
         let Place::Guest { asked, hearing, told, .. } = &self.place else {
             return None;
         };
-        if *asked == Some(Question::Taken) {
+        if matches!(asked, Some(Question::Taken { .. })) {
             return Some(TAKING_OVER.to_owned());
         }
         match hearing.host {
@@ -689,17 +728,30 @@ impl Hearing {
     /// The host is there again, whose word of where the room is may take a
     /// moment.
     fn is_back(&mut self) {
-        if self.host == Host::Gone || matches!(self.host, Host::Asks(_)) {
+        if self.away() {
             let ahead = self.loaded.filter(|loaded| self.timing.is_none_or(|timing| timing.track != loaded.track));
             self.advanced = ahead.map(|_| Instant::now());
         }
         self.host = Host::There;
     }
 
-    /// There is no host to go by.
+    /// There is no host that says where the room is.
     pub(super) fn away(&self) -> bool {
-        matches!(self.host, Host::Gone | Host::Asks(_))
+        self.host != Host::There
     }
+}
+
+/// What this player's user is asked: whether to host the room, and what comes
+/// of that.
+pub(in crate::app) fn asked_to_host(model: &Model) -> Option<String> {
+    let question = model.room.host_question()?;
+    let means = if model.room.tuned() || !has_own(model) { MEANS } else { KEEPS_ON };
+    Some(format!("{question} {means}"))
+}
+
+/// Whether the player has a song of its own on, be it paused.
+fn has_own(model: &Model) -> bool {
+    model.playback.transport() != Transport::Stopped && model.current_track().is_some()
 }
 
 /// Tells the link what the next host takes over, when a guest could be that
@@ -709,7 +761,7 @@ pub(super) fn estate(model: &mut Model) -> Option<Effect> {
         guests,
         standing,
         play,
-        votes,
+        turned_out,
         ..
     } = &model.room.place
     else {
@@ -734,15 +786,14 @@ pub(super) fn estate(model: &mut Model) -> Option<Effect> {
         })
     });
     let right = |guest: &Person| Some((guest.member?, right_of(guest.queueing)));
-    let voter = |guest: &&Person| votes.has(guest.id);
     let now = Estate {
         songs: songs.collect(),
         playing,
         play: play.map_or(0, |(_, play)| play),
         rights: guests.iter().filter_map(right).collect(),
         threshold: number_of(model.room.threshold()),
-        voted: guests.iter().filter(voter).filter_map(|guest| guest.member).collect(),
         keeping: model.room.keeping(),
+        out: turned_out.clone(),
         given: 0,
     };
     if standing.told.as_ref() == Some(&now) {
@@ -770,6 +821,10 @@ pub(in crate::app) fn take_over(model: &mut Model, ticket: u64, holds: &[Option<
         .enumerate()
         .filter_map(|(index, (id, due))| Some((index, id?, due.by.map(member))))
         .collect();
+    if taken.own && has_own(model) {
+        come_behind(model, taken.at.map_or(0, |(index, _)| index + 1), &held);
+        return Vec::new();
+    }
     // The room is past a song that ended meanwhile.
     let now = Instant::now();
     let at = taken.at.map(|(index, timeline)| {
@@ -809,7 +864,6 @@ pub(in crate::app) fn take_over(model: &mut Model, ticket: u64, holds: &[Option<
         added_at,
         upcoming,
         votes,
-        standing,
         ..
     } = &mut model.room.place
     {
@@ -821,11 +875,28 @@ pub(in crate::app) fn take_over(model: &mut Model, ticket: u64, holds: &[Option<
         // heard of; anything after is another.
         match (listen, goes_on) {
             (Some(listen), Some((0, ..))) => *play = Some((listen, taken.play)),
-            _ => {
-                *votes = voting::Votes::default();
-                standing.voted.clear();
-            }
+            _ => *votes = voting::Votes::default(),
         }
     }
     effects
+}
+
+/// Has the songs of the room, `held` from its `first` on that did not begin
+/// yet, play right behind the new host's own, which goes on.
+fn come_behind(model: &mut Model, first: usize, held: &[(usize, i64, Option<Member>)]) {
+    let held: Vec<_> = held.iter().filter(|(index, ..)| *index >= first).collect();
+    let entries = model.queue.follow_with(held.iter().map(|(_, id, _)| *id));
+    let revision = model.queue.revision();
+    if let Place::Hosting {
+        added,
+        added_at,
+        upcoming,
+        ..
+    } = &mut model.room.place
+    {
+        let by = entries.iter().zip(&held).filter_map(|(entry, (_, _, by))| Some((entry.key, by.clone()?)));
+        *added = by.collect();
+        *added_at = revision;
+        *upcoming = entries.iter().map(|entry| entry.key).filter(|key| added.contains_key(key)).collect();
+    }
 }
