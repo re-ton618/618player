@@ -50,7 +50,7 @@ pub(in crate::app) fn count(number: usize) -> String {
 }
 
 /// Hertz as kilohertz, with only the decimals it needs: "44.1 kHz".
-pub(super) fn sample_rate(hertz: u32) -> String {
+pub(in crate::app) fn sample_rate(hertz: u32) -> String {
     let kilohertz = format!("{:.3}", f64::from(hertz) / 1_000.0);
     let kilohertz = kilohertz.trim_end_matches('0').trim_end_matches('.');
     format!("{kilohertz} kHz")

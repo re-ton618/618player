@@ -69,7 +69,7 @@ struct File {
 /// whether debug information is collected, and whether lyrics are looked up
 /// online: only its own switch says that what plays may be sent, so that
 /// nothing taken up here turns it on.
-const FILES: [File; 21] = [
+const FILES: [File; 22] = [
     File {
         name: "theme-v1.txt",
         shared: true,
@@ -88,6 +88,10 @@ const FILES: [File; 21] = [
     },
     File {
         name: "waveform-v1.txt",
+        shared: true,
+    },
+    File {
+        name: "quality-box-v1.txt",
         shared: true,
     },
     File {
@@ -209,6 +213,7 @@ pub(super) struct Restored {
     pub(super) deletion: deletion::Mode,
     pub(super) volume_style: volume_style::Style,
     pub(super) waveform: bool,
+    pub(super) quality_box: bool,
     pub(super) equalizer: equalizer::State,
     pub(super) leveling: Leveling,
     pub(super) crossfade: u8,
@@ -364,6 +369,7 @@ pub(super) fn take_up(bundle: &Bundle) -> Result<Restored, String> {
         deletion: deletion::saved(),
         volume_style: volume_style::saved(),
         waveform: super::waveform::saved(),
+        quality_box: super::quality::saved(),
         equalizer: equalizer::saved(),
         leveling: leveling::saved(),
         crossfade: crossfade::saved(),

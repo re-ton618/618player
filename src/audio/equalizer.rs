@@ -324,6 +324,17 @@ impl Curve {
         compression: None,
         filters: [None; MOST_FILTERS],
     };
+
+    /// It changes nothing of the sound, which goes through as it is: with
+    /// nothing lifted the limiter has nothing to hold, and how the bands
+    /// are laid out is not heard ([`Processor`]).
+    pub(crate) fn is_at_rest(&self) -> bool {
+        self.gain == 0
+            && self.bands.iter().all(|&band| band == 0)
+            && self.balance == 0
+            && self.compression.is_none()
+            && !self.filters.iter().flatten().any(Filter::plays)
+    }
 }
 
 /// The highest point of the curve `bands` of `layout` make, in dB above

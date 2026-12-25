@@ -13,6 +13,8 @@ use crate::audio::{self, Device, Opened};
 type StoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const HEADER: &str = "618player-output-device-v1";
+/// What the system's default is called.
+pub(super) const SYSTEM_DEFAULT: &str = "System default";
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct State {
@@ -49,6 +51,23 @@ impl State {
     /// The id of the chosen device, as the player takes it.
     pub(super) fn chosen_id(&self) -> Option<String> {
         self.chosen.as_ref().map(|device| device.id.clone())
+    }
+
+    /// The output that plays, once the player told of one.
+    pub(super) fn opened(&self) -> Option<&Opened> {
+        self.opened.as_ref()
+    }
+
+    /// What the output that plays is called: as the list has it.
+    pub(super) fn called(&self) -> &str {
+        let Some(opened) = &self.opened else {
+            return SYSTEM_DEFAULT;
+        };
+        match (&opened.chosen, &self.chosen) {
+            (None, _) => SYSTEM_DEFAULT,
+            (Some(id), Some(chosen)) if *id == chosen.id => &chosen.name,
+            (Some(id), _) => opened.device.as_deref().unwrap_or(id),
+        }
     }
 
     /// The devices to choose from: the ones there are, and the chosen one
@@ -232,6 +251,7 @@ mod tests {
             device: chosen.map(|_| "whatever it is called".to_owned()),
             chosen: chosen.map(str::to_owned),
             rate: 48_000,
+            channels: 2,
             sample: cpal::SampleFormat::F32,
         }))
     }
@@ -286,6 +306,7 @@ mod tests {
         assert_eq!(app.output_device.note(), None);
         let _ = app_update(&mut app, told(Some("b")));
         assert_eq!(app.output_device.note(), None);
+        assert_eq!(app.output_device.called(), "Headphones");
 
         // Gone in a pause, of which the player tells nothing.
         assert_eq!(send(&mut app, Message::Listed(vec![speakers])), []);
@@ -297,6 +318,7 @@ mod tests {
             [Effect::ListOutputDevices]
         );
         assert_eq!(app.output_device.note(), missing);
+        assert_eq!(app.output_device.called(), SYSTEM_DEFAULT);
 
         // Back, it plays from the next track or Play on.
         let _ = send(&mut app, Message::Listed(both.clone()));

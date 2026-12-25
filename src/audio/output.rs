@@ -304,6 +304,7 @@ impl Output {
                 device: name,
                 chosen: chosen.map(str::to_owned),
                 rate: format.rate,
+                channels: u8::try_from(format.channels).unwrap_or(u8::MAX),
                 sample: sample_format,
             },
             place,
@@ -416,7 +417,7 @@ impl Output {
         let shared = Arc::new(Shared::new());
         let format = Format {
             rate: opened.rate,
-            channels: 1,
+            channels: usize::from(opened.channels),
         };
         Self {
             stream: None,

@@ -540,11 +540,19 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                 }
             }
             Command::Output(device) => {
-                if self.device != device {
-                    self.device = device;
+                let changed = self.device != device;
+                self.device = device;
+                if changed {
                     // A new choice, whatever the output did before it.
                     self.opened_at = None;
-                    self.settle_in_time();
+                }
+                // Always answered: by the output that is opened, or by the
+                // one there is, which is the right one already.
+                if !(changed && self.settle_in_time())
+                    && let Some(output) = &self.output
+                {
+                    let opened = output.opened().clone();
+                    self.emit(Event::Output(opened));
                 }
             }
             Command::Stop => {
@@ -1161,27 +1169,31 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
     }
 
     /// As [`Self::settle_output`], but once no two files overlap: what goes
-    /// on on another output is the file that came in, alone.
-    fn settle_in_time(&mut self) {
+    /// on on another output is the file that came in, alone. True as well
+    /// when it is yet to tell of another one then.
+    fn settle_in_time(&mut self) -> bool {
         self.unsettled = self.overlaps();
-        if !self.unsettled {
-            self.settle_output();
+        if self.unsettled {
+            let output = self.output.as_ref();
+            return output.is_some_and(|output| output.opened().chosen != self.device);
         }
+        self.settle_output()
     }
 
     /// Has the output, once there is one, on the device it is to be on, and
     /// what is loaded go on there. A chosen device that is not there leaves
-    /// the system's default playing.
-    fn settle_output(&mut self) {
+    /// the system's default playing. True when it told which output it is,
+    /// as it does unless that was the right one.
+    fn settle_output(&mut self) -> bool {
         let Some(output) = &self.output else {
-            return;
+            return false;
         };
         if output.failed() {
             self.reopen_output();
-            return;
+            return true;
         }
         if output.opened().chosen == self.device {
-            return;
+            return false;
         }
         // Opened before the one there is goes, which plays on when it fails.
         let settled = match (self.open_output)(self.device.as_deref()) {
@@ -1203,6 +1215,7 @@ impl<E: FnMut(Event) -> bool> Engine<E> {
                 self.emit(Event::Output(opened));
             }
         }
+        true
     }
 
     /// Where in the loaded file the output is.
@@ -2018,6 +2031,7 @@ pub(super) mod tests {
             device: chosen.map(str::to_owned),
             chosen: chosen.map(str::to_owned),
             rate: if chosen.is_some() { 48_000 } else { RATE },
+            channels: 1,
             sample: cpal::SampleFormat::F32,
         }))
     }
@@ -2248,6 +2262,25 @@ pub(super) mod tests {
         let told = devices_told(&events);
         assert_eq!(told.first().map(String::as_str), Some(HEADPHONES));
         assert_eq!(told.last().map(String::as_str), Some(HEADPHONES));
+    }
+
+    #[test]
+    fn an_output_that_is_chosen_is_always_told_of_also_when_it_plays_already() {
+        let folder = tempfile::tempdir().unwrap();
+        connect(&[DEFAULT]);
+        let (mut engine, events) = engine_on_devices();
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
+        load_tone(&mut engine, folder.path(), 1);
+        hear(&mut engine, 0.5);
+        assert_eq!(devices_told(&events), [DEFAULT]);
+
+        // The default stands in for the headphones, and is chosen itself.
+        engine.handle(Command::Output(None));
+        assert_eq!(devices_told(&events), [DEFAULT]);
+        // As after another choice that was skipped for this one.
+        engine.handle(Command::Output(None));
+        assert_eq!(devices_told(&events), [DEFAULT]);
+        assert_at(&engine, 0.5);
     }
 
     /// Has the engine look for the chosen device now, and find this.
@@ -3468,12 +3501,18 @@ pub(super) mod tests {
         engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
         hear(&mut engine, 1.5);
         assert_eq!(playing_on(&engine), DEFAULT);
+        // Told of once it is gone to: until then the app knows it is due.
+        assert_eq!(devices_told(&events), [DEFAULT]);
+        // Back to the one there is, and to the other again.
+        engine.handle(Command::Output(None));
+        assert_eq!(devices_told(&events), [DEFAULT]);
+        engine.handle(Command::Output(Some(HEADPHONES.to_owned())));
         hear(&mut engine, 0.7);
         assert_eq!(playing_on(&engine), HEADPHONES);
         // From where it was heard: the last tenths were of the new rate.
         let at = engine.position().as_secs_f64();
         assert!((3.05..3.25).contains(&at), "{at}");
-        assert_eq!(devices_told(&events), [DEFAULT, HEADPHONES]);
+        assert_eq!(devices_told(&events), [HEADPHONES]);
     }
 
     #[test]
