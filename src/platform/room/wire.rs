@@ -44,6 +44,10 @@
 //! ([`Frame::Reactions`]), each time all of it. A reaction is a number, and
 //! one that is none a player knows is passed over.
 //!
+//! A guest whose player votes says so as it asks (`"votes"`), and then
+//! whether it wants a play skipped ([`Frame::Vote`]). The host counts, and
+//! tells with what plays how many do and how many it takes.
+//!
 //! What comes in is another player's word: a frame is no longer than
 //! [`MOST_FRAME`], and one that does not read as a frame is none.
 
@@ -53,7 +57,7 @@ use image::{ImageFormat, ImageReader};
 use serde_json::{json, Value};
 
 use super::{
-    hex, unhex, unhex_all, Member, Programme, Reacted, Reactions, Recording, Reply, Requested, Song,
+    hex, unhex, unhex_all, Member, Programme, Reacted, Reactions, Recording, Reply, Requested, Song, Tally,
     HASH_LENGTH, MOST_COVER, MOST_LISTED, MOST_REACTED, SECRET_LENGTH,
 };
 use crate::library::TrackIdentity;
@@ -73,6 +77,8 @@ const SOUND: u64 = 1;
 const OWN: u64 = 1;
 /// The version of how a room's members and plays are spoken of by number.
 const PLAYS: u64 = 1;
+/// The version of how a guest votes on what plays.
+const VOTES: u64 = 1;
 /// The version of how reactions to what plays are spoken of.
 const REACTS: u64 = 1;
 /// The bytes of a name a song is told by, at most: its title, its artist
@@ -116,6 +122,8 @@ pub(super) enum Frame {
         plays: bool,
         /// The guest's player shows reactions, and has its user react.
         reacts: bool,
+        /// The guest's player has its user vote to skip what plays.
+        votes: bool,
     },
     Accepted {
         host: String,
@@ -164,6 +172,11 @@ pub(super) enum Frame {
     State(Option<Stand>),
     /// The host lets its guests keep what plays, or no longer does.
     Keeping(bool),
+    /// Whether a guest wants the play of this number skipped.
+    Vote {
+        play: u64,
+        skip: bool,
+    },
     /// What a guest makes of the play of this number: all of it.
     React {
         play: u64,
@@ -241,6 +254,7 @@ impl Frame {
                 own,
                 plays,
                 reacts,
+                votes,
             } => json!({
                 "is": "ask",
                 "secret": hex(secret),
@@ -249,6 +263,7 @@ impl Frame {
                 "own": own.then_some(OWN),
                 "plays": plays.then_some(PLAYS),
                 "reacts": reacts.then_some(REACTS),
+                "votes": votes.then_some(VOTES),
             }),
             Self::Accepted {
                 host,
@@ -265,6 +280,7 @@ impl Frame {
                 "you": me,
                 "reacts": reacts.then_some(REACTS),
             }),
+            Self::Vote { play, skip } => json!({ "is": "vote", "play": play, "skip": skip }),
             Self::React { play, reactions } => json!({
                 "is": "react",
                 "play": play,
@@ -355,6 +371,7 @@ impl Frame {
                 // them, in their order.
                 "people": programme.people.iter().map(|member| &member.name).collect::<Vec<_>>(),
                 "members": programme.people.iter().map(|member| member.id).collect::<Vec<_>>(),
+                "votes": programme.votes.map(|votes| json!({ "has": votes.has, "needs": votes.needs })),
             }),
             Self::Cover(cover) => json!({
                 "is": "cover",
@@ -390,6 +407,7 @@ impl Frame {
                 own: number("own") == Some(OWN),
                 plays: number("plays") == Some(PLAYS),
                 reacts: number("reacts") == Some(REACTS),
+                votes: number("votes") == Some(VOTES),
             }),
             "accepted" => Some(Self::Accepted {
                 host: text("host")?,
@@ -397,6 +415,10 @@ impl Frame {
                 keeping: flag("keeping").unwrap_or(false),
                 me: number("you").filter(|_| number("plays") == Some(PLAYS)),
                 reacts: number("reacts") == Some(REACTS),
+            }),
+            "vote" => Some(Self::Vote {
+                play: number("play")?,
+                skip: flag("skip")?,
             }),
             "react" => Some(Self::React {
                 play: number("play")?,
@@ -514,6 +536,7 @@ impl Frame {
                 Some(Self::Told(Programme {
                     by: by.filter(|_| playing.is_some()),
                     play: number("play").filter(|_| playing.is_some()),
+                    votes: said.get("votes").and_then(read_tally).filter(|_| playing.is_some()),
                     playing,
                     people: people
                         .iter()
@@ -533,6 +556,16 @@ impl Frame {
             _ => None,
         }
     }
+}
+
+/// The votes a host tells of: none that make no sense.
+fn read_tally(said: &Value) -> Option<Tally> {
+    let count = |key| u32::try_from(said.get(key)?.as_u64()?).ok();
+    let tally = Tally {
+        has: count("has")?,
+        needs: count("needs")?,
+    };
+    (tally.needs > 0 && tally.has <= tally.needs).then_some(tally)
 }
 
 fn reacted(reacted: &Reacted) -> Value {
@@ -838,6 +871,7 @@ mod tests {
                 own: true,
                 plays: true,
                 reacts: true,
+                votes: true,
             },
             Frame::Ask {
                 secret: [0xa5; SECRET_LENGTH],
@@ -846,6 +880,7 @@ mod tests {
                 own: false,
                 plays: false,
                 reacts: false,
+                votes: false,
             },
             Frame::Named {
                 track: 3,
@@ -892,6 +927,8 @@ mod tests {
                 at: 3_600_000_000,
             })),
             Frame::Keeping(false),
+            Frame::Vote { play: 12, skip: true },
+            Frame::Vote { play: 12, skip: false },
             Frame::React {
                 play: 12,
                 reactions: Reactions::of([1, 3, 6].into_iter()),
@@ -969,6 +1006,7 @@ mod tests {
                 play: Some(12),
                 by: Some(member(4, "B\u{f6}")),
                 people: vec![member(1, "Ada"), member(4, "B\u{f6}")],
+                votes: Some(Tally { has: 1, needs: 2 }),
             }),
             Frame::Told(Programme {
                 playing: Some(Song {
@@ -979,6 +1017,7 @@ mod tests {
                 play: None,
                 by: Some(Member::unnumbered("Cy")),
                 people: vec![Member::unnumbered("Ada")],
+                votes: None,
             }),
         ];
         for frame in frames {
@@ -1025,6 +1064,9 @@ mod tests {
             r#"{"is":"own"}"#,
             r#"{"is":"own","track":-1}"#,
             r#"{"is":"react","play":1}"#,
+            r#"{"is":"vote","play":1}"#,
+            r#"{"is":"vote","skip":true}"#,
+            r#"{"is":"vote","play":1,"skip":1}"#,
             r#"{"is":"react","reactions":[1]}"#,
             r#"{"is":"react","play":-1,"reactions":[1]}"#,
             r#"{"is":"react","play":1,"reactions":"1"}"#,
@@ -1147,6 +1189,7 @@ mod tests {
             own: true,
             plays: true,
             reacts: true,
+            votes: true,
         };
         let said: Value = serde_json::from_slice(body(&ask.written())).unwrap();
         assert_eq!(said["is"], "ask");
@@ -1215,6 +1258,7 @@ mod tests {
             own: false,
             plays: false,
             reacts: false,
+            votes: false,
         };
         let accepted = |sound| Frame::Accepted {
             host: "Studio".to_owned(),
@@ -1258,6 +1302,7 @@ mod tests {
                     play: None,
                     by: None,
                     people: vec![Member::unnumbered("Ada"), Member::unnumbered("B\u{f6}")],
+                    votes: None,
                 }),
             ),
             (r#"{"is":"cover","jpeg":null}"#, Frame::Cover(None)),
@@ -1396,7 +1441,7 @@ mod tests {
         // own copies are played, which is said to be not, and for the
         // numbers of members and plays, for who asked for what plays and
         // for reactions, of which there are none.
-        const BEYOND: [&str; 7] = ["own", "plays", "you", "play", "members", "by", "reacts"];
+        const BEYOND: [&str; 8] = ["own", "plays", "you", "play", "members", "by", "reacts", "votes"];
         let released = wrote_0_1_14();
         let (mut asked, mut requested) = (None, None);
         for (released, frame) in &released {
@@ -1417,6 +1462,7 @@ mod tests {
             own,
             plays: true,
             reacts: true,
+            votes: true,
         };
         for own in [false, true] {
             let said = said(&ask(own));
@@ -1430,6 +1476,7 @@ mod tests {
             play: Some(7),
             by: Some(member(4, "Bo")),
             people: vec![member(1, "Ada"), member(4, "Bo")],
+            votes: Some(Tally { has: 0, needs: 1 }),
         });
         let told = said(&told);
         assert_eq!((&told["play"], &told["members"]), (&json!(7), &json!([1, 4])));
@@ -1584,6 +1631,35 @@ mod tests {
             panic!("not reactions");
         };
         assert_eq!(by.len(), MOST_REACTED);
+    }
+
+    #[test]
+    fn votes_that_make_no_sense_are_none_and_cost_what_plays_nothing() {
+        let told = |votes: &str| {
+            let song = r#"{"title":"One","artist":"","album":"","year":null}"#;
+            let said = format!(r#"{{"is":"told","playing":{song},"people":[],"votes":{votes}}}"#);
+            match Frame::read(said.as_bytes()) {
+                Some(Frame::Told(programme)) => {
+                    assert!(programme.playing.is_some());
+                    programme.votes
+                }
+                other => panic!("not what plays: {other:?}"),
+            }
+        };
+        assert_eq!(told(r#"{"has":1,"needs":3}"#), Some(Tally { has: 1, needs: 3 }));
+        for votes in [
+            "null",
+            "3",
+            r#"{"has":1}"#,
+            r#"{"has":0,"needs":0}"#,
+            r#"{"has":4,"needs":3}"#,
+            r#"{"has":-1,"needs":3}"#,
+            r#"{"has":1,"needs":4294967296}"#,
+        ] {
+            assert_eq!(told(votes), None, "{votes}");
+        }
+        let nothing = br#"{"is":"told","playing":null,"people":[],"votes":{"has":1,"needs":2}}"#;
+        assert_eq!(Frame::read(nothing), Some(Frame::Told(Programme::default())));
     }
 
     #[test]

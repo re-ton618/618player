@@ -600,6 +600,7 @@ impl Store {
                 Effect::SaveRoomName(name) => super::room::save_name(&name),
                 Effect::SaveRoomPlayed(played) => super::room::save_played(&played),
                 Effect::SaveRoomKeeping(keeping) => super::room::save_keeping(keeping),
+                Effect::SaveRoomVotes(threshold) => super::room::save_votes(threshold),
                 Effect::SaveRoomOwn(own) => super::room::save_own(own),
                 Effect::SaveRoomDelay(delay) => super::room::save_delay(delay),
                 Effect::ConfirmRoomLeave { unkept } => self.confirm_room_leave(unkept),

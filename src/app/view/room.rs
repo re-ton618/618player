@@ -31,12 +31,12 @@ use nsh_core::prelude::*;
 use super::mornye::{action, names, row};
 use crate::app::room::{
     hosted, rows, Answer, Badge, Cell, Message as RoomMessage, Own, Person, Picking, Queueing, Request, Row,
-    Stage, Standing,
+    Stage, Standing, Threshold,
 };
 use crate::app::room::getting::{Got, Message as GetMessage};
 use crate::app::store::{store, Store};
 use crate::app::Message;
-use crate::platform::room::{Reaction, Song};
+use crate::platform::room::{Reaction, Song, Tally};
 use crate::ui::{self, hint, Icon, Tone};
 
 /// A piece: at most this wide and, beside another, at least this wide;
@@ -84,6 +84,8 @@ const CODE_LENGTH: u32 = 256;
 const NAME_LENGTH: u32 = 40;
 /// What the choice of [`guests_keep`] is called, here and in Settings.
 pub(super) const GUESTS_KEEP: &str = "Guests keep tracks";
+/// And that of [`votes_to_skip`].
+pub(super) const VOTES_TO_SKIP: &str = "Votes to skip";
 
 /// What the second piece shows, beside the room's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,9 +288,26 @@ fn outside(store: Store, pasted: Signal<String>, joining: Signal<bool>) -> View 
                 .child(off)
                 .child(on.border_l_1().border_color(border))
         }))
+        .child(when(computed(move || !joining.get()), move || {
+            let votes = votes_to_skip(store).map(|cell| cell.border_l_1().border_color(border));
+            row(ui::ROW_HEIGHT).child(label(VOTES_TO_SKIP)).children(votes)
+        }))
         .child(when(wrong, move || {
             ui::warning_strip(why).border_t_1().border_color(border)
         }))
+}
+
+/// The cells that choose how many guests it takes to skip what plays in
+/// this player's rooms.
+pub(super) fn votes_to_skip(store: Store) -> [ButtonElement; 5] {
+    let chosen = store.select(|model| model.room.threshold());
+    Threshold::ALL.map(|threshold| {
+        ui::choice(
+            threshold.label(),
+            move || chosen.get() == threshold,
+            move || store.dispatch(Message::Room(RoomMessage::VotesChosen(threshold))),
+        )
+    })
 }
 
 /// The cells that choose whether the guests of this player's rooms only
@@ -528,6 +547,7 @@ fn participants(store: Store) -> View {
                 name,
                 sound,
                 queueing,
+                votes: _,
             } = person;
             let shown = person_row(name);
             // A player from before rooms had sound sees what plays, and
@@ -970,30 +990,51 @@ fn song_row(store: Store, shown: Memo<Option<Row>>) -> View {
     view().w_full().flex_shrink_0().child(of_it).child(reactions(store, shown))
 }
 
-/// The reactions a track has: a cell each, with how many have it, tinted
-/// where the user is among them. Who they are shows on hover; a press adds
-/// the same reaction, or takes it back, while the room takes them. Nothing
-/// while there are none.
+/// What everybody makes of a track: its reactions, a cell each, with how
+/// many have it, tinted where the user is among them; and at the end how
+/// many want it skipped. Who reacted shows on hover; a press adds the same
+/// reaction, or takes it back, while the room takes them. Where they do not
+/// fit beside each other they go on below; there is nothing while there
+/// are none.
 fn reactions(store: Store, shown: Memo<Option<Row>>) -> impl IntoElement {
-    let badges = computed(move || {
-        shown.with(|row| row.as_ref().map(|row| (row.badges.clone(), row.reacts)).unwrap_or_default())
+    let made = computed(move || {
+        shown.with(|row| {
+            let row = row.as_ref()?;
+            let votes = to_skip(row);
+            (votes.is_some() || !row.badges.is_empty()).then(|| (row.badges.clone(), row.reacts, votes))
+        })
     });
-    let any = computed(move || badges.with(|(badges, _)| !badges.is_empty()));
-    when(any, move || {
-        row(BADGE_HEIGHT).child(dynamic(move || {
-            let (badges, reacts) = badges.get();
+    when(computed(move || made.with(Option::is_some)), move || {
+        dynamic(move || {
+            let (badges, reacts, votes) = made.get().unwrap_or_default();
             let badges = badges.into_iter().map(|badge| badge_cell(store, badge, reacts));
-            let cells = view().h_full().flex_row().children(badges.collect::<Vec<_>>());
-            cells.into_element()
-        }))
+            let line = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .border_t_1()
+                .border_color(move || theme().border)
+                .children(badges.collect::<Vec<_>>())
+                .when_some(votes, |line, votes| {
+                    let votes = label_cell(votes).h(px(BADGE_HEIGHT));
+                    line.child(view().flex_grow(1.0).flex_row().justify_end().child(votes))
+                });
+            line.into_element()
+        })
     })
+}
+
+/// How many want a track skipped, once anybody does.
+fn to_skip(row: &Row) -> Option<String> {
+    let Tally { has, needs } = row.votes.filter(|votes| votes.has > 0)?;
+    Some(format!("{has} of {needs} to skip"))
 }
 
 fn badge_cell(store: Store, badge: Badge, reacts: Option<u64>) -> impl IntoElement {
     let Badge { reaction, mine, .. } = badge;
     let count = badge.count();
     button()
-        .h_full()
+        .h(px(BADGE_HEIGHT))
         .flex_row()
         .items_center()
         .gap(px(BADGE_GAP))
@@ -1065,6 +1106,7 @@ fn song_menu(store: Store, shown: Memo<Option<Row>>) -> impl IntoElement {
     });
     let gets = computed(move || shown.with(|row| row.as_ref().filter(|row| row.gets).map(|row| row.key)));
     let reacts = computed(move || shown.with(|row| row.as_ref()?.reacts));
+    let skips = computed(move || shown.with(|row| row.as_ref()?.skips));
     let named = crate::app::Layout::current() == crate::app::Layout::Mobile;
     let any = computed(move || shown.with(|row| row.as_ref().is_some_and(|row| has_menu(row, named))));
     when(any, move || {
@@ -1108,7 +1150,10 @@ fn song_menu(store: Store, shown: Memo<Option<Row>>) -> impl IntoElement {
                 .accessibility_label(reaction.label())
                 .child(text(reaction.emoji()).text_size(px(REACT_EMOJI_SIZE)))
         };
-        let others = computed(move || keeps.get().is_some() || gets.get().is_some());
+        // What there is beside the reactions.
+        let others = computed(move || {
+            skips.get().is_some() || keeps.get().is_some() || gets.get().is_some()
+        });
         let who = computed(move || {
             let badges = shown.with(|row| row.as_ref().map(|row| row.badges.clone()));
             badges.filter(|_| named).unwrap_or_default()
@@ -1119,6 +1164,19 @@ fn song_menu(store: Store, shown: Memo<Option<Row>>) -> impl IntoElement {
                 view().w_full().flex_row().children(Reaction::ALL.map(react))
             }))
             .child(when(move || reacts.get().is_some() && others.get(), ui::menu_divider))
+            .child(when(move || skips.get().is_some(), move || {
+                let says = if skips.get().is_some_and(|(_, voted)| voted) {
+                    "Take back your vote to skip"
+                } else {
+                    "Vote to skip"
+                };
+                ui::menu_row(says, move || {
+                    if let Some((play, voted)) = skips.get_untracked() {
+                        let vote = RoomMessage::VotePressed { play, skip: !voted };
+                        store.dispatch(Message::Room(vote));
+                    }
+                })
+            }))
             .child(when(move || keeps.get().is_some(), move || {
                 ui::menu_row("Keep", move || {
                     if let Some(track) = keeps.get_untracked() {
@@ -1148,7 +1206,8 @@ fn song_menu(store: Store, shown: Memo<Option<Row>>) -> impl IntoElement {
 /// with it, or, where the menu is what says so (`named`), who reacted.
 fn has_menu(row: &Row, named: bool) -> bool {
     let keeps = matches!(row.cell, Cell::Keep(_) | Cell::Failed(..));
-    keeps || row.gets || row.reacts.is_some() || (named && !row.badges.is_empty())
+    let acts = keeps || row.gets || row.reacts.is_some() || row.skips.is_some();
+    acts || (named && !row.badges.is_empty())
 }
 
 /// The line of a song's menu that says who has a reaction.
@@ -1268,6 +1327,8 @@ mod tests {
             plays: None,
             reacts: None,
             badges: Vec::new(),
+            votes: None,
+            skips: None,
             cell: Cell::None,
             got: None,
             gets: false,
@@ -1337,10 +1398,20 @@ mod tests {
         assert_eq!(says(Cell::Receiving, None), [said("Receiving")]);
         let playing = Row {
             plays: Some("Playing"),
+            votes: Some(Tally { has: 0, needs: 2 }),
             cell: Cell::Kept,
             ..song("One", "Someone", "", None)
         };
         assert_eq!(standing(&playing), [said("Playing"), said("Kept")]);
+        // How many want it skipped is not among them, which would leave its
+        // name no room: it is with the reactions.
+        assert_eq!(to_skip(&playing), None);
+        let voted = Row {
+            votes: Some(Tally { has: 1, needs: 2 }),
+            ..playing
+        };
+        assert_eq!(standing(&voted), [said("Playing"), said("Kept")]);
+        assert_eq!(to_skip(&voted).as_deref(), Some("1 of 2 to skip"));
         // What was asked for says how far it is, and what was kept stays
         // said.
         let coming = || Some(Got::Coming("Getting 42%".to_owned()));
