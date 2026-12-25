@@ -1,6 +1,73 @@
-You always see what an update brings, and choose what happens to it.
+# 🎄 THE BIG CHRISTMAS UPDATE 🎄
 
-- Updates: fixed updates that installed without showing the prompt, for anyone who had once ticked "Automatically download and install updates in the future" in the old update window
-- Updates: the prompt now has three choices: Ignore, Restart later and Install now (on Android: Ignore, Later and Install now). Ignore stops that version from being offered or installed
-- Updates: a new version downloads by itself and installs when you close the app, and the prompt still shows what changed. To have nothing download before you choose, turn off Settings > About > Install automatically (Windows and Linux)
-- Updates: Check for updates in Settings > About opens the same prompt
+The biggest update so far: sync between your PC and phone, much more to do in rooms, smart playlists, ratings, crossfade, ReplayGain and a lot more. Merry Christmas!
+
+## PC and phone sync
+
+- Sync: send songs, playlists, favourites and ratings between your PC and phone, both ways, over your own network. Open Sync on both (the + menu, or Settings > Library), pair them once with a six-digit code, and tick what should go. Nothing is deleted or replaced on either device
+- Sync: it goes on with the phone's screen off, and a sync that was cut off continues where it stopped
+- Sync: a phone needs Android 11 or newer to receive songs. Android 8 and 9 can send
+
+## Listen Together
+
+- Make host: hand your room to somebody else. If the host disappears, the room waits a minute, then asks the next person, and the music goes on
+- Trusted friends: when you both say yes, they join your rooms without asking. If you turn it on, they also see when you have a room open
+- Join links: share a link that opens the app and asks before joining. The join code still works, and both can be pasted into Join a room
+- Reactions: 👍 ❤️ 🔥 😂 😮 👎 on any song in the room
+- Vote to skip: guests can vote a song away. The host picks how many votes it takes: Off, 1 person, 25%, 50% or 75%
+- See who added a song, and get a song from the room with Mornye (Windows and Linux)
+- A mark beside Room shows whether you hear the same moment as the host
+- Android: a room stays open when you switch to another app, and questions such as "Let in?" pop up as notifications
+- Guests keep tracks is now off until the host turns it on
+
+## Library and playlists
+
+- Smart playlists: playlists that fill themselves by rules, such as genre, rating, plays or last played, with a sort order and a limit. Any search can be saved as one
+- Favourites and star ratings, in the menu of every song
+- Select several songs at once with Ctrl, Shift or Ctrl+A, or with Select in the long-press menu on Android, then queue, rate, tag or delete them together
+- Folders: a new tab to browse your music as it lies on disk
+- Genres: a new tab. Songs with several artists or genres now count for each of them
+- Playlist files: import and export .m3u8 playlists
+- Play Next keeps the order you pressed the songs in
+
+## Search
+
+- Search forgives typos and missing accents
+- Filters: genre:rock, year:1990-1999, rating:>=4, plays:0, fav, or a minus to leave something out. They are offered as you type
+- Commands: type > to open a tab, change the theme or control playback
+
+## Sound
+
+- ReplayGain: songs play equally loud, by track or by album. Songs without the tags are measured in the background, on Android only while charging. In a room everybody hears it at their own setting
+- Crossfade: 1 to 12 seconds, never within an album and never in a room
+- Output device: choose where the sound goes in Settings > Playback (Windows and Linux)
+- Quality box: the playback bar shows the format and quality of what plays, and what is sent to your system
+
+## Tags and lyrics (tags on Windows and Linux)
+
+- MusicBrainz: look up a song or an album, see what would change, and save only what you tick
+- Undo: after saving tags, Undo puts everything back, covers included
+- Lyrics: missing lyrics can be looked up on LRCLIB. This is off until you turn it on in Settings > Library
+
+## Android
+
+- Unplugging headphones pauses the music, a phone call pauses it and it goes on afterwards
+- Back no longer stops the music
+- The queue and Song Information are readable now, also with large text, and menus are easier to hit
+- Adding a folder uses the real folder instead of copying it into the app
+- If the app may not read your music, it says so and takes you to the setting
+- A new icon that fills its shape
+
+## Also
+
+- Pairing with Mornye 5.6.0 and newer. Mornye changed how pairing works, so pair again after updating it
+- Every way of closing the app now keeps your exact position, your last listen and the equalizer
+- Keyboard shortcuts no longer work behind open windows such as the tag editor
+- Many fixes in rooms, long lists and narrow windows
+
+## Good to know
+
+- This version upgrades your library file. Older versions can't open it afterwards, so make a copy first if you may want to go back
+- Rooms work with older versions, but reactions, votes, trusted friends and handing over the room need this version on both sides
+- So that a room can go on without its host, everyone in it can now learn the others' network addresses. The README lists everything the app sends online
+- Android 10 does not let the app read your music. All other versions from 8 up do
