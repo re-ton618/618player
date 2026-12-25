@@ -33,8 +33,8 @@ const LONGEST_REST: Duration = Duration::from_secs(24 * 60 * 60);
 /// asked again once this has passed.
 const HOLDS_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 
-/// What LRCLIB is asked about a track: its title, artist, album and length,
-/// and nothing else.
+/// What LRCLIB is asked about a track: its title, artist (the first of
+/// several), album and length, and nothing else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Question {
     query: String,
@@ -46,10 +46,10 @@ impl Question {
     /// well enough to ask: without a title, an artist or a length.
     pub(crate) fn of(track: &Track) -> Option<Self> {
         let title = track.title.trim();
-        let artist = track.artist.as_deref()?.trim();
+        let artist = track.artists().next()?;
         let duration_ms = track.duration_ms?;
         let seconds = (duration_ms + 500) / 1_000;
-        if title.is_empty() || artist.is_empty() || !LENGTHS.contains(&seconds) {
+        if title.is_empty() || !LENGTHS.contains(&seconds) {
             return None;
         }
         let mut query = String::from("track_name=");
@@ -300,6 +300,9 @@ mod tests {
         );
         track.album = Some("  ".to_owned());
         assert!(!Question::of(&track).unwrap().url().contains("album_name"));
+        // Of several artists, the first.
+        track.artist = Some("Björk; Sigur Rós".to_owned());
+        assert!(Question::of(&track).unwrap().url().contains("artist_name=Bj%C3%B6rk&duration"));
     }
 
     #[test]

@@ -19,6 +19,7 @@ const MIGRATIONS: &[Migration] = &[
     dismissed_duplicates,
     track_features,
     lyrics_lookups,
+    several_values,
 ];
 
 /// Brings `connection`'s schema up to this build's. A database a newer
@@ -239,6 +240,20 @@ fn lyrics_lookups(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
              instrumental INTEGER NOT NULL,
              words TEXT
          );",
+    )
+}
+
+/// Step 9: every value of a tag that has several (`super::values`): the artists
+/// and album artists of a track where its `artist` and `album_artist` do
+/// not list them. The `artist` and the `genre` of a track list every
+/// value from here on. Tracks that were read before are read once more
+/// for them, as at step 5.
+fn several_values(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "ALTER TABLE tracks ADD COLUMN artists TEXT;
+         ALTER TABLE tracks ADD COLUMN album_artists TEXT;
+
+         UPDATE tracks SET metadata_state = 0 WHERE metadata_state = 1;",
     )
 }
 
@@ -492,6 +507,49 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_library_read_before_several_values_is_due_to_be_read_once_more() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        let step = MIGRATIONS
+            .iter()
+            .position(|step| std::ptr::fn_addr_eq(*step, several_values as Migration))
+            .unwrap();
+        for migration in &MIGRATIONS[..step] {
+            let transaction = connection.transaction().unwrap();
+            migration(&transaction).unwrap();
+            transaction.commit().unwrap();
+        }
+        connection
+            .execute_batch(
+                "INSERT INTO tracks (id, path, relative_path, size, modified_ns, title, artist,
+                                     metadata_state)
+                 VALUES (1, '/music/read.flac', 'read.flac', 1, 1, 'Read', 'Artist', 1),
+                        (2, '/music/old.wma', 'old.wma', 1, 1, 'old', NULL, 2),
+                        (3, '/music/broken.flac', 'broken.flac', 1, 1, 'broken', NULL, 3);",
+            )
+            .unwrap();
+        let transaction = connection.transaction().unwrap();
+        several_values(&transaction).unwrap();
+        transaction.commit().unwrap();
+
+        type Row = (Option<String>, Option<String>, Option<String>, i64);
+        let tracks: Vec<Row> = connection
+            .prepare("SELECT artist, artists, album_artists, metadata_state FROM tracks ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            tracks,
+            [
+                (Some("Artist".to_owned()), None, None, 0),
+                (None, None, None, 2),
+                (None, None, None, 3),
+            ]
+        );
+    }
+
+    #[test]
     fn the_oldest_unversioned_database_gains_its_two_missing_columns() {
         let mut connection = Connection::open_in_memory().unwrap();
         connection
@@ -579,10 +637,14 @@ pub(super) mod tests {
             .unwrap();
         let tracks_before = columns(&connection, "tracks");
 
-        migrate(&mut connection).unwrap();
-        assert_eq!(version(&connection), MIGRATIONS.len());
+        let transaction = connection.transaction().unwrap();
+        track_features(&transaction).unwrap();
+        transaction.pragma_update(None, "user_version", 7).unwrap();
+        transaction.commit().unwrap();
         // The step adds its table and changes no other.
         assert_eq!(columns(&connection, "tracks"), tracks_before);
+        migrate(&mut connection).unwrap();
+        assert_eq!(version(&connection), MIGRATIONS.len());
         assert_eq!(
             columns(&connection, "track_features"),
             [

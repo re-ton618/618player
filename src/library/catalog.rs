@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use super::track::{Track, VARIOUS_ARTISTS};
+use super::values;
 
 /// An album: the present tracks that share an album identity
 /// ([`Track::album_identity`]).
@@ -15,7 +16,8 @@ pub(crate) struct Album {
     pub(crate) identity: String,
     pub(crate) title: String,
     /// Who it is filed under: its album artist, else the artist all its
-    /// tracks agree on, else [`VARIOUS_ARTISTS`].
+    /// tracks agree on, else the one all of them name first, else
+    /// [`VARIOUS_ARTISTS`].
     pub(crate) artist: String,
     /// The year most of its tracks give.
     pub(crate) year: Option<u32>,
@@ -114,10 +116,15 @@ fn album(mut tracks: Vec<&Track>) -> Album {
         .find_map(|track| track.album_artist.clone())
         .or_else(|| {
             let agreed = first.artist.as_ref()?;
+            if tracks.iter().all(|track| track.artist_key() == first.artist_key()) {
+                return Some(agreed.clone());
+            }
+            // Guests on some of them do not make it anyone else's.
+            let lead = first.artists().next()?;
             tracks
                 .iter()
-                .all(|track| track.artist_key() == first.artist_key())
-                .then(|| agreed.clone())
+                .all(|track| track.artists().next().is_some_and(|other| values::same(lead, other)))
+                .then(|| lead.to_owned())
         })
         .filter(|_| !first.album_identity().starts_with("compilation\n"))
         .unwrap_or_else(|| VARIOUS_ARTISTS.to_owned());
@@ -210,6 +217,20 @@ mod tests {
             .iter()
             .map(|album| (album.artist.as_str(), album.title.as_str()))
             .collect()
+    }
+
+    #[test]
+    fn an_album_with_guests_on_some_tracks_is_filed_under_who_all_of_them_name_first() {
+        let filed = |artists: [&str; 2]| {
+            let tracks = [
+                track(1, "Set/1.flac", plain("Set", artists[0], 1)),
+                track(2, "Set/2.flac", plain("Set", artists[1], 2)),
+            ];
+            Catalog::of(&tracks).albums()[0].artist.clone()
+        };
+        assert_eq!(filed(["Ann", "ann; Bo"]), "Ann");
+        assert_eq!(filed(["Ann; Bo", "Ann; Bo"]), "Ann; Bo");
+        assert_eq!(filed(["Ann; Bo", "Bo; Ann"]), VARIOUS_ARTISTS);
     }
 
     #[test]

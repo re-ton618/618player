@@ -44,6 +44,9 @@ pub(crate) use replace::remove_abandoned_copy;
 /// block holds, less what else is in one.
 const MOST_COVER: usize = 16 * 1024 * 1024 - 4096;
 
+const CHANGES_OTHERS: &str =
+    "Its tags cannot be written back as they are: other tags of it would change.";
+
 /// What becomes of one field.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) enum Change<T> {
@@ -204,6 +207,10 @@ impl fmt::Debug for Cover {
 /// shows (the front cover, else the first picture) and keeps any other;
 /// clearing it takes every embedded picture out, since the player shows
 /// whichever is left.
+///
+/// The artist, the album artist, the genre and the composer take several
+/// values, a `;` between them ([`super::values`]): each is written as a
+/// value of its own where the tag has a form for that.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Edit {
     pub(crate) title: Change<String>,
@@ -232,19 +239,25 @@ impl Edit {
     }
 
     /// The same edit with blank text cleared rather than set: a tag of
-    /// nothing is no tag.
+    /// nothing is no tag. Several values are each said once.
     fn tidied(&self) -> Self {
         let tidy = |change: &Change<String>| match change {
             Change::Set(text) => Change::text(text),
             other => other.clone(),
         };
+        let several = |change: &Change<String>| match change {
+            Change::Set(text) => {
+                super::values::joined([text.as_str()]).map_or(Change::Clear, Change::Set)
+            }
+            other => other.clone(),
+        };
         Self {
             title: tidy(&self.title),
-            artist: tidy(&self.artist),
+            artist: several(&self.artist),
             album: tidy(&self.album),
-            album_artist: tidy(&self.album_artist),
-            genre: tidy(&self.genre),
-            composer: tidy(&self.composer),
+            album_artist: several(&self.album_artist),
+            genre: several(&self.genre),
+            composer: several(&self.composer),
             ..self.clone()
         }
     }
@@ -431,6 +444,14 @@ fn written(path: &Path, edit: &Edit, hooks: &Hooks) -> Result<Outcome, WriteErro
     if wanted == was {
         return Ok(Outcome::Unchanged);
     }
+    // Both are sorted: what the edit does not name is to be in the second
+    // as it was read, before any of it was put in another form.
+    let lost = |said: &formats::Said| {
+        !formats::touches(&edit, &said.name) && wanted.binary_search(said).is_err()
+    };
+    if was.iter().any(lost) {
+        return Err(WriteError::Unwritable(CHANGES_OTHERS.to_owned()));
+    }
     if let Some(why) = replace::unwritable(&real) {
         return Err(WriteError::Unwritable(why));
     }
@@ -460,10 +481,7 @@ fn written(path: &Path, edit: &Edit, hooks: &Hooks) -> Result<Outcome, WriteErro
         WriteError::Failed(format!("What was written does not read back: {error}"))
     })?;
     if lossy.is_some() || read_back.snapshot() != wanted {
-        return Err(WriteError::Unwritable(
-            "Its tags cannot be written back as they are: other tags of it would change."
-                .to_owned(),
-        ));
+        return Err(WriteError::Unwritable(CHANGES_OTHERS.to_owned()));
     }
     let extension = real.extension().and_then(|extension| extension.to_str());
     if !audio::same(&original, scratch.path(), extension) {

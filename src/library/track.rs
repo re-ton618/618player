@@ -4,7 +4,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::search;
+use super::{search, values};
 
 /// What an album without an album artist of its own is filed under, once
 /// its tracks disagree about who made it.
@@ -72,9 +72,18 @@ pub(crate) struct ReplayGain {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Metadata {
     pub(crate) title: String,
+    /// Who the file says it is by, every value of it ([`values`]).
     pub(crate) artist: Option<String>,
+    /// Its artists by name, where `artist` does not list them: a file may
+    /// say "A feat. B" and list A and B beside it.
+    pub(crate) artists: Option<String>,
     pub(crate) album: Option<String>,
+    /// The first of its album artists as tagged: what the album is told
+    /// by ([`Track::album_identity`]).
     pub(crate) album_artist: Option<String>,
+    /// Every album artist, where `album_artist` does not list them.
+    pub(crate) album_artists: Option<String>,
+    /// Every genre ([`values`]), as `composer` is every composer.
     pub(crate) genre: Option<String>,
     pub(crate) composer: Option<String>,
     pub(crate) year: Option<u32>,
@@ -149,9 +158,14 @@ pub(crate) struct Fields {
     pub(crate) file_identity: Option<String>,
     pub(crate) present: bool,
     pub(crate) title: String,
+    /// As shown; [`Self::artists`] tells them apart.
     pub(crate) artist: Option<String>,
+    artists: Option<Box<str>>,
     pub(crate) album: Option<String>,
+    /// The first as tagged; [`Self::album_artists`] tells them all.
     pub(crate) album_artist: Option<String>,
+    album_artists: Option<Box<str>>,
+    /// As shown; [`Self::genres`] tells them apart.
     pub(crate) genre: Option<String>,
     pub(crate) composer: Option<String>,
     pub(crate) year: Option<u32>,
@@ -178,11 +192,13 @@ pub(crate) struct Fields {
     /// share of it the user set.
     pub(crate) play_count: u32,
     /// The title, the artist, the album and the rest that is searched, in
-    /// lower case, a line each; and where the first three end.
+    /// lower case, a line each; and where the first four end, the fourth
+    /// being the artists where the second does not list them.
     search_key: Box<str>,
     title_end: usize,
     artist_end: usize,
     album_end: usize,
+    artists_end: usize,
     /// The search key folded, for a search to pass over accents and
     /// punctuation ([`super::search`]).
     search_text: Box<str>,
@@ -216,8 +232,10 @@ impl Track {
             present: file.present,
             title: String::new(),
             artist: None,
+            artists: None,
             album: None,
             album_artist: None,
+            album_artists: None,
             genre: None,
             composer: None,
             year: None,
@@ -243,6 +261,7 @@ impl Track {
             title_end: 0,
             artist_end: 0,
             album_end: 0,
+            artists_end: 0,
             search_text: Box::default(),
             album_identity: Box::default(),
         };
@@ -262,8 +281,10 @@ impl Fields {
     fn set_metadata(&mut self, metadata: Metadata) {
         self.title = metadata.title;
         self.artist = metadata.artist;
+        self.artists = metadata.artists.map(String::into_boxed_str);
         self.album = metadata.album;
         self.album_artist = metadata.album_artist;
+        self.album_artists = metadata.album_artists.map(String::into_boxed_str);
         self.genre = metadata.genre;
         self.composer = metadata.composer;
         self.year = metadata.year;
@@ -319,6 +340,36 @@ impl Fields {
         &self.search_key[self.artist_end + 1..self.album_end]
     }
 
+    /// Everyone the track is by, each by name: "A feat. B" is one, unless
+    /// the file lists them.
+    pub(crate) fn artists(&self) -> impl Iterator<Item = &str> {
+        let listed = self.artists.as_deref().or(self.artist.as_deref());
+        listed.into_iter().flat_map(values::split)
+    }
+
+    /// [`Self::artists`] in lower case, as one text of [`values`].
+    pub(crate) fn artists_key(&self) -> &str {
+        match &self.search_key[self.album_end + 1..self.artists_end] {
+            "" => self.artist_key(),
+            listed => listed,
+        }
+    }
+
+    /// Every album artist, as one text of [`values`].
+    pub(crate) fn shown_album_artist(&self) -> Option<&str> {
+        self.album_artists.as_deref().or(self.album_artist.as_deref())
+    }
+
+    /// Everyone the track's album is by, each by name.
+    pub(crate) fn album_artists(&self) -> impl Iterator<Item = &str> {
+        self.shown_album_artist().into_iter().flat_map(values::split)
+    }
+
+    /// Every genre the track is of; none of an untagged one.
+    pub(crate) fn genres(&self) -> impl Iterator<Item = &str> {
+        self.genre.as_deref().into_iter().flat_map(values::split)
+    }
+
     /// Names the album the track is of: equal for two tracks of one
     /// album, empty for a track of none. [`album_identity`] tells how it
     /// is derived.
@@ -357,19 +408,22 @@ impl Fields {
     }
 
     fn rebuild_keys(&mut self) {
-        let lowered = |value: &Option<String>| value.as_deref().unwrap_or_default().to_lowercase();
+        let lowered = |value: Option<&str>| value.unwrap_or_default().to_lowercase();
         let mut key = self.title.to_lowercase();
         self.title_end = key.len();
         key.push('\n');
-        key.push_str(&lowered(&self.artist));
+        key.push_str(&lowered(self.artist.as_deref()));
         self.artist_end = key.len();
         key.push('\n');
-        key.push_str(&lowered(&self.album));
+        key.push_str(&lowered(self.album.as_deref()));
         self.album_end = key.len();
+        key.push('\n');
+        key.push_str(&lowered(self.artists.as_deref()));
+        self.artists_end = key.len();
         for rest in [
-            lowered(&self.album_artist),
-            lowered(&self.genre),
-            lowered(&self.composer),
+            lowered(self.shown_album_artist()),
+            lowered(self.genre.as_deref()),
+            lowered(self.composer.as_deref()),
         ] {
             key.push('\n');
             key.push_str(&rest);
@@ -555,6 +609,49 @@ pub(crate) mod tests {
         ] {
             assert!(track.search_key().contains(part), "{part}");
         }
+    }
+
+    #[test]
+    fn a_track_tells_each_of_its_values_and_a_search_finds_them_all() {
+        let track = track_at(
+            1,
+            "1.flac",
+            Metadata {
+                title: "Title".into(),
+                artist: Some("Björk feat. Thom".into()),
+                artists: Some("Björk; Thom Yorke".into()),
+                album: Some("Album".into()),
+                album_artist: Some("First".into()),
+                album_artists: Some("First; Second".into()),
+                genre: Some("Rock; Pop".into()),
+                ..Metadata::default()
+            },
+        );
+        assert_eq!(track.artists().collect::<Vec<_>>(), ["Björk", "Thom Yorke"]);
+        assert_eq!(track.album_artists().collect::<Vec<_>>(), ["First", "Second"]);
+        assert_eq!(track.genres().collect::<Vec<_>>(), ["Rock", "Pop"]);
+        assert_eq!(track.artist_key(), "björk feat. thom");
+        assert_eq!(track.artists_key(), "björk; thom yorke");
+        assert_eq!(track.album_key(), "album");
+        for typed in ["bjork feat thom", "thom yorke", "second", "pop"] {
+            assert!(search::Search::of(typed).finds(&track), "{typed}");
+        }
+        // The album is told by the first album artist, as it always was.
+        assert_eq!(track.album_identity(), "artist\nfirst\nalbum");
+
+        let plain = track_at(
+            2,
+            "2.flac",
+            Metadata {
+                artist: Some("A; B".into()),
+                album_artist: Some("C".into()),
+                ..Metadata::default()
+            },
+        );
+        assert_eq!(plain.artists().collect::<Vec<_>>(), ["A", "B"]);
+        assert_eq!(plain.artists_key(), "a; b");
+        assert_eq!(plain.album_artists().collect::<Vec<_>>(), ["C"]);
+        assert_eq!(plain.genres().count(), 0);
     }
 
     #[test]

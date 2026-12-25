@@ -79,21 +79,18 @@ fn read_file(path: &Path, side: u32, most: usize) -> Result<Received, String> {
         .map_err(|error| error.to_string())?;
     let extension = probe.file_type().and_then(extension);
     let options = ParseOptions::new().read_cover_art(true);
-    let tagged = probe.options(options).read().map_err(said)?;
+    let tagged = metadata::read_tagged(probe, options).map_err(said)?;
     let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
     let properties = tagged.properties();
     let text = |text: Option<std::borrow::Cow<'_, str>>| {
         let text = text?.trim().to_owned();
         (!text.is_empty()).then_some(text)
     };
-    let item = |key: ItemKey| {
-        let written = tag.and_then(|tag| tag.get_string(&key));
-        text(written.map(std::borrow::Cow::Borrowed))
-    };
+    let every = |key: ItemKey| tag.and_then(|tag| metadata::every(tag, key));
     let about = About {
-        album_artist: item(ItemKey::AlbumArtist),
-        genre: item(ItemKey::Genre),
-        composer: item(ItemKey::Composer),
+        album_artist: every(ItemKey::AlbumArtist),
+        genre: every(ItemKey::Genre),
+        composer: every(ItemKey::Composer),
         track_number: tag.and_then(Accessor::track),
         track_total: tag.and_then(Accessor::track_total),
         disc_number: tag.and_then(Accessor::disk),
@@ -114,7 +111,7 @@ fn read_file(path: &Path, side: u32, most: usize) -> Result<Received, String> {
         .and_then(|bytes| cover(bytes, side, most));
     Ok(Received {
         title: text(tag.and_then(Accessor::title)),
-        artist: text(tag.and_then(Accessor::artist)),
+        artist: tag.and_then(|tag| metadata::artists(tag).0),
         album: text(tag.and_then(Accessor::album)),
         year: tag.and_then(Accessor::year),
         extension,
