@@ -22,6 +22,10 @@ env_logger = "0.11"
 # The system's randomness, for the secret of a room's invite
 # (`src/platform/room.rs`). Already built for nsh, so it adds no crate.
 getrandom = "0.3"
+# The networks this device is on (`src/platform/sync/find.rs`): a device is
+# dialed, and let in, only from one of them. mdns-sd's own, so it adds no
+# crate.
+if-addrs = "0.15"
 # Scales the covers the lists show (`src/library/artwork.rs`). Already built
 # for nsh; the JPEG decoder is the one its SVGs bring, so it adds no crate.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
@@ -37,6 +41,11 @@ icu_normalizer = { version = "2.4", default-features = false, features = ["compi
 # crates of its own.
 iroh = { version = "1.7", default-features = false, features = ["tls-ring", "portmapper"] }
 lofty = "0.22"
+# Finds the user's other devices on the same network, and lets this one be
+# found, by multicast DNS (`src/platform/sync/find.rs`): on every network
+# this device is on at once, where the one made for iroh speaks on the
+# system's first alone and so not past a VPN. Five small crates of its own.
+mdns-sd = { version = "0.23.1", default-features = false, features = ["async"] }
 # Tells the library what changed under its folders (ReadDirectoryChangesW,
 # FSEvents, inotify); polling a 50,000-file tree instead would never rest.
 notify = "8.2"
@@ -91,6 +100,12 @@ dirs = "6.0"
 # `net`: rustls and ring).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
+[target.'cfg(unix)'.dependencies]
+# Tells how much room a disk has (`src/platform/sync/place.rs`), and on
+# Linux sets glibc's allocator up (`src/platform/desktop/memory.rs`).
+# Already built for nearly everything, so it adds no crate.
+libc = "0.2"
+
 [target.'cfg(target_os = "android")'.dependencies]
 log = "0.4"
 # The application `Context` nsh sets, for the media controls' JNI
@@ -119,9 +134,6 @@ nsh-extra = { version = "0.11.0", features = ["share"] }
 # The system's media controls, an MPRIS player on the session bus
 # (`src/platform/desktop/media/mpris.rs`); GTK's own, so it adds no crate.
 gio = "0.22"
-# Sets glibc's allocator up (`src/platform/desktop/memory.rs`).
-# Already built for nearly everything, so it adds no crate.
-libc = "0.2"
 # Lists a desktop's outputs by the names its users know, Bluetooth's among
 # them, and plays on the one chosen (`src/audio/pulse.rs`): ALSA, which CPAL
 # plays on the system's default through, knows only cards. It speaks to
@@ -138,9 +150,10 @@ nsh-platform-macos = { version = "0.11.0", default-features = false, features = 
 
 [target.'cfg(target_os = "windows")'.dependencies]
 nsh-platform-windows = { version = "0.11.0", default-features = false, features = ["svg", "updater", "net", "shader", "webp"] }
-# The system's media controls (`src/platform/desktop/media/smtc.rs`); nsh's
-# own, so it adds no crate.
-windows = { version = "0.62", features = ["Foundation", "Media", "Media_Playback", "Storage_Streams"] }
+# The system's media controls (`src/platform/desktop/media/smtc.rs`), and how
+# much room a disk has (`src/platform/sync/place.rs`); nsh's own, so it adds
+# no crate.
+windows = { version = "0.62", features = ["Foundation", "Media", "Media_Playback", "Storage_Streams", "Win32_Storage_FileSystem"] }
 # A file's volume serial and index, which name it through a rename; std keeps
 # them unstable. Already built for walkdir, so it adds no crate.
 winapi-util = "0.1"

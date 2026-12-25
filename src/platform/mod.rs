@@ -15,6 +15,9 @@ use desktop as system;
 
 /// The system's media controls (macOS has none yet).
 pub(crate) use system::media;
+/// A sync while nobody looks at the app.
+#[cfg(target_os = "android")]
+pub(crate) use system::sync_shade;
 /// Whether a link is one the app was only reopened with.
 #[cfg(target_os = "android")]
 pub(crate) use system::is_replayed;
@@ -25,8 +28,9 @@ pub(crate) use system::leave_screen;
 #[cfg(not(target_os = "android"))]
 pub(crate) use system::presence;
 pub(crate) use system::{
-    audio_dir, cache_dir, config_dir, data_local_dir, export_dir, init, may_analyse,
-    report_error, request_audio_access,
+    audio_dir, cache_dir, config_dir, data_local_dir, device_name, export_dir, index, init,
+    may_analyse,
+    report_error, request_audio_access, takes_songs,
 };
 
 /// The app's own updates: on a phone, the app downloads the release's APK
@@ -59,6 +63,10 @@ pub(crate) mod pake;
 
 /// The room friends are let into, and the invite to it.
 pub(crate) mod room;
+
+/// Another device of the user's own, on the same network, that songs go to
+/// and come from.
+pub(crate) mod sync;
 
 /// What came of asking for the device's music.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -10,6 +10,7 @@ mod analyser;
 mod artwork;
 mod cache;
 mod catalog;
+pub(crate) mod compare;
 mod duplicates;
 mod features;
 mod filter;
@@ -62,11 +63,9 @@ pub(crate) use duplicates::{
 pub(crate) use identity::{Folded, MatchLevel, TrackIdentity, known_ms, stands_in};
 pub(crate) use leveling::{Gain, Gains, Leveling};
 pub(crate) use listens::{Listen, ListenEnd, Moment};
-pub(crate) use scanner::modified_ns;
+pub(crate) use scanner::{is_supported_audio, modified_ns};
 pub(crate) use mixes::{Awaited, Mix, Mixes, Rule};
-pub(crate) use opinion::{Opinion, Rating};
-#[cfg(test)]
-pub(crate) use opinion::Said;
+pub(crate) use opinion::{Opinion, Rating, Said};
 pub(crate) use query::{
     FILTERS, Search, Typing, asked, quoted, rules as search_rules, typed, unfinished, unread,
     unread_filters,
@@ -153,6 +152,14 @@ pub(crate) enum LibraryCommand {
     /// Keeps what the user said of these tracks, each of the two (a
     /// favourite, the rating) where it is the later word.
     KeepOpinions(Vec<(i64, Opinion)>),
+    /// Keeps what was said of these tracks on another device, as
+    /// [`Self::KeepOpinions`] does what is said here, but that nothing on
+    /// either counts as said later than now: a clock that is ahead must not
+    /// win for good.
+        SettleOpinions {
+        said: Vec<(i64, Opinion)>,
+        now_ms: i64,
+    },
     /// Works out the listening stats of the period, told back as
     /// [`LibraryEvent::Stats`].
     Stats(Period),
@@ -161,6 +168,11 @@ pub(crate) enum LibraryCommand {
     ExportListens(PathBuf),
     /// Scans every folder again: the app may read what it could not.
     Rescan,
+    /// Tells, as [`LibraryEvent::Settled`] under the same ticket, once the
+    /// library is read as it is on the disk: every folder again with
+    /// `rescans`, else as far as it knew of by then. It is told whether
+    /// anything was new or not.
+    Settle { ticket: u64, rescans: bool },
     /// Finds the songs the library has more than one file of, told back
     /// as [`LibraryEvent::Duplicates`].
     FindDuplicates,
@@ -300,6 +312,8 @@ pub(crate) enum LibraryEvent {
     Changed(Vec<Track>),
     /// Tracks whose tags were just read.
     MetadataBatch(Vec<Track>),
+    /// Everything of a [`LibraryCommand::Settle`] is told by now.
+    Settled(u64),
     /// What is thought of these tracks now, for another reason than the
     /// app having said it of them: copies of a song were merged.
     Opinions(Vec<(i64, Opinion)>),

@@ -74,7 +74,9 @@ struct File {
 
 /// The settings' files, and whether a friend may take each up. Left out:
 /// the session (its tracks are this library's), what played in rooms, the
-/// Mornye paired with (its key), the output device (this computer's),
+/// Mornye paired with (its key), the output device (this computer's), the
+/// keys this install is known by and whom it syncs with (kept elsewhere
+/// altogether: [`crate::platform::keys`]),
 /// whether debug information is collected, and whether lyrics are looked up
 /// online: only its own switch says that what plays may be sent, so that
 /// nothing taken up here turns it on. Nor is what was chosen of trusted

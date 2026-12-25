@@ -11,7 +11,7 @@ const TEXT_SIZE: f32 = 11.0;
 /// The fill: 10% of the accent.
 const FILL_TINT: f32 = 0.1;
 /// The share's column: "100%" stands still as it counts.
-const SHARE_WIDTH: f32 = 30.0;
+const SHARE_WIDTH: f32 = 34.0;
 
 /// The fill of a progress strip, behind what the caller lays over it: as
 /// wide as `fraction` of its container (`relative`), none while unknown.

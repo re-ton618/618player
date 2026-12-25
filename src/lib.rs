@@ -4,6 +4,7 @@ mod app;
 mod audio;
 mod diagnostics;
 mod library;
+mod names;
 mod platform;
 mod settings;
 mod theme;

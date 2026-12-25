@@ -1,5 +1,5 @@
 //! Library: the folders it is made of, what it holds, whether lyrics it
-//! lacks are looked up online, and (on a computer) where a deleted file
+//! lacks are looked up online, the way to the user's other devices, and (on a computer) where a deleted file
 //! goes and the Mornye that fetches more of it.
 
 use nsh_base::theme;
@@ -7,7 +7,6 @@ use nsh_core::prelude::*;
 
 use super::{CELL_PADDING, TAG_LETTER_SPACING, TAG_TEXT_SIZE};
 use crate::app::store::Store;
-#[cfg(not(target_os = "android"))]
 use crate::app::tabs::{Kind, Message as TabMessage};
 use crate::app::Message;
 use crate::library::Folder;
@@ -23,7 +22,7 @@ const REMOVE_ICON_SIZE: f32 = 10.0;
 
 /// Library: the folders it is made of, each with the cell that takes it
 /// out, under the title whose cell adds one; then what it holds; then
-/// whether lyrics are looked up; then, on a computer, where a deleted file
+/// whether lyrics are looked up; then the way to the Sync tab; then, on a computer, where a deleted file
 /// goes, and Mornye.
 pub(super) fn page(store: Store) -> View {
     let border = move || theme().border;
@@ -62,7 +61,8 @@ pub(super) fn page(store: Store) -> View {
             move |folder, _| folder_row(store, folder.get_untracked()),
         ))
         .child(ui::strip(summary).border_b_1().border_color(border))
-        .child(lyrics(store));
+        .child(lyrics(store))
+        .child(sync(store));
     #[cfg(not(target_os = "android"))]
     let page = page
         .child(deletion(store))
@@ -102,6 +102,24 @@ fn lyrics(store: Store) -> View {
             )
             .border_b_1()
             .border_color(border),
+        )
+}
+
+/// The way to the Sync tab.
+fn sync(store: Store) -> View {
+    view()
+        .w_full()
+        .child(section_title("Your other devices"))
+        .child(
+            ui::label_column_row("Songs, playlists and ratings")
+                .child(view().flex_1())
+                .child(
+                    ui::button("Sync", move || {
+                        store.dispatch(Message::Tabs(TabMessage::Open(Kind::Sync)));
+                    })
+                    .border_l_1()
+                    .border_color(move || theme().border),
+                ),
         )
 }
 

@@ -458,6 +458,7 @@ fn field(
         auto_focus: false,
         select_on_focus: true,
         edged: false,
+        digits: false,
     };
     ui::field(field, on_change, on_submit)
 }
