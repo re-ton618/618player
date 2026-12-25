@@ -622,6 +622,7 @@ mod tests {
                 duration_ms: Some(200_000),
                 position_ms: 0,
                 playing: matches!(clock, Clock::Started(_)),
+                waiting: false,
             },
             clock,
         })
