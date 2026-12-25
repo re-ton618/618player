@@ -78,6 +78,9 @@ pub(crate) fn device_name() -> String {
     }
 }
 
+/// Nothing to tell: a computer keeps no index of music for its apps.
+pub(crate) fn index(_files: &[PathBuf]) {}
+
 /// Whether songs may be put in the library's folders.
 pub(crate) fn takes_songs() -> bool {
     true

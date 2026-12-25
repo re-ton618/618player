@@ -449,6 +449,7 @@ fn a_sync_that_is_stopped_keeps_what_came_and_says_so_on_both() {
         pair.compare(COMPUTER);
         pair.press(COMPUTER, Message::StartPressed);
         assert!(matches!(pair.apps[PHONE].shown(), Shown::Going { is_away: false, .. }));
+        assert_eq!(pair.apps[PHONE].model.sync.going().unwrap().whole(), ("0 of 2 songs".to_owned(), 0.0));
         let (at, file) = pair.held.remove(0);
         pair.carry(at, file);
         pair.run();
@@ -584,6 +585,15 @@ fn the_link_is_open_only_while_the_tab_shows_or_a_sync_is_under_way() {
     assert_eq!(after, LINGER);
     pair.press(COMPUTER, Message::Waited(turn));
     assert!(!is_open(&pair));
+
+    // With the tab open it is over as soon, and the tab goes on looking.
+    pair.send(PHONE, AppMessage::Leaving(crate::app::leaving::Message::Launched));
+    pair.run();
+    let (turn, after) = pair.apps[PHONE].wait.unwrap();
+    assert_eq!((after, pair.apps[PHONE].model.sync.lingers), (LINGER, true));
+    pair.press(PHONE, Message::Waited(turn));
+    let after = pair.apps[PHONE].wait.unwrap().1;
+    assert_eq!((after, pair.apps[PHONE].model.sync.lingers), (PATIENCE, false));
 
     // Looked at for long enough, the tab looks no more until it is asked to.
     let open = AppMessage::Tabs(tabs::Message::Open(tabs::Kind::Sync));
@@ -759,6 +769,10 @@ fn a_device_without_a_screen_to_sync_with() {
                 }
             }
         };
+        // Where it is, for a device that nothing is found from by itself.
+        if let AppMessage::Sync(Message::Linked(Event::Opened(at))) = &message {
+            println!("@at {}", at.iter().map(ToString::to_string).collect::<Vec<_>>().join(" "));
+        }
         for effect in crate::app::update(&mut model, message) {
             match effect {
                 Effect::Sync(Work::Link(command)) => link.send(command),

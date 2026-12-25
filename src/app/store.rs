@@ -189,6 +189,8 @@ impl Store {
         super::smart::bind(store);
         super::tag_saves::bind(store);
         super::links::bind(store);
+        #[cfg(target_os = "android")]
+        super::sync::bind(store);
         store.request_audio_access();
         store.follow_artwork(drawn_theme);
         // A newer version, at launch and then as often as the user chose;

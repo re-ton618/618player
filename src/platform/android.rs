@@ -5,7 +5,10 @@
 
 pub(crate) mod media;
 pub(super) mod multicast;
+pub(crate) mod sync_shade;
 pub(super) mod updates;
+
+pub(crate) use sync_shade::index;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;

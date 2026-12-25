@@ -176,20 +176,30 @@ impl Flow {
         (self.done, self.done_bytes, self.already)
     }
 
-    pub(super) fn progress(&self) -> Progress {
+    /// The bytes that are across.
+    fn there(&self) -> u64 {
         let moving = self.moving.values().fold(0u64, |sum, moving| sum.saturating_add(moving.moved));
-        let there = self.done_bytes.saturating_add(moving).min(self.bytes);
+        self.done_bytes.saturating_add(moving).min(self.bytes)
+    }
+
+    /// The seconds the rest takes, once there is a speed to tell by.
+    fn left(&self) -> Option<u64> {
+        let left = (self.bytes - self.there()).div_ceil(self.speed.a_second()?);
+        Some(left).filter(|left| *left > 0)
+    }
+
+    pub(super) fn progress(&self) -> Progress {
+        let there = self.there();
         let mut names: Vec<(&u32, &Moving)> = self.moving.iter().collect();
         names.sort_unstable_by_key(|(file, _)| **file);
         let on_way = names.first().map(|(_, moving)| {
             self.names.get(&moving.song).unwrap_or(&moving.name).as_str()
         });
         let speed = self.speed.a_second();
-        let left = speed.map(|speed| (self.bytes - there).div_ceil(speed));
         let figures = [
             Some(format!("{} of {}", file_size(there), file_size(self.bytes))),
             speed.filter(|_| !self.is_over()).map(|speed| format!("{}/s", file_size(speed))),
-            left.filter(|left| *left > 0).map(|left| format!("{} left", time_left(left))),
+            self.left().map(|left| format!("{} left", time_left(left))),
         ];
         let done = format!("{} of {}", count(self.done), songs_of(self.songs));
         Progress {
@@ -273,6 +283,19 @@ impl Going {
             Way::To => &mut self.to,
             Way::From => &mut self.from,
         }
+    }
+
+    /// How far all of it is, both ways as one: in a line, and its share.
+    pub(super) fn whole(&self) -> (String, f32) {
+        let flows = [&self.to, &self.from];
+        let done: usize = flows.iter().map(|flow| flow.done).sum();
+        let songs: usize = flows.iter().map(|flow| flow.songs).sum();
+        let bytes = flows.iter().fold(0u64, |sum, flow| sum.saturating_add(flow.bytes));
+        let there = flows.iter().fold(0u64, |sum, flow| sum.saturating_add(flow.there()));
+        let left = flows.iter().filter_map(|flow| flow.left()).max();
+        let left = left.map(|left| format!(" \u{b7} {} left", time_left(left))).unwrap_or_default();
+        let share = if bytes == 0 { 1.0 } else { there as f32 / bytes as f32 };
+        (format!("{} of {}{left}", count(done), songs_of(songs)), share)
     }
 
     /// Every file is across either way, or will not be.

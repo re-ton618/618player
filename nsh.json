@@ -25,6 +25,8 @@
       "android.permission.CHANGE_WIFI_MULTICAST_STATE",
       "android.permission.FOREGROUND_SERVICE",
       "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+      "android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE",
+      "android.permission.WAKE_LOCK",
       "android.permission.REQUEST_INSTALL_PACKAGES"
     ],
     "libraries": [
@@ -32,6 +34,7 @@
     ],
     "application": [
       "<service android:name=\"com.player618.media.PlaybackService\" android:exported=\"false\" android:foregroundServiceType=\"mediaPlayback\" />",
+      "<service android:name=\"com.player618.sync.SyncService\" android:exported=\"false\" android:foregroundServiceType=\"connectedDevice\" />",
       "<provider android:name=\"com.player618.update.UpdateFiles\" android:authorities=\"com.player618.app.updates\" android:exported=\"false\" android:grantUriPermissions=\"true\" />"
     ]
   },

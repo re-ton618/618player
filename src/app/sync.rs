@@ -23,6 +23,8 @@ mod choice;
 mod folder;
 mod going;
 mod letters;
+#[cfg_attr(not(target_os = "android"), allow(dead_code, reason = "a computer shows no notification"))]
+mod shade;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -31,6 +33,8 @@ use std::time::Duration;
 pub(super) use choice::{songs_of, Choice, Line, Ticked};
 pub(super) use going::{Over, Progress};
 use going::{Ended, Going, Settling};
+#[cfg(target_os = "android")]
+pub(super) use shade::bind;
 use letters::{Catalogue, Failed, Paged, Plan, Refusal, Word};
 
 use super::view::{count, file_size};
@@ -107,6 +111,8 @@ pub(super) enum Work {
         takes: bool,
         into: Option<PathBuf>,
     },
+    /// Tells the system of songs that came, where it keeps an index of them.
+    Index(Vec<PathBuf>),
     /// Tells of it after a while ([`Message::Waited`]).
     Wait { turn: u64, after: Duration },
     SaveFolder(PathBuf),
@@ -291,6 +297,13 @@ impl State {
     /// Whether the device of the sync is there, and what it can be sent.
     pub(super) fn is_ready(&self) -> bool {
         self.run.as_ref().is_some_and(|run| self.ready(run.device).is_some())
+    }
+
+    fn going(&self) -> Option<&Going> {
+        match &self.run.as_ref()?.stage {
+            Stage::Going(going) => Some(going),
+            _ => None,
+        }
     }
 
     fn ready(&self, device: DeviceId) -> Option<crate::platform::sync::Abilities> {
@@ -667,15 +680,19 @@ fn linked(model: &mut Model, event: Event) -> Vec<Effect> {
             return effects;
         }
         Event::File { device, way, file, step } => {
+            let mut effects = Vec::new();
             if let Some(Run { stage: Stage::Going(going), .. }) =
                 state.run.as_mut().filter(|run| run.device == device)
                 && going.ended.is_none()
                 && let Some((song, path)) = going.flow(way).step(way, file, step, now_ms)
                 && let Some(path) = path
             {
+                // At once: the app may not live to the end of the sync.
+                effects.push(Effect::Sync(Work::Index(vec![path.clone()])));
                 going.landed.insert(song, path);
             }
-            return go_on(model);
+            effects.extend(go_on(model));
+            return effects;
         }
         Event::Stopped { device, by_it } => {
             if by_it && state.run.as_ref().is_some_and(|run| run.device == device) {
@@ -1310,10 +1327,10 @@ pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
             true if run.chooses && !is_going && !shown => Waits::Look,
             true => Waits::Nothing,
         }
-    } else if looks {
-        Waits::Look
     } else if state.lingers {
         Waits::Linger
+    } else if looks {
+        Waits::Look
     } else {
         Waits::Nothing
     };
@@ -1362,6 +1379,10 @@ pub(super) fn work(work: Work) -> Option<Message> {
                 run,
                 choice: Box::new(Choice::of(*ours, *theirs, heard_ms, (takes, receives))),
             })
+        }
+        Work::Index(files) => {
+            crate::platform::index(&files);
+            None
         }
         Work::SaveFolder(folder) => {
             folder::save(&folder);

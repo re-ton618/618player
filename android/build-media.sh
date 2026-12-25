@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds android/media.jar (nsh.json `android.libraries`) from android/java,
 # as build-media.cmd does on Windows: the media session, its notification and
-# the playback service, and the app's own updates.
+# the playback service, a sync in the background, and the app's own updates.
 # Run it after changing the Java; `nsh package` turns the jar into dex.
 # Needs JAVA_HOME (or javac on the PATH) and ANDROID_HOME with platforms;android-35.
 set -eu
