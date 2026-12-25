@@ -44,6 +44,9 @@ pub(crate) use replace::remove_abandoned_copy;
 /// block holds, less what else is in one.
 const MOST_COVER: usize = 16 * 1024 * 1024 - 4096;
 
+const CHANGES_OTHERS: &str =
+    "Its tags cannot be written back as they are: other tags of it would change.";
+
 /// What becomes of one field.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) enum Change<T> {
@@ -441,6 +444,14 @@ fn written(path: &Path, edit: &Edit, hooks: &Hooks) -> Result<Outcome, WriteErro
     if wanted == was {
         return Ok(Outcome::Unchanged);
     }
+    // Both are sorted: what the edit does not name is to be in the second
+    // as it was read, before any of it was put in another form.
+    let lost = |said: &formats::Said| {
+        !formats::touches(&edit, &said.name) && wanted.binary_search(said).is_err()
+    };
+    if was.iter().any(lost) {
+        return Err(WriteError::Unwritable(CHANGES_OTHERS.to_owned()));
+    }
     if let Some(why) = replace::unwritable(&real) {
         return Err(WriteError::Unwritable(why));
     }
@@ -470,10 +481,7 @@ fn written(path: &Path, edit: &Edit, hooks: &Hooks) -> Result<Outcome, WriteErro
         WriteError::Failed(format!("What was written does not read back: {error}"))
     })?;
     if lossy.is_some() || read_back.snapshot() != wanted {
-        return Err(WriteError::Unwritable(
-            "Its tags cannot be written back as they are: other tags of it would change."
-                .to_owned(),
-        ));
+        return Err(WriteError::Unwritable(CHANGES_OTHERS.to_owned()));
     }
     let extension = real.extension().and_then(|extension| extension.to_str());
     if !audio::same(&original, scratch.path(), extension) {

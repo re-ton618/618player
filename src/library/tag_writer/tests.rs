@@ -80,7 +80,7 @@ fn everything(path: &Path) -> Vec<String> {
     let kind = formats::kind(path).unwrap();
     let (loaded, lossy) = formats::load(path, kind).unwrap();
     assert_eq!(lossy, None, "{}", path.display());
-    loaded.snapshot()
+    loaded.snapshot().iter().map(formats::Said::to_string).collect()
 }
 
 /// Whether the file at `path` sounds as the file that held `before` did,
@@ -537,25 +537,107 @@ fn every_value_a_file_has_is_read_and_stays_through_an_edit_of_another_field() {
 
 /// The file at `path`, an MP3, with an ID3v2.3 tag of these frames by hand:
 /// Lofty does not write every form others do.
-fn give_id3v23(path: &Path, frames: &[(&str, &str)]) {
+fn give_id3v23(path: &Path, frames: &[(&str, Vec<u8>)]) {
     let mut bytes = Vec::new();
-    for (id, said) in frames {
+    for (id, held) in frames {
         bytes.extend(id.as_bytes());
-        bytes.extend((said.len() as u32 + 1).to_be_bytes());
-        bytes.extend([0, 0, 0]);
-        bytes.extend(said.as_bytes());
+        bytes.extend((held.len() as u32).to_be_bytes());
+        bytes.extend([0, 0]);
+        bytes.extend(held);
     }
-    let mut tag = b"ID3\x03\0\0\0\0\0".to_vec();
-    tag.push(u8::try_from(bytes.len()).ok().filter(|&size| size < 128).unwrap());
+    let size = bytes.len();
+    let mut tag = b"ID3\x03\0\0".to_vec();
+    tag.extend([21, 14, 7, 0].map(|by| (size >> by & 0x7F) as u8));
     tag.extend(bytes);
     let sound = fs::read(path).unwrap();
-    tag.extend(if sound.starts_with(b"ID3") {
-        let size = sound[6..10].iter().fold(0, |size, &byte| size << 7 | usize::from(byte));
-        &sound[10 + size..]
-    } else {
-        &sound[..]
-    });
+    let old = if sound.starts_with(b"ID3") { 10 + id3_size(&sound) } else { 0 };
+    tag.extend(&sound[old..]);
     fs::write(path, tag).unwrap();
+}
+
+/// How long the ID3v2 tag that `bytes` start with says it is.
+fn id3_size(bytes: &[u8]) -> usize {
+    bytes[6..10].iter().fold(0, |size, &byte| size << 7 | usize::from(byte))
+}
+
+/// What a text frame holds that says `text` in Latin-1.
+fn latin1(text: &str) -> Vec<u8> {
+    [&[0], text.as_bytes()].concat()
+}
+
+/// The frames of the ID3v2.3 tag of the file at `path`, byte for byte.
+fn raw_frames(path: &Path) -> Vec<(String, Vec<u8>)> {
+    let bytes = fs::read(path).unwrap();
+    assert_eq!(&bytes[..4], b"ID3\x03");
+    let mut rest = &bytes[10..10 + id3_size(&bytes)];
+    let mut frames = Vec::new();
+    while rest.len() > 10 && rest[0] != 0 {
+        let size = u32::from_be_bytes(rest[4..8].try_into().unwrap()) as usize;
+        let id = String::from_utf8(rest[..4].to_vec()).unwrap();
+        frames.push((id, rest[8..10 + size].to_vec()));
+        rest = &rest[10 + size..];
+    }
+    frames
+}
+
+#[test]
+fn an_id3v23_tag_keeps_every_other_frame_byte_for_byte_whatever_it_is_of() {
+    let dates: [&[(&str, &str)]; 7] = [
+        &[("TYER", "2001"), ("TDAT", "0302"), ("TIME", "0405")],
+        // Those of ID3v2.4, alone and beside what they stand for.
+        &[("TDRC", "2001")],
+        &[("TDRC", "2001"), ("TDAT", "0302"), ("TIME", "0405")],
+        &[("TYER", "2001"), ("TDRC", "2001"), ("TDAT", "0302")],
+        &[("TDRC", "2001-02")],
+        &[("TDRC", "2001-02-03T04")],
+        &[("TDRC", "2001-02-03T04:05:06")],
+    ];
+    for date in dates {
+        let (_folder, path) = copy("tone.mp3");
+        let mut frames = vec![
+            ("IPLS", latin1("producer\0Someone\0")),
+            ("TPE2", latin1("Band")),
+            ("COMM", b"\0eng\0kept comment".to_vec()),
+            ("TORY", latin1("1999")),
+            ("TIT2", latin1("Old Title")),
+            ("COMM", b"\0engof\0another".to_vec()),
+        ];
+        frames.extend(date.iter().map(|(id, said)| (*id, latin1(said))));
+        frames.extend([
+            ("GEOB", b"\0text/plain\0a.txt\0an object\0held".to_vec()),
+            ("TDOR", latin1("1999-12")),
+            ("TCON", latin1("17\x0018")),
+        ]);
+        give_id3v23(&path, &frames);
+        let filled = raw_frames(&path);
+        assert_eq!(filled.len(), frames.len(), "{date:?}");
+        let year = read_by_the_player(&path).year;
+
+        for (edit, touched) in [
+            (Edit { title: text("New Title"), ..Edit::default() }, "TIT2"),
+            (Edit { album_artist: text("Di; Eve"), ..Edit::default() }, "TPE2"),
+            (Edit { title: Change::Clear, ..Edit::default() }, "TIT2"),
+        ] {
+            let rest = |frames: Vec<(String, Vec<u8>)>| -> Vec<(String, Vec<u8>)> {
+                frames.into_iter().filter(|(id, _)| id != touched).collect()
+            };
+            let before = rest(raw_frames(&path));
+            assert_eq!(write(&path, &edit), Ok(Outcome::Written), "{date:?}: {touched}");
+            assert_eq!(rest(raw_frames(&path)), before, "{date:?}: {touched}");
+            assert_eq!(read_by_the_player(&path).year, year, "{date:?}: {touched}");
+        }
+        // A date that is edited is all of the date there is.
+        let edit = Edit {
+            date: Change::Set(Date::parse("2019-11-08").unwrap()),
+            ..Edit::default()
+        };
+        assert_eq!(write(&path, &edit), Ok(Outcome::Written), "{date:?}");
+        assert_eq!(tags(&path).date, some("2019-11-08"), "{date:?}");
+        assert_eq!(read_by_the_player(&path).year, Some(2019), "{date:?}");
+        let ids: Vec<String> = raw_frames(&path).into_iter().map(|(id, _)| id).collect();
+        let dated = ids.iter().filter(|id| ["TYER", "TDAT", "TDRC", "TIME"].contains(&id.as_str()));
+        assert_eq!(dated.collect::<Vec<_>>(), ["TYER", "TDAT"], "{date:?}");
+    }
 }
 
 #[test]
@@ -571,7 +653,7 @@ fn genres_of_every_form_in_an_id3v23_tag_are_left_as_they_are_by_another_edit() 
         ("Drone", Some("Drone")),
     ] {
         let (_folder, path) = copy("tone.mp3");
-        give_id3v23(&path, &[("TCON", genre), ("TIT2", "Old Title")]);
+        give_id3v23(&path, &[("TCON", latin1(genre)), ("TIT2", latin1("Old Title"))]);
         let before = read_by_the_player(&path).genre;
         assert!(shown.is_none() || before.as_deref() == shown, "{genre:?}: {before:?}");
 
@@ -592,6 +674,26 @@ fn genres_of_every_form_in_an_id3v23_tag_are_left_as_they_are_by_another_edit() 
             assert!(bytes.windows(frame.len()).any(|bytes| bytes == frame), "{genre:?}");
         }
     }
+}
+
+#[test]
+fn a_genre_frame_of_a_group_stays_in_it() {
+    let (_folder, path) = copy("tone.mp3");
+    // The byte that says the group comes before what the frame holds.
+    let held = [&[7], latin1("Rock\0(18)").as_slice()].concat();
+    give_id3v23(&path, &[("TCON", held), ("TIT2", latin1("Old Title"))]);
+    let mut bytes = fs::read(&path).unwrap();
+    let flags = bytes.windows(4).position(|bytes| bytes == b"TCON").unwrap() + 9;
+    bytes[flags] = 0x20;
+    fs::write(&path, bytes).unwrap();
+    let genre = raw_frames(&path).remove(0);
+
+    let edit = Edit {
+        title: text("New Title"),
+        ..Edit::default()
+    };
+    assert_eq!(write(&path, &edit), Ok(Outcome::Written));
+    assert_eq!(raw_frames(&path)[0], genre);
 }
 
 #[test]
@@ -694,8 +796,8 @@ fn in_order(path: &Path) -> Vec<(String, String)> {
 fn fill(path: &Path) {
     use lofty::flac::FlacFile;
     use lofty::id3::v2::{
-        AttachedPictureFrame, ExtendedTextFrame, ExtendedUrlFrame, Frame, FrameId, Id3v2Tag,
-        PopularimeterFrame, PrivateFrame, TextInformationFrame, UniqueFileIdentifierFrame,
+        AttachedPictureFrame, BinaryFrame, CommentFrame, ExtendedTextFrame, ExtendedUrlFrame, Frame,
+        FrameId, Id3v2Tag, PopularimeterFrame, PrivateFrame, TextInformationFrame, UniqueFileIdentifierFrame,
     };
     use lofty::ogg::{OggPictureStorage, OpusFile, VorbisComments, VorbisFile};
     use lofty::picture::{MimeType, Picture, PictureInformation, PictureType};
@@ -773,6 +875,12 @@ fn fill(path: &Path) {
                 vec![4, 5, 6],
             )),
             Frame::Popularimeter(PopularimeterFrame::new("someone".to_owned(), 196, 7)),
+            Frame::Comment(CommentFrame::new(encoding, *b"eng", "one".to_owned(), "c 1".to_owned())),
+            Frame::Comment(CommentFrame::new(encoding, *b"eng", "two".to_owned(), "c 2".to_owned())),
+            Frame::Binary(BinaryFrame::new(
+                FrameId::Valid("GEOB".into()),
+                b"\0text/plain\0a.txt\0an object\0held".to_vec(),
+            )),
             Frame::UserUrl(ExtendedUrlFrame::new(
                 TextEncoding::Latin1,
                 "shop".to_owned(),
@@ -960,6 +1068,36 @@ fn an_edit_of_one_field_leaves_everything_else_as_it_was_and_where_it_was() {
         assert_eq!(after, before, "{name}");
         let shown = crate::library::artwork::load_embedded_picture(&path).unwrap();
         assert_eq!(shown.as_deref(), Some(new.data()), "{name}");
+    }
+}
+
+#[test]
+fn an_mp3_with_only_an_ape_tag_keeps_its_year_however_that_is_written() {
+    use lofty::ape::{ApeItem, ApeTag};
+    use lofty::tag::ItemValue;
+
+    for (year, date) in [
+        ("1983", "1983"),
+        ("1983-01-02", "1983-01-02"),
+        ("1983-01", "1983-01"),
+        ("1983/01/02", "1983"),
+        ("19830102", "1983"),
+    ] {
+        let (_folder, path) = copy("tone.mp3");
+        let mut tag = ApeTag::default();
+        tag.insert(ApeItem::new("Year".to_owned(), ItemValue::Text(year.to_owned())).unwrap());
+        let mut file = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        tag.save_to(&mut file, WriteOptions::default()).unwrap();
+        drop(file);
+        assert_eq!(read_by_the_player(&path).year, Some(1983), "{year}");
+
+        let edit = Edit {
+            title: text("New Title"),
+            ..Edit::default()
+        };
+        assert_eq!(write(&path, &edit), Ok(Outcome::Written), "{year}");
+        assert_eq!(read_by_the_player(&path).year, Some(1983), "{year}");
+        assert_eq!(tags(&path).date, some(date), "{year}");
     }
 }
 
