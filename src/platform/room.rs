@@ -52,7 +52,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use crate::audio::{Arriving, Clock, Timeline};
 use crate::hex;
-use crate::library::TrackIdentity;
+use crate::library::{Gains, TrackIdentity};
 
 /// What a written invite starts with: the room's mark, then the version of
 /// how one is written. An invite of another version is not read.
@@ -340,6 +340,9 @@ pub(crate) enum Command {
     /// What this player's user makes of the play of this number in the room
     /// it is in, all of it.
     React { play: u64, reactions: Reactions },
+    /// As the host: how loud the files are that the link has or is given
+    /// next, those of them that is known of.
+    Gains(Vec<(PathBuf, Gains)>),
     /// As a guest: whether this player wants the play of this number
     /// skipped.
     Vote { play: u64, skip: bool },
@@ -431,6 +434,9 @@ pub(crate) enum Heard {
         source: Arriving,
         next: bool,
     },
+    /// To a guest: how loud a track is, by the host's word: before it is
+    /// offered, and again when its host knows more.
+    Gains { track: u32, gains: Gains },
     /// To a guest: what song the track is that is offered next, by the
     /// host's word: nothing of its file comes until this player says
     /// whether it has the song ([`Command::Own`]), or has said nothing

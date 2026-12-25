@@ -69,7 +69,7 @@ use super::{
     MOST_REQUESTS, MOST_TRACK, SECRET_LENGTH,
 };
 use crate::audio::{Arriving, Clock, Timeline};
-use crate::library::TrackIdentity;
+use crate::library::{Gains, TrackIdentity};
 
 /// What the two ends of a room's connection agree to speak.
 const ALPN: &[u8] = b"618player/room/1";
@@ -384,6 +384,7 @@ async fn room(
         | Command::Reacted { .. }
         | Command::React { .. }
         | Command::Vote { .. }
+        | Command::Gains(_)
         | Command::Keeping(_)
         | Command::Let { .. }
         | Command::Request { .. }
@@ -420,6 +421,7 @@ async fn until_left<T>(
                     | Command::Reacted { .. }
                     | Command::React { .. }
                     | Command::Vote { .. }
+                    | Command::Gains(_)
                     | Command::Keeping(_)
                     | Command::Let { .. }
                     | Command::Request { .. }
@@ -691,6 +693,8 @@ struct Said {
     playing: Option<Arc<Sent>>,
     next: Option<Arc<Sent>>,
     keeping: bool,
+    /// How loud those files are, as far as their player knows.
+    gains: Vec<(PathBuf, Gains)>,
     /// The frames that tell what everybody made of the last plays, by the
     /// play each is of: for the guests whose players know of reactions.
     reactions: BTreeMap<u64, Arc<[u8]>>,
@@ -847,6 +851,7 @@ async fn host(
                         said.next = next;
                     });
                 }
+                Some(Command::Gains(gains)) => say.send_modify(|said| said.gains = gains),
                 Some(Command::Keeping(keeping)) => say.send_modify(|said| said.keeping = keeping),
                 Some(Command::Reacted { play, by }) => {
                     relayed.insert(play, Frame::Reactions { play, by }.written().into());
@@ -1163,6 +1168,8 @@ async fn serve(
     // Its last word on whether a play is to be skipped goes on with
     // those, and before them.
     let mut vote: Option<(u64, bool)> = None;
+    // How loud it was told the files are that it was offered.
+    let mut leveled: HashMap<u32, Gains> = HashMap::new();
     let (did, mut done) = unbounded_channel();
     let taking = tokio::spawn(take_streams(connection.clone(), Arc::clone(&files), did.clone()));
     let mut watching = tokio::time::interval(FETCH_WATCH);
@@ -1225,8 +1232,17 @@ async fn serve(
                 }
                 still
             });
+            leveled.retain(|track, _| offered.iter().any(|sent| sent.track == *track));
             for &(sent, next) in &carried {
                 let track = sent.track;
+                // How loud it is before it is offered, so that it starts
+                // at its level.
+                let gains = latest.gains.iter().find(|(path, _)| *path == sent.path);
+                if let Some(&(_, gains)) = gains
+                    && leveled.insert(track, gains) != Some(gains)
+                {
+                    frames.push(Frame::Gains { track, gains }.written().into());
+                }
                 if offered.iter().any(|had| had.track == track) {
                     continue;
                 }
@@ -1770,6 +1786,7 @@ async fn guest(
                     | Command::Carry { .. }
                     | Command::Name(_)
                     | Command::Reacted { .. }
+                    | Command::Gains(_)
                     | Command::Keeping(_)
                     | Command::Let { .. }
                     | Command::Reply { .. }
@@ -2075,6 +2092,7 @@ async fn listen(
                     Some(Frame::Cover(cover)) => Some(Heard::Shown(shown(cover))),
                     Some(Frame::Keeping(keeping)) => Some(Heard::Keeping(keeping)),
                     Some(Frame::Reactions { play, by }) => Some(Heard::Reactions { play, by }),
+                    Some(Frame::Gains { track, gains }) => Some(Heard::Gains { track, gains }),
                     Some(Frame::Named { track, song }) => {
                         named = Some((track, song));
                         None
@@ -2691,6 +2709,7 @@ mod tests {
     use tokio::task::JoinHandle;
 
     use super::super::{Member, Reacted, Reaction, Song, Tally};
+    use crate::library::Gain;
     use super::*;
 
     const SECRET: [u8; SECRET_LENGTH] = [0x5e; SECRET_LENGTH];
@@ -3837,6 +3856,48 @@ mod tests {
             ..programme("One")
         };
         assert_eq!(ada.heard().await, Heard::Told(told));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_knows_how_loud_a_file_is_before_it_is_offered_and_when_more_is_known() {
+        let folder = tempfile::tempdir().unwrap();
+        let (one, _) = file(folder.path(), "one.flac", 9_000);
+        let (two, _) = file(folder.path(), "two.flac", 9_000);
+        let (host, mut ada) = room_with_ada(Clock::default(), folder.path().join("ada")).await;
+        let gains = |gain| Gains {
+            track: Some(Gain { gain, peak: Some(-20) }),
+            album: None,
+        };
+        // Only what is of the files it is offered, and once; of one that
+        // is measured later, then.
+        let known = |known: &[(&PathBuf, i32)]| {
+            let known = known.iter().map(|&(path, gain)| (path.clone(), gains(gain)));
+            Command::Gains(known.collect())
+        };
+        host.send(known(&[(&one, -700), (&folder.path().join("other"), -100)]));
+        let carry = || Command::Carry {
+            playing: Some(one.clone()),
+            next: Some(two.clone()),
+        };
+        host.send(carry());
+        host.send(carry());
+        host.send(known(&[(&one, -700), (&two, -300)]));
+        host.send(known(&[(&one, -700), (&two, -300)]));
+        host.send(Command::Keeping(false));
+        let (mut told, mut offered, mut keeping) = (Vec::new(), Vec::new(), true);
+        while keeping || told.len() < 2 || offered.len() < 2 {
+            match ada.heard().await {
+                Heard::Gains { track, gains: heard } => {
+                    assert!(track == 2 || offered.is_empty());
+                    told.push((track, heard));
+                }
+                Heard::Offered { track, .. } => offered.push(track),
+                Heard::Keeping(now) => keeping = now,
+                Heard::Timed(_) | Heard::Received { .. } => {}
+                other => panic!("not what a guest is told: {other:?}"),
+            }
+        }
+        assert_eq!((told, offered), (vec![(1, gains(-700)), (2, gains(-300))], vec![1, 2]));
     }
 
     /// What `peer` of the test's room made of a play.

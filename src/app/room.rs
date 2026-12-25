@@ -65,11 +65,11 @@ use std::time::Instant;
 use nsh_core::prelude::SharedString;
 
 use super::lyrics::Shown;
-use super::playback::Transport;
+use super::playback::{Transport, READY_MS};
 use super::{Effect, Model};
 use crate::audio::{self, Arriving};
 use crate::library::received::{About, Received};
-use crate::library::{LibraryCommand, Lyrics, MOST_LINE, MOST_LINES, Track, TrackIdentity};
+use crate::library::{Gains, LibraryCommand, Lyrics, MOST_LINE, MOST_LINES, Track, TrackIdentity};
 use crate::platform::room::{
     Command, Entered, Event, Heard, Invite, Member, Programme, Reacted, Reaction, Reactions, Reply,
     Requested, Song, Tally, Timing, MOST_LISTED, MOST_PLAYS, MOST_REACTED, MOST_REQUESTS, MOST_TRACK,
@@ -140,6 +140,9 @@ const FILE_OWN: &str = "From your library";
 /// The songs a host named whose files this player has not looked for yet,
 /// at most: what plays and what follows are two.
 const MOST_NAMED: usize = 8;
+/// The tracks a guest remembers its host's word on how loud they are, at
+/// most: only what plays and what follows is played.
+const MOST_LEVELED: usize = 8;
 const FILE_WRONG: &str = "Not the file the host said";
 const FILE_UNPLAYABLE: &str = "Cannot be played here";
 const FILE_REFUSED: &str = "Too large to send";
@@ -347,6 +350,9 @@ enum Place {
         /// their keys: those there are at this revision of the queue.
         added: HashMap<u64, Member>,
         added_at: u64,
+        /// How loud the link was last told the files are that play and
+        /// follow.
+        gains: Vec<(PathBuf, Gains)>,
         /// What songs the link was last told the files it sends are.
         named: Vec<(PathBuf, TrackIdentity)>,
         /// What the guests asked to have queued and the library is still
@@ -415,6 +421,8 @@ struct Hearing {
     /// The songs the host said its tracks are, which this player's
     /// library is still to be looked through for ([`sync`]).
     named: Vec<(u32, TrackIdentity)>,
+    /// How loud its tracks are by the host's word, the last of them.
+    gains: Vec<(u32, Gains)>,
 }
 
 impl Hearing {
@@ -483,6 +491,22 @@ pub(super) struct Row {
 struct Loaded {
     track: u32,
     ticket: u64,
+    /// What it plays at, in hundredths of a dB, and that this was settled
+    /// ([`level`]).
+    level: i32,
+    settled: bool,
+}
+
+impl Loaded {
+    /// The room's track `track` as the engine takes a file: as it is.
+    fn new(track: u32, ticket: u64) -> Self {
+        Self {
+            track,
+            ticket,
+            level: 0,
+            settled: false,
+        }
+    }
 }
 
 /// The file of a room's track, as far as it is here.
@@ -506,6 +530,9 @@ struct Copy {
     long: Option<u64>,
     keep: Keep,
     whose: Whose,
+    /// The library's track that is this player's own of the song, once it
+    /// was looked for: the one played when [`Whose::Mine`].
+    own: Option<i64>,
 }
 
 /// Whose file of a room's track is played.
@@ -1746,6 +1773,7 @@ impl State {
                     upcoming: Vec::new(),
                     added: HashMap::new(),
                     added_at: 0,
+                    gains: Vec::new(),
                     named: Vec::new(),
                     sought: Vec::new(),
                 };
@@ -2050,9 +2078,17 @@ impl State {
                             Some(_) => Whose::Asked,
                             None => Whose::Hosts,
                         },
+                        own: None,
                     });
                 }
                 return self.drive();
+            }
+            (Heard::Gains { track, gains }, Place::Guest { hearing, .. }) => {
+                hearing.gains.retain(|(of, _)| *of != track);
+                if hearing.gains.len() >= MOST_LEVELED {
+                    hearing.gains.remove(0);
+                }
+                hearing.gains.push((track, gains));
             }
             (Heard::Named { track, song }, Place::Guest { hearing, .. }) => {
                 // A song said before its file is offered, and once: the
@@ -2342,10 +2378,7 @@ impl State {
             }
             _ => {
                 ticket += 1;
-                hearing.loaded = Some(Loaded {
-                    track,
-                    ticket: TICKETS + ticket,
-                });
+                hearing.loaded = Some(Loaded::new(track, TICKETS + ticket));
                 hearing.queued = None;
                 hearing.waiting = false;
                 hearing.position_ms = millis(timeline.position_at(Instant::now()));
@@ -2381,10 +2414,7 @@ impl State {
             match (following, source) {
                 (Some(next), Some(source)) => {
                     ticket += 1;
-                    hearing.queued = Some(Loaded {
-                        track: next,
-                        ticket: TICKETS + ticket,
-                    });
+                    hearing.queued = Some(Loaded::new(next, TICKETS + ticket));
                     effects.push(Effect::Player(audio::Command::QueueStream {
                         ticket: TICKETS + ticket,
                         source,
@@ -3136,7 +3166,9 @@ pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
         .first()
         .map(|folder| folder.path.join(kept::FOLDER));
     if model.room.stage() == Stage::Guest {
-        return answer(model);
+        let mut effects = answer(model);
+        effects.extend(level(model));
+        return effects;
     }
     if model.room.stage() != Stage::Hosting {
         return Vec::new();
@@ -3170,6 +3202,8 @@ pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
             path: track.path.clone(),
         }));
     }
+    // How loud they are is told before their files are given to send.
+    effects.extend(tell_gains(model));
     let playing = model.current_track().map(|track| track.path.as_path());
     let next = model.playback.queued().map(|(_, path)| path);
     // Nearly every time, the link has these files already: nothing is
@@ -3212,12 +3246,96 @@ fn answer(model: &mut Model) -> Vec<Effect> {
     hearing.named = waits;
     let answer = |(track, song): (u32, TrackIdentity)| {
         let mine = own.then(|| own::copy(&model.tracks, &song)).flatten();
+        if let Some(copy) = hearing.copy_mut(track) {
+            copy.own = mine.map(|mine| mine.id);
+        }
         Effect::Room(Command::Own {
             track,
             mine: mine.map(own::mine),
         })
     };
     named.into_iter().map(answer).collect()
+}
+
+/// Has the engine play the room's tracks it has at their levels, as this
+/// player's user chose to have songs evened out: its own file by what its
+/// library knows of it, the room's by its host's word. One is settled as
+/// the engine takes it and plays so to its end, as another level is heard
+/// as a break: what is known later counts for the one that waits behind,
+/// until that is about to begin. A choice just made is heard at once.
+fn level(model: &mut Model) -> Vec<Effect> {
+    let leveling = &model.playback.leveling;
+    let (at_once, chosen) = (leveling.is_at_once(), leveling.chosen());
+    let (tracks, positions) = (&model.tracks, &model.track_positions);
+    let Some(hearing) = model.room.hearing_mut() else {
+        return Vec::new();
+    };
+    let ending = hearing
+        .duration_ms
+        .is_some_and(|end| end.saturating_sub(hearing.position_ms) < READY_MS);
+    let of = |track: u32| {
+        let own = hearing.copy(track).filter(|copy| copy.whose.mine().is_some());
+        let own = own.and_then(|copy| positions.get(&copy.own?));
+        let own = own.map(|&position| leveling.gains(&tracks[position]));
+        let told = || hearing.gains.iter().find(|(of, _)| *of == track).map(|&(_, gains)| gains);
+        let gains = own.filter(|gains| *gains != Gains::default()).or_else(told);
+        gains.unwrap_or_default().level(chosen)
+    };
+    let mut effects = Vec::new();
+    let mut settle = |held: Option<Loaded>, later: bool| {
+        let held = held?;
+        if held.settled && !later && !at_once {
+            return Some(held);
+        }
+        let level = of(held.track);
+        if level != held.level {
+            effects.push(Effect::Player(audio::Command::Level {
+                ticket: held.ticket,
+                level,
+            }));
+        }
+        Some(Loaded {
+            level,
+            settled: true,
+            ..held
+        })
+    };
+    let loaded = settle(hearing.loaded, false);
+    let queued = settle(hearing.queued, !ending);
+    (hearing.loaded, hearing.queued) = (loaded, queued);
+    effects
+}
+
+/// Has the link tell the guests how loud what plays and what follows are,
+/// as soon as this player knows, and the library measure those tracks: the
+/// guests even songs out by their own choice, whatever this player's is.
+fn tell_gains(model: &mut Model) -> Vec<Effect> {
+    let mut effects: Vec<Effect> = super::leveling::measure_first(model).into_iter().collect();
+    let held = model.playback.held_tracks();
+    let held = held.iter().filter_map(|id| model.track_positions.get(id));
+    let held = held.map(|&position| &model.tracks[position]);
+    let Place::Hosting { gains, .. } = &mut model.room.place else {
+        return effects;
+    };
+    let now = held.filter_map(|track| {
+        let known = model.playback.leveling.gains(track);
+        // What was measured is forgotten as this player's own choice is
+        // turned off, until the library tells it again: it is as loud as
+        // it was all the same.
+        let told = gains.iter().find(|(path, _)| *path == track.path).map(|&(_, told)| told);
+        let told = told.filter(|told| {
+            (told.track.is_some() && known.track.is_none())
+                || (told.album.is_some() && known.album.is_none())
+        });
+        let known = told.unwrap_or(known);
+        (known != Gains::default()).then(|| (track.path.clone(), known))
+    });
+    let now: Vec<(PathBuf, Gains)> = now.collect();
+    if now != *gains {
+        gains.clone_from(&now);
+        effects.push(Effect::Room(Command::Gains(now)));
+    }
+    effects
 }
 
 /// Queues what the guests of the room this player hosts sent, once the
