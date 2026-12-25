@@ -826,7 +826,8 @@ mod tests {
 
         // The room left, its files are gone; how long its songs were is
         // still known, and they are had all the same.
-        let _ = update(&mut model, AppMessage::Room(room::Message::LeaveConfirmed));
+        let sure = room::Message::LeaveConfirmed(model.room.session());
+        let _ = update(&mut model, AppMessage::Room(sure));
         for (get, title) in [(1, "One"), (2, "Two")] {
             let sure = Ok(vec![found("7", title, "Songs", 215)]);
             let effects = got(&mut model, Message::Searched { get, found: sure });
@@ -841,7 +842,8 @@ mod tests {
         // One asked for only then is as sure.
         join(&mut model);
         plays(&mut model, folder.path(), 4, "Three");
-        let _ = update(&mut model, AppMessage::Room(room::Message::LeaveConfirmed));
+        let sure = room::Message::LeaveConfirmed(model.room.session());
+        let _ = update(&mut model, AppMessage::Room(sure));
         let _ = press(&mut model, 0);
         let sure = Ok(vec![found("9", "Three", "Songs", 215)]);
         assert_eq!(asked(&got(&mut model, Message::Searched { get: 3, found: sure })).len(), 1);

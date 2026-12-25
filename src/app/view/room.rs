@@ -419,18 +419,13 @@ fn waiting(store: Store, said: &'static str) -> View {
     )
 }
 
-/// Hosting: that the room is open, what plays there, its join code (whole on hover) beside
-/// the cell that copies it, and the cell that closes the room.
-fn hosting(store: Store) -> View {
-    let invite = store.select(|model| {
-        let invite = model.room.invite();
-        invite.map(ToString::to_string).unwrap_or_default()
-    });
-    let written = move || SharedString::from(invite.get());
+/// What a host shares of its room, whole on hover, beside the cell that
+/// copies it.
+fn shared(name: &'static str, written: Memo<String>) -> View {
     let copied = signal(false);
-
-    let code = row(ui::ROW_HEIGHT)
-        .child(label("Join code"))
+    let shown = move || SharedString::from(written.get());
+    row(ui::ROW_HEIGHT)
+        .child(label(name))
         .child(
             view()
                 .flex_1()
@@ -438,15 +433,31 @@ fn hosting(store: Store) -> View {
                 .h_full()
                 .px(px(CELL_PADDING))
                 .justify_center()
-                .tooltip(hint(written))
+                .tooltip(hint(shown))
                 .child(
-                    text(written)
+                    text(shown)
                         .text_size(px(TEXT_SIZE))
                         .number_of_lines(1)
                         .text_color(move || theme().foreground),
                 ),
         )
-        .child(copy(move || invite.get_untracked(), copied, || false));
+        .child(copy(move || written.get_untracked(), copied, || false))
+}
+
+/// Hosting: that the room is open, what plays there, its link and its join
+/// code, and the cell that closes the room.
+fn hosting(store: Store) -> View {
+    let invite = store.select(|model| {
+        let invite = model.room.invite();
+        invite.map(ToString::to_string).unwrap_or_default()
+    });
+    let link = store.select(|model| model.room.link().map(|link| link.to_string()).unwrap_or_default());
+    // The link opens the app at a friend's; the code can be pasted into it
+    // where a chat makes no link of that.
+    let code = view()
+        .w_full()
+        .child(shared("Join link", link))
+        .child(shared("Join code", invite));
     // What plays, as the guests see it.
     let hosted = store.select(hosted);
     let play = computed(move || hosted.with(|row| row.iter().map(|row| row.key).collect::<Vec<_>>()));
