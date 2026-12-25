@@ -169,9 +169,10 @@ pub(crate) struct Device {
     /// What it calls itself: a claim, which any device may copy. Empty for
     /// one that has said nothing yet.
     pub(crate) name: String,
-    /// Another device of the list looks just like it by its name: this is
-    /// to be shown beside it ([`DeviceId::mark`]).
-    pub(crate) has_double: bool,
+    /// Its mark is to be shown beside its name ([`DeviceId::mark`]): it is
+    /// not paired, and any device may take the name of another, down to
+    /// letters that only look the same; or another of the list goes by it.
+    pub(crate) is_marked: bool,
     pub(crate) paired: bool,
     /// It was found on the network, or its address was typed.
     pub(crate) near: bool,

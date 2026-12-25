@@ -550,7 +550,7 @@ impl<'a> Syncing<'a> {
             Device {
                 id,
                 name: name.to_owned(),
-                has_double: false,
+                is_marked: false,
                 paired: kept.is_some(),
                 near: self.seen.contains_key(&id) || line.is_some(),
                 ready: line.and_then(|line| line.ready),
@@ -569,7 +569,7 @@ impl<'a> Syncing<'a> {
             *looks.entry(names::look(&device.name)).or_default() += 1;
         }
         for device in &mut devices {
-            device.has_double = looks[&names::look(&device.name)] > 1;
+            device.is_marked = !device.paired || looks[&names::look(&device.name)] > 1;
         }
         if devices != self.told {
             self.told.clone_from(&devices);
@@ -1783,7 +1783,7 @@ mod tests {
         let mut syncing = Syncing::open("Here".into(), None, &setting, met, &mut emit).await.unwrap();
         syncing.paired.keep(device(1), "Phone").unwrap();
         syncing.paired.keep(device(2), "").unwrap();
-        for (seed, name) in [(1, "Laptop"), (2, "Tablet"), (3, "Phone")] {
+        for (seed, name) in [(1, "Laptop"), (2, "Tablet"), (3, "Phone"), (4, "\u{420}hone")] {
             syncing.seen.insert(device(seed), found(device(seed), name));
         }
         syncing.tell_devices();
@@ -1791,9 +1791,10 @@ mod tests {
         let name = |seed| told.iter().find(|told| told.id == device(seed)).unwrap().name.as_str();
         // One that never said a name goes by what there is.
         assert_eq!([name(1), name(2), name(3)], ["Phone", "Tablet", "Phone"]);
-        // Two that look alike are told apart by a mark.
-        let double = |seed| told.iter().find(|told| told.id == device(seed)).unwrap().has_double;
-        assert_eq!([double(1), double(2), double(3)], [true, false, true]);
+        // Two that look alike are told apart by a mark, and one that is not
+        // paired has it whatever it is called: this one's P is Cyrillic.
+        let marked = |seed| told.iter().find(|told| told.id == device(seed)).unwrap().is_marked;
+        assert_eq!([1, 2, 3, 4].map(marked), [true, false, true, true]);
         assert_ne!(device(1).mark(), device(3).mark());
     }
 
