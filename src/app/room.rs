@@ -385,6 +385,8 @@ struct Hearing {
     /// last.
     reacts: bool,
     last_play: Option<u64>,
+    /// The host told of another play, and not yet where it is in it.
+    again: bool,
     /// The play this player's user wants skipped: the one that is on.
     voted: Option<u64>,
     /// The files the room sent, the first first.
@@ -491,9 +493,10 @@ pub(super) struct Row {
 struct Loaded {
     track: u32,
     ticket: u64,
-    /// What it plays at, in hundredths of a dB, and that this was settled
-    /// ([`level`]).
+    /// What it plays at, in hundredths of a dB ([`level`]).
     level: i32,
+    /// What is known of it later comes too late: it was heard, or waits
+    /// behind what is about to end.
     settled: bool,
 }
 
@@ -1357,9 +1360,10 @@ impl State {
         ticket > TICKETS
     }
 
-    /// What the engine has the room's track that is heard by.
-    pub(super) fn ticket(&self) -> Option<u64> {
-        Some(self.hearing()?.loaded?.ticket)
+    /// What the engine plays the room's track at, in hundredths of a dB.
+    pub(super) fn level(&self) -> i32 {
+        let loaded = self.hearing().and_then(|hearing| hearing.loaded);
+        loaded.map_or(0, |loaded| loaded.level)
     }
 
     /// Where what plays in the room is, in milliseconds, and how long it
@@ -1951,6 +1955,7 @@ impl State {
                 let entering = *told == Programme::default();
                 *told = programme;
                 let play = told.play;
+                hearing.again = play.is_some() && play != hearing.last_play;
                 hearing.last_play = play.or(hearing.last_play);
                 hearing.voted = hearing.voted.filter(|_| told.votes.is_some());
                 hearing.voted = hearing.voted.filter(|&voted| Some(voted) == play);
@@ -2085,8 +2090,14 @@ impl State {
             }
             (Heard::Gains { track, gains }, Place::Guest { hearing, .. }) => {
                 hearing.gains.retain(|(of, _)| *of != track);
-                if hearing.gains.len() >= MOST_LEVELED {
-                    hearing.gains.remove(0);
+                // Not that of what is played, or is about to be.
+                let plays = hearing.timing.map(|timing| timing.track);
+                let held = [hearing.loaded, hearing.queued].map(|held| held.map(|held| held.track));
+                let spare = |(of, _): &(u32, Gains)| plays != Some(*of) && !held.contains(&Some(*of));
+                if hearing.gains.len() >= MOST_LEVELED
+                    && let Some(oldest) = hearing.gains.iter().position(spare)
+                {
+                    hearing.gains.remove(oldest);
                 }
                 hearing.gains.push((track, gains));
             }
@@ -2169,6 +2180,15 @@ impl State {
             }
             (Heard::Timed(timing), Place::Guest { told, hearing, .. }) => {
                 hearing.timing = timing;
+                // The same track from its start, once more: it is as good as
+                // loaded anew, and plays at what is known of it by now.
+                if std::mem::take(&mut hearing.again)
+                    && let (Some(timing), Some(loaded)) = (timing, &mut hearing.loaded)
+                    && loaded.track == timing.track
+                    && millis(timing.timeline.position_at(Instant::now())) < READY_MS
+                {
+                    loaded.settled = false;
+                }
                 // The track that plays is the one the host last told of.
                 if let (Some(timing), Some(song)) = (timing, &told.playing)
                     && let Some(copy) = hearing.copy_mut(timing.track)
@@ -2464,6 +2484,9 @@ impl State {
             }
             audio::Event::Position { ticket, position } if loaded(hearing, ticket) => {
                 hearing.position_ms = millis(position);
+                if let Some(loaded) = &mut hearing.loaded {
+                    loaded.settled = true;
+                }
             }
             audio::Event::Waiting { ticket, waiting } if loaded(hearing, ticket) => {
                 hearing.waiting = waiting;
@@ -3259,10 +3282,10 @@ fn answer(model: &mut Model) -> Vec<Effect> {
 
 /// Has the engine play the room's tracks it has at their levels, as this
 /// player's user chose to have songs evened out: its own file by what its
-/// library knows of it, the room's by its host's word. One is settled as
-/// the engine takes it and plays so to its end, as another level is heard
-/// as a break: what is known later counts for the one that waits behind,
-/// until that is about to begin. A choice just made is heard at once.
+/// library knows of it, the room's by its host's word. What is known by the
+/// time one is first heard is what it plays at to its end, as another level
+/// is heard as a break; for the one that waits behind, by the time the one
+/// before it is about to end. A choice just made is heard at once.
 fn level(model: &mut Model) -> Vec<Effect> {
     let leveling = &model.playback.leveling;
     let (at_once, chosen) = (leveling.is_at_once(), leveling.chosen());
@@ -3270,9 +3293,11 @@ fn level(model: &mut Model) -> Vec<Effect> {
     let Some(hearing) = model.room.hearing_mut() else {
         return Vec::new();
     };
+    // How near the end is of one that does not say how long it is, nobody
+    // knows.
     let ending = hearing
         .duration_ms
-        .is_some_and(|end| end.saturating_sub(hearing.position_ms) < READY_MS);
+        .is_none_or(|end| end.saturating_sub(hearing.position_ms) < READY_MS);
     let of = |track: u32| {
         let own = hearing.copy(track).filter(|copy| copy.whose.mine().is_some());
         let own = own.and_then(|copy| positions.get(&copy.own?));
@@ -3282,9 +3307,9 @@ fn level(model: &mut Model) -> Vec<Effect> {
         gains.unwrap_or_default().level(chosen)
     };
     let mut effects = Vec::new();
-    let mut settle = |held: Option<Loaded>, later: bool| {
+    let mut settle = |held: Option<Loaded>, open: bool| {
         let held = held?;
-        if held.settled && !later && !at_once {
+        if held.settled && !open && !at_once {
             return Some(held);
         }
         let level = of(held.track);
@@ -3294,14 +3319,13 @@ fn level(model: &mut Model) -> Vec<Effect> {
                 level,
             }));
         }
-        Some(Loaded {
-            level,
-            settled: true,
-            ..held
-        })
+        Some(Loaded { level, ..held })
     };
     let loaded = settle(hearing.loaded, false);
-    let queued = settle(hearing.queued, !ending);
+    let queued = settle(hearing.queued, !ending).map(|queued| Loaded {
+        settled: true,
+        ..queued
+    });
     (hearing.loaded, hearing.queued) = (loaded, queued);
     effects
 }

@@ -12,8 +12,7 @@
 use std::path::PathBuf;
 
 use super::view::{channel_layout, sample_rate};
-use super::{Effect, Model, room};
-use crate::audio::Command;
+use super::{Model, room};
 use crate::settings::YesOrNo;
 
 /// The choice's file: whether the box shows.
@@ -33,9 +32,6 @@ const FLOAT_BITS: u8 = 24;
 /// Opus is decoded at this rate, whatever it was made from: its header
 /// says only what that was.
 const OPUS_RATE: u32 = 48_000;
-/// The levels of a room's tracks that are remembered: of the one that is
-/// heard, the one behind it, and those a leap to another leaves.
-const MOST_LEVELS: usize = 4;
 
 /// What the box tells when it is asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,13 +46,10 @@ pub(super) struct Quality {
 
 pub(super) type Line = (&'static str, String);
 
-/// Whether the box shows, and what it has to remember.
+/// Whether the box shows.
 #[derive(Debug, Clone)]
 pub(super) struct State {
     pub(super) shown: bool,
-    /// What the player was told a room's tracks play at, by their tickets,
-    /// the last told last.
-    levels: Vec<(u64, i32)>,
 }
 
 impl Default for State {
@@ -67,32 +60,7 @@ impl Default for State {
 
 impl State {
     pub(super) fn restored(shown: bool) -> Self {
-        Self {
-            shown,
-            levels: Vec::new(),
-        }
-    }
-
-    /// Remembers what `effects` tell the player a room's tracks play at.
-    pub(super) fn follow(&mut self, effects: &[Effect]) {
-        for effect in effects {
-            if let Effect::Player(Command::Level { ticket, level }) = effect
-                && room::State::owns(*ticket)
-            {
-                self.levels.retain(|(of, _)| of != ticket);
-                self.levels.push((*ticket, *level));
-                if self.levels.len() > MOST_LEVELS {
-                    self.levels.remove(0);
-                }
-            }
-        }
-    }
-
-    /// What a room's track plays at: as it is, unless the player was told
-    /// otherwise.
-    fn level(&self, ticket: Option<u64>) -> i32 {
-        let told = self.levels.iter().find(|(of, _)| Some(*of) == ticket);
-        told.map_or(0, |(_, level)| *level)
+        Self { shown }
     }
 }
 
@@ -202,7 +170,7 @@ fn on_the_bar<T>(model: &Model, read: impl FnOnce(&Stream<'_>, Plays) -> T) -> O
             about.bitrate_kbps,
         );
         let plays = Plays {
-            level: model.quality.level(model.room.ticket()),
+            level: model.room.level(),
             timed: model.room.tuned(),
         };
         return Some(read(&stream, plays));
@@ -432,25 +400,6 @@ mod tests {
         // One that says nothing of its rate is not said to be at none.
         let told = of(&on(48_000, F32, 2), &stream("MP3", 0, None, Some(128)), Plays::default());
         assert!(told.changed.is_empty() && !told.file.iter().any(|(name, _)| *name == "Sample rate"));
-    }
-
-    #[test]
-    fn what_a_rooms_track_is_told_to_play_at_is_remembered_and_its_own_is_not() {
-        let level = |ticket, level| Effect::Player(Command::Level { ticket, level });
-        let mut state = State::default();
-        let first = (0..64).map(|bit| 1_u64 << bit).find(|&ticket| room::State::owns(ticket));
-        let first = first.expect("a room has tickets of its own");
-        state.follow(&[level(first, -300), level(first + 1, 150), level(1, 900)]);
-        assert_eq!(state.level(Some(first)), -300);
-        assert_eq!(state.level(Some(first + 1)), 150);
-        assert_eq!(state.level(Some(1)), 0);
-        assert_eq!(state.level(None), 0);
-        state.follow(&[level(first, -100)]);
-        assert_eq!(state.level(Some(first)), -100);
-        for later in 2..20 {
-            state.follow(&[level(first + later, 1)]);
-        }
-        assert_eq!(state.levels.len(), MOST_LEVELS);
     }
 
     #[test]

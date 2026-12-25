@@ -967,7 +967,6 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     effects.extend(lyrics_lookup::sync(model));
     effects.extend(model.sync_mornye());
     effects.extend(room::sync(model));
-    model.quality.follow(&effects);
     effects.extend(model.save_session(closing));
     if leaves_room {
         effects.push(Effect::AwaitRoomLeft);
@@ -4211,7 +4210,7 @@ mod tests {
     fn a_guest_has_a_rooms_songs_evened_out_by_its_own_choice() {
         use crate::audio::{Arriving, Timeline};
         use crate::library::{Leveling, TrackIdentity};
-        use crate::platform::room::{test_invite, Entered, Event, Heard, Timing};
+        use crate::platform::room::{test_invite, Entered, Event, Heard, Programme, Song, Timing};
 
         let linked = |heard| Message::Room(room::Message::Linked(Event { session: 1, heard }));
         let chosen = |leveling| Message::Leveling(leveling::Message::Chosen(leveling));
@@ -4270,15 +4269,43 @@ mod tests {
             panic!("not at its level: {effects:?}");
         };
         assert_eq!(leveled, first);
-        // Known otherwise as it plays, it plays on as it is; one that
-        // waits behind is given its level when that is known.
+        // Known otherwise before anything of it was heard, it starts at
+        // that; and as it plays, it plays on as it is.
+        assert_eq!(heard(&update(&mut app, linked(gains(1, -650)))), [("level", first, -650)]);
+        let started = audio::Event::Started {
+            ticket: first,
+            duration: None,
+        };
+        let _ = update(&mut app, Message::Player(started));
+        assert_eq!(heard(&update(&mut app, linked(gains(1, -700)))), [("level", first, -700)]);
+        let at = |ticket, seconds| {
+            Message::Player(audio::Event::Position {
+                ticket,
+                position: Duration::from_secs(seconds),
+            })
+        };
+        let _ = update(&mut app, at(first, 31));
         assert_eq!(heard(&update(&mut app, linked(gains(1, -100)))), []);
+        assert_eq!(app.room.level(), -700);
+
+        // One that waits behind is given its level when that is known, as
+        // long as what plays is not about to end: which it may be, while
+        // it does not say how long it is.
         let effects = update(&mut app, linked(offered(2, true)));
         let [("queue", second, _)] = heard(&effects)[..] else {
             panic!("not queued: {effects:?}");
         };
+        assert_eq!(heard(&update(&mut app, linked(gains(2, -200)))), []);
+        let long = audio::Event::Started {
+            ticket: first,
+            duration: Some(Duration::from_secs(200)),
+        };
+        assert_eq!(heard(&update(&mut app, Message::Player(long))), [("level", second, -200)]);
         assert_eq!(heard(&update(&mut app, linked(gains(2, -300)))), [("level", second, -300)]);
         assert_eq!(heard(&update(&mut app, Message::VolumeChanged(40))), []);
+        let _ = update(&mut app, at(first, 198));
+        assert_eq!(heard(&update(&mut app, linked(gains(2, -400)))), []);
+        let _ = update(&mut app, at(first, 32));
 
         // Whatever a host says, no louder and no quieter than the user's
         // own songs may be.
@@ -4292,11 +4319,53 @@ mod tests {
         // The user's choice is heard at once, in both.
         let off = heard(&update(&mut app, chosen(Leveling::Off)));
         assert_eq!(off, [("level", first, 0), ("level", second, 0)]);
+        assert_eq!(app.room.level(), 0);
         assert_eq!(heard(&update(&mut app, linked(gains(2, -300)))), []);
 
-        // Its own copy of a song plays as its own library has it.
-        let _ = update(&mut app, chosen(Leveling::Track));
+        // However much its host says of others, what it says of what plays
+        // and follows is not forgotten.
+        for other in 10..40 {
+            let _ = update(&mut app, linked(gains(other, -900)));
+        }
+        let effects = update(&mut app, chosen(Leveling::Album));
+        assert_eq!(heard(&effects), [("level", first, -100), ("level", second, -300)]);
         let _ = update(&mut app, known());
+
+        // Played once more from its start, it is at what is known by then:
+        // not from the middle of it, as a leap in it is no other play.
+        let from = |seconds| {
+            Heard::Timed(Some(Timing {
+                track: 1,
+                timeline: Timeline {
+                    position: Duration::from_secs(seconds),
+                    at: std::time::Instant::now(),
+                    playing: true,
+                },
+            }))
+        };
+        let play = |play| {
+            Heard::Told(Programme {
+                playing: Some(Song {
+                    title: "One".to_owned(),
+                    artist: "Someone".to_owned(),
+                    album: String::new(),
+                    year: None,
+                }),
+                play: Some(play),
+                ..Programme::default()
+            })
+        };
+        let _ = update(&mut app, linked(play(1)));
+        let _ = update(&mut app, linked(from(40)));
+        let _ = update(&mut app, at(first, 40));
+        assert_eq!(heard(&update(&mut app, linked(gains(1, -700)))), []);
+        assert_eq!(heard(&update(&mut app, linked(from(0)))), []);
+        let _ = update(&mut app, linked(play(2)));
+        assert_eq!(heard(&update(&mut app, linked(from(0)))), [("level", first, -700)]);
+        let _ = update(&mut app, at(first, 1));
+        assert_eq!(heard(&update(&mut app, linked(gains(1, -100)))), []);
+
+        // Its own copy of a song plays as its own library has it.
         app.tracks[0].metadata_state = crate::library::MetadataState::Ready;
         app.tracks[0].duration_ms = Some(200_000);
         app.tracks[0].artist = Some("Someone".to_owned());
