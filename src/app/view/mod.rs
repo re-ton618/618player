@@ -51,7 +51,7 @@ pub(super) use format::{
 };
 pub(super) use mixes::mix_view;
 pub(super) use musicbrainz::musicbrainz;
-pub(super) use playback::progress;
+pub(super) use playback::{progress, skip_cell};
 pub(super) use playlist_notice::playlist_notice;
 pub(super) use playlist_prompt::playlist_prompt;
 pub(super) use smart_editor::smart_editor;
