@@ -8,7 +8,7 @@ use nsh_base::theme;
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
-use super::queue_list::EMPTY;
+use super::queue_list::{opens_at_current, EMPTY};
 use super::selected;
 use super::track_menu::track_menu;
 use crate::app::lists::Density;
@@ -134,7 +134,8 @@ pub(super) fn stack(store: Store, width: Signal<f32>) -> View {
         .child(dynamic(move || {
             let covers = covers.get();
             untracked(move || {
-                list(move || count.get(), move |at| row(store, look, covers, moves, at))
+                let list = list(move || count.get(), move |at| row(store, look, covers, moves, at));
+                opens_at_current(store, list)
                     .estimated_item_size(px(look.cover + CHROME_BORDER_WIDTH))
                     .flex_1()
                     .into_element()

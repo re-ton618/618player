@@ -3,6 +3,7 @@ mod albums;
 mod artists;
 mod columns;
 mod duplicates;
+mod edit_panel;
 mod equalizer;
 mod folders;
 mod format;

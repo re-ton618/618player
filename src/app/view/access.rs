@@ -11,13 +11,14 @@ use crate::app::listing::Listing;
 use crate::app::store::{Store, store};
 use crate::ui;
 
-/// The Library tab: its tracks, under why there may be none.
-pub(super) fn library() -> impl IntoElement {
+/// The Library tab, or that of what was added to it last: its tracks, under
+/// why there may be none.
+pub(super) fn tracks(listing: Listing) -> impl IntoElement {
     view()
         .flex_1()
         .min_h(px(0.0))
         .child(notice(store()))
-        .child(track_list(Listing::Library))
+        .child(track_list(listing))
 }
 
 /// Why the music cannot be read, when it cannot, and the way to change it.

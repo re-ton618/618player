@@ -1,5 +1,7 @@
+use std::cell::Cell;
+
 use nsh_base::theme;
-use nsh_core::prelude::*;
+use nsh_core::prelude::{List as Rows, *};
 
 use super::columns::{self, Width};
 use super::queue_stack::stack;
@@ -118,6 +120,24 @@ pub(super) fn queue_list() -> impl IntoElement {
         }))
 }
 
+/// Has a list of the queue open at what plays, one entry above it. It goes
+/// there again when another queue takes the place of this one, and else
+/// stays where the user scrolls it.
+pub(super) fn opens_at_current(store: Store, list: Rows) -> Rows {
+    let rows = element_ref();
+    let opens_at = move || store.peek(|model| model.queue.opens_at());
+    let made = store.select(|model| model.queue.made());
+    let opening = Cell::new(true);
+    effect(move || {
+        made.get();
+        // The list is not there yet to be told the first time.
+        if !opening.replace(false) {
+            rows.scroll_to_index(opens_at() as u32, Percentage(0.0), px(0.0), false);
+        }
+    });
+    list.initial_scroll_index(opens_at()).element_ref(&rows)
+}
+
 /// Whether a pane this wide, once it is laid out, has no room for the
 /// queue's columns side by side: its rows are then of two lines.
 fn stacks(width: f32) -> bool {
@@ -224,9 +244,8 @@ fn queue(store: Store, layout: Layout) -> View {
     let list = list(
         move || count.get(),
         move |at| queue_row(store, layout.clone(), added, at),
-    )
-    .estimated_item_size(px(row_height))
-    .flex_1();
+    );
+    let list = opens_at_current(store, list).estimated_item_size(px(row_height)).flex_1();
 
     view()
         .flex_1()

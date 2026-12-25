@@ -133,6 +133,9 @@ pub(crate) struct Model {
     retagged: bool,
     /// The folders the library is made of.
     folders: Vec<Folder>,
+    /// The library is not yet as its folders are: at first, and while one
+    /// that came or went is read.
+    reads_folders: bool,
     /// The albums and album artists of the present tracks, while Settings
     /// tells what the library holds; empty while behind.
     catalog: Catalog,
@@ -284,6 +287,7 @@ impl Default for Model {
             stale: [false; Listing::COUNT],
             retagged: false,
             folders: Vec::new(),
+            reads_folders: true,
             catalog: Catalog::default(),
             stale_catalog: false,
             search_query: String::new(),
@@ -1131,6 +1135,7 @@ impl Model {
                 LibraryEvent::Settled(ticket) => return sync::settled(self, ticket),
                 LibraryEvent::Folders(folders) => {
                     self.folders = folders;
+                    self.reads_folders = true;
                     self.folder_tab.library_changed();
                     self.mark_stale(Listing::Folder);
                 }
@@ -1155,6 +1160,7 @@ impl Model {
                     return effects;
                 }
                 LibraryEvent::Complete => {
+                    self.reads_folders = false;
                     // Tags that came in batches sorted nothing again: the
                     // end of the scan does, once, and only for them.
                     if self.retagged {

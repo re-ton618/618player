@@ -860,6 +860,11 @@ impl Editor {
         fields + usize::from(self.cover_touched())
     }
 
+    /// Whether closing it now loses something the user changed.
+    pub(crate) fn unsaved(&self) -> bool {
+        self.stage == Stage::Editing && self.changes() > 0
+    }
+
     /// What the row of Save says it does, while there is something to
     /// save: how many changes, and to what. One track is named by its
     /// title as the field has it now; several are counted.
@@ -1129,6 +1134,7 @@ mod tests {
         assert!(!shown.savable());
         assert_eq!(shown.status(), None);
         assert_eq!(shown.changes(), 0);
+        assert!(!shown.unsaved());
 
         // Typing writes nothing.
         let effects = send(&mut app, Message::Typed(Field::Title, "New Song".to_owned()));
@@ -1141,7 +1147,7 @@ mod tests {
         type_in(&mut app, Field::Artist, "Singer");
         let shown = editor(&app);
         assert!(shown.touched(Field::Title) && !shown.touched(Field::Artist));
-        assert!(shown.savable());
+        assert!(shown.savable() && shown.unsaved());
 
         let edits = sent(&send(&mut app, Message::SavePressed));
 
@@ -1160,6 +1166,7 @@ mod tests {
             }]
         );
         assert_eq!(editor(&app).stage(), Stage::Saving);
+        assert!(!editor(&app).unsaved());
         // It stays until the library answers, and closes when all is
         // written.
         let _ = send(&mut app, Message::Closed);
