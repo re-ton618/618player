@@ -460,7 +460,7 @@ fn a_sync_that_is_stopped_keeps_what_came_and_says_so_on_both() {
         assert_eq!(pair.lists(PHONE), [&made]);
         for at in [COMPUTER, PHONE] {
             let ended = pair.apps[at].over().ended.clone().unwrap();
-            assert!(ended.contains("What had arrived by then stays"), "{ended}");
+            assert!(ended.contains("Songs that already arrived stay"), "{ended}");
             assert_eq!(ended.starts_with("The sync was stopped."), at == stops);
         }
         assert_eq!(pair.apps[PHONE].over().lines[0], "1 song came from Computer \u{b7} 1000 bytes");

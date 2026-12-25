@@ -303,7 +303,7 @@ fn pairing(store: Store) -> View {
                 )
                 .child(strip(format!(
                     "On your other device press \u{201c}Pair\u{201d} beside this one's name and type \
-                     this. It is good once, for {} minutes.",
+                     this. It works once, for {} minutes.",
                     code.minutes
                 )))
                 .child(row().child(wide_cell("Hide the code", move || {
@@ -314,7 +314,7 @@ fn pairing(store: Store) -> View {
         None => view()
             .w_full()
             .child(strip(
-                "Two devices are paired once: one shows a code, and on the other it is typed.",
+                "You pair two devices once: one shows a code, you type it on the other.",
             ))
             .child(
                 row().child(
@@ -334,7 +334,7 @@ fn folder(store: Store) -> View {
         there.map(|folder| folder.path.clone()).collect::<Vec<_>>()
     });
     let chosen = store.select(into);
-    view().w_full().child(section_title("Songs that come")).child(dynamic(move || {
+    view().w_full().child(section_title("Where new songs go")).child(dynamic(move || {
         let folders = folders.get();
         if !crate::platform::takes_songs() {
             return strip(
@@ -761,8 +761,8 @@ fn going(store: Store) -> impl IntoElement {
         .child(progress_of(store, Way::From, progress(Way::From)))
         .child(row().child(wide_cell("Stop", move || send(store, SyncMessage::LeavePressed))))
         .child(strip(
-            "It goes on with this tab closed. It can be stopped at any time: what has arrived \
-             stays, and the next sync goes on from there.",
+            "It goes on with this tab closed. You can stop it at any time: songs that already \
+             arrived stay, and the next sync continues with the rest.",
         ))
 }
 

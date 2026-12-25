@@ -1206,7 +1206,7 @@ fn told_of(name: &str, going: &Going, (grown, made): (usize, usize), thought: us
             Ended::Away => format!("{name} did not come back, so the sync ended."),
             Ended::Closed => format!("618 Player was closed on {name} in between, so the sync ended."),
         };
-        format!("{why} What had arrived by then stays, and the next sync goes on with the rest.")
+        format!("{why} Songs that already arrived stay, and the next sync continues with the rest.")
     });
     let ((to, to_count), (from, from_count)) = (going.to.failed(), going.from.failed());
     let named = |failed: &Failed| {

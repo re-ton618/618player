@@ -510,13 +510,13 @@ impl Section {
 
     fn says(self, there: &str) -> String {
         match self {
-            Self::New => format!("Not {there} yet. They are put beside what is there."),
+            Self::New => format!("Not {there} yet. They are added to what is already there."),
             Self::Versions => format!(
                 "Not ticked, as these songs are {there} already, from another album or in another \
                  format. Tick what you want a second time."
             ),
             Self::Lists => "Songs are added at the end. Nothing is taken out or moved.".to_owned(),
-            Self::Words => "What you said last holds on both. Play counts stay as they are.".to_owned(),
+            Self::Words => "The latest change wins on both devices. Play counts stay as they are.".to_owned(),
         }
     }
 }
