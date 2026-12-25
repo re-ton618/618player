@@ -2,14 +2,14 @@
 //! over the window, its field focused. Return confirms; Escape, a press
 //! outside it and Cancel close it.
 
-use nsh_base::{button, dialog, input, theme};
+use nsh_base::{button, input, theme};
 use nsh_core::prelude::*;
 
 use crate::app::playlists::Prompt;
 use crate::app::store::{store, Store};
 use crate::app::Message;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
-use crate::ui::{caption, chrome_text_button, selection};
+use crate::ui::{caption, chrome_text_button, select_once_open, selection, tracked_dialog};
 
 const PANEL_WIDTH: f32 = 340.0;
 /// The title, 28 and its bottom line, as section titles are.
@@ -62,12 +62,9 @@ fn prompt(store: Store) -> impl IntoElement {
     let cancel = move || store.dispatch(Message::PromptCancelled);
     let confirmed = move || store.dispatch(Message::PromptConfirmed);
 
-    let field = input()
-        .value(name)
+    let field = select_once_open(input(), name)
         .on_change(move |text: &str| store.dispatch(Message::PromptNameChanged(text.to_owned())))
         .on_submit(move |_: &str| confirmed())
-        .auto_focus(true)
-        .select_text_on_focus(true)
         .max_length(NAME_MAX_LENGTH)
         .placeholder("Playlist name")
         .placeholder_color(|| color(tokens::text_faint()))
@@ -127,7 +124,7 @@ fn prompt(store: Store) -> impl IntoElement {
                 ),
         );
 
-    dialog()
+    tracked_dialog()
         .animation(ModalAnimation::Fade)
         .label(title)
         .on_cancel(cancel)

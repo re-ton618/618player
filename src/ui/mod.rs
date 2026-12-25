@@ -5,6 +5,7 @@
 //! the whole cell on hover (`background`) and press (`border`). Lines are
 //! the cells' own edges, drawn by whoever owns the seam.
 
+mod dialogs;
 mod dropdown;
 mod icons;
 mod menus;
@@ -16,16 +17,18 @@ mod scrollbar;
 use nsh_base::{theme, ButtonElement};
 use nsh_core::prelude::*;
 
+pub(crate) use dialogs::{dialog_open, track_dialogs, tracked_dialog};
 pub(crate) use dropdown::dropdown;
 pub(crate) use icons::Icon;
 pub(crate) use menus::{
     bar_menu, menu_choice, menu_divider, menu_line, menu_row, menu_submenu, menu_submenu_showing,
     subject_menu, MenuRows, ROW_HEIGHT as MENU_ROW_HEIGHT, SHOW_IN_FOLDER,
 };
-pub(crate) use panel::{window_panel, window_panel_leaving, PanelFit};
+pub(crate) use panel::{window_panel, window_view, PanelFit};
 pub(crate) use progress::{progress_fill, progress_line};
 pub(crate) use rows::{
-    accent_button, button, choice, field, label_column_row, section_title, Field,
+    accent_button, button, choice, field, label_column_row, section_title, select_once_open,
+    Field,
     LABEL_COLUMN_WIDTH, ROW_HEIGHT,
 };
 pub(crate) use scrollbar::use_app_scrollbars;

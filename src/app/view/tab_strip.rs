@@ -63,7 +63,17 @@ pub(super) fn tab(store: Store, kind: Kind, shown: bool) -> impl IntoElement {
                 }),
         );
 
+    // The strip scrolls to a tab that comes to show, but not to one opened
+    // just then: that is not laid out until the next frame.
+    let tab = element_ref();
+    if shown {
+        request_animation_frame(move |_| {
+            tab.reveal(RevealOptions::default().vertical(ScrollAlignment::Nearest));
+        });
+    }
+
     view()
+        .element_ref(&tab)
         .w(px(TAB_WIDTH))
         .h(px(TAB_STRIP_HEIGHT))
         .flex_shrink_0()

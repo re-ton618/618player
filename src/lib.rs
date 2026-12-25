@@ -28,6 +28,7 @@ fn native(registry: &mut Registry) {
 pub fn App() -> impl IntoElement {
     diagnostics::start();
     platform::init();
+    ui::track_dialogs();
     let store = app::Store::new();
     provide_context(store);
     store.bind_window();

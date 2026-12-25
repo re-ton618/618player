@@ -10,8 +10,8 @@ use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
 use super::albums::{
-    columns_in, cover_square, least_side, overlay, side_in, stat, stats_row, tag,
-    ARTISTS_TEXT_SIZE, ARTIST_TEXT_SIZE, CLOSE_CELL_SIZE, HEADER_HEIGHT, HEADER_PADDING_X, HEADER_PADDING_Y, INFO_GAP,
+    cover_square, least_side, overlay, stat, stats_row, tag,
+    Grid, ARTISTS_TEXT_SIZE, ARTIST_TEXT_SIZE, CLOSE_CELL_SIZE, HEADER_HEIGHT, HEADER_PADDING_X, HEADER_PADDING_Y, INFO_GAP,
     INFO_HEIGHT, INFO_PADDING, NAME_TEXT_SIZE, TILE_EXTRA, TITLE_TEXT_SIZE,
 };
 use super::format::total_duration;
@@ -117,15 +117,12 @@ fn grid(shelf: Shelf) -> impl IntoElement {
             Some(shelf.none_found)
         }
     });
-    let width = signal(0.0f32);
-    let measured = computed(move || width.get() > 0.0);
-    let columns = computed(move || columns_in(width.get(), least_side(size.get())));
-    let side = computed(move || side_in(width.get(), columns.get()));
+    let grid = Grid::new(move || least_side(size.get()));
 
     view()
         .flex_1()
         .min_h(px(0.0))
-        .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))
+        .on_layout(move |frame: &Bounds<Points>| grid.laid_out(frame))
         .child(dynamic(move || match notice.get() {
             Some(said) => strip(said)
                 .border_b_1()
@@ -133,13 +130,13 @@ fn grid(shelf: Shelf) -> impl IntoElement {
                 .into_element(),
             None => view().into_element(),
         }))
-        .child(when(measured, move || {
+        .child(when(move || grid.measured(), move || {
             list(
                 move || count.get(),
-                move |at| tile(store, shelf, at, side, columns),
+                move |at| tile(store, shelf, at, grid),
             )
-            .columns(move || columns.get())
-            .estimated_item_size(move || px(side.get() + TILE_EXTRA))
+            .columns(move || grid.columns.get())
+            .estimated_item_size(move || grid.tall(TILE_EXTRA))
             .flex_1()
             .element_ref(&(shelf.grid)(&store))
         }))
@@ -154,8 +151,7 @@ fn tile(
     store: Store,
     shelf: Shelf,
     at: Position,
-    side: Memo<f32>,
-    columns: Memo<u32>,
+    grid: Grid,
 ) -> impl IntoElement {
     let shown = store.select(move |model| (shelf.tiles)(model).get(at.index()).cloned());
     let playing = store.select(move |model| {
@@ -225,17 +221,8 @@ fn tile(
                 .text_color(move || theme().muted_foreground),
         );
 
-    // The last tile of a row meets the tab's own edge.
-    let right_line = move || {
-        let last = (at.index() as u32 + 1).is_multiple_of(columns.get().max(1));
-        AbsoluteLength::from(px(if last { 0.0 } else { CHROME_BORDER_WIDTH }))
-    };
-    let face = button()
-        .w_full()
-        .h(move || px(side.get() + TILE_EXTRA))
-        .border_r(right_line)
-        .border_b_1()
-        .border_color(border)
+    let face = grid
+        .tile(button(), at, TILE_EXTRA)
         .transition_colors()
         .style_when(playing, |s| s.bg(move || theme().card))
         .hover(|s| s.bg(move || theme().card))

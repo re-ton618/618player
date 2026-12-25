@@ -18,7 +18,7 @@ use crate::library::smart::By;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
     Icon, PanelFit, Tone, bar_menu, caption, choice, chrome_accent_button, chrome_button,
-    chrome_glyph, dropdown, label_column_row, menu_row, selection, warning_strip,
+    chrome_glyph, dropdown, label_column_row, menu_row, select_once_open, selection, warning_strip,
     window_panel,
 };
 
@@ -156,6 +156,8 @@ fn editor(store: Store) -> impl IntoElement {
 fn form(store: Store, new: bool, narrow: Memo<bool>) -> View {
     let border = move || theme().border;
     let name = of(store, String::new(), |editor| editor.name.clone());
+    // One that has its name is opened for its rules.
+    let field = if new { select_once_open(input(), name) } else { input().value(name) };
     let all = of(store, true, |editor| editor.all);
     let match_choice = move |label, on: bool| {
         choice(
@@ -183,13 +185,10 @@ fn form(store: Store, new: bool, narrow: Memo<bool>) -> View {
         .child(
             label_column_row("Name").child(
                 text_cell(
-                    input()
-                        .value(name)
+                    field
                         .on_change(move |text: &str| {
                             send(store, SmartMessage::NameChanged(text.to_owned()));
                         })
-                        .auto_focus(new)
-                        .select_text_on_focus(new)
                         .max_length(NAME_LENGTH)
                         .placeholder("Playlist name")
                         .label("Name"),

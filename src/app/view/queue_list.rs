@@ -341,6 +341,7 @@ fn queue_row(
             })
         })
         .active(|s| s.bg(move || theme().border))
+        .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
         .accessibility_state(move || AccessibilityState {
             selected: is_selected.get(),
             ..AccessibilityState::default()

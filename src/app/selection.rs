@@ -25,7 +25,7 @@ use super::store::Store;
 use super::tabs::Kind;
 use super::{folders, tag_editor, Effect, Message as AppMessage, Model};
 use crate::library::Rating;
-use crate::platform::updates::Feed;
+use crate::ui::dialog_open;
 
 /// A row that can be selected, named by what it shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -539,15 +539,11 @@ pub(super) fn leave_or(store: Store, listing: Listing, close: impl Fn()) {
 
 /// Binds the keys of the selection for as long as the calling owner lives:
 /// all of a list, while the keys work one, and Escape, while anything is
-/// selected. Neither while a panel is up that has uses of its own for them,
-/// and neither that the user gave to an action.
+/// selected. Neither while a dialog is open, which has the keyboard to
+/// itself, and neither that the user gave to an action.
 pub(super) fn bind(store: Store) {
-    // The update prompt is not of the model.
-    let updating = computed(|| {
-        let update = Feed::App.state();
-        update.with(|update| update.prompt && update.release.is_some())
-    });
-    let keys = store.select(move |model| bound(model, updating.get()));
+    let dialog = dialog_open();
+    let keys = store.select(move |model| bound(model, dialog()));
     effect(move || {
         let (all, escape) = keys.get();
         if all {
@@ -564,17 +560,9 @@ pub(super) fn bind(store: Store) {
 }
 
 /// Whether the key for all of a list and Escape do anything here, while
-/// the update prompt is up (`updating`) or not.
-fn bound(model: &Model, updating: bool) -> (bool, bool) {
-    let busy = updating
-        || model.tag_editor.editor().is_some()
-        || model.musicbrainz.look().is_some()
-        || model.playlists.prompt.is_some()
-        || model.playlists.editor.is_some()
-        || model.playlists.notice().is_some()
-        || model.opening.is_some()
-        || model.room.picking().is_some()
-        || model.rebinding().is_some();
+/// a `dialog` is open or not.
+fn bound(model: &Model, dialog: bool) -> (bool, bool) {
+    let busy = dialog || model.rebinding().is_some();
     let free = |keystroke: &str| !busy && !taken(&model.keybinds, keystroke);
     (
         free(ALL_KEY) && worked(model).is_some(),
@@ -862,19 +850,11 @@ mod tests {
     }
 
     #[test]
-    fn the_keys_are_left_to_what_is_told_over_the_window() {
+    fn the_keys_are_left_to_a_dialog_over_the_window() {
         let mut app = app(2);
         press(&mut app, 1, Press::Toggle);
         assert_eq!(bound(&app, false), (true, true));
-        // The update prompt.
         assert_eq!(bound(&app, true), (false, false));
-
-        let failed = playlists::Message::Exported(Err("the disk is full".to_owned()));
-        app_send(&mut app, AppMessage::Playlists(failed));
-        assert!(app.playlists.notice().is_some());
-        assert_eq!(bound(&app, false), (false, false));
-        app_send(&mut app, AppMessage::Playlists(playlists::Message::NoticeClosed));
-        assert_eq!(bound(&app, false), (true, true));
     }
 
     #[test]

@@ -43,7 +43,8 @@ const FADE_MS: f32 = 250.0;
 /// nothing splits there. A phone has its own (`mobile::workspace`).
 pub(in crate::app) fn workspace() -> impl IntoElement {
     let store = store();
-    let layout = store.select(|model| model.tabs.layout());
+    let across = signal(0.0f32);
+    let layout = store.select(move |model| model.tabs.layout_in(across.get()));
     let fitting = store.select(|model| model.tabs.awaits_fit());
     let tabs = move |message| store.dispatch(Message::Tabs(message));
 
@@ -81,6 +82,7 @@ pub(in crate::app) fn workspace() -> impl IntoElement {
         // The first workspace takes its proportions from the room it gets.
         .on_layout(move |frame: &Bounds<Points>| {
             store.laid_out(frame.size);
+            across.set(frame.size.width.0);
             if fitting.get_untracked() {
                 tabs(TabMessage::Fit(frame.size.width.0));
             }

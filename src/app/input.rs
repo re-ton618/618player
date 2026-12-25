@@ -11,6 +11,7 @@ use super::keybinds::{Action, APPLE};
 use super::store::Store;
 use super::tabs::{Direction, Message as TabMessage, Tile};
 use super::{Effect, Message, Model};
+use crate::ui::dialog_open;
 
 /// How far a seeking key goes.
 const SEEK_MS: u64 = 5_000;
@@ -27,9 +28,10 @@ pub(super) enum Spot {
 }
 
 /// Binds the user's keys for as long as the calling owner lives, again when
-/// they change. None is bound while the next keystroke is to be one of them.
+/// they change, and while they are heard ([`bound`]).
 pub(super) fn bind(store: Store) {
-    let keys = store.select(|model| (model.rebinding().is_none(), model.keybinds.clone()));
+    let dialog = dialog_open();
+    let keys = store.select(move |model| (bound(model, dialog()), model.keybinds.clone()));
     effect(move || {
         let (bound, keybinds) = keys.get();
         if !bound {
@@ -50,6 +52,13 @@ pub(super) fn bind(store: Store) {
             on_key_with(&keystroke.to_string(), options, move |_| store.press(action));
         }
     });
+}
+
+/// Whether the user's keys do what they are for: not while the next
+/// keystroke is to be one of them, nor while a `dialog` is open, which has
+/// the keyboard to itself. An album or another list over the window is none.
+fn bound(model: &Model, dialog: bool) -> bool {
+    !dialog && model.rebinding().is_none()
 }
 
 /// Whether a text field that is typed in leaves the keystroke to the app.
@@ -224,6 +233,7 @@ mod tests {
     use super::super::tabs::Kind;
     use super::super::{tab_store, update};
     use super::*;
+    use crate::library::{LibraryEvent, test_track};
 
     fn event(key: &str, code: &str, held: &str) -> KeyEvent {
         let mut event = KeyEvent::default();
@@ -280,6 +290,22 @@ mod tests {
         if !APPLE {
             assert_eq!(fires("alt+left"), When::Always);
         }
+    }
+
+    #[test]
+    fn a_dialog_has_the_keyboard_to_itself_and_an_open_album_does_not() {
+        let mut model = Model::default();
+        let track = test_track(1, "/music/1.flac".into(), Some("Album"));
+        let identity = track.album_identity().to_owned();
+        let _ = update(&mut model, Message::LibraryEvent(LibraryEvent::Loaded(vec![track])));
+        assert!(bound(&model, false));
+        assert!(!bound(&model, true));
+
+        let _ = update(&mut model, Message::AlbumPressed(identity.into()));
+        assert!(model.albums.opened().is_some());
+        assert!(bound(&model, false));
+        // A dialog over that, as its songs' tag editor is.
+        assert!(!bound(&model, true));
     }
 
     fn pressed(model: &mut Model, action: Action) -> Vec<Effect> {

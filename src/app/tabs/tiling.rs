@@ -4,7 +4,7 @@
 //! them out, so what is resized or halved is first worked out from the room
 //! the workspace is laid out in ([`State::around`]).
 
-use nsh_base::dock::{DockNode, InsertTarget, NodeId, PaneNode, PaneRef, PaneTree, RootKind};
+use nsh_base::dock::{DockAreaLayout, DockNode, InsertTarget, NodeId, PaneNode, PaneRef, PaneTree, RootKind};
 use nsh_core::element::Placement;
 use nsh_core::geometry::{px, Axis, Points, Size};
 
@@ -12,6 +12,9 @@ use super::{Group, Kind, State};
 
 /// The least a pane takes along its split: the dock area's own minimum.
 const LEAST: f32 = 100.0;
+/// The least a pane beside others takes of a workspace too narrow for what
+/// they were given, unless it was made narrower than this.
+const READABLE: f32 = 240.0;
 /// The room a workspace that is not laid out yet is taken to have.
 const UNLAID: f32 = 1_000.0;
 /// What [`Tile::CycleWidth`] goes through, of the split a pane is in.
@@ -86,6 +89,19 @@ struct Around {
 }
 
 impl State {
+    /// The layout the dock area draws in a workspace `across` wide: the
+    /// panes' own sizes, but for those side by side in too little room. The
+    /// dock area takes all that is missing from the last of them; here each
+    /// gives of what it has to spare. What they were given is kept, for when
+    /// the window is wider again.
+    pub(in crate::app) fn layout_in(&self, across: f32) -> DockAreaLayout {
+        let mut layout = self.layout();
+        if across > 0.0 {
+            fit(&mut layout.center, across);
+        }
+        layout
+    }
+
     /// Carries out `tile` on a workspace laid out as large as `area`.
     pub(super) fn tile(&mut self, tile: Tile, area: Size<Points>) {
         let Some(group) = self.focused_group() else {
@@ -338,11 +354,72 @@ fn sizes(extents: &[f32]) -> Vec<Option<Points>> {
         .collect()
 }
 
-/// How long the children of a split `long` along its axis are, as the dock
+/// Gives the panes under `node`, `across` wide, the sizes [`squeezed`] finds
+/// where they are too many for that.
+fn fit(node: &mut DockNode, across: f32) {
+    let DockNode::Split {
+        axis,
+        children,
+        sizes,
+        ..
+    } = node
+    else {
+        return;
+    };
+    let beside = *axis == Axis::Horizontal;
+    let widths = if beside {
+        if let Some(squeezed) = squeezed(sizes, across) {
+            *sizes = self::sizes(&squeezed);
+        }
+        extents(*axis, sizes, across)
+    } else {
+        vec![across; children.len()]
+    };
+    for (child, across) in children.iter_mut().zip(widths) {
+        fit(child, across);
+    }
+}
+
+/// How wide panes side by side in `long` are when what those with a size
+/// leave the rest is too little: none is under [`READABLE`] then that was
+/// not made so, or all are by as much when `long` has not even that. None
+/// when there is room.
+fn squeezed(sizes: &[Option<Points>], long: f32) -> Option<Vec<f32>> {
+    let last = sizes.len().checked_sub(1)?;
+    let least = |at: usize| sizes[at].map_or(READABLE, |size| size.0.clamp(LEAST, READABLE));
+    let leasts: Vec<f32> = (0..sizes.len()).map(least).collect();
+    // What each has over its least; those that share what is left, nothing.
+    let spare = |at: usize| match sizes[at] {
+        Some(size) if at != last => (size.0 - leasts[at]).max(0.0),
+        _ => 0.0,
+    };
+    let needed: f32 = leasts.iter().sum();
+    let spares: f32 = (0..sizes.len()).map(spare).sum();
+    let missing = needed + spares - long;
+    if missing <= 0.0 || last == 0 {
+        return None;
+    }
+    let wide = |at: usize| {
+        if needed >= long {
+            leasts[at] * long / needed
+        } else {
+            leasts[at] + spare(at) * (1.0 - missing / spares)
+        }
+    };
+    Some((0..sizes.len()).map(wide).collect())
+}
+
+/// How long the children of a split `long` along its `axis` are, as the dock
 /// area lays them out: the ones with a size have it, the others and the
 /// last, whatever its size, share the rest. All of them shrink when that
-/// leaves less than the least a pane takes.
-fn extents(sizes: &[Option<Points>], long: f32) -> Vec<f32> {
+/// leaves less than the least a pane takes, those side by side before that
+/// ([`squeezed`]).
+fn extents(axis: Axis, sizes: &[Option<Points>], long: f32) -> Vec<f32> {
+    if axis == Axis::Horizontal
+        && let Some(squeezed) = squeezed(sizes, long)
+    {
+        return squeezed;
+    }
     let last = sizes.len().saturating_sub(1);
     let own = |at: usize| sizes[at].filter(|_| at != last).map(|size| size.0.max(LEAST));
     let taken: f32 = (0..sizes.len()).filter_map(own).sum();
@@ -391,7 +468,7 @@ fn lay_out(node: &PaneNode, whole: Frame, frames: &mut Vec<Frame>) {
             } = whole;
             let across = axis == Axis::Horizontal;
             let long = if across { whole.width } else { whole.height };
-            for (child, extent) in children.iter().zip(extents(sizes, long)) {
+            for (child, extent) in children.iter().zip(extents(axis, sizes, long)) {
                 let (width, height) = if across {
                     (extent, whole.height)
                 } else {
@@ -427,7 +504,7 @@ fn enclose(node: &PaneNode, target: NodeId, area: (f32, f32), splits: &mut Vec<A
         return node.id() == target;
     };
     let across = axis == Axis::Horizontal;
-    let extents = extents(sizes, if across { area.0 } else { area.1 });
+    let extents = extents(axis, sizes, if across { area.0 } else { area.1 });
     let at = children.iter().zip(&extents).position(|(child, &extent)| {
         let area = if across {
             (extent, area.1)
@@ -673,17 +750,42 @@ mod tests {
     #[test]
     fn a_split_is_measured_as_the_dock_area_lays_it_out() {
         let some = |size| Some(px(size));
-        assert!(extents(&[], 900.0).is_empty());
-        assert_eq!(extents(&[None, None, None], 900.0), [300.0; 3]);
+        let down = Axis::Vertical;
+        assert!(extents(down, &[], 900.0).is_empty());
+        assert_eq!(extents(down, &[None, None, None], 900.0), [300.0; 3]);
         // The last takes the rest, whatever its size.
-        assert_eq!(extents(&[some(200.0), some(50.0)], 900.0), [200.0, 700.0]);
-        assert_eq!(extents(&[some(200.0), None, None], 900.0), [200.0, 350.0, 350.0]);
+        assert_eq!(extents(down, &[some(200.0), some(50.0)], 900.0), [200.0, 700.0]);
+        assert_eq!(extents(down, &[some(200.0), None, None], 900.0), [200.0, 350.0, 350.0]);
         // Too narrow for its sizes, every one of them gives.
-        assert_eq!(extents(&[some(900.0), None], 500.0), [450.0, 50.0]);
+        assert_eq!(extents(down, &[some(900.0), None], 500.0), [450.0, 50.0]);
 
         // What the next cannot give, the ones past it do.
         let mut four = [300.0, 200.0, 150.0, 250.0];
         stretch(&mut four, 1, 300.0);
         assert_eq!(four, [200.0, 500.0, 100.0, 100.0]);
+    }
+    #[test]
+    fn panes_side_by_side_stay_wide_enough_to_read_in_a_narrow_window() {
+        let tabs = state("h(t(library*):480,t(queue*):640,t(now-playing*))", L);
+        let drawn = |across| encode(&tabs.layout_in(across).center);
+        // With room for all three, or not laid out, as they were left.
+        let kept = encode(&tabs.layout().center);
+        assert_eq!(drawn(1_600.0), kept);
+        assert_eq!(drawn(1_360.0), kept);
+        assert_eq!(drawn(0.0), kept);
+        // Then those that have more than the least give the last its own.
+        assert_eq!(drawn(1_040.0), "h(t(library*):360,t(queue*):440,t(now-playing*):240)");
+        // Without the least for each, all are as wide.
+        assert_eq!(drawn(660.0), "h(t(library*):220,t(queue*):220,t(now-playing*):220)");
+
+        // One made narrower than that stays so.
+        let tabs = state("h(t(library*):850,t(queue*):150)", L);
+        assert_eq!(encode(&tabs.layout_in(1_000.0).center), "h(t(library*):850,t(queue*):150)");
+        // Panes in a pane, by what that has.
+        let tabs = state("h(t(library*):300,v(h(t(queue*):250,t(now-playing*)),t(settings*)))", L);
+        assert_eq!(
+            encode(&tabs.layout_in(760.0).center),
+            "h(t(library*):300,v(h(t(queue*):230,t(now-playing*):230),t(settings*)))"
+        );
     }
 }
