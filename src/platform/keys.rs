@@ -96,8 +96,8 @@ pub(crate) fn hold(folder: &Path, purpose: Purpose) -> Result<Held, Unheld> {
         }
         Ok(contents) => parse(&contents),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => None,
-        // It may be there and whole: it is not written over.
+        // It may be there and whole, or be a later version's that is no
+        // text: it is not written over.
         Err(error) => return Err(error.into()),
     };
     let key = match kept {
@@ -222,5 +222,8 @@ mod tests {
             assert!(matches!(hold(folder.path(), Purpose::Sync), Err(Unheld::Failed(_))));
             assert_eq!(fs::read_to_string(&path).unwrap(), later);
         }
+        fs::write(&path, b"\xff\xfe key").unwrap();
+        assert!(matches!(hold(folder.path(), Purpose::Sync), Err(Unheld::Failed(_))));
+        assert_eq!(fs::read(&path).unwrap(), b"\xff\xfe key");
     }
 }
