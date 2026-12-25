@@ -455,13 +455,18 @@ pub(super) fn tag(label: &'static str) -> Text {
 
 /// The row of [`stat`]s of a panel's header, always one line of them: the
 /// header has no height for a second. They stand closer on a phone, where
-/// the width left beside the cover holds four only so.
+/// the width left beside the cover holds four only so, and with the room
+/// under the cell that closes the panel, which is no lower than itself.
 pub(super) fn stats_row() -> View {
-    let gap = match Layout::current() {
-        Layout::Desktop => STAT_GAP,
-        Layout::Mobile => STAT_GAP_ON_A_PHONE,
+    let (gap, under) = match Layout::current() {
+        Layout::Desktop => (STAT_GAP, 0.0),
+        Layout::Mobile => (STAT_GAP_ON_A_PHONE, CLOSE_CELL_SIZE),
     };
-    view().w_full().flex_row().overflow_hidden().gap(px(gap))
+    view()
+        .flex_row()
+        .overflow_hidden()
+        .gap(px(gap))
+        .mr(px(-under))
 }
 
 /// A figure of the header: its tag over it.
