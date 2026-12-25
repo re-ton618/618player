@@ -1,5 +1,6 @@
 //! A panel over the window: in its middle over a backdrop, clear of the
-//! window's edges, closed by Escape and by a press outside it.
+//! window's edges and of a phone's keyboard, closed by Escape and by a
+//! press outside it.
 
 use nsh_base::{button, dialog, theme};
 use nsh_core::prelude::*;
@@ -55,7 +56,7 @@ pub(crate) fn window_panel_leaving(
     });
     let height = computed(move || {
         let (across, down) = room.get();
-        fit(down, across, most_down)
+        fit(down - keyboard_height().0, across, most_down)
     });
     let narrow = computed(move || {
         let (across, _) = room.get();
@@ -78,6 +79,7 @@ pub(crate) fn window_panel_leaving(
                 .h_full()
                 .items_center()
                 .justify_center()
+                .pb(keyboard_height)
                 .on_layout(move |frame: &Bounds<Points>| {
                     room.set((frame.size.width.0, frame.size.height.0));
                 })

@@ -9,7 +9,7 @@ use nsh_base::{SelectItem, button, input, theme};
 use nsh_core::prelude::*;
 
 use super::BAR_ICON_SIZE;
-use crate::app::Message;
+use crate::app::{Layout, Message};
 use crate::app::bar;
 use crate::app::smart::{Ask, Editor, Limits, Message as SmartMessage, Rule, by_label, field_label};
 use crate::app::store::{Store, store};
@@ -44,6 +44,9 @@ const NARROW_ASK_WIDTH: f32 = 126.0;
 /// The cell that offers the values there are.
 const VALUES_WIDTH: f32 = 28.0;
 const SMALL_ICON: f32 = 10.0;
+/// A row of what it offers, and one as tall as a finger presses.
+const MENU_ROW_HEIGHT: f32 = 30.0;
+const TOUCHED_ROW_HEIGHT: f32 = 44.0;
 /// The lists the cells open are no narrower than what they offer is long.
 const LIST_WIDTH: f32 = 132.0;
 const LIMIT_WIDTH: f32 = 96.0;
@@ -318,6 +321,11 @@ fn rule_row(store: Store, key: u64, narrow: Memo<bool>) -> View {
                 menu_row(name, move || {
                     send(store, SmartMessage::ValueChanged(key, picked.clone()));
                 })
+                .h(px(if Layout::current() == Layout::Mobile {
+                    TOUCHED_ROW_HEIGHT
+                } else {
+                    MENU_ROW_HEIGHT
+                }))
                 .into_element()
             };
             values.into_iter().map(row).collect::<Vec<_>>()
