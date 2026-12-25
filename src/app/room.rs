@@ -217,8 +217,9 @@ pub(super) enum Message {
     /// room it waits for given up. A guest with tracks it did not keep is
     /// asked first ([`Effect::ConfirmRoomLeave`]).
     LeavePressed,
-    /// The guest is sure: the room is left, and what was not kept goes.
-    LeaveConfirmed,
+    /// The guest is sure: the room of this session is left, and what was not
+    /// kept goes.
+    LeaveConfirmed(u64),
     /// What was played in the rooms this player was in is to be forgotten.
     ClearPlayedPressed,
     /// The room's track of this number is to be kept: now when it is here
@@ -1026,6 +1027,12 @@ impl State {
         }
     }
 
+    /// Which room this is among those of this run: another for each that is
+    /// opened or joined.
+    pub(super) fn session(&self) -> u64 {
+        self.session
+    }
+
     pub(super) fn stage(&self) -> Stage {
         match self.place {
             Place::Outside => Stage::Outside,
@@ -1491,10 +1498,15 @@ impl State {
             },
             // What a guest did not keep goes with the room: it is asked.
             (Message::LeavePressed, Place::Guest { .. }) if unkept > 0 => {
-                return vec![Effect::ConfirmRoomLeave { unkept }];
+                return vec![Effect::ConfirmRoomLeave {
+                    session: self.session,
+                    unkept,
+                }];
             }
+            // The room it was asked about is gone already.
+            (Message::LeaveConfirmed(session), _) if session != self.session => {}
             (
-                Message::LeavePressed | Message::LeaveConfirmed,
+                Message::LeavePressed | Message::LeaveConfirmed(_),
                 Place::Opening | Place::Hosting { .. } | Place::Asking | Place::Guest { .. },
             ) => {
                 let mut effects = vec![Effect::Room(Command::Leave)];
@@ -3011,7 +3023,7 @@ impl State {
     /// The app is about to go: the room this player opens, hosts, asks to
     /// be let into or is in is left, so that the link tells the others now.
     pub(super) fn close(&mut self) -> Vec<Effect> {
-        self.update(Message::LeaveConfirmed)
+        self.update(Message::LeaveConfirmed(self.session))
     }
 
     /// Has the link tell the guests `now`, when this player hosts and it
@@ -3753,10 +3765,10 @@ pub(super) fn kept(written: &str, most: usize) -> String {
 }
 
 /// Whether `c` is a mark that turns the way the text after it is read
-/// (those that embed, override or isolate a direction): a name with one
-/// reads as another than the one that was written.
+/// (those that embed, override or isolate a direction), or that breaks its
+/// line: a name with one reads as another than the one that was written.
 fn steers(c: char) -> bool {
-    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// What a player that calls itself `name` is called: [`NAMELESS`] when
@@ -4935,7 +4947,7 @@ pub(super) mod tests {
         assert_eq!(room.update(was_kept(2, Err("disk full".to_owned()))), []);
         assert_eq!(room.cells(), [Cell::Failed(2, "disk full".to_owned()), Cell::Kept]);
         assert_eq!(room.unkept(), 1);
-        let asks = [Effect::ConfirmRoomLeave { unkept: 1 }];
+        let asks = [Effect::ConfirmRoomLeave { session, unkept: 1 }];
         assert_eq!(room.update(Message::LeavePressed), asks);
         assert_eq!(room.stage(), Stage::Guest);
 
@@ -4945,7 +4957,9 @@ pub(super) mod tests {
             Effect::Room(Command::Leave),
             Effect::ClearRoomFiles(files::folder(session)),
         ];
-        assert_eq!(room.update(Message::LeaveConfirmed), left);
+        assert_eq!(room.update(Message::LeaveConfirmed(session + 1)), []);
+        assert_eq!(room.stage(), Stage::Guest);
+        assert_eq!(room.update(Message::LeaveConfirmed(session)), left);
         assert_eq!(room.stage(), Stage::Outside);
         assert_eq!(titles(room.played()), ["Two", "One (remaster)"]);
         assert_eq!(room.cells(), [Cell::None, Cell::None]);

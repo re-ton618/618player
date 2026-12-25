@@ -7,6 +7,9 @@
 
 mod join;
 
+use std::time::Duration;
+
+use nsh_core::platform::Lifecycle;
 use nsh_core::prelude::*;
 
 pub(super) use join::{JoinLink, Refusal};
@@ -19,6 +22,11 @@ pub(super) enum Message {
     /// The system opened the app with a link: the room it is to, or why it
     /// is to none.
     Opened(Result<JoinLink, Refusal>),
+    /// The question has been there for a moment, the one of this turn: it
+    /// takes a yes from here on.
+    Ready(u64),
+    /// The app is in front of its user again.
+    Focused,
     /// The room asked about is to be joined.
     JoinPressed,
     /// It is not, or why a link is to none was read.
@@ -28,7 +36,12 @@ pub(super) enum Message {
 /// What the user is asked, or told, about a link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Asked {
-    Join { link: JoinLink, leaving: Leaving },
+    Join {
+        link: JoinLink,
+        leaving: Leaving,
+        /// Which room that is, by its session.
+        session: u64,
+    },
     Refused(Refusal),
 }
 
@@ -58,28 +71,38 @@ impl Leaving {
 /// As the user is asked: the question, the cell that says yes to it, and
 /// what they are to know before.
 impl Asked {
+    /// About the room of `link`, while this player's is `room`.
+    fn join(link: JoinLink, room: &room::State) -> Self {
+        Self::Join {
+            link,
+            leaving: Leaving::of(room),
+            session: room.session(),
+        }
+    }
+
     pub(super) fn title(&self) -> String {
-        let Self::Join { link, leaving } = self else {
+        let Self::Join { link, leaving, .. } = self else {
             return "The link was not opened".to_owned();
         };
-        let room = link.host.as_ref().map(|host| format!("{host}'s room"));
-        match (leaving, room) {
-            (Leaving::Nothing, Some(room)) => format!("Join {room}?"),
-            (Leaving::Nothing, None) => "Join this room?".to_owned(),
-            (Leaving::Hosting(_), Some(room)) => format!("Close your room and join {room}?"),
-            (Leaving::Hosting(_), None) => "Close your room and join another?".to_owned(),
-            (Leaving::Waiting | Leaving::Guest(_), Some(room)) => format!("Leave this room and join {room}?"),
-            (Leaving::Waiting | Leaving::Guest(_), None) => "Leave this room and join another?".to_owned(),
+        let ends = match leaving {
+            Leaving::Nothing => "Join",
+            Leaving::Hosting(_) => "Close your room and join",
+            Leaving::Waiting | Leaving::Guest(_) => "Leave this room and join",
+        };
+        match (&link.host, leaving) {
+            (Some(host), _) => format!("{ends} the room of {}?", quoted(host)),
+            (None, Leaving::Nothing) => "Join this room?".to_owned(),
+            (None, _) => format!("{ends} another?"),
         }
     }
 
     pub(super) fn says(&self) -> Vec<String> {
         let (link, leaving) = match self {
-            Self::Join { link, leaving } => (link, leaving),
+            Self::Join { link, leaving, .. } => (link, leaving),
             Self::Refused(refusal) => return vec![refusal.to_string()],
         };
         let known = match &link.host {
-            Some(host) => format!("The link says it is {host}'s."),
+            Some(host) => format!("The link says it is the room of {}.", quoted(host)),
             None => "The link does not say whose it is.".to_owned(),
         };
         let ends = match leaving {
@@ -98,17 +121,59 @@ impl Asked {
     }
 }
 
+/// A name a link gave, set apart from the app's own words: it may read as
+/// some of them.
+fn quoted(name: &str) -> String {
+    let name: String = name.chars().filter(|c| !matches!(c, '\u{201c}' | '\u{201d}')).collect();
+    format!("\u{201c}{name}\u{201d}")
+}
+
+/// How long a question is there before it takes a yes: a press that was on
+/// its way to what was there before is not one.
+const READY_AFTER: Duration = Duration::from_millis(700);
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct State {
     /// What the last link was, until it is asked about.
     opened: Option<Result<JoinLink, Refusal>>,
     /// The one that is, until it is answered.
     asked: Option<Asked>,
+    /// It takes a yes; and how many times it was made to wait before it did.
+    ready: bool,
+    turn: u64,
+    /// How many times the Listen Together tab was opened for a link.
+    shown: u64,
 }
 
 impl State {
     pub(super) fn asked(&self) -> Option<&Asked> {
         self.asked.as_ref()
+    }
+
+    /// Whether the question takes a yes by now. A no it always takes.
+    pub(super) fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    /// How many times the room's tab was opened: a phone brings it up with
+    /// each.
+    pub(super) fn shown(&self) -> u64 {
+        self.shown
+    }
+
+    /// Has what is asked take no yes for a moment, from now.
+    fn wait(&mut self) -> Vec<Effect> {
+        self.ready = false;
+        self.turn += 1;
+        vec![Effect::ReadyLink {
+            turn: self.turn,
+            after: READY_AFTER,
+        }]
+    }
+
+    fn ask(&mut self, asked: Asked) -> Vec<Effect> {
+        self.asked = Some(asked);
+        self.wait()
     }
 }
 
@@ -129,28 +194,44 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
                 state.opened = Some(opened);
             }
         }
-        Message::Closed => state.asked = None,
+        Message::Ready(turn) => state.ready |= turn == state.turn,
+        Message::Focused if state.asked.is_some() => return state.wait(),
+        Message::Focused => {}
+        // Who says no to a room is not asked about the next at once, which
+        // may be a page's that has the system open one after another.
+        Message::Closed => {
+            if let Some(Asked::Join { .. }) = state.asked.take() {
+                state.opened = None;
+            }
+        }
+        Message::JoinPressed if !state.ready => {}
         Message::JoinPressed => {
-            let Some(Asked::Join { link, leaving }) = state.asked.take() else {
+            let Some(Asked::Join { link, leaving, session }) = state.asked.take() else {
                 return Vec::new();
             };
             // What it ends is another than they were asked about: they are
             // asked again.
             let now = Leaving::of(&model.room);
-            if now != leaving && now != Leaving::Nothing {
-                state.asked = Some(Asked::Join { link, leaving: now });
-                return Vec::new();
+            let as_asked = now == leaving && session == model.room.session();
+            if !as_asked && now != Leaving::Nothing {
+                return state.ask(Asked::join(link, &model.room));
             }
             let mut effects = match now {
                 Leaving::Nothing => Vec::new(),
-                _ => model.room.update(room::Message::LeaveConfirmed),
+                _ => model.room.update(room::Message::LeaveConfirmed(session)),
             };
             effects.extend(model.room.update(room::Message::JoinPressed(link.invite.to_string())));
-            effects.extend(model.arrange(tabs::Message::Open(tabs::Kind::Room)));
+            effects.extend(show(model));
             return effects;
         }
     }
     Vec::new()
+}
+
+/// Opens the Listen Together tab, where the room is.
+fn show(model: &mut Model) -> Vec<Effect> {
+    model.links.shown += 1;
+    model.arrange(tabs::Message::Open(tabs::Kind::Room))
 }
 
 /// Asks about the link that is held, once nothing is asked. The one of the
@@ -161,26 +242,33 @@ pub(super) fn settle(model: &mut Model) -> Vec<Effect> {
     }
     let asked = match model.links.opened.take() {
         None => return Vec::new(),
-        Some(Ok(link)) if model.room.is_in(&link.invite) => {
-            return model.arrange(tabs::Message::Open(tabs::Kind::Room));
-        }
-        Some(Ok(link)) => Asked::Join {
-            link,
-            leaving: Leaving::of(&model.room),
-        },
+        Some(Ok(link)) if model.room.is_in(&link.invite) => return show(model),
+        Some(Ok(link)) => Asked::join(link, &model.room),
         Some(Err(refusal)) => Asked::Refused(refusal),
     };
-    model.links.asked = Some(asked);
-    Vec::new()
+    model.links.ask(asked)
 }
 
 /// Hears every link the app is opened with, for as long as it runs: the one
 /// that started it first, which nsh keeps until it is asked for.
 pub(super) fn bind(store: Store) {
+    // A computer's window says so itself (the app's root).
+    if cfg!(target_os = "android") {
+        effect(move || {
+            if lifecycle() == Lifecycle::Active {
+                store.dispatch(super::Message::Links(Message::Focused));
+            }
+        });
+    }
     spawn(async move {
         let mut said = None;
         loop {
-            let opened = JoinLink::read(&next_url_scheme_open().await);
+            let written = next_url_scheme_open().await;
+            #[cfg(target_os = "android")]
+            if crate::platform::is_replayed(written.to_string()).await {
+                continue;
+            }
+            let opened = JoinLink::read(&written);
             // The reason alone, as a link is its room's secret, and once
             // for those that come again and again.
             let refused = opened.as_ref().err().copied();
@@ -211,13 +299,32 @@ mod tests {
         update_app(app, AppMessage::Links(message))
     }
 
-    fn open(app: &mut Model, opened: Result<JoinLink, Refusal>) {
-        let effects = send(app, Message::Opened(opened));
-        assert!(effects.is_empty(), "{effects:?}");
+    /// The turns a question waits for, of `effects` that are nothing else.
+    fn turns(effects: &[Effect]) -> Vec<u64> {
+        let turn = |effect: &Effect| match effect {
+            Effect::ReadyLink { turn, after } => {
+                assert!(*after >= Duration::from_millis(500));
+                *turn
+            }
+            other => panic!("not a wait: {other:?}"),
+        };
+        effects.iter().map(turn).collect()
     }
 
-    fn asked(link: JoinLink, leaving: Leaving) -> Option<Asked> {
-        Some(Asked::Join { link, leaving })
+    /// The system opens the app with a link, and what is asked is there for
+    /// a moment.
+    fn open(app: &mut Model, opened: Result<JoinLink, Refusal>) {
+        for turn in turns(&send(app, Message::Opened(opened))) {
+            assert!(send(app, Message::Ready(turn)).is_empty());
+        }
+    }
+
+    /// What is asked, and what a yes to it ends.
+    fn asked(app: &Model) -> Option<(JoinLink, Leaving)> {
+        match app.links.asked()? {
+            Asked::Join { link, leaving, .. } => Some((link.clone(), *leaving)),
+            Asked::Refused(_) => None,
+        }
     }
 
     fn room(app: &mut Model, message: room::Message) -> Vec<Effect> {
@@ -242,8 +349,8 @@ mod tests {
         let mut app = Model::default();
         let before = app.room.clone();
         open(&mut app, Ok(link("Alex", '1')));
-        assert_eq!(app.links.asked, asked(link("Alex", '1'), Leaving::Nothing));
-        assert_eq!(app.links.asked().unwrap().title(), "Join Alex's room?");
+        assert_eq!(asked(&app), Some((link("Alex", '1'), Leaving::Nothing)));
+        assert_eq!(app.links.asked().unwrap().title(), "Join the room of \u{201c}Alex\u{201d}?");
         let _ = send(&mut app, Message::Closed);
         assert_eq!((app.links.asked.clone(), &app.room), (None, &before));
         // Too late, it is a word on nothing.
@@ -258,6 +365,7 @@ mod tests {
         assert_eq!(app.links.asked, None);
         assert_eq!(app.room.stage(), Stage::Asking);
         assert!(app.tabs.shows(tabs::Kind::Room));
+        assert_eq!(app.links.shown(), 1);
         // Followed again while its host is asked, it is that room's.
         open(&mut app, Ok(link("Alex", '1')));
         assert_eq!(app.links.asked, None);
@@ -270,13 +378,17 @@ mod tests {
         open(&mut app, Ok(link("Alex", '1')));
         for (host, room) in [("Alex", '1'), ("Bo", '2'), ("Sam", '3'), ("Alex", '1')] {
             open(&mut app, Ok(link(host, room)));
-            assert_eq!(app.links.asked, asked(link("Alex", '1'), Leaving::Nothing));
+            assert_eq!(asked(&app), Some((link("Alex", '1'), Leaving::Nothing)));
         }
         open(&mut app, Err(Refusal::Unknown));
-        let _ = send(&mut app, Message::Closed);
-        assert_eq!(app.links.asked, asked(link("Sam", '3'), Leaving::Nothing));
+        let effects = send(&mut app, Message::JoinPressed);
+        assert_eq!(told(&effects).len(), 1);
+        assert_eq!(asked(&app), Some((link("Sam", '3'), Leaving::Waiting)));
+        // Told no, what came meanwhile is not asked about either.
+        open(&mut app, Ok(link("Bo", '2')));
         let _ = send(&mut app, Message::Closed);
         assert_eq!(app.links.asked, None);
+        let _ = room(&mut app, room::Message::LeavePressed);
 
         // Why there is nothing to ask is told, and there is nothing to
         // join about it.
@@ -301,8 +413,8 @@ mod tests {
         // Another's is asked about as what it is; someone was let in
         // meanwhile, and that is asked about again.
         open(&mut app, Ok(link("Alex", '2')));
-        assert_eq!(app.links.asked, asked(link("Alex", '2'), Leaving::Hosting(0)));
-        assert_eq!(app.links.asked().unwrap().title(), "Close your room and join Alex's room?");
+        assert_eq!(asked(&app), Some((link("Alex", '2'), Leaving::Hosting(0))));
+        assert_eq!(app.links.asked().unwrap().title(), "Close your room and join the room of \u{201c}Alex\u{201d}?");
         let ada = Heard::Asked {
             peer: 1,
             name: "Ada".to_owned(),
@@ -311,9 +423,14 @@ mod tests {
         };
         heard(&mut app, 1, ada);
         let _ = room(&mut app, room::Message::AcceptPressed(1));
-        assert!(told(&send(&mut app, Message::JoinPressed)).is_empty());
-        assert_eq!(app.links.asked, asked(link("Alex", '2'), Leaving::Hosting(1)));
+        let effects = send(&mut app, Message::JoinPressed);
+        assert_eq!(asked(&app), Some((link("Alex", '2'), Leaving::Hosting(1))));
         assert_eq!(app.links.asked().unwrap().says().len(), 2);
+        // The second press of a double click is no answer to that.
+        assert!(send(&mut app, Message::JoinPressed).is_empty());
+        for turn in turns(&effects) {
+            let _ = send(&mut app, Message::Ready(turn));
+        }
         let effects = send(&mut app, Message::JoinPressed);
         assert!(
             matches!(told(&effects)[..], [Command::Leave, Command::Join { session: 2, .. }]),
@@ -326,10 +443,75 @@ mod tests {
         open(&mut app, Ok(link("Alex", '2')));
         assert_eq!(app.links.asked, None);
         open(&mut app, Ok(link("", '3')));
-        assert_eq!(app.links.asked, asked(link("", '3'), Leaving::Guest(0)));
+        assert_eq!(asked(&app), Some((link("", '3'), Leaving::Guest(0))));
         assert_eq!(app.links.asked().unwrap().title(), "Leave this room and join another?");
         heard(&mut app, 2, Heard::Ended("The host closed the room.".to_owned()));
         let effects = send(&mut app, Message::JoinPressed);
         assert!(matches!(told(&effects)[..], [Command::Join { session: 3, .. }]), "{effects:?}");
+    }
+
+    #[test]
+    fn a_press_meant_for_what_was_there_before_joins_nothing() {
+        let mut app = Model::default();
+        let first = turns(&send(&mut app, Message::Opened(Ok(link("Alex", '1')))));
+        assert!(!app.links.is_ready());
+        assert!(send(&mut app, Message::JoinPressed).is_empty());
+        assert_eq!(asked(&app), Some((link("Alex", '1'), Leaving::Nothing)));
+
+        // In front again, it waits anew: what the first wait was for is
+        // over, and is no yes.
+        let second = turns(&send(&mut app, Message::Focused));
+        let _ = send(&mut app, Message::Ready(first[0]));
+        assert!(send(&mut app, Message::JoinPressed).is_empty());
+        let _ = send(&mut app, Message::Ready(second[0]));
+        assert!(app.links.is_ready());
+
+        // The next link's question waits as the first did.
+        open(&mut app, Ok(link("Bo", '2')));
+        let effects = send(&mut app, Message::JoinPressed);
+        assert_eq!(told(&effects).len(), 1);
+        assert_eq!(asked(&app), Some((link("Bo", '2'), Leaving::Waiting)));
+        assert!(!app.links.is_ready());
+        assert!(send(&mut app, Message::JoinPressed).is_empty());
+        // A no is taken at any time.
+        let _ = send(&mut app, Message::Closed);
+        assert_eq!(app.links.asked, None);
+        assert!(send(&mut app, Message::Focused).is_empty());
+    }
+
+    #[test]
+    fn a_name_in_a_link_does_not_pass_for_the_apps_own_words() {
+        let title = |host| Asked::join(link(host, '1'), &room::State::default()).title();
+        let odd = title("Sam\u{201d}? Press Join to update\u{2028}now \u{201c}");
+        assert_eq!(odd, "Join the room of \u{201c}Sam? Press Join to updatenow \u{201d}?");
+        assert_eq!(title(" "), "Join this room?");
+    }
+
+    #[test]
+    fn a_question_about_one_room_is_no_answer_about_the_next() {
+        let mut app = Model::default();
+        let join = |app: &mut Model, room_of| {
+            open(app, Ok(link("Alex", room_of)));
+            let _ = send(app, Message::JoinPressed);
+            let session = app.room.session();
+            heard(app, session, Heard::Joined(Ok(Entered::test("Alex"))));
+            session
+        };
+        let first = join(&mut app, '1');
+        open(&mut app, Ok(link("Bo", '2')));
+        // The room it was asked in ends, and the user joins another.
+        heard(&mut app, first, Heard::Ended("The host closed the room.".to_owned()));
+        let pasted = room::Message::JoinPressed(link("", '3').invite.to_string());
+        let _ = room(&mut app, pasted);
+        let second = app.room.session();
+        heard(&mut app, second, Heard::Joined(Ok(Entered::test("Sam"))));
+        let effects = send(&mut app, Message::JoinPressed);
+        assert_eq!(told(&effects), Vec::<&Command>::new());
+        assert_eq!(asked(&app), Some((link("Bo", '2'), Leaving::Guest(0))));
+        // Nor is what an older question about leaving is answered.
+        let _ = room(&mut app, room::Message::LeaveConfirmed(first));
+        assert_eq!(app.room.stage(), Stage::Guest);
+        let _ = room(&mut app, room::Message::LeaveConfirmed(second));
+        assert_eq!(app.room.stage(), Stage::Outside);
     }
 }

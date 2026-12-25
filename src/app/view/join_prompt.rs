@@ -22,24 +22,26 @@ const TEXT_SIZE: f32 = 11.0;
 const BUTTONS_HEIGHT: f32 = 32.0;
 /// What the window shows through the backdrop.
 const BACKDROP_OPACITY: f32 = 0.6;
+/// The cell that says yes, until it can be pressed.
+const UNREADY_OPACITY: f32 = 0.35;
 
-/// The question, while the model has one. A room that is joined is in the
-/// Listen Together tab, which `joined` has shown.
-pub(in crate::app) fn join_prompt(joined: impl Fn() + Copy + 'static) -> impl IntoElement {
+/// The question, while the model has one.
+pub(in crate::app) fn join_prompt() -> impl IntoElement {
     let store = store();
     let asked = store.select(|model| model.links.asked().cloned());
     dynamic(move || {
         asked
             .get()
-            .map(|asked| prompt(store, &asked, joined).into_element())
+            .map(|asked| prompt(store, &asked).into_element())
     })
 }
 
-fn prompt(store: Store, asked: &Asked, joined: impl Fn() + Copy + 'static) -> impl IntoElement {
+fn prompt(store: Store, asked: &Asked) -> impl IntoElement {
     let border = move || theme().border;
     let send = move |message| store.dispatch(Message::Links(message));
     let close = move || send(LinksMessage::Closed);
     let title = asked.title();
+    let ready = store.select(|model| model.links.is_ready());
 
     let said = asked.says().into_iter().map(|line| {
         text(line)
@@ -62,12 +64,12 @@ fn prompt(store: Store, asked: &Asked, joined: impl Fn() + Copy + 'static) -> im
     let answers = match asked {
         Asked::Join { .. } => vec![
             cell(chrome_text_button("Cancel", close)),
-            cell(chrome_accent_button("Join", move || {
-                send(LinksMessage::JoinPressed);
-                joined();
-            }))
-            .border_l_1()
-            .border_color(border),
+            // A press that was on its way as the question came is no yes.
+            cell(chrome_accent_button("Join", move || send(LinksMessage::JoinPressed)))
+                .disabled(move || !ready.get())
+                .opacity(move || if ready.get() { 1.0 } else { UNREADY_OPACITY })
+                .border_l_1()
+                .border_color(border),
         ],
         Asked::Refused(_) => vec![cell(chrome_text_button("Close", close))],
     };

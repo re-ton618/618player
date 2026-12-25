@@ -118,6 +118,6 @@ pub(crate) fn root() -> impl IntoElement {
         .child(tag_editor::tag_editor())
         .child(playlist_prompt::playlist_prompt())
         .child(playlist_notice::playlist_notice())
-        .child(join_prompt::join_prompt(|| {}))
+        .child(join_prompt::join_prompt())
         .child(update_prompt::update_prompt())
 }

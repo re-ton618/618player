@@ -81,6 +81,12 @@ pub(crate) fn root() -> impl nsh_core::prelude::IntoElement {
     // The app was opened once more, from its launcher or by a link: it runs
     // once, so the window it has is what was asked for.
     let window = nsh_core::element::desktop::current_window();
+    let store = store::store();
+    window.on_focus_change(move |focused| {
+        if focused {
+            store.dispatch(Message::Links(links::Message::Focused));
+        }
+    });
     nsh_core::element::desktop::on_reopen(move || window.focus());
     match Layout::current() {
         Layout::Desktop => view::root().into_element(),
@@ -778,6 +784,9 @@ enum Effect {
     /// Waits, a moment at most, until the link has left the room and those
     /// in it were told: for when the app is about to go.
     AwaitRoomLeft,
+    /// What a link asks takes a yes once this much time went by
+    /// ([`links::Message::Ready`]).
+    ReadyLink { turn: u64, after: std::time::Duration },
     /// Keeps what this player calls itself in a room for the next launch.
     SaveRoomName(String),
     /// Keeps what played in the rooms this player was in for the next
@@ -793,10 +802,10 @@ enum Effect {
     /// Keeps how late this device's output is taken to be, in
     /// milliseconds, for the next launch.
     SaveRoomDelay(i32),
-    /// Asks the user whether to leave a room with this many tracks of it
-    /// not kept, which go with it; when they are sure it comes back as
-    /// [`room::Message::LeaveConfirmed`].
-    ConfirmRoomLeave { unkept: usize },
+    /// Asks the user whether to leave the room of this session with this
+    /// many tracks of it not kept, which go with it; when they are sure it
+    /// comes back as [`room::Message::LeaveConfirmed`].
+    ConfirmRoomLeave { session: u64, unkept: usize },
     /// Removes the files a room sent, which are in this folder.
     ClearRoomFiles(PathBuf),
     /// Reads what the file of a room's track says of itself: its tags, its
