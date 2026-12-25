@@ -43,6 +43,7 @@
 pub(crate) mod friends;
 mod link;
 mod reactions;
+pub(crate) mod succession;
 mod wire;
 
 use friends::{Book, News, Standing, Word};
