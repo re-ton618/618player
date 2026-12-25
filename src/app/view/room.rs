@@ -95,7 +95,7 @@ const MENU_MARK_GAP: f32 = 4.0;
 const FAILED_TINT: f32 = 0.12;
 /// What the fields take: a join code and what a message put around it, and
 /// a name as long as one is shown.
-const CODE_LENGTH: u32 = 256;
+const CODE_LENGTH: u32 = 4096;
 const NAME_LENGTH: u32 = 40;
 /// What the choice of [`guests_keep`] is called, here and in Settings.
 pub(super) const GUESTS_KEEP: &str = "Guests keep tracks";
@@ -384,7 +384,7 @@ fn entry(store: Store, pasted: Signal<String>, joining: Signal<bool>) -> View {
                 .child(label("Join code"))
                 .child(field(
                     pasted,
-                    "Paste a friend's join code",
+                    "Paste a friend's join link or code",
                     CODE_LENGTH,
                     |_| {},
                     join,
@@ -400,7 +400,10 @@ fn entry(store: Store, pasted: Signal<String>, joining: Signal<bool>) -> View {
         )
         .child(
             row(ui::ROW_HEIGHT).child(
-                action("Back", false, move || joining.set(false))
+                action("Back", false, move || {
+                    store.dispatch(Message::Room(RoomMessage::JoinBackPressed));
+                    joining.set(false);
+                })
                     .flex_1()
                     .h_full(),
             ),
@@ -725,7 +728,7 @@ fn yes_cell(store: Store, peer: u64, says: &'static str, on_press: impl Fn() + '
     let settled = store.select(move |model| model.room.is_settled(peer));
     action(says, true, on_press)
         .w(px(ACTION_WIDTH))
-        .h_full()
+        .self_stretch()
         .border_l_1()
         .border_color(move || theme().border)
         .disabled(move || !settled.get())
@@ -764,7 +767,7 @@ fn trust_menu(store: Store, peer: u64, trust: &Trust) -> Option<View> {
             });
         }))
     });
-    Some(view().flex_shrink_0().child(menu))
+    Some(view().self_stretch().flex_shrink_0().child(menu))
 }
 
 /// A person's row: what is said of them, on one line and whole on hover;
@@ -791,7 +794,7 @@ fn person_row(said: String) -> View {
 fn cell(says: &'static str, accent: bool, on_press: impl Fn() + 'static) -> impl IntoElement {
     action(says, accent, on_press)
         .w(px(ACTION_WIDTH))
-        .h_full()
+        .self_stretch()
         .border_l_1()
         .border_color(move || theme().border)
 }
@@ -838,7 +841,7 @@ fn queueing_cell(store: Store, id: u64, queueing: Queueing) -> impl IntoElement 
                 store.dispatch(Message::Room(RoomMessage::QueueingChosen(id, choice)));
             }))
         });
-    view().h_full().flex_shrink_0().child(menu)
+    view().self_stretch().flex_shrink_0().child(menu)
 }
 
 /// What the guests of this player's room asked to have queued, the first

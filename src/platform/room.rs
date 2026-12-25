@@ -114,6 +114,28 @@ pub(crate) struct Invite {
 }
 
 impl Invite {
+    /// The first invite there is in `text`, which may be a message with
+    /// anything else in it, and may have broken it over lines.
+    pub(crate) fn find(text: &str) -> Option<Self> {
+        let starts = text.char_indices().map(|(at, _)| at).filter(|&at| {
+            text.get(at..at + PREFIX.len()).is_some_and(|mark| mark.eq_ignore_ascii_case(PREFIX))
+        });
+        let length = 2 * (KEY_LENGTH + SECRET_LENGTH);
+        starts.into_iter().find_map(|at| {
+            let rest = &text[at + PREFIX.len()..];
+            let mut digits = rest.char_indices().filter(|(_, c)| !c.is_whitespace());
+            let mut written = PREFIX.to_owned();
+            let mut end = 0;
+            for (at, digit) in digits.by_ref().take(length) {
+                written.push(digit);
+                end = at + digit.len_utf8();
+            }
+            // One with more to it is none.
+            let more = rest[end..].chars().next().is_some_and(char::is_alphanumeric);
+            Self::read(&written).filter(|_| !more)
+        })
+    }
+
     /// The invite that was `written`, as [`fmt::Display`] writes one: the
     /// case of its letters and the spaces a message put around or in it do
     /// not matter. None for anything else, and for a key that is no
@@ -509,6 +531,18 @@ pub(crate) enum Heard {
     Fetching { request: u32, index: u32 },
     /// To a guest: it is no longer in the room, and why.
     Ended(String),
+}
+
+impl Heard {
+    /// Whether it says that the room asked for or joined is not there, or
+    /// cannot be come into.
+    pub(crate) fn is_gone(&self) -> bool {
+        match self {
+            Self::Joined(Err(_)) => true,
+            Self::Ended(why) => why == link::HOST_CLOSED,
+            _ => false,
+        }
+    }
 }
 
 /// What a guest that was let in knows of the room.

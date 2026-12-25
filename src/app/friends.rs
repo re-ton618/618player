@@ -277,6 +277,19 @@ pub(super) fn recognise(model: &mut Model) {
     model.room.recognise(|proven, name| friends.known(proven, name));
 }
 
+/// The room of `event`, when it says that this is not there any more, or
+/// could not be joined, is offered as nobody's until it is seen again.
+pub(super) fn sees_gone(model: &mut Model, event: &room::Event) -> Vec<Effect> {
+    if event.session != model.room.session() || !event.heard.is_gone() {
+        return Vec::new();
+    }
+    let Some(invite) = model.room.joined() else {
+        return Vec::new();
+    };
+    let gone = model.friends.open.extract_if(.., |(_, open)| open == invite);
+    gone.map(|(friend, _)| Effect::Friends(Command::Gone(friend))).collect()
+}
+
 /// Whether what the room's link tells is that a friend asks to be let in
 /// whom the user wants let in at once: who that is. Not one the user turned
 /// away from this very room.
@@ -835,5 +848,35 @@ mod tests {
         let _ = tell(&mut app, 1, asks(3, "Ada", None));
         let again = |app: &Model| app.room.asking().iter().map(|person| app.room.asks_again(person)).collect::<Vec<_>>();
         assert_eq!(again(&app), [true, false]);
+    }
+
+    #[test]
+    fn a_friends_room_that_is_gone_or_was_not_come_into_is_not_offered() {
+        let ada = test_friend(1, "Ada");
+        let joins = |last: Heard| {
+            let mut app = Model::default();
+            let _ = send(&mut app, known(vec![ada.clone()]));
+            let _ = send(&mut app, open(&ada));
+            let pressed = super::super::links::Message::FriendPressed(ada.id);
+            let _ = update(&mut app, AppMessage::Links(pressed));
+            if matches!(last, Heard::Ended(_)) {
+                let _ = tell(&mut app, 1, Heard::Joined(Ok(room::Entered::test("Ada"))));
+            }
+            assert_eq!(app.friends.open().count(), 1);
+            // What another room tells late is not of this one.
+            let _ = tell(&mut app, 0, last.clone());
+            assert_eq!(app.friends.open().count(), 1);
+            let effects = tell(&mut app, 1, last);
+            let gone = effects.contains(&Effect::Friends(Command::Gone(ada.id)));
+            assert_eq!(gone, app.friends.open().count() == 0);
+            // Seen again, it is offered again.
+            let _ = send(&mut app, open(&ada));
+            assert_eq!(app.friends.open().count(), 1);
+            gone
+        };
+        assert!(joins(Heard::Ended("The host closed the room.".to_owned())));
+        assert!(joins(Heard::Joined(Err("The room could not be reached.".to_owned()))));
+        // Out of a room that goes on, they may come back.
+        assert!(!joins(Heard::Ended("The connection to the room was lost.".to_owned())));
     }
 }
