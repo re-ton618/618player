@@ -110,8 +110,10 @@ rm -rf "$app.old"
 ln -sf "$app/$name" "$bin/$name"
 cp "$app/$id.png" "$icon"
 [ -f "$app/$id.metainfo.xml" ] && cp "$app/$id.metainfo.xml" "$metainfo"
-# Started by its full path: a launcher's PATH may lack ~/.local/bin.
-sed -e "s|^Exec=.*|Exec=\"$app/$name\"|" \
+# Started by its full path: a launcher's PATH may lack ~/.local/bin. With %u
+# for the link it is opened with (player618://); the archive's entry names
+# the scheme in its MimeType.
+sed -e "s|^Exec=.*|Exec=\"$app/$name\" %u|" \
     -e "s|^Name=.*|Name=618 Player|" \
     -e "/^Name=/a GenericName=Music Player\nComment=Play the music library on your own disk\nKeywords=music;player;audio;flac;library;" \
     "$app/$id.desktop" > "$entry"

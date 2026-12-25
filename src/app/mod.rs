@@ -9,6 +9,7 @@ mod equalizer;
 mod input;
 mod keybinds;
 mod layout;
+mod links;
 mod listening;
 mod listing;
 mod lists;
@@ -56,6 +57,10 @@ pub(crate) use store::Store;
 pub(crate) fn root() -> impl nsh_core::prelude::IntoElement {
     use nsh_core::prelude::IntoElement as _;
     crate::diagnostics::watch_window();
+    // The app was opened once more, from its launcher or by a link: it runs
+    // once, so the window it has is what was asked for.
+    let window = nsh_core::element::desktop::current_window();
+    nsh_core::element::desktop::on_reopen(move || window.focus());
     match Layout::current() {
         Layout::Desktop => view::root().into_element(),
         Layout::Mobile => mobile::root().into_element(),
@@ -151,6 +156,8 @@ pub(crate) struct Model {
     /// The room friends are let into, or the one of a friend's this player
     /// is in (the Listen Together tab).
     room: room::State,
+    /// The link the system opened the app with last.
+    links: links::State,
     /// Tracks in a row the player failed on.
     playback_failures: u8,
     /// Where in the current track the last run was, until the library has
@@ -229,6 +236,7 @@ impl Default for Model {
             equalizer_notice: None,
             queue: queue::State::default(),
             room: room::State::default(),
+            links: links::State::default(),
             playback_failures: 0,
             resume_at: None,
             saved: Saved::default(),
@@ -568,6 +576,8 @@ enum Message {
     /// The tag editor was asked for or used, or what it asked for came
     /// back.
     TagEditor(tag_editor::Message),
+    /// The system opened the app with a link.
+    Links(links::Message),
     /// The window is about to close.
     Closing,
 }
@@ -1566,6 +1576,7 @@ impl Model {
             Message::FileDeleted(track_id) => return self.file_deleted(track_id),
             Message::Duplicates(message) => return duplicates::update(self, message),
             Message::TagEditor(message) => return tag_editor::update(self, message),
+            Message::Links(message) => self.links.update(message),
             // The session is given out by `update`, which also waits for
             // the room to be left.
             Message::Closing => return self.room.close(),

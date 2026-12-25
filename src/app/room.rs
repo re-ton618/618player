@@ -72,7 +72,7 @@ const MOST_PLAYED: usize = 200;
 const MOST_PEOPLE: usize = 16;
 /// The characters kept of what a player calls itself, of a track's name or
 /// one of its tags, and of why a room ended.
-const MOST_NAME: usize = 40;
+pub(super) const MOST_NAME: usize = 40;
 const MOST_TITLE: usize = 200;
 const MOST_SAID: usize = 200;
 /// The lines kept of a track's lyrics, and the characters of each.
@@ -3023,7 +3023,7 @@ pub(super) fn clear_files(folder: &std::path::Path) {
 
 /// What a player wrote, as this one shows it: on one line, read the way it
 /// is written, and no longer than `most` characters.
-fn kept(written: &str, most: usize) -> String {
+pub(super) fn kept(written: &str, most: usize) -> String {
     written
         .chars()
         .filter(|c| !c.is_control() && !steers(*c))
