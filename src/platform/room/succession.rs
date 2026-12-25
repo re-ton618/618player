@@ -11,35 +11,48 @@
 //! [`Roster`]. To host, a guest needs more than half of the last roster on
 //! its side, the host it lost counted ([`Roster::elects`]).
 //!
-//! **One voice a term.** Every host has a term, one higher than any before
-//! it. A player follows one host a term, and says so by answering its
-//! pulses; there is no other vote. Two halves of one roster that are each
-//! more than half share a player, and that one followed only one of them.
+//! **One voice.** Every try to host has a [`Term`] of its own, higher than
+//! any the one who tries has heard of. A player follows one other at a time,
+//! never in a term before the last it followed, and says so by answering its
+//! pulses; there is no other vote.
 //!
 //! **A promise with an end.** Who answers a pulse promises to follow nobody
 //! else for [`WAIT`] from when it came. The host counts from when it *sent*
 //! the pulse, which is earlier, and only for [`LEASE`], which is shorter.
 //! Once so many promises are over that those players could be electing
-//! another, it no longer hosts ([`Room::hosts`]), and does so again only
-//! when enough of them answer. It is always the first to stop.
+//! another, it no longer hosts ([`Room::hosts`]). It is always the first to
+//! stop.
+//!
+//! **Two rounds.** One that more than half follow puts its own roster in
+//! place of the last, and hosts only once more than half of the last have it:
+//! from then on nobody finds enough who go by any roster before. One that
+//! fails before that leaves nothing behind that anyone goes by.
 //!
 //! **One change at a time.** The roster changes by one player, and again only
-//! once enough of those in the one before know of it ([`Lead::settle`]), so
-//! that whoever still goes by the one before cannot elect anyone.
+//! once enough of those in the one before know of it ([`Lead::settle`]).
 //!
-//! A computer that slept does not know by its steady clock for how long. A
-//! host that finds the clock on the wall ahead of it takes that for time that
-//! passed ([`Moment`]): a clock that was only put right costs it a moment's
-//! pause.
+//! A computer that slept does not know by its steady clock for how long: a
+//! host counts whatever another clock went on meanwhile ([`Moment`]).
 //!
 //! # How it goes
 //!
 //! Without a word from the host its guests wait for it [`WAIT`] long. Then
-//! each reaches for the first in line ([`Roster::line`]): friends the host
-//! trusted before others, and those before who came after. The first in line
-//! that has more than half with it is asked, and leads once it said yes and
-//! they follow. One that says no, says nothing for [`ANSWER`], or is not
-//! there is passed over. When nobody is left, the room is over.
+//! each looks for all the others, and says how it stands with it
+//! ([`Word::With`]). The first in line ([`Roster::line`]) that has more than
+//! half with it is asked: friends the host trusted before others, and those
+//! before who came after. It leads once it said yes and they follow. One that
+//! says no or says nothing for [`ANSWER`] is passed over, and so is one that
+//! is there and is not asked for [`REACH`], as too few reach it. When nobody
+//! of them wants to, and the host is not back in another [`WAIT`], the room is
+//! over. As long as it is only that too few reach each other, they go on
+//! trying, for [`TRIES`].
+//!
+//! A host that lost so many of its guests that they could have another by
+//! now stands still ([`News::Paused`]), and looks for them as they do. It
+//! goes before anyone in line and is not asked: as soon as more than half
+//! are with it and nobody else hosts, it does. Only when another hosts by
+//! then does it follow that one. What the host listens to itself is no matter
+//! of the room's and goes on through all of it.
 //!
 //! A host that gives the room away lets everyone go at once ([`Word::Free`]),
 //! and they follow the one it named without waiting or asking. Should that
@@ -56,7 +69,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 /// How often a host is heard of, and all else is said again.
@@ -69,40 +82,43 @@ const LEASE: Duration = Duration::from_secs(45);
 /// How long the next in line has to answer whether it hosts, and how long the
 /// host's offer stands.
 pub(crate) const ANSWER: Duration = Duration::from_secs(60);
-/// How long a host is silent before its guests are told.
+/// How long a host is silent before its guests are told, and a guest before
+/// it counts as out of reach.
 const SILENT: Duration = Duration::from_secs(6);
-/// How long one in line is tried to be reached, or is silent once it was.
+/// How long everyone who has more than half with it waits for each of those
+/// before it in line to be asked.
 const REACH: Duration = Duration::from_secs(20);
-/// How long the next in line waits for more than half to come to it: those
-/// who lost the host later, or first tried another, are on their way.
-const GATHER: Duration = Duration::from_secs(45);
-/// How long one that said yes waits to be followed.
+/// How long one that said yes waits to be followed before it lets go of
+/// those who do, and tries again.
 const CLAIM: Duration = Duration::from_secs(15);
-/// For how long whoever came to one in line counts as being with it.
-const WITH: Duration = Duration::from_secs(7);
-/// How long a host that may not act as one waits for its guests before it
-/// looks for whoever hosts by now.
-const YIELD: Duration = Duration::from_secs(30);
-/// The pulses a host remembers having sent.
-const PULSES: usize = 64;
-/// How far the clock on the wall runs ahead of the steady one before the
-/// computer is taken to have slept.
-const SLEPT: Duration = Duration::from_secs(2);
-/// The players who left that a host knows again, at most.
+/// How long after a try that failed another begins, once for this player and
+/// once for each who came before it: two who said yes at the same time would
+/// take each other's followers for ever.
+const APART: Duration = Duration::from_secs(4);
+/// For how long guests that do not find together go on trying.
+const TRIES: Duration = Duration::from_secs(600);
+/// How long a player whom no roster has any more, or yet, stays: it may be
+/// that the host knows it still, and lets it in again.
+const OUT: Duration = Duration::from_secs(120);
+/// How long a room is kept for a host whose player was cut short.
+const KEEP: Duration = Duration::from_secs(300);
+/// How often a host goes on to a later term, at most.
+const AGAIN: Duration = Duration::from_secs(10);
+/// The players who are gone that a host knows again, at most.
 const KNOWN: usize = 32;
 /// The players in a room, at most: more than its link lets in.
 const MOST: usize = 32;
-/// How many terms further than the last one known another may be: there is
+/// How many rounds further than the last one known another may be: there is
 /// one more for each try, and no player makes up so many that none is left.
-const TERMS: u64 = 1000;
+const ROUNDS: u64 = 1000;
 
-/// A player in the room: the number its host gave it. Whoever comes back as
-/// itself keeps it.
+/// A player in the room: the number its host gave it, higher than any before.
+/// Whoever comes back as itself keeps it.
 pub(crate) type MemberId = u64;
 
 /// The public half of the key a player can be reached under once there is no
 /// host: made as it came into this room, and good for nothing else.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Standby(pub(crate) [u8; 32]);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,40 +132,52 @@ pub(crate) struct Member {
     pub(crate) able: bool,
 }
 
+/// One player's try to host, and its time as the host when that came of it:
+/// no two are the same, and the later one is the greater.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Term {
+    pub(crate) round: u64,
+    pub(crate) host: MemberId,
+}
+
 /// Which roster: the later one is the greater.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Stamp {
-    pub(crate) term: u64,
+    /// Of the host that told it.
+    pub(crate) term: Term,
     pub(crate) number: u64,
 }
 
-/// Who is in the room, those who came first before the others.
+/// Who is in the room, those who joined first before the others.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Roster {
     pub(crate) stamp: Stamp,
-    pub(crate) host: MemberId,
     pub(crate) members: Vec<Member>,
 }
 
 impl Roster {
+    pub(crate) fn host(&self) -> MemberId {
+        self.stamp.term.host
+    }
+
     pub(crate) fn get(&self, id: MemberId) -> Option<&Member> {
         self.members.iter().find(|member| member.id == id)
     }
 
     /// Whether it can be one: as many as there may be at most, each of them
-    /// once.
+    /// once and in its place.
     fn is_sound(&self) -> bool {
-        let is_once = |(at, member): (usize, &Member)| {
-            let others = &self.members[..at];
-            others.iter().all(|other| other.id != member.id && other.standby != member.standby)
-        };
-        self.members.len() <= MOST && self.members.iter().enumerate().all(is_once)
+        let keys: BTreeSet<Standby> = self.members.iter().map(|member| member.standby).collect();
+        self.members.len() <= MOST
+            && keys.len() == self.members.len()
+            && self.members.is_sorted_by(|one, next| one.id < next.id)
     }
 
     /// Whether those of whom `with` holds are more than half of the room, and
     /// so may have a host of their own.
     fn elects(&self, with: impl Fn(MemberId) -> bool) -> bool {
-        2 * self.count(with) > self.members.len()
+        let with = self.members.iter().filter(|member| member.able && with(member.id));
+        2 * with.count() > self.members.len()
     }
 
     /// Whether all but those of whom `with` holds are too few to have a host
@@ -158,19 +186,13 @@ impl Roster {
         !self.elects(|id| !with(id))
     }
 
-    fn count(&self, with: impl Fn(MemberId) -> bool) -> usize {
-        self.members.iter().filter(|member| member.able && with(member.id)).count()
-    }
-
     /// Who may host after this roster's host, the next one first.
     pub(crate) fn line(&self) -> Vec<MemberId> {
         let able = |trusted| {
-            self.members
-                .iter()
-                .filter(move |member| {
-                    member.able && member.trusted == trusted && member.id != self.host
-                })
-                .map(|member| member.id)
+            let able = self.members.iter().filter(move |member| {
+                member.able && member.trusted == trusted && member.id != self.host()
+            });
+            able.map(|member| member.id)
         };
         able(true).chain(able(false)).collect()
     }
@@ -181,51 +203,57 @@ impl Roster {
 pub(crate) enum Word {
     /// The host is there; or one who is to be, once enough follow it.
     Pulse {
+        /// Which start of the host's player it is of, as numbers begin anew
+        /// with each.
+        run: u64,
         number: u64,
-        term: u64,
-        host: MemberId,
-        elected: bool,
-        /// The roster it goes by, for one that was not elected: whoever knows
+        term: Term,
+        hosts: bool,
+        /// The roster that one who does not host yet goes by: whoever knows
         /// a later one does not follow it.
         base: Stamp,
         /// The roster, for whoever has not said that it has it.
         roster: Option<Roster>,
-        /// The room is offered to whom this is said.
-        offered: bool,
+        /// The room is offered to whom this is said: which offer it is.
+        offer: Option<u64>,
     },
     /// The answer to a pulse: the last one that came.
     Heard {
+        run: u64,
         number: u64,
-        term: u64,
+        term: Term,
         has: Stamp,
-        /// The answer to an offer of the room.
-        takes: Option<bool>,
+        /// The answer to that offer of the room.
+        takes: Option<(u64, bool)>,
     },
-    /// There is no host here of this term, or no longer: whoever followed it
-    /// is free to follow another at once; first of all `next`, when the host
-    /// gave the room to that one.
-    Free { term: u64, next: Option<MemberId> },
-    /// The host is lost here, and whom this is said to is next in line.
-    With { term: u64, roster: Roster },
-    /// How it is with the one that is next in line; and the roster it goes
-    /// by.
-    Stands { how: Stand, roster: Roster },
-    /// The term or the roster gone by is not the last one: this is.
-    Later { term: u64, roster: Roster },
+    /// There is no host of this term any more: whoever followed it is free to
+    /// follow another at once; first of all `next`, when the host gave the
+    /// room to that one.
+    Free { term: Term, next: Option<MemberId> },
+    /// The host is lost here: how it stands with this player, who does not
+    /// want to host, as far as it knows, and the roster it goes by.
+    With {
+        /// The last one heard of.
+        term: Term,
+        how: Stand,
+        refused: Vec<MemberId>,
+        roster: Roster,
+    },
+    /// The term or the roster gone by is not the last one here.
+    Later { term: Term, roster: Roster },
 }
 
+/// How it stands with one who looks for a host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stand {
-    /// It still waits for the host or for another in line.
-    Elsewhere,
-    /// It waits for more than half to come to it.
-    Gathering,
-    /// Its user is being asked.
+    /// It looks for one.
+    Looks,
+    /// Its user is asked, or said yes, and more than half are with it.
     Asked,
-    /// It does not host.
-    Passes,
-    /// There is a host, and it follows it.
-    Follows { host: MemberId, term: u64 },
+    /// Its user does not want to host.
+    Refuses,
+    /// The room is over for it: it follows nobody any more.
+    Over,
 }
 
 /// What a player is told.
@@ -233,15 +261,12 @@ pub(crate) enum Stand {
 pub(crate) enum Input {
     /// Time went by: about once a second, whatever else comes.
     Tick,
-    /// A line to the player is open; whatever was said over one before may
-    /// have been lost.
-    Connected(MemberId),
     /// The player, which proved to be this one, says something.
     Said(MemberId, Word),
-    /// A host's: the player was let in.
+    /// A host's: the player is about to be let in.
     Joined(Member),
-    /// A host's: the player left, was put out, or is gone. One that was put
-    /// out is not known again.
+    /// A host's: the player said that it leaves, or was put out. One whose
+    /// line is only gone is not told of here: it may be back.
     Left { id: MemberId, put_out: bool },
     /// A host's: the player became a trusted friend, or is none any more.
     Trusts(MemberId, bool),
@@ -256,35 +281,45 @@ pub(crate) enum Input {
 pub(crate) enum News {
     /// Nothing is heard of the host: it is waited for.
     Waiting(MemberId),
-    /// It is back, or this player is.
+    /// It is there again.
     Back,
     /// The player is being asked whether it hosts.
     Asking(MemberId),
-    /// This user is asked whether to host.
+    /// This user is asked whether to host, or no more.
     AskMe,
-    /// It is asked no more.
     AskNoMore,
-    /// This user is offered the room.
+    /// This user is offered the room, or no more.
     OfferedMe,
+    OfferedNoMore,
     /// The guest does not take the room, or did not answer.
     NotTaken(MemberId),
-    /// This player hosts from here on.
+    /// The guest would take the room, and it is not given away: too many
+    /// others are out of reach, or from before this, to follow it.
+    NotGiven(MemberId),
+    /// This player gave the room to that one, and hosts no longer.
+    Gave(MemberId),
+    /// This player is the new host.
     Hosts,
-    /// This player hosts no longer for the moment: too many are out of reach.
-    /// It is to do nothing as a host until it is told that it is again.
+    /// The room stands still: so many are out of reach that they could have
+    /// another host. This player is to do nothing as one until it is told
+    /// that it goes on, or whom it follows. What it plays goes on.
     Paused,
+    /// This player is the host as it was before: the room goes on.
+    GoesOn,
     /// The host is this one from here on.
     Follows(MemberId),
-    /// Nobody hosts the room any more.
+    /// Nobody hosts the room any more, or nobody in it knows this player.
     Over,
 }
 
-/// What time it is: by a clock that only goes on, as it does, and by the one
-/// on the wall, which goes on while a computer sleeps.
+/// What time it is, by two clocks that are read together: one that only goes
+/// on, and one that goes on while the computer sleeps. The system has one that
+/// does (`CLOCK_BOOTTIME`); the wall's is second best, as it hides a sleep
+/// that it is set back in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Moment {
     pub(crate) steady: Duration,
-    pub(crate) wall: Duration,
+    pub(crate) through: Duration,
 }
 
 /// What comes of an input: what to say, each to whom, and what to tell.
@@ -292,90 +327,142 @@ pub(crate) struct Moment {
 pub(crate) struct Step {
     pub(crate) says: Vec<(MemberId, Word)>,
     pub(crate) news: Vec<News>,
+    /// The input was not taken: it is a host's and this is none, or there is
+    /// nothing that it could be about; or the player that joined has a key or
+    /// a number that another has.
+    pub(crate) refused: bool,
 }
 
-/// The host a player follows, or followed last.
+/// The one a player follows, or followed last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Followed {
     host: MemberId,
     /// The last pulse that came of it, and when, by the steady clock.
+    run: u64,
     number: u64,
     at: Duration,
-    /// It let go of this player: nothing was promised any more.
+    /// It let go of this player: nothing is promised any more.
     free: bool,
 }
 
 /// One change of the roster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Change {
-    Add(Member),
+    /// With when it joined: what it promised it promised no earlier.
+    Add(Member, Duration),
     Remove(MemberId),
     Trust(MemberId, bool),
+}
+
+/// An offer of the room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Offer {
+    to: MemberId,
+    number: u64,
+    since: Duration,
+}
+
+/// How far one who said yes, or was the host, is.
+#[derive(Debug)]
+enum Stage {
+    /// More than half are to follow it. What it was about before goes on when
+    /// that comes to nothing.
+    Claims(Search),
+    /// They do, and more than half are to have its roster.
+    Spreads(Search),
+    Hosts,
 }
 
 /// What a host has, and one who is to be.
 #[derive(Debug)]
 struct Lead {
-    /// It has more than half: until then it is no host.
-    elected: bool,
+    stage: Stage,
     since: Duration,
     /// The pulses sent, and when, by the clock that counts sleep.
     sent: VecDeque<(u64, Duration)>,
     pulsed: Option<Duration>,
-    number: u64,
     /// The pulse last answered by each, as the time that was sent.
-    answered: HashMap<MemberId, Duration>,
+    answered: BTreeMap<MemberId, Duration>,
     /// The roster each has.
-    has: HashMap<MemberId, Stamp>,
+    has: BTreeMap<MemberId, Stamp>,
+    /// Those who said that they leave: they are in no room any more, and
+    /// elect nobody.
+    left: BTreeSet<MemberId>,
     /// The roster before, while some may elect a host by it.
     before: Option<Roster>,
     changes: VecDeque<Change>,
-    /// Since when it may not act as a host.
-    paused: Option<Duration>,
-    /// Whom the room is offered to, and since when.
-    offer: Option<(MemberId, Duration)>,
-    /// Of one who is to be the host: the search it goes back to when it does
-    /// not come to that.
-    from: Option<Search>,
+    offer: Option<Offer>,
+    offers: u64,
+    /// When it went on to this term.
+    termed: Duration,
 }
 
 impl Lead {
-    fn new(elected: bool, before: Option<Roster>, now: Duration) -> Self {
+    fn new(stage: Stage, before: Option<Roster>, now: Duration) -> Self {
         Self {
-            elected,
+            stage,
             since: now,
             sent: VecDeque::new(),
             pulsed: None,
-            number: 0,
-            answered: HashMap::new(),
-            has: HashMap::new(),
+            answered: BTreeMap::new(),
+            has: BTreeMap::new(),
+            left: BTreeSet::new(),
             before,
             changes: VecDeque::new(),
-            paused: None,
             offer: None,
-            from: None,
+            offers: 0,
+            termed: now,
         }
     }
 
-    /// Whether what the player `id` promised holds still.
-    fn is_kept(&self, id: MemberId, me: MemberId, now: Duration) -> bool {
-        id == me || self.answered.get(&id).is_some_and(|sent| now < *sent + LEASE)
+    /// Whether what the player `id` promised within `time` holds still, or it
+    /// can do nothing against it any more.
+    fn is_kept(&self, id: MemberId, me: MemberId, now: Duration, time: Duration) -> bool {
+        id == me
+            || self.left.contains(&id)
+            || self.answered.get(&id).is_some_and(|sent| now < *sent + time)
     }
 
     /// Whether no other can have become the host by any roster that some go
     /// by still.
     fn holds(&self, roster: &Roster, me: MemberId, now: Duration) -> bool {
-        let kept = |id| self.is_kept(id, me, now);
+        let kept = |id| self.is_kept(id, me, now, LEASE);
         roster.is_held(kept) && self.before.as_ref().is_none_or(|before| before.is_held(kept))
+    }
+
+    /// Those who joined and are in no roster yet.
+    fn coming(&self) -> impl Iterator<Item = &Member> {
+        self.changes.iter().filter_map(|change| match change {
+            Change::Add(member, _) => Some(member),
+            _ => None,
+        })
+    }
+
+    fn has(&self, id: MemberId, me: MemberId, stamp: Stamp) -> bool {
+        id == me || self.left.contains(&id) || self.has.get(&id) == Some(&stamp)
     }
 
     /// Lets go of the roster before once enough of those in it have the one
     /// there is: whoever has not are too few to elect anyone.
     fn settle(&mut self, roster: &Roster, me: MemberId) {
-        let knows = |id| id == me || self.has.get(&id) == Some(&roster.stamp);
-        if self.before.as_ref().is_some_and(|before| before.is_held(knows)) {
+        let has = |id| self.has(id, me, roster.stamp);
+        if self.before.as_ref().is_some_and(|before| before.is_held(has)) {
             self.before = None;
         }
+    }
+
+    fn pulse(&self, to: MemberId, run: u64, term: Term, roster: &Roster) -> Option<Word> {
+        let (number, _) = self.sent.back()?;
+        let claims = matches!(self.stage, Stage::Claims(_));
+        Some(Word::Pulse {
+            run,
+            number: *number,
+            term,
+            hosts: matches!(self.stage, Stage::Hosts),
+            base: roster.stamp,
+            roster: (!claims && self.has.get(&to) != Some(&roster.stamp)).then(|| roster.clone()),
+            offer: self.offer.filter(|offer| offer.to == to).map(|offer| offer.number),
+        })
     }
 }
 
@@ -384,109 +471,146 @@ impl Lead {
 struct Search {
     since: Duration,
     /// Who goes before the line: whom the host gave the room to, then the
-    /// host itself.
+    /// host itself; or the host that is lost, should it be back.
     first: Vec<MemberId>,
-    /// The host that is lost: it is none of those in line.
+    /// The host that is lost.
     lost: Option<MemberId>,
-    /// Those who do not host.
-    passed: Vec<MemberId>,
-    /// Who is next, since when, and when something came of it last.
-    at: Option<(MemberId, Duration)>,
-    heard: Option<Duration>,
-    /// Of this player, while it is next: who is with it and since when it
-    /// said so last; since when its user is asked; and that it said yes.
-    with: HashMap<MemberId, Duration>,
+    /// This player was the host: it lost the others, or gave the room to one
+    /// who may not come to host it. It is there for as long as it takes, and
+    /// not asked when it is next.
+    own: bool,
+    /// Who was heard, when it was last, and how it stood with it.
+    heard: BTreeMap<MemberId, (Duration, Stand)>,
+    refused: BTreeSet<MemberId>,
+    /// Since when more than half are with this player, and nobody is asked.
+    enough: Option<Duration>,
+    /// Since when its user is asked, and that it said yes.
     asked: Option<Duration>,
     agreed: bool,
-    /// Another says that this is the host.
+    /// Until when it does not try again to host.
+    waits: Duration,
+    /// Who the user was told is being asked.
     told: Option<MemberId>,
+}
+
+impl Search {
+    /// How it stood with the player when it was last heard, if it is there.
+    fn stands(&self, id: MemberId, now: Duration) -> Option<Stand> {
+        let (at, how) = self.heard.get(&id)?;
+        (now < *at + SILENT && *how != Stand::Over).then_some(*how)
+    }
+
+    /// Whether the user is asked, and did not answer.
+    fn is_asking(&self) -> bool {
+        self.asked.is_some() && !self.agreed
+    }
+
+    fn refuses(&mut self, id: MemberId) {
+        self.refused.insert(id);
+        (self.asked, self.agreed) = (None, false);
+    }
+}
+
+#[derive(Debug, Default)]
+struct Follow {
+    /// The user was told that nothing is heard of the host.
+    waiting: bool,
+    /// The room is offered to this user, and what it answered to which offer.
+    offer: Option<u64>,
+    takes: Option<(u64, bool)>,
 }
 
 #[derive(Debug)]
 enum State {
     Leads(Box<Lead>),
-    Follows {
-        /// The user was told that nothing is heard of the host.
-        waiting: bool,
-        /// The room is offered to this user, and what it answered.
-        offered: bool,
-        takes: Option<bool>,
-    },
+    Follows(Follow),
     Searches(Search),
     Over,
-}
-
-impl State {
-    fn follows() -> Self {
-        Self::Follows {
-            waiting: false,
-            offered: false,
-            takes: None,
-        }
-    }
 }
 
 /// The room as one player in it sees it.
 #[derive(Debug)]
 pub(crate) struct Room {
     me: MemberId,
+    /// The pulses it sent since it started, whatever they were for, are
+    /// numbered on.
+    run: u64,
+    number: u64,
     /// The last term this player followed or led: it does neither in any
-    /// before it, nor twice in one.
-    term: u64,
+    /// before it.
+    term: Term,
+    /// The last term anyone was heard to speak of.
+    seen: Term,
     roster: Roster,
     followed: Option<Followed>,
-    /// The last term anyone was heard to speak of.
-    seen: u64,
-    /// The last term it led and leads no more, and whom it gave the room to.
-    let_go: Option<(u64, Option<MemberId>)>,
+    /// The term it gave the room away in, and to whom.
+    gave: Option<(Term, MemberId)>,
+    state: State,
+    /// Since when the roster is one without this player.
+    out: Option<Duration>,
+    /// Those who were in the room, are gone and said nothing.
+    known: VecDeque<Member>,
     /// When it last said again what it says while there is no host.
     spoke: Option<Duration>,
-    state: State,
-    /// Those who were in the room and are not in the roster any more.
-    known: VecDeque<Member>,
-    last: Option<Moment>,
+    last: Moment,
     /// How long the computer slept in all.
     slept: Duration,
-    /// By the steady clock.
-    now: Duration,
 }
 
 /// What a host keeps on disk of a room it has open, to go on with after its
 /// player was cut short.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Kept {
+    /// When that was, by the calendar: since 1970.
+    pub(crate) at: Duration,
     pub(crate) roster: Roster,
     /// The one before, when it still counted.
     pub(crate) before: Option<Roster>,
+    /// The room stood still.
+    pub(crate) paused: bool,
 }
 
 impl Room {
-    /// A room just opened, by `me`.
-    pub(crate) fn opened(me: Member, now: Moment) -> Self {
-        let roster = Roster {
-            stamp: Stamp { term: 1, number: 1 },
+    /// A room just opened, by `me`. `run` is a number made up now, which no
+    /// other start of a player has.
+    pub(crate) fn opened(me: Member, run: u64, now: Moment) -> Self {
+        let term = Term {
+            round: 1,
             host: me.id,
+        };
+        let roster = Roster {
+            stamp: Stamp { term, number: 1 },
             members: vec![me],
         };
-        let lead = Lead::new(true, None, now.steady);
-        Self::made(me.id, 1, roster, State::Leads(Box::new(lead)), now)
+        let lead = Lead::new(Stage::Hosts, None, now.steady);
+        Self::made(me.id, run, roster, State::Leads(Box::new(lead)), now)
     }
 
-    /// The room a host had open when its player was cut short. It hosts once
-    /// enough of the others answer, and not before.
-    pub(crate) fn reopened(kept: Kept, now: Moment) -> Self {
-        let (me, term) = (kept.roster.host, kept.roster.stamp.term);
-        let mut lead = Lead::new(true, kept.before, now.steady);
-        lead.paused = Some(now.steady);
-        Self::made(me, term, kept.roster, State::Leads(Box::new(lead)), now)
+    /// The room a host had open when its player was cut short, `today` being
+    /// since 1970; none when that is too long ago. It hosts at once when the
+    /// others are too few to have another, and else once they are back.
+    pub(crate) fn reopened(kept: Kept, run: u64, today: Duration, now: Moment) -> Option<Self> {
+        if today.abs_diff(kept.at) > KEEP {
+            return None;
+        }
+        let me = kept.roster.host();
+        let lead = Lead::new(Stage::Hosts, kept.before, now.steady);
+        let mut room = Self::made(me, run, kept.roster, State::Over, now);
+        room.state = if !kept.paused && lead.holds(&room.roster, me, now.steady) {
+            State::Leads(Box::new(lead))
+        } else {
+            room.looks_for_guests()
+        };
+        Some(room)
     }
 
     /// The room `me` was let into, whose host told `roster`.
-    pub(crate) fn entered(me: MemberId, roster: Roster, now: Moment) -> Self {
-        let (term, host) = (roster.stamp.term, roster.host);
-        let mut room = Self::made(me, term, roster, State::follows(), now);
+    pub(crate) fn entered(me: MemberId, run: u64, roster: Roster, now: Moment) -> Self {
+        let host = roster.host();
+        let mut room = Self::made(me, run, roster, State::Follows(Follow::default()), now);
         room.followed = Some(Followed {
             host,
+            run: 0,
             number: 0,
             at: now.steady,
             free: false,
@@ -494,20 +618,22 @@ impl Room {
         room
     }
 
-    fn made(me: MemberId, term: u64, roster: Roster, state: State, now: Moment) -> Self {
+    fn made(me: MemberId, run: u64, roster: Roster, state: State, now: Moment) -> Self {
         Self {
             me,
-            term,
+            run,
+            number: 0,
+            term: roster.stamp.term,
+            seen: roster.stamp.term,
             roster,
             followed: None,
-            seen: term,
-            let_go: None,
-            spoke: None,
+            gave: None,
             state,
+            out: None,
             known: VecDeque::new(),
-            last: Some(now),
+            spoke: None,
+            last: now,
             slept: Duration::ZERO,
-            now: now.steady,
         }
     }
 
@@ -520,8 +646,7 @@ impl Room {
     pub(crate) fn hosts(&self, now: Moment) -> bool {
         match &self.state {
             State::Leads(lead) => {
-                lead.elected
-                    && lead.paused.is_none()
+                matches!(lead.stage, Stage::Hosts)
                     && lead.holds(&self.roster, self.me, now.steady + self.slept_by(now))
             }
             _ => false,
@@ -532,23 +657,33 @@ impl Room {
         matches!(self.state, State::Over)
     }
 
-    /// What a host keeps on disk, written before anything of a step is said,
-    /// and taken away once it leads no more (none).
-    pub(crate) fn kept(&self) -> Option<Kept> {
-        match &self.state {
-            State::Leads(lead) if lead.elected => Some(Kept {
-                roster: self.roster.clone(),
-                before: lead.before.clone(),
-            }),
-            _ => None,
-        }
+    /// What a host keeps on disk, `today` being since 1970: written before
+    /// anything of a step is said whenever the rosters are others, and once a
+    /// minute; and taken away when there is none.
+    pub(crate) fn kept(&self, today: Duration) -> Option<Kept> {
+        let (before, paused) = match &self.state {
+            State::Leads(lead) => match &lead.stage {
+                Stage::Hosts => (lead.before.clone(), false),
+                Stage::Claims(search) | Stage::Spreads(search) if search.own => (None, true),
+                _ => return None,
+            },
+            State::Searches(search) if search.own => (None, true),
+            _ => return None,
+        };
+        Some(Kept {
+            at: today,
+            roster: self.roster.clone(),
+            before,
+            paused,
+        })
     }
 
-    /// Whether others may look for this player under its standby key.
+    /// Whether others may look for this player under its standby key. The
+    /// room's first host is looked for under the room's own as well, always.
     pub(crate) fn is_looked_for(&self) -> bool {
         match &self.state {
-            State::Follows { waiting, .. } => *waiting,
-            State::Leads(_) => self.term > 1 || !self.known.is_empty(),
+            State::Follows(follow) => follow.waiting,
+            State::Leads(_) => self.term.round > 1 || !self.known.is_empty(),
             State::Searches(_) => true,
             State::Over => false,
         }
@@ -557,198 +692,240 @@ impl Room {
     /// The players there is to be a line to, which is opened from here: under
     /// their standby keys, and for the first host under the room's own.
     pub(crate) fn reaches(&self) -> Vec<MemberId> {
-        let mut reaches: Vec<MemberId> = match &self.state {
-            State::Leads(_) | State::Over => Vec::new(),
-            State::Follows { .. } => self.followed.iter().map(|followed| followed.host).collect(),
-            State::Searches(search) => {
-                let next = search.at.map(|(id, _)| id);
-                search.lost.into_iter().chain(next).chain(search.told).collect()
+        match &self.state {
+            State::Follows(_) => self.followed.iter().map(|followed| followed.host).collect(),
+            State::Leads(lead) if matches!(lead.stage, Stage::Hosts) => Vec::new(),
+            State::Leads(_) | State::Searches(_) => {
+                let able = self.roster.members.iter().filter(|member| member.able);
+                able.map(|member| member.id).filter(|id| *id != self.me).collect()
             }
-        };
-        reaches.retain(|id| *id != self.me);
-        reaches.dedup();
-        reaches
+            State::Over => Vec::new(),
+        }
     }
 
-    /// Whose standby key it is: one in the room, or one who was in it and is
-    /// known again.
+    /// Whose standby key it is: one in the room or about to be, or one who
+    /// was in it and is known again.
     pub(crate) fn who(&self, standby: Standby) -> Option<MemberId> {
-        self.roster
-            .members
-            .iter()
-            .chain(&self.known)
-            .find(|member| member.able && member.standby == standby)
-            .map(|member| member.id)
+        let coming = match &self.state {
+            State::Leads(lead) => Some(lead.coming()),
+            _ => None,
+        };
+        let coming = coming.into_iter().flatten();
+        let mut all = self.roster.members.iter().chain(&self.known).chain(coming);
+        all.find(|member| member.able && member.standby == standby).map(|member| member.id)
     }
 
+    /// How long the computer slept in all, at `now`: whatever the clock that
+    /// goes on meanwhile went further than the steady one, little by little
+    /// as well as at once. One that is set back tells nothing, and takes
+    /// nothing back.
     fn slept_by(&self, now: Moment) -> Duration {
-        let slept = self.last.map_or(Duration::ZERO, |last| {
-            let steady = now.steady.saturating_sub(last.steady);
-            let ahead = now.wall.saturating_sub(last.wall).saturating_sub(steady);
-            if ahead > SLEPT { ahead } else { Duration::ZERO }
-        });
-        self.slept + slept
+        let steady = now.steady.saturating_sub(self.last.steady);
+        self.slept + now.through.saturating_sub(self.last.through).saturating_sub(steady)
+    }
+
+    fn now(&self) -> Duration {
+        self.last.steady
     }
 
     /// The time as a host reckons its guests' promises: what the computer
     /// slept through counts.
     fn awake(&self) -> Duration {
-        self.now + self.slept
+        self.last.steady + self.slept
     }
 
     /// Takes in what came, at `now`.
     pub(crate) fn step(&mut self, now: Moment, input: Input) -> Step {
         self.slept = self.slept_by(now);
-        self.now = self.now.max(now.steady);
-        self.last = Some(now);
+        self.last = now;
         let mut step = Step::default();
         // First of all, what time alone brought: a host that no longer is one
         // does nothing more, and a promise that is over binds nobody.
-        self.pause(&mut step);
-        if matches!(self.state, State::Follows { .. }) {
-            self.follows(&mut step);
-        }
+        self.passes_time(&mut step);
         match input {
             Input::Tick => {}
-            Input::Connected(id) => self.connected(id),
-            Input::Said(from, word) if from != self.me => self.said(from, word, &mut step),
-            Input::Said(..) => {}
-            Input::Joined(member) => self.change(Change::Add(member)),
-            Input::Left { id, put_out } => self.left(id, put_out),
-            Input::Trusts(id, trusted) => self.change(Change::Trust(id, trusted)),
-            Input::Offers(to) => self.offers(to),
-            Input::Answers(yes) => self.answers(yes, &mut step),
+            Input::Said(from, word) => self.said(from, word, &mut step),
+            Input::Joined(member) => step.refused = !self.joined(member),
+            Input::Left { id, put_out } => step.refused = !self.left(id, put_out, &mut step),
+            Input::Trusts(id, trusted) => {
+                let known = self.roster.get(id).is_some() || self.is_joining(id);
+                step.refused = !(known && self.changes(Change::Trust(id, trusted)));
+            }
+            Input::Offers(to) => step.refused = !self.offers(to),
+            Input::Answers(yes) => step.refused = !self.answers(yes, &mut step),
         }
         self.goes_on(&mut step);
         step
     }
 
-    fn connected(&mut self, id: MemberId) {
+    // What this player's own user and its link do.
+
+    fn changes(&mut self, change: Change) -> bool {
         match &mut self.state {
-            State::Leads(lead) => {
-                lead.has.remove(&id);
-                lead.pulsed = None;
+            State::Leads(lead) if matches!(lead.stage, Stage::Hosts) => {
+                lead.changes.push_back(change);
+                true
             }
-            // Over the new line the host may count its pulses anew.
-            _ => {
-                if let Some(followed) = self.followed.as_mut().filter(|followed| followed.host == id) {
-                    followed.number = 0;
-                }
-            }
+            _ => false,
         }
     }
 
-    fn change(&mut self, change: Change) {
-        if let State::Leads(lead) = &mut self.state
-            && lead.elected
-        {
-            lead.changes.push_back(change);
-        }
+    /// Whether the player joined and is in no roster yet.
+    fn is_joining(&self, id: MemberId) -> bool {
+        let State::Leads(lead) = &self.state else { return false };
+        lead.coming().any(|member| member.id == id)
     }
 
-    fn left(&mut self, id: MemberId, put_out: bool) {
-        if id == self.me || !matches!(self.state, State::Leads(_)) {
-            return;
+    /// One with the key of another, or a number that was given already, would
+    /// have everyone refuse the roster it is in.
+    fn joined(&mut self, member: Member) -> bool {
+        let State::Leads(lead) = &self.state else { return false };
+        let is_other = |other: &Member| other.id < member.id && other.standby != member.standby;
+        let fits = {
+            let mut others = self.roster.members.iter().chain(lead.coming()).chain(&self.known);
+            self.roster.members.len() + lead.changes.len() < MOST && others.all(is_other)
+        };
+        fits && self.changes(Change::Add(member, self.awake()))
+    }
+
+    fn left(&mut self, id: MemberId, put_out: bool, step: &mut Step) -> bool {
+        if id == self.me || !(self.roster.get(id).is_some() || self.is_joining(id)) {
+            return false;
         }
-        if put_out {
-            self.known.retain(|member| member.id != id);
-        } else if let Some(member) = self.roster.get(id).copied() {
-            self.knows(member);
+        if !self.changes(Change::Remove(id)) {
+            return false;
         }
-        self.change(Change::Remove(id));
+        self.known.retain(|member| member.id != id);
+        let State::Leads(lead) = &mut self.state else { return false };
+        // Who was put out may not have heard of it, and counts for as long
+        // as a roster that it is in does.
+        if !put_out {
+            lead.left.insert(id);
+        }
+        if lead.offer.take_if(|offer| offer.to == id).is_some() {
+            step.news.push(News::NotTaken(id));
+        }
+        true
     }
 
     fn knows(&mut self, member: Member) {
-        self.known.retain(|known| known.id != member.id);
         self.known.push_back(member);
         if self.known.len() > KNOWN {
             self.known.pop_front();
         }
     }
 
-    fn offers(&mut self, to: Option<MemberId>) {
-        let to = to.filter(|id| {
-            *id != self.me && self.roster.get(*id).is_some_and(|member| member.able)
-        });
-        let now = self.now;
-        if let State::Leads(lead) = &mut self.state
-            && lead.elected
-        {
-            lead.offer = to.map(|id| (id, now));
-            lead.pulsed = None;
+    fn offers(&mut self, to: Option<MemberId>) -> bool {
+        let (me, now) = (self.me, self.now());
+        let State::Leads(lead) = &mut self.state else { return false };
+        let is_able = |id| id != me && self.roster.get(id).is_some_and(|member| member.able);
+        if !matches!(lead.stage, Stage::Hosts) || !to.is_none_or(is_able) {
+            return false;
         }
+        lead.offers += 1;
+        lead.offer = to.map(|to| Offer {
+            to,
+            number: lead.offers,
+            since: now,
+        });
+        lead.pulsed = None;
+        true
     }
 
-    fn answers(&mut self, yes: bool, step: &mut Step) {
+    fn answers(&mut self, yes: bool, step: &mut Step) -> bool {
         match &mut self.state {
-            State::Follows { offered, takes, .. } if *offered => {
-                *takes = Some(yes);
-                self.answer_pulse(step);
+            State::Follows(Follow {
+                offer: Some(offer),
+                takes: takes @ None,
+                ..
+            }) => {
+                *takes = Some((*offer, yes));
+                self.answers_pulse(step);
+                true
             }
-            State::Searches(search) if search.asked.is_some() && !search.agreed => {
-                step.news.push(News::AskNoMore);
+            State::Searches(search) if search.is_asking() => {
                 if yes {
                     search.agreed = true;
                 } else {
-                    self.passes(self.me);
+                    search.refuses(self.me);
                 }
+                self.spoke = None;
+                step.news.push(News::AskNoMore);
+                true
             }
-            _ => {}
+            _ => false,
         }
     }
 
     // What others say.
 
     fn said(&mut self, from: MemberId, word: Word, step: &mut Step) {
-        let term = match &word {
-            Word::Pulse { term, .. }
-            | Word::Heard { term, .. }
-            | Word::Free { term, .. }
-            | Word::With { term, .. }
-            | Word::Later { term, .. } => *term,
-            Word::Stands { .. } => self.seen,
-        };
-        if matches!(self.state, State::Over) || term > self.seen.saturating_add(TERMS) {
+        let (Word::Pulse { term, .. }
+        | Word::Heard { term, .. }
+        | Word::Free { term, .. }
+        | Word::With { term, .. }
+        | Word::Later { term, .. }) = &word;
+        if from == self.me || term.round > self.seen.round.saturating_add(ROUNDS) {
             return;
         }
-        self.seen = self.seen.max(term);
+        self.seen = self.seen.max(*term);
+        if self.is_over() {
+            // Whoever still looks for a host is told that there is none here.
+            if matches!(word, Word::With { how, .. } if how != Stand::Over) {
+                step.says.push((from, self.says_with(Stand::Over, Vec::new())));
+            }
+            return;
+        }
         match word {
             Word::Pulse {
+                run,
                 number,
                 term,
-                host,
-                elected,
+                hosts,
                 base,
                 roster,
-                offered,
+                offer,
             } => {
                 // Nobody says for another that it is there.
-                if host == from {
-                    self.pulse((from, number, term, elected), base, roster, offered, step);
+                if term.host == from {
+                    self.pulse((run, number, term), hosts, base, roster, offer, step);
                 }
             }
-            Word::Heard { number, term, has, takes } => {
-                self.heard(from, (number, term, has), takes, step);
+            Word::Heard {
+                run,
+                number,
+                term,
+                has,
+                takes,
+            } => self.heard(from, (run, number, term), has, takes, step),
+            Word::Free { term, next } => self.freed(from, term, next, step),
+            Word::With {
+                how,
+                refused,
+                roster,
+                ..
+            } => self.with(from, how, refused, roster, step),
+            Word::Later { term, roster } => {
+                // One that goes by what is not the last begins anew with that,
+                // unless it did already; a host goes on to a later term by
+                // itself.
+                let is_later = term > self.term || roster.stamp > self.roster.stamp;
+                if is_later && self.is_to_host() {
+                    self.withdraws(step);
+                }
+                self.takes_anothers(roster);
             }
-            Word::Free { term, next } => self.freed(from, term, next),
-            Word::With { roster, .. } => self.with(from, roster, step),
-            Word::Stands { how, roster } => self.stands(from, how, roster, step),
-            Word::Later { term, roster } => self.later(from, term, roster, step),
         }
     }
 
-    /// Takes a roster that is later than the one gone by.
-    fn takes(&mut self, roster: Roster) {
-        if roster.stamp > self.roster.stamp && roster.is_sound() {
-            self.roster = roster;
-        }
-    }
-
-    /// Takes a roster of another's than the host's: only while there is no
-    /// host, which would tell its own.
+    /// Takes a later roster of another's than the host's: only while there is
+    /// no host, which tells its own.
     fn takes_anothers(&mut self, roster: Roster) {
-        if matches!(self.state, State::Searches(_)) {
-            self.takes(roster);
+        if matches!(self.state, State::Searches(_))
+            && roster.stamp > self.roster.stamp
+            && roster.is_sound()
+        {
+            self.roster = roster;
         }
     }
 
@@ -756,128 +933,147 @@ impl Room {
     /// let go of it, or was not heard of for as long as was promised.
     fn is_free(&self) -> bool {
         self.followed
-            .is_none_or(|followed| followed.free || self.now >= followed.at + WAIT)
+            .is_none_or(|followed| followed.free || self.now() >= followed.at + WAIT)
     }
 
     fn pulse(
         &mut self,
-        (from, number, term, elected): (MemberId, u64, u64, bool),
+        (run, number, term): (u64, u64, Term),
+        hosts: bool,
         base: Stamp,
         roster: Option<Roster>,
-        offered: bool,
+        offer: Option<u64>,
         step: &mut Step,
     ) {
-        let same = term == self.term
-            && self.followed.is_some_and(|followed| followed.host == from && !followed.free);
-        // One that hosts already was let to by more than half, and whoever
-        // hosted before does so no more: also a host that is paused takes
-        // its word. Any other goes by what it promised, so that nobody who
-        // only says it hosts takes the room from a host that is there.
+        let (from, now) = (term.host, self.now());
+        if let State::Searches(search) = &mut self.state
+            && !hosts
+        {
+            search.heard.insert(from, (now, Stand::Asked));
+        }
+        // What was promised was promised to the player, whatever its term.
+        // Nobody who only says that it hosts takes the room from a host that
+        // is there.
+        let kept = self.followed.filter(|followed| followed.host == from && !followed.free);
         let free = match &self.state {
-            State::Leads(lead) => elected && (!lead.elected || lead.paused.is_some()),
-            _ => self.is_free() && (elected || base >= self.roster.stamp),
+            State::Leads(_) => hosts && self.is_to_host(),
+            _ => self.is_free(),
         };
-        let follows = same || (term > self.term && free);
-        if !follows {
-            if term < self.term || (!elected && base < self.roster.stamp) {
-                step.says.push((from, self.says_later()));
+        let is_last = hosts || base >= self.roster.stamp;
+        let same = kept.is_some() && term == self.term;
+        if !(same || (term > self.term && (kept.is_some() || free) && is_last)) {
+            if term < self.term || !is_last {
+                let word = Word::Later {
+                    term: self.seen,
+                    roster: self.roster.clone(),
+                };
+                step.says.push((from, word));
             }
             return;
         }
         if let State::Leads(_) = self.state {
-            self.let_go = Some((self.term, None));
+            self.withdraws(step);
         }
-        let was = self.followed.map(|followed| (followed.host, self.term));
-        // One that a later one overtook tells of an offer what is no longer so.
-        let late = same && self.followed.is_some_and(|followed| number < followed.number);
         self.term = term;
-        // The state goes first: a host takes no roster but its own.
-        let had = std::mem::replace(&mut self.state, State::Over);
-        self.state = match had {
-            State::Follows { waiting, takes, offered: before } if was == Some((from, term)) => {
-                let offered = if late { before } else { offered };
-                if waiting {
-                    step.news.push(News::Back);
-                }
-                if offered && !before {
-                    step.news.push(News::OfferedMe);
-                }
-                State::Follows {
-                    waiting: false,
-                    offered,
-                    takes: takes.filter(|_| offered),
-                }
-            }
-            // It follows one who is to host, once that is settled.
-            State::Searches(search) if !elected => State::Searches(search),
-            had => {
-                if let State::Searches(search) = &had
-                    && search.asked.is_some()
-                    && !search.agreed
-                {
-                    step.news.push(News::AskNoMore);
-                }
-                let back = matches!(&had, State::Searches(search) if search.lost == Some(from));
-                step.news.push(if back { News::Back } else { News::Follows(from) });
-                if offered {
-                    step.news.push(News::OfferedMe);
-                }
-                State::Follows {
-                    waiting: false,
-                    offered,
-                    takes: None,
-                }
-            }
-        };
-        // A pulse that was overtaken by a later one is none the less a sign
-        // of life, of when it came at the latest.
-        let last = self.followed.filter(|_| was == Some((from, term)));
+        // Numbers begin anew with each start of the host's player. One that
+        // a later one overtook tells nothing but that the host was there.
+        let last = kept.filter(|kept| kept.run == run).map_or(0, |kept| kept.number);
         self.followed = Some(Followed {
             host: from,
-            number: number.max(last.map_or(0, |last| last.number)),
-            at: self.now,
+            run,
+            number: number.max(last),
+            at: now,
             free: false,
         });
-        if let State::Searches(search) = &mut self.state {
-            search.heard = Some(self.now);
+        if number >= last {
+            // Its own roster is the last there is, whatever else was told.
+            if let Some(roster) = roster.filter(|roster| {
+                let (its, had) = (roster.stamp, self.roster.stamp);
+                its.term == term && (had.term != term || its > had) && roster.is_sound()
+            }) {
+                self.roster = roster;
+            }
+            if hosts {
+                self.is_hosted(from, offer, step);
+            }
         }
-        if let Some(roster) = roster.filter(|roster| roster.host == from) {
-            self.takes(roster);
-        }
-        self.answer_pulse(step);
+        self.answers_pulse(step);
     }
 
-    fn answer_pulse(&self, step: &mut Step) {
+    /// The player `host`, which this one follows, hosts, and makes this offer.
+    fn is_hosted(&mut self, host: MemberId, offer: Option<u64>, step: &mut Step) {
+        let mut follow = match &mut self.state {
+            State::Follows(follow) => {
+                if follow.waiting {
+                    step.news.push(News::Back);
+                }
+                std::mem::take(follow)
+            }
+            State::Searches(search) => {
+                if search.is_asking() {
+                    step.news.push(News::AskNoMore);
+                }
+                let back = search.lost == Some(host);
+                step.news.push(if back { News::Back } else { News::Follows(host) });
+                Follow::default()
+            }
+            State::Leads(_) | State::Over => return,
+        };
+        follow.waiting = false;
+        if follow.offer != offer {
+            if follow.offer.is_some() && follow.takes.is_none() {
+                step.news.push(News::OfferedNoMore);
+            }
+            if offer.is_some() {
+                step.news.push(News::OfferedMe);
+            }
+            (follow.offer, follow.takes) = (offer, None);
+        }
+        self.state = State::Follows(follow);
+    }
+
+    fn answers_pulse(&self, step: &mut Step) {
         if let Some(followed) = self.followed {
-            let takes = match self.state {
-                State::Follows { takes, .. } => takes,
+            let takes = match &self.state {
+                State::Follows(follow) => follow.takes,
                 _ => None,
             };
-            step.says.push((
-                followed.host,
-                Word::Heard {
-                    number: followed.number,
-                    term: self.term,
-                    has: self.roster.stamp,
-                    takes,
-                },
-            ));
+            let word = Word::Heard {
+                run: followed.run,
+                number: followed.number,
+                term: self.term,
+                has: self.roster.stamp,
+                takes,
+            };
+            step.says.push((followed.host, word));
         }
     }
 
     fn heard(
         &mut self,
         from: MemberId,
-        (number, term, has): (u64, u64, Stamp),
-        takes: Option<bool>,
+        (run, number, term): (u64, u64, Term),
+        has: Stamp,
+        takes: Option<(u64, bool)>,
         step: &mut Step,
     ) {
-        let hosts = self.is_host_now();
-        let State::Leads(lead) = &mut self.state else {
-            return self.frees(from, term, step);
+        if term.host != self.me {
+            return;
+        }
+        let lead = match &mut self.state {
+            State::Leads(lead) if term == self.term => lead,
+            // Whoever follows this player in a term it leads no more is let
+            // go; not one that is behind and hears of the later one.
+            state => {
+                if !matches!(state, State::Leads(_)) {
+                    let next = self.gave.filter(|(gave, _)| *gave == term).map(|(_, to)| to);
+                    step.says.push((from, Word::Free { term, next }));
+                }
+                return;
+            }
         };
-        if term != self.term {
-            return self.frees(from, term, step);
+        if run != self.run {
+            return;
         }
         let Some((_, sent)) = lead.sent.iter().find(|(sent, _)| *sent == number).copied() else {
             return;
@@ -886,300 +1082,314 @@ impl Room {
         *answered = (*answered).max(sent);
         lead.has.insert(from, has);
         // One who was out of reach for long follows again: it is in the room.
-        if lead.elected
-            && self.roster.get(from).is_none()
-            && let Some(back) = self.known.iter().find(|known| known.id == from)
-            && !lead.changes.iter().any(|change| matches!(change, Change::Add(add) if add.id == from))
+        if matches!(lead.stage, Stage::Hosts)
+            && let Some(at) = self.known.iter().position(|known| known.id == from)
+            && let Some(back) = self.known.remove(at)
         {
-            lead.changes.push_back(Change::Add(*back));
+            lead.changes.push_back(Change::Add(back, sent));
         }
-        if let (Some((to, _)), Some(takes)) = (lead.offer, takes)
-            && to == from
+        if let (Some(offer), Some((number, takes))) = (lead.offer, takes)
+            && offer.to == from
+            && offer.number == number
         {
-            if !takes {
+            if takes {
+                self.gives(from, step);
+            } else {
                 lead.offer = None;
                 step.news.push(News::NotTaken(from));
-            } else if hosts {
-                // Only a host can give the room away.
-                self.gives(from, step);
             }
         }
     }
 
-    /// Whoever follows this player in a term it leads no more is let go.
-    fn frees(&self, from: MemberId, term: u64, step: &mut Step) {
-        if term <= self.term {
-            let next = self.let_go.filter(|(led, _)| *led == term).and_then(|(_, next)| next);
-            step.says.push((from, Word::Free { term, next }));
+    /// Hosts no longer, and has everyone follow `to`: when enough are there to
+    /// do so, and once every change of the roster is known.
+    fn gives(&mut self, to: MemberId, step: &mut Step) {
+        let (me, awake) = (self.me, self.awake());
+        let State::Leads(lead) = &mut self.state else { return };
+        if lead.before.is_some() || !lead.changes.is_empty() {
+            return;
         }
+        let is_there = |id| lead.is_kept(id, me, awake, SILENT) && !lead.left.contains(&id);
+        if !self.roster.elects(is_there) {
+            lead.offer = None;
+            step.news.push(News::NotGiven(to));
+            return;
+        }
+        self.gave = Some((self.term, to));
+        self.lets_go(Some(to), step);
+        step.news.push(News::Gave(to));
+        self.state = State::Searches(Search {
+            since: self.now(),
+            first: vec![to, me],
+            own: true,
+            ..Search::default()
+        });
     }
 
     /// Leads its term no longer, and says so to everyone at once: who does
     /// not hear it asks.
     fn lets_go(&mut self, next: Option<MemberId>, step: &mut Step) {
-        self.let_go = Some((self.term, next));
         self.followed = None;
+        self.spoke = None;
         let word = Word::Free {
             term: self.term,
             next,
         };
-        let others = self.roster.members.iter().filter(|member| member.able && member.id != self.me);
-        step.says.extend(others.map(|member| (member.id, word.clone())));
+        self.says_to_all(&word, step);
     }
 
-    fn is_host_now(&self) -> bool {
-        match &self.state {
-            State::Leads(lead) => {
-                lead.elected
-                    && lead.paused.is_none()
-                    && lead.holds(&self.roster, self.me, self.awake())
-            }
-            _ => false,
-        }
-    }
-
-    /// Hosts no longer, and has everyone follow `to`.
-    fn gives(&mut self, to: MemberId, step: &mut Step) {
-        self.lets_go(Some(to), step);
-        self.spoke = None;
-        self.state = State::Searches(Search {
-            since: self.now,
-            first: vec![to, self.me],
-            ..Search::default()
-        });
-    }
-
-    fn freed(&mut self, from: MemberId, term: u64, next: Option<MemberId>) {
+    fn freed(&mut self, from: MemberId, term: Term, next: Option<MemberId>, step: &mut Step) {
         let Some(followed) = self.followed.as_mut() else { return };
         if followed.host != from || term != self.term || followed.free {
             return;
         }
         followed.free = true;
         self.spoke = None;
-        match &mut self.state {
-            State::Follows { takes, .. } => {
-                let agreed = next == Some(self.me) && *takes == Some(true);
-                self.state = State::Searches(Search {
-                    since: self.now,
-                    first: next.map_or(Vec::new(), |next| vec![next, from]),
-                    lost: next.is_none().then_some(from),
-                    agreed,
-                    ..Search::default()
-                });
+        if let State::Follows(follow) = &self.state {
+            let takes = follow.takes.filter(|_| next == Some(self.me));
+            if follow.offer.is_some() && follow.takes.is_none() {
+                step.news.push(News::OfferedNoMore);
             }
-            // One who was to host is not to.
-            State::Searches(_) => self.passes(from),
-            State::Leads(_) | State::Over => {}
+            self.state = State::Searches(Search {
+                since: self.last.steady,
+                first: next.into_iter().chain([from]).collect(),
+                lost: next.is_none().then_some(from),
+                agreed: takes.is_some_and(|(_, takes)| takes),
+                ..Search::default()
+            });
         }
     }
 
-    fn says_later(&self) -> Word {
-        Word::Later {
+    /// Is to host no more for now, and goes on with what it was about.
+    fn withdraws(&mut self, step: &mut Step) {
+        self.lets_go(None, step);
+        let (me, now) = (self.me, self.now());
+        let State::Leads(lead) = &mut self.state else { return };
+        if let Stage::Claims(search) | Stage::Spreads(search) = &mut lead.stage {
+            let place = self.roster.members.iter().filter(|member| member.id <= me).count();
+            search.waits = now + APART.saturating_mul(u32::try_from(place).unwrap_or(u32::MAX));
+            self.state = State::Searches(std::mem::take(search));
+        }
+    }
+
+    fn with(
+        &mut self,
+        from: MemberId,
+        how: Stand,
+        refused: Vec<MemberId>,
+        roster: Roster,
+        step: &mut Step,
+    ) {
+        if roster.stamp > self.roster.stamp && self.is_to_host() {
+            self.withdraws(step);
+        }
+        self.takes_anothers(roster);
+        let now = self.now();
+        let search = match &mut self.state {
+            State::Searches(search) => search,
+            // The host is found: who looks for one is told, and nobody else.
+            State::Leads(lead) => {
+                step.says.extend(
+                    lead.pulse(from, self.run, self.term, &self.roster).map(|word| (from, word)),
+                );
+                match &mut lead.stage {
+                    Stage::Claims(search) | Stage::Spreads(search) => search,
+                    Stage::Hosts => return,
+                }
+            }
+            State::Follows(_) | State::Over => return,
+        };
+        search.heard.insert(from, (now, how));
+        let others = refused.into_iter().filter(|id| *id != self.me);
+        search.refused.extend(others.filter(|id| self.roster.get(*id).is_some()));
+        if matches!(how, Stand::Refuses | Stand::Over) {
+            search.refused.insert(from);
+        }
+        // Told once a player that is asked.
+        if how == Stand::Asked && search.told != Some(from) && !search.agreed {
+            search.told = Some(from);
+            step.news.push(News::Asking(from));
+        }
+    }
+
+    /// Whether it leads, and does not host yet.
+    fn is_to_host(&self) -> bool {
+        matches!(&self.state, State::Leads(lead) if !matches!(lead.stage, Stage::Hosts))
+    }
+
+    fn says_with(&self, how: Stand, refused: Vec<MemberId>) -> Word {
+        Word::With {
             term: self.seen,
+            how,
+            refused,
             roster: self.roster.clone(),
         }
     }
 
-    fn later(&mut self, from: MemberId, term: u64, roster: Roster, step: &mut Step) {
-        let State::Leads(lead) = &mut self.state else {
-            return self.takes_anothers(roster);
-        };
-        if term <= self.term && roster.stamp < self.roster.stamp {
-            return;
-        }
-        if lead.elected {
-            // One that followed another since is lost to this host: it takes
-            // enough of them for it to be one no more, and they are counted.
-            lead.answered.remove(&from);
-            return;
-        }
-        // One who is to host by what is no longer the last begins anew.
-        self.withdraw(step);
-        self.takes_anothers(roster);
+    fn says_to_all(&self, word: &Word, step: &mut Step) {
+        let is_other = |member: &&Member| member.able && member.id != self.me;
+        let others = self.roster.members.iter().filter(is_other);
+        step.says.extend(others.map(|member| (member.id, word.clone())));
     }
 
-    /// Is to host no more for now, and is next in line still.
-    fn withdraw(&mut self, step: &mut Step) {
-        self.lets_go(None, step);
-        self.spoke = None;
-        let State::Leads(lead) = &mut self.state else { return };
-        // The same players, and whoever was the host is out of the line yet.
-        if let Some(before) = lead.before.take() {
-            self.roster.host = before.host;
+    /// Whether it is time to say again what is said while there is no host.
+    fn speaks(&mut self) -> bool {
+        let speaks = self.spoke.is_none_or(|spoke| self.now() >= spoke + PULSE);
+        if speaks {
+            self.spoke = Some(self.now());
         }
-        self.state = State::Searches(lead.from.take().unwrap_or_default());
-    }
-
-    fn with(&mut self, from: MemberId, roster: Roster, step: &mut Step) {
-        self.takes_anothers(roster);
-        let how = match &mut self.state {
-            // Its pulse tells whoever looks for a host that it is found.
-            State::Leads(lead) => {
-                lead.pulsed = None;
-                return;
-            }
-            State::Follows { waiting: false, .. } => match self.followed {
-                Some(followed) => Stand::Follows {
-                    host: followed.host,
-                    term: self.term,
-                },
-                None => Stand::Elsewhere,
-            },
-            State::Follows { .. } => Stand::Elsewhere,
-            State::Searches(search) if search.passed.contains(&self.me) => Stand::Passes,
-            State::Searches(search) => {
-                search.with.insert(from, self.now);
-                match search.at {
-                    Some((at, _)) if at == self.me && search.asked.is_some() => Stand::Asked,
-                    Some((at, _)) if at == self.me => Stand::Gathering,
-                    _ => Stand::Elsewhere,
-                }
-            }
-            State::Over => Stand::Passes,
-        };
-        let roster = self.roster.clone();
-        step.says.push((from, Word::Stands { how, roster }));
-    }
-
-    fn stands(&mut self, from: MemberId, how: Stand, roster: Roster, step: &mut Step) {
-        self.takes_anothers(roster);
-        let now = self.now;
-        let State::Searches(search) = &mut self.state else { return };
-        if search.at.is_none_or(|(at, _)| at != from) {
-            return;
-        }
-        // One that follows the host lost here is no help: it is passed over in
-        // a while.
-        if !matches!(how, Stand::Follows { host, .. } if Some(host) == search.lost) {
-            search.heard = Some(now);
-        }
-        match how {
-            Stand::Elsewhere | Stand::Gathering => {}
-            Stand::Asked => {
-                if search.asked.is_none() {
-                    // Told once a player that is asked.
-                    search.asked = Some(now);
-                    step.news.push(News::Asking(from));
-                }
-            }
-            Stand::Passes => self.passes(from),
-            Stand::Follows { host, .. } => search.told = Some(host),
-        }
-    }
-
-    fn passes(&mut self, id: MemberId) {
-        if let State::Searches(search) = &mut self.state {
-            if !search.passed.contains(&id) {
-                search.passed.push(id);
-            }
-            search.at = None;
-            search.asked = None;
-            search.agreed = false;
-            self.spoke = None;
-        }
+        speaks
     }
 
     // What time brings.
 
-    /// A host that may be one no longer stops, and one that is again goes on.
-    fn pause(&mut self, step: &mut Step) {
-        let (me, awake, now) = (self.me, self.awake(), self.now);
-        let State::Leads(lead) = &mut self.state else { return };
-        if !lead.elected {
-            return;
+    fn goes_on(&mut self, step: &mut Step) {
+        self.passes_time(step);
+        let is_out = !self.is_over() && self.roster.get(self.me).is_none();
+        self.out = is_out.then(|| self.out.unwrap_or(self.now()));
+        if self.out.is_some_and(|out| self.now() >= out + OUT) {
+            self.is_over_now(step);
         }
-        let holds = lead.holds(&self.roster, me, awake);
-        match (holds, lead.paused) {
-            (false, None) => {
-                lead.paused = Some(now);
-                step.news.push(News::Paused);
-            }
-            (true, Some(_)) => {
-                lead.paused = None;
-                step.news.push(News::Hosts);
-            }
-            _ => {}
+        match &self.state {
+            State::Leads(_) => self.leads(step),
+            State::Searches(_) => self.searches(step),
+            State::Follows(_) | State::Over => {}
         }
     }
 
-    fn goes_on(&mut self, step: &mut Step) {
-        self.pause(step);
-        match &self.state {
-            State::Leads(_) => self.leads(step),
-            State::Follows { .. } => self.follows(step),
-            State::Searches(_) => self.searches(step),
-            State::Over => {}
+    /// Ends what only time ends: a host's that may be one no longer, and a
+    /// guest's waiting.
+    fn passes_time(&mut self, step: &mut Step) {
+        let (me, awake, now) = (self.me, self.awake(), self.now());
+        match &mut self.state {
+            State::Leads(lead) => {
+                if matches!(lead.stage, Stage::Hosts) && !lead.holds(&self.roster, me, awake) {
+                    step.news.push(News::Paused);
+                    self.lets_go(None, step);
+                    self.state = self.looks_for_guests();
+                }
+            }
+            State::Follows(follow) => {
+                let Some(followed) = self.followed else { return };
+                if !follow.waiting && now >= followed.at + SILENT {
+                    follow.waiting = true;
+                    step.news.push(News::Waiting(followed.host));
+                }
+                if now >= followed.at + WAIT {
+                    if follow.offer.is_some() && follow.takes.is_none() {
+                        step.news.push(News::OfferedNoMore);
+                    }
+                    self.spoke = None;
+                    self.state = State::Searches(Search {
+                        since: now,
+                        first: vec![followed.host],
+                        lost: Some(followed.host),
+                        ..Search::default()
+                    });
+                } else if follow.waiting && self.speaks() {
+                    // It may have let go of its guests, and that been lost.
+                    self.answers_pulse(step);
+                }
+            }
+            State::Searches(_) | State::Over => {}
         }
+    }
+
+    fn looks_for_guests(&self) -> State {
+        State::Searches(Search {
+            since: self.now(),
+            own: true,
+            agreed: true,
+            ..Search::default()
+        })
     }
 
     fn leads(&mut self, step: &mut Step) {
-        let (me, awake, now) = (self.me, self.awake(), self.now);
+        let (me, awake, now) = (self.me, self.awake(), self.now());
         let State::Leads(lead) = &mut self.state else { return };
-        if !lead.elected {
-            let with = |id| id == me || lead.answered.contains_key(&id);
-            if self.roster.elects(with) {
-                lead.elected = true;
-                step.news.push(News::Hosts);
-            } else if now >= lead.since + CLAIM {
-                self.withdraw(step);
-                self.passes(me);
+        if let Stage::Claims(search) = &mut lead.stage
+            && self.roster.elects(|id| id == me || lead.answered.contains_key(&id))
+        {
+            // More than half promised to follow nobody else. That they go by
+            // its roster now makes sure that they never elect anyone by the
+            // one before.
+            lead.stage = Stage::Spreads(std::mem::take(search));
+            let roster = Roster {
+                stamp: Stamp {
+                    term: self.term,
+                    number: 1,
+                },
+                members: self.roster.members.clone(),
+            };
+            lead.before = Some(std::mem::replace(&mut self.roster, roster));
+            lead.pulsed = None;
+        }
+        if let Stage::Spreads(search) = &lead.stage
+            && self.roster.elects(|id| lead.has(id, me, self.roster.stamp))
+        {
+            step.news.push(if search.own { News::GoesOn } else { News::Hosts });
+            lead.stage = Stage::Hosts;
+            lead.since = now;
+            lead.pulsed = None;
+        }
+        if !matches!(lead.stage, Stage::Hosts) {
+            if now >= lead.since + CLAIM {
+                self.withdraws(step);
                 return self.searches(step);
             }
+            return self.pulses(step);
         }
-        let State::Leads(lead) = &mut self.state else { return };
-        if lead.paused.is_some_and(|paused| now >= paused + YIELD) {
-            // Too many are gone for too long: there may be another by now,
-            // and there will be none here.
-            self.lets_go(None, step);
-            self.spoke = None;
-            self.state = State::Searches(Search {
-                since: now,
-                lost: Some(me),
-                ..Search::default()
-            });
-            return self.searches(step);
+        // Some may have followed another who is not to host, and follow
+        // nobody in a term before that any more.
+        if self.seen > self.term && now >= lead.termed + AGAIN {
+            self.term.round = self.seen.round + 1;
+            self.seen = self.term;
+            lead.termed = now;
+            let before = self.roster.clone();
+            self.roster.stamp = Stamp {
+                term: self.term,
+                number: 1,
+            };
+            lead.before.get_or_insert(before);
+            lead.pulsed = None;
         }
-        if let Some((to, _)) = lead.offer.filter(|(_, since)| now >= *since + ANSWER) {
-            lead.offer = None;
-            step.news.push(News::NotTaken(to));
+        if let Some(offer) = lead.offer.take_if(|offer| now >= offer.since + ANSWER) {
+            step.news.push(News::NotTaken(offer.to));
         }
         lead.settle(&self.roster, me);
-        while lead.elected
-            && lead.before.is_none()
+        while lead.before.is_none()
             && let Some(change) = lead.changes.pop_front()
         {
             let before = self.roster.clone();
             let members = &mut self.roster.members;
             match change {
-                Change::Add(member) if before.get(member.id).is_none() => members.push(member),
-                Change::Remove(id) if id != me => members.retain(|member| member.id != id),
+                Change::Add(member, since) if before.get(member.id).is_none() => {
+                    let at = members.partition_point(|other| other.id < member.id);
+                    members.insert(at, member);
+                    let answered = lead.answered.entry(member.id).or_insert(since);
+                    *answered = (*answered).max(since);
+                }
+                Change::Remove(id) => members.retain(|member| member.id != id),
                 Change::Trust(id, trusted) => {
                     for member in members.iter_mut().filter(|member| member.id == id) {
                         member.trusted = trusted;
                     }
                 }
-                _ => {}
+                Change::Add(..) => {}
             }
-            if self.roster.members == before.members {
-                continue;
+            if self.roster.members != before.members {
+                self.roster.stamp.number += 1;
+                lead.before = Some(before);
+                lead.pulsed = None;
+                lead.settle(&self.roster, me);
             }
-            self.roster.stamp.number += 1;
-            if let Change::Add(member) = change {
-                self.known.retain(|known| known.id != member.id);
-                // It was told of the room only now, and promises from then on
-                // what everyone does.
-                lead.answered.entry(member.id).or_insert(awake);
-            }
-            lead.before = Some(before);
-            lead.pulsed = None;
-            lead.settle(&self.roster, me);
         }
-        // Whoever is gone for good leaves the roster, or it would take ever
-        // fewer to be paused.
-        if lead.elected && lead.paused.is_none() && lead.before.is_none() && lead.changes.is_empty() {
+        // Whoever is gone leaves the roster, or it would take ever fewer for
+        // the room to stand still. It is known again, and has its place.
+        if lead.before.is_none() && lead.changes.is_empty() {
             let is_gone = |member: &&Member| {
                 member.able
-                    && !lead.is_kept(member.id, me, awake)
+                    && !lead.is_kept(member.id, me, awake, LEASE)
                     && now >= lead.since + LEASE
             };
             if let Some(gone) = self.roster.members.iter().find(is_gone).copied() {
@@ -1187,187 +1397,148 @@ impl Room {
                 self.knows(gone);
             }
         }
+        self.pulses(step);
+    }
+
+    fn pulses(&mut self, step: &mut Step) {
+        let (awake, now) = (self.awake(), self.now());
         let State::Leads(lead) = &mut self.state else { return };
         if lead.pulsed.is_some_and(|pulsed| now < pulsed + PULSE) {
             return;
         }
         lead.pulsed = Some(now);
-        lead.number += 1;
-        lead.sent.push_back((lead.number, awake));
-        if lead.sent.len() > PULSES {
-            lead.sent.pop_front();
-        }
-        let base = lead.before.as_ref().filter(|_| !lead.elected);
-        let base = base.map_or(self.roster.stamp, |before| before.stamp);
+        self.number += 1;
+        lead.sent.push_back((self.number, awake));
+        // An answer to an older one promises nothing any more.
+        lead.sent.retain(|(_, sent)| awake < *sent + LEASE);
         // Whoever was in the roster before is to know that it is not in this
         // one, and whoever was once may ask where the room is.
         let before = lead.before.iter().flat_map(|before| &before.members);
-        let mut to: Vec<MemberId> = self
-            .roster
-            .members
-            .iter()
-            .chain(before)
-            .chain(&self.known)
-            .filter(|member| member.able && member.id != me)
-            .map(|member| member.id)
-            .collect();
-        to.sort_unstable();
-        to.dedup();
+        let all = self.roster.members.iter().chain(before).chain(&self.known);
+        let to = all.filter(|member| member.able && member.id != self.me);
+        let to: BTreeSet<MemberId> = to.map(|member| member.id).collect();
         for id in to {
-            let has = lead.has.get(&id) == Some(&self.roster.stamp);
-            let word = Word::Pulse {
-                number: lead.number,
-                term: self.term,
-                host: me,
-                elected: lead.elected,
-                base,
-                roster: (!has).then(|| self.roster.clone()),
-                offered: lead.offer.is_some_and(|(to, _)| to == id),
-            };
-            step.says.push((id, word));
+            let word = lead.pulse(id, self.run, self.term, &self.roster);
+            step.says.extend(word.map(|word| (id, word)));
         }
-    }
-
-    fn follows(&mut self, step: &mut Step) {
-        let Some(followed) = self.followed else { return };
-        let State::Follows { waiting, .. } = &mut self.state else { return };
-        if !*waiting && self.now >= followed.at + SILENT {
-            *waiting = true;
-            step.news.push(News::Waiting(followed.host));
-        }
-        let waits = *waiting;
-        if self.now >= followed.at + WAIT {
-            self.state = State::Searches(Search {
-                since: self.now,
-                lost: Some(followed.host),
-                ..Search::default()
-            });
-            self.spoke = None;
-            self.searches(step);
-        } else if waits && self.speaks() {
-            // It may have let go of its guests, and that been lost.
-            self.answer_pulse(step);
-        }
-    }
-
-    /// Whether it is time to say again what is said while there is no host.
-    fn speaks(&mut self) -> bool {
-        let speaks = self.spoke.is_none_or(|spoke| self.now >= spoke + PULSE);
-        if speaks {
-            self.spoke = Some(self.now);
-        }
-        speaks
     }
 
     fn searches(&mut self, step: &mut Step) {
-        let (me, now, free) = (self.me, self.now, self.is_free());
-        loop {
-            // Without enough who could follow anyone the room is over. The
-            // host that is lost could, had it given up being one.
-            let State::Searches(search) = &mut self.state else { return };
-            let could = |id| Some(id) != search.lost || id == me;
-            let long = ANSWER + GATHER + REACH + CLAIM;
-            let members = u32::try_from(self.roster.members.len()).unwrap_or(u32::MAX);
-            if !self.roster.elects(could) || now >= search.since + long.saturating_mul(members) {
-                return self.is_over_now(step);
-            }
-            if search.at.is_none() {
-                let line = self.roster.line();
-                let may = |id: &&MemberId| {
-                    !search.passed.contains(id)
-                        && Some(**id) != search.lost
-                        && self.roster.get(**id).is_some_and(|member| member.able)
-                };
-                let next = search.first.iter().chain(&line).find(may).copied();
-                let Some(next) = next else {
-                    return self.is_over_now(step);
-                };
-                search.at = Some((next, now));
-                search.heard = None;
-                // Whoever gave the room away takes it back unasked.
-                if next == me && search.first.get(1) == Some(&me) {
-                    search.agreed = true;
-                }
-            }
-            let Some((at, since)) = search.at else { return };
-            if at != me {
-                let heard = search.heard.unwrap_or(since);
-                if now < heard + REACH {
-                    let told = search.told.filter(|told| *told != at && *told != me);
-                    if self.speaks() {
-                        for to in std::iter::once(at).chain(told) {
-                            let word = Word::With {
-                                term: self.seen,
-                                roster: self.roster.clone(),
-                            };
-                            step.says.push((to, word));
-                        }
-                        self.ask_to_be_let_go(at, step);
-                    }
-                    return;
-                }
-                self.passes(at);
-                continue;
-            }
-            let with = |id| {
-                id == me || search.with.get(&id).is_some_and(|said| now < *said + WITH)
+        let (me, now, free) = (self.me, self.now(), self.is_free());
+        let State::Searches(search) = &mut self.state else { return };
+        let is_there = |search: &Search, id| id == me || search.stands(id, now).is_some();
+        let enough = self.roster.elects(|id| is_there(search, id));
+        search.enough = enough.then(|| search.enough.unwrap_or(now));
+        if search.agreed && enough && free && now >= search.waits {
+            return self.claims(step);
+        }
+        if search.is_asking() && search.asked.is_some_and(|asked| now >= asked + ANSWER) {
+            search.refuses(me);
+            self.spoke = None;
+            step.news.push(News::AskNoMore);
+        }
+        if !search.own {
+            // Too few could ever follow anyone; or those who are there do not
+            // want to, and the host is not back either; or they do not find
+            // together.
+            let could = |id| {
+                let is_over = search.heard.get(&id).is_some_and(|(_, how)| *how == Stand::Over);
+                !is_over && (Some(id) != search.lost || is_there(search, id))
             };
-            let enough = self.roster.elects(with);
-            if search.agreed && enough && free {
-                return self.claims(step);
+            let wants = |id| is_there(search, id) && !search.refused.contains(&id);
+            let waited = search.lost.is_none() || now >= search.since + WAIT;
+            if !self.roster.elects(could)
+                || (enough && waited && !self.roster.members.iter().any(|member| wants(member.id)))
+                || now >= search.since + TRIES
+            {
+                self.is_over_now(step);
+                return;
             }
-            let limit = match search.asked {
-                Some(asked) if !search.agreed => asked + ANSWER,
-                Some(asked) => asked + ANSWER + CLAIM,
-                None => since + GATHER,
-            };
-            if now >= limit {
-                if search.asked.is_some() && !search.agreed {
-                    step.news.push(News::AskNoMore);
-                }
-                self.passes(me);
-                continue;
-            }
-            if enough && search.asked.is_none() && !search.agreed {
+        }
+        // Whoever is asked is waited for. Then those in line before this
+        // player have a while each to be asked, when they are there or may
+        // yet come. Two who know another line each do not wait for each other
+        // for ever by that.
+        let mut others = self.roster.members.iter();
+        if others.any(|member| search.stands(member.id, now) == Some(Stand::Asked)) {
+            search.enough = None;
+        }
+        let line = self.roster.line();
+        let mut order = search.first.clone();
+        order.extend(line.into_iter().filter(|id| !search.first.contains(id)));
+        let before: Vec<MemberId> = order.iter().copied().take_while(|id| *id != me).collect();
+        let before = before.into_iter().filter(|id| !search.refused.contains(id));
+        let (there, gone): (Vec<_>, Vec<_>) = before.partition(|id| is_there(search, *id));
+        // The host was waited for already.
+        let is_waited =
+            gone.iter().all(|id| Some(*id) == search.lost) || now >= search.since + REACH;
+        let behind = u32::try_from(there.len()).unwrap_or(u32::MAX);
+        let is_next = order.contains(&me)
+            && !search.refused.contains(&me)
+            && is_waited
+            && search.enough.is_some_and(|since| now >= since + REACH.saturating_mul(behind));
+        if is_next && search.asked.is_none() && !search.agreed {
+            // Whoever gave the room away takes it back unasked.
+            if search.own {
+                search.agreed = true;
+            } else {
                 search.asked = Some(now);
                 step.news.push(News::AskMe);
             }
-            if self.speaks() {
-                self.ask_to_be_let_go(me, step);
-            }
+            self.spoke = None;
+        }
+        if !self.speaks() {
             return;
         }
-    }
-
-    /// One who was to host and does not said that whoever followed it is
-    /// free, which may have been lost.
-    fn ask_to_be_let_go(&self, at: MemberId, step: &mut Step) {
-        if self.followed.is_some_and(|followed| followed.host != at && !followed.free) {
-            self.answer_pulse(step);
-        }
-    }
-
-    /// Is to host: it says so, and does once enough follow it.
-    fn claims(&mut self, step: &mut Step) {
-        let State::Searches(search) = &mut self.state else { return };
-        let search = std::mem::take(search);
-        let before = self.roster.clone();
-        self.term = self.seen.max(self.term) + 1;
-        self.seen = self.term;
-        self.roster.stamp = Stamp {
-            term: self.term,
-            number: 1,
+        let State::Searches(search) = &self.state else { return };
+        let how = if search.refused.contains(&me) {
+            Stand::Refuses
+        } else if enough && (search.asked.is_some() || search.agreed) {
+            Stand::Asked
+        } else {
+            Stand::Looks
         };
-        self.roster.host = self.me;
-        self.followed = None;
-        let mut lead = Lead::new(false, Some(before), self.awake());
-        (lead.since, lead.from) = (self.now, Some(search));
-        self.state = State::Leads(Box::new(lead));
-        self.leads(step);
+        let word = self.says_with(how, search.refused.iter().copied().collect());
+        self.says_to_all(&word, step);
+        // One who was to host and does not, or the host before, says that
+        // whoever followed it is free, which may have been lost.
+        if self.followed.is_some_and(|followed| !followed.free) {
+            self.answers_pulse(step);
+        }
     }
 
     fn is_over_now(&mut self, step: &mut Step) {
+        let mut refused = Vec::new();
+        match &self.state {
+            State::Searches(search) => {
+                if search.is_asking() {
+                    step.news.push(News::AskNoMore);
+                }
+                refused.extend(&search.refused);
+            }
+            State::Follows(follow) if follow.offer.is_some() && follow.takes.is_none() => {
+                step.news.push(News::OfferedNoMore);
+            }
+            _ => {}
+        }
+        self.says_to_all(&self.says_with(Stand::Over, refused), step);
         self.state = State::Over;
         step.news.push(News::Over);
+    }
+
+    /// Is to host: it says so, and does once enough follow it and have its
+    /// roster.
+    fn claims(&mut self, step: &mut Step) {
+        let State::Searches(search) = &mut self.state else { return };
+        let search = std::mem::take(search);
+        self.term = Term {
+            round: self.seen.round + 1,
+            host: self.me,
+        };
+        self.seen = self.term;
+        self.followed = None;
+        let lead = Lead::new(Stage::Claims(search), None, self.now());
+        self.state = State::Leads(Box::new(lead));
+        self.leads(step);
     }
 }
