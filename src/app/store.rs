@@ -153,6 +153,7 @@ impl Store {
             while let Some(event) = library_reports.recv().await {
                 store.dispatch(Message::LibraryEvent(event));
             }
+            store.dispatch(Message::Leaving(leaving::Message::LibraryEnded));
         });
         spawn(async move {
             while let Some(event) = room_reports.recv().await {
@@ -469,11 +470,15 @@ impl Store {
         self.dispatch(Message::Closing);
     }
 
-    /// The window closes: what closing saves is saved, and the app may go on
-    /// without it for tags that are being written ([`leaving`]).
-    pub(crate) fn window_closing(&self) {
-        self.dispatch(Message::Leaving(leaving::Message::WindowClosed));
-        self.closing();
+    /// The window closes, or the user quits (`quits`): what closing saves is
+    /// saved, once, and the app may go on without a window for tags that are
+    /// being written ([`leaving`]).
+    pub(crate) fn window_closing(&self, quits: bool) {
+        let closed = self.peek(|model| model.leaving.is_closed());
+        self.dispatch(Message::Leaving(leaving::Message::WindowClosed { quits }));
+        if !closed {
+            self.closing();
+        }
     }
 
     pub(crate) fn window_open(&self) -> Signal<bool> {
@@ -492,23 +497,34 @@ impl Store {
         });
         // By its key or the Quit item, which end it without a word to the
         // window.
-        desktop::on_quit_request(move || {
-            if store.peek(leaving::waits) {
-                store.quit();
-            } else {
-                desktop::quit();
-            }
-        });
-        // However else it ends, as when the user signs out: the system does
-        // not let it go on, only take its time.
-        desktop::on_app_quit(move || {
-            if store.peek(leaving::waits) {
-                store.player.with(|player| player.send(audio::Command::Pause));
-                crate::platform::media::show(None);
-                store.library.with(|library| library.finish_tags(leaving::PATIENCE));
-            }
-            std::future::ready(())
-        });
+        desktop::on_quit_request(move || store.quit());
+        // However else it ends, as when the user signs out or an update
+        // starts it again: the system does not let it go on, only take its
+        // time. A phone's music plays on without its UI.
+        if cfg!(not(target_os = "android")) {
+            desktop::on_app_quit(move || {
+                store.ending();
+                std::future::ready(())
+            });
+        }
+    }
+
+    /// The app ends now: what closing does is done, if it was not, and tags
+    /// that are being written are waited for. In silence.
+    fn ending(&self) {
+        let (closed, waits) =
+            self.peek(|model| (model.leaving.is_closed(), leaving::waits(model)));
+        if !closed || waits {
+            self.player.with(|player| player.send(audio::Command::Pause));
+            crate::platform::media::show(None);
+        }
+        if !closed {
+            self.dispatch(Message::Leaving(leaving::Message::Ending));
+            self.closing();
+        }
+        if waits {
+            self.library.with(|library| library.finish_tags(leaving::PATIENCE));
+        }
     }
 
     /// Closes the app as its window's close button does: what closing
@@ -520,7 +536,7 @@ impl Store {
         // Once the update that asked is carried out whole: what it saves is
         // then written before what closing does, which is the last word.
         spawn(async move {
-            store.window_closing();
+            store.window_closing(true);
             if store.peek(|model| model.leaving.is_away()) {
                 store.window_open.set(false);
             } else {

@@ -40,7 +40,7 @@ pub fn App() -> impl IntoElement {
         .restore_bounds(true)
         .attributes(settings::window_attributes())
         // However it is closed: where playback is goes into the session.
-        .on_close_press(move |_| store.window_closing())
+        .on_close_press(move |_| store.window_closing(false))
         .open(store.window_open())
         .on_open_change(move |change| store.window_open().set(change.open))
         .content(app::root)

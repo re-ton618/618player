@@ -360,7 +360,8 @@ pub(crate) enum WriteError {
     TakenBack,
     /// It is not taken back, as another file of its album cannot be.
     Together,
-    /// There is no such file any more.
+    /// There is no such file any more, though the folder of the library that
+    /// it was in is there: it was deleted, and is of no album.
     Gone,
 }
 

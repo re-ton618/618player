@@ -440,9 +440,26 @@ impl Writing {
     }
 }
 
-/// Where the file of `track` is, when it is there.
-fn file_of(cache: &Cache, track: i64) -> Option<PathBuf> {
-    cache.track(track).filter(|track| track.present).map(|track| track.path.clone())
+/// Where the file of `track` is, or why it is nowhere.
+fn file_of(cache: &Cache, folders: &[Folder], track: i64) -> Result<PathBuf, WriteError> {
+    let known = cache.track(track).filter(|track| track.present);
+    known.map(|track| track.path.clone()).ok_or_else(|| not_there(cache, folders, track))
+}
+
+/// What a file is that is not there: deleted, unless the library's folder it
+/// was in is not there either, or holds nothing, as where a drive was that
+/// was taken away. That one comes back as it is.
+fn not_there(cache: &Cache, folders: &[Folder], track: i64) -> WriteError {
+    let folder = cache.track(track).and_then(|track| track.folder_id);
+    let folder = folder.and_then(|id| folders.iter().find(|folder| folder.id == id));
+    let is_there = |folder: &Folder| {
+        std::fs::read_dir(&folder.path).is_ok_and(|mut inside| inside.next().is_some())
+    };
+    if folder.is_none_or(is_there) {
+        WriteError::Gone
+    } else {
+        WriteError::Failed("The folder or the drive it is on is not there.".to_owned())
+    }
 }
 
 /// Whether `command` does no more than write what the user did, or
@@ -671,7 +688,7 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<'_, E> {
                         album: AlbumTags::AsAsked,
                     });
                 };
-                let stays = undo.leave(&leave, |track| file_of(&self.cache, track));
+                let stays = undo.leave(&leave, |track| file_of(&self.cache, &self.folders, track));
                 let total = undo.len();
                 let stays = stays.into_iter().map(|(track, why)| TagsWritten {
                     track,
@@ -933,13 +950,18 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<'_, E> {
             return;
         };
         let known = |track| self.cache.track(track).filter(|track| track.present);
+        let not_there = |track, error| match error {
+            WriteError::Gone => not_there(&self.cache, &self.folders, track),
+            error => error,
+        };
         let done = match &mut writing.work {
             Work::Edits(left, undo) => left.next().map(|edit| {
                 let TagEdit { track, edit, expected } = edit;
                 let known = known(track);
                 let result = known
                     .ok_or(WriteError::Gone)
-                    .and_then(|known| undo.write(track, &known.path, &edit, expected.as_deref()));
+                    .and_then(|known| undo.write(track, &known.path, &edit, expected.as_deref()))
+                    .map_err(|error| not_there(track, error));
                 if let Some(known) = known.filter(|_| edit.refiles()) {
                     undo.note_album(track, known.album_identity());
                 }
@@ -950,7 +972,8 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<'_, E> {
                 let result = known
                     .ok_or(WriteError::Gone)
                     .and_then(|known| undo.take_back(track, &known.path, &kept))
-                    .map(|()| Outcome::Written);
+                    .map(|()| Outcome::Written)
+                    .map_err(|error| not_there(track, error));
                 let cover_changed = kept.changes_cover();
                 // Whatever kept it from being written may pass: a disk that
                 // is full, a folder that is read-only, a drive not there.
@@ -991,8 +1014,9 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<'_, E> {
                 Work::Edits(left, _) => left.len() == 0,
                 Work::Undo(undo) | Work::Back(undo) => undo.len() == 0,
             };
-            let cache = &self.cache;
-            done && !writing.go_on(|undo| undo.is_hindered(|track| file_of(cache, track)), folder)
+            let (cache, folders) = (&self.cache, &self.folders);
+            let hindered = |undo: &Undo| undo.is_hindered(|track| file_of(cache, folders, track));
+            done && !writing.go_on(hindered, folder)
         });
         if let Some(writing) = over {
             self.take_up(writing.taken_up);
@@ -2396,6 +2420,58 @@ mod tests {
     }
 
     #[test]
+    fn a_drive_that_goes_away_is_no_deleting_and_what_is_left_of_an_album_is_said() {
+        let (home, music) = music();
+        let paths = batch(&music, 4);
+        // It goes after two of the four, and again after two of an undo.
+        let away = home.path().join("away");
+        let (from, to) = (music.clone(), away.clone());
+        let mut library = Following::start_with(home.path(), &music, move |event| {
+            if matches!(event, LibraryEvent::TagsWriting { ticket: 1 | 3, done: 2, .. }) {
+                fs::rename(&from, &to).unwrap();
+                // Where it is mounted may stay, with nothing in it.
+                if matches!(event, LibraryEvent::TagsWriting { ticket: 3, .. }) {
+                    fs::create_dir(&from).unwrap();
+                }
+            }
+        });
+        library.until("the first scan", |library| library.present().len() == 8);
+        library.send(whole(album(&library, &paths)));
+        library.until_told("the tags written", |library| !library.written.is_empty());
+        assert_eq!(library.album, Some(AlbumTags::Apart));
+        let failed: Vec<_> =
+            library.written.iter().filter_map(|file| file.result.as_ref().err()).collect();
+        assert_eq!(failed.len(), 2);
+        assert!(failed.iter().all(|why| **why != WriteError::Gone), "{failed:?}");
+
+        // While it is away nothing of the album is undone; nor is it taken
+        // for deleted.
+        let results = undone(&mut library, 2, 1, Vec::new());
+        assert!(results.values().all(|result| matches!(result, Err(WriteError::Failed(_)))));
+        assert!(library.undoable);
+        fs::rename(&away, &music).unwrap();
+        let (new, old) = (says("New Title", true), says("Old Title", false));
+        assert_eq!(said(&paths), [new.clone(), new, old.clone(), old.clone()]);
+        library.send(LibraryCommand::Rescan);
+        library.until("it is back", |library| library.present().len() == 8);
+
+        // All four again; and it goes in the middle of taking them back.
+        assert_eq!(undone(&mut library, 4, 2, Vec::new()).len(), 2);
+        assert_eq!(said(&paths), vec![old; 4]);
+        library.written.clear();
+        library.send(LibraryCommand::WriteTags {
+            ticket: 9,
+            edits: album(&library, &paths),
+            whole: true,
+        });
+        library.until_told("the tags written", |library| !library.written.is_empty());
+        let results = undone(&mut library, 3, 9, Vec::new());
+        assert_eq!(results.values().filter(|result| result.is_ok()).count(), 2);
+        assert_eq!(library.album, Some(AlbumTags::Apart));
+        library.stop();
+    }
+
+    #[test]
     fn a_file_that_is_left_holds_back_its_own_album_only_and_only_what_albums_are_told_by() {
         let (home, music) = music();
         let paths = batch(&music, 4);
@@ -2436,16 +2512,27 @@ mod tests {
     fn a_walk_of_the_folders_ends_for_tags_that_wait_behind_it_and_is_made_again() {
         let (home, music) = music();
         let paths = batch(&music, 3);
-        let mut library = Following::start(home.path(), &music);
+        // The library is held before the walk that is asked for until the
+        // tags are too; what that walk would find is new.
+        let new = music.join("first/new.wav");
+        let (go_on, resumed) = mpsc::channel::<()>();
+        let mut library = Following::start_with(home.path(), &music, {
+            let new = new.clone();
+            move |event| {
+                if matches!(event, LibraryEvent::Stats(_)) {
+                    write_wav(&new, 44_100, 4_410);
+                    let _ = resumed.recv_timeout(PATIENCE);
+                }
+            }
+        });
         library.until("the first scan", |library| library.present().len() == 7);
         let edits = album(&library, &paths);
-        // What it finds after that is new.
-        let new = music.join("first/new.wav");
-        write_wav(&new, 44_100, 4_410);
-        library.changes = 0;
+        library.send(LibraryCommand::Stats(crate::library::Period::Week));
         library.send(LibraryCommand::Rescan);
         library.send(whole(edits));
         let handle = library.library.as_ref().unwrap();
+        handle.leave();
+        go_on.send(()).unwrap();
         handle.finish_tags(PATIENCE);
         assert_eq!(said(&paths), vec![says("New Title", true); 3]);
         library.until_told("the tags written", |library| !library.written.is_empty());

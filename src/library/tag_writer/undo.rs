@@ -162,11 +162,11 @@ impl Undo {
     /// now, as far as it is told before any is. Gives those that were not
     /// among `tracks`, and why. One that is gone holds back no other; one
     /// that changed since does this once, and is not asked for again.
-    /// `path` is where the file of a track is.
+    /// `path` is where the file of a track is, or why it is nowhere.
     pub(crate) fn leave(
         &mut self,
         tracks: &[i64],
-        path: impl Fn(i64) -> Option<PathBuf>,
+        path: impl Fn(i64) -> Result<PathBuf, WriteError>,
     ) -> Vec<(i64, WriteError)> {
         let mut told = Vec::new();
         let (mut stays, mut changed) = (HashSet::new(), HashSet::new());
@@ -184,12 +184,11 @@ impl Undo {
             else {
                 continue;
             };
-            let why = path(*track).map_or(Some(WriteError::Gone), |path| {
-                match left && path.exists() {
-                    true => Some(WriteError::Together),
-                    false => hindrance(&path, kept, &mut folders, &mut patience),
-                }
-            });
+            let why = match path(*track) {
+                Ok(path) if left && path.exists() => Some(WriteError::Together),
+                Ok(path) => hindrance(&path, kept, &mut folders, &mut patience),
+                Err(why) => Some(why),
+            };
             let Some(why) = why.filter(|why| *why != WriteError::Gone) else {
                 continue;
             };
@@ -257,15 +256,18 @@ impl Undo {
     }
 
     /// Whether a file of it is there and cannot be taken back now, as far as
-    /// that is told before any is; `path` is where that of a track is.
-    pub(crate) fn is_hindered(&self, path: impl Fn(i64) -> Option<PathBuf>) -> bool {
+    /// that is told before any is; `path` is where that of a track is, or
+    /// why it is nowhere.
+    pub(crate) fn is_hindered(&self, path: impl Fn(i64) -> Result<PathBuf, WriteError>) -> bool {
         let (mut folders, mut patience) = (Folders::new(), Patience::default());
         let mut asked = HashSet::new();
         // One that was written twice is as the last write left it.
         let mut files = self.files.iter().rev().filter(|(track, _)| asked.insert(*track));
         files.any(|(track, kept)| {
-            let why = path(*track)
-                .and_then(|path| hindrance(&path, kept, &mut folders, &mut patience));
+            let why = match path(*track) {
+                Ok(path) => hindrance(&path, kept, &mut folders, &mut patience),
+                Err(why) => Some(why),
+            };
             why.is_some_and(|why| why != WriteError::Gone)
         })
     }

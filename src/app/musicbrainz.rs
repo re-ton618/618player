@@ -300,6 +300,15 @@ pub(super) fn saves(model: &Model) -> bool {
     look.is_some_and(|look| look.phase == Phase::Checking || look.writes())
 }
 
+/// Whether a save of it that was asked for wrote nothing, which it says.
+pub(super) fn saved_nothing(model: &Model) -> bool {
+    model.musicbrainz.look.as_ref().is_some_and(|look| match &look.phase {
+        Phase::Open => look.note.is_some(),
+        Phase::Done(report) => report.written == 0,
+        Phase::Checking | Phase::Saving { .. } => false,
+    })
+}
+
 /// Looks `tracks` up, those of them the library has files of.
 fn open(model: &mut Model, heading: String, tracks: Vec<i64>, album: bool) -> Vec<Effect> {
     if !tag_editor::OFFERED || model.musicbrainz.look.is_some() {
@@ -2162,6 +2171,31 @@ mod tests {
         app.tag_saves.open_files_are_held = false;
         let _ = send(&mut app, Message::OthersShown(false));
         assert!(refused(&app).is_empty() && refiles(&look(&app).accepted()));
+    }
+
+    #[test]
+    fn an_app_that_is_closed_as_a_save_comes_to_nothing_has_its_window_again_to_say_so() {
+        use crate::app::leaving;
+
+        let close = |app: &mut Model| {
+            let closed = AppMessage::Leaving(leaving::Message::WindowClosed { quits: false });
+            assert!(app_update(app, closed).contains(&Effect::StayForTags(1)));
+        };
+        let mut app = ready(|_| {});
+        let all_gone = |app: &mut Model, files: &mut Vec<Result<Inspected, String>>| {
+            close(app);
+            for file in files {
+                *file = Err("Gone.".to_owned());
+            }
+        };
+        let effects = save(&mut app, all_gone);
+        assert!(effects.contains(&Effect::OpenAgain) && !effects.contains(&Effect::End));
+        assert_eq!(look(&app).status().said, "Nothing was saved.");
+        // One that is written ends it.
+        let mut app = ready(|_| {});
+        let (ticket, edits) = writes(save(&mut app, |app, _| close(app))).unwrap();
+        ended(&mut app, ticket, &tracks(&edits), &[], AlbumTags::AsAsked);
+        assert!(!leaving::waits(&app) && app.leaving.is_away());
     }
 
     #[test]
