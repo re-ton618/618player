@@ -128,9 +128,13 @@ pub(super) fn load(path: &Path, kind: Kind) -> Result<(Loaded, Option<String>), 
 }
 
 fn read(path: &Path, kind: Kind, mode: ParsingMode) -> Result<Loaded, LoftyError> {
+    // An ID3v2.3 tag is read as it is. Lofty would make its date one of
+    // ID3v2.4, and swap the first frame with a later one as it does.
+    let converted = !matches!(kind, Kind::Mpeg | Kind::Aac | Kind::Wav | Kind::Aiff);
     let options = ParseOptions::new()
         .read_cover_art(true)
         .read_properties(false)
+        .implicit_conversions(converted)
         .parsing_mode(mode);
     let mut reader = BufReader::new(File::open(path)?);
     Ok(match kind {
@@ -182,7 +186,14 @@ fn read(path: &Path, kind: Kind, mode: ParsingMode) -> Result<Loaded, LoftyError
 /// The ID3v2 tag of a file: the one it has, else a new one that starts
 /// with what its older tag says, which stays in the file as it is.
 fn id3(tag: Option<Id3v2Tag>, older: Option<Tag>, beside: String) -> Loaded {
-    let tag = tag.unwrap_or_else(|| older.map(upgraded).unwrap_or_default());
+    let mut tag = tag.unwrap_or_else(|| older.map(upgraded).unwrap_or_default());
+    // A date of ID3v2.4 in an ID3v2.3 tag is one of ID3v2.3 once written.
+    if tag.original_version() == Id3v2Version::V3
+        && let Some(Frame::Timestamp(frame)) = tag.get(&frame_id("TDRC"))
+    {
+        let date = frame.timestamp;
+        set_timestamp(&mut tag, Some(date));
+    }
     Loaded::Id3 { tag, beside }
 }
 
@@ -335,7 +346,7 @@ impl Loaded {
                     date: match tag.get(&frame_id("TDRC")) {
                         Some(Frame::Timestamp(frame)) => Some(date_of(&frame.timestamp)),
                         Some(Frame::Text(frame)) => shown(frame.value.clone()),
-                        _ => None,
+                        _ => older_date(tag),
                     },
                     track_number,
                     track_total,
@@ -491,23 +502,31 @@ impl Loaded {
             Self::Id3 { tag, .. } if tag.original_version() == Id3v2Version::V3 => {
                 let mut options = options;
                 let options = options.use_id3v23(true);
-                // A checksum in the tag is of what Lofty wrote: nothing is
-                // renamed under it.
-                let genre = match tag.get(&frame_id("TCON")) {
-                    Some(Frame::Text(genre)) if !tag.flags().crc => genre.clone(),
-                    _ => return tag.save_to(file, options),
-                };
-                set_text(tag, "TCON", None);
-                let mut stand_in = TextInformationFrame::new(
-                    frame_id(GENRE_STAND_IN),
-                    genre.encoding,
-                    genre.value.clone(),
-                );
-                stand_in.set_flags(genre.flags());
-                let length = stand_in.as_bytes(true).len();
-                tag.insert(Frame::Text(stand_in));
-                tag.save_to(file, options)?;
-                name_genre(file, length)?;
+                let flags = *tag.flags();
+                let mut written = Id3v2Tag::default();
+                written.set_flags(flags);
+                let mut length = None;
+                for frame in std::mem::take(tag) {
+                    written.insert(match frame {
+                        // A checksum in the tag is of what Lofty wrote:
+                        // nothing is renamed under it.
+                        Frame::Text(genre) if genre.id().as_str() == "TCON" && !flags.crc => {
+                            let mut stand_in = TextInformationFrame::new(
+                                frame_id(GENRE_STAND_IN),
+                                genre.encoding,
+                                genre.value.to_string(),
+                            );
+                            stand_in.set_flags(genre.flags());
+                            length = Some(stand_in.as_bytes(true).len());
+                            Frame::Text(stand_in)
+                        }
+                        frame => frame,
+                    });
+                }
+                written.save_to(file, options)?;
+                if let Some(length) = length {
+                    name_genre(file, length)?;
+                }
                 Ok(())
             }
             Self::Id3 { tag, .. } => tag.save_to(file, options),
@@ -712,11 +731,33 @@ fn frame_values(tag: &Id3v2Tag, text: &str) -> String {
     values::distinct([text]).join(between)
 }
 
+/// The date of an ID3v2.3 tag: a year, and a frame of its own with the day
+/// and the month.
+fn older_date(tag: &Id3v2Tag) -> Option<String> {
+    let year = text_of(tag, "TYER")?;
+    let day = text_of(tag, "TDAT")
+        .filter(|day| year.len() == 4 && day.len() == 4 && day.bytes().all(|b| b.is_ascii_digit()));
+    Some(match day {
+        Some(day) => format!("{year}-{}-{}", &day[2..], &day[..2]),
+        None => year,
+    })
+}
+
 fn set_timestamp(tag: &mut Id3v2Tag, timestamp: Option<Timestamp>) {
     let encoding = encoding(tag);
     // What an ID3v2.3 tag has in its place, were it left unread.
     tag.retain(|frame| !["TDRC", "TYER", "TDAT", "TIME"].contains(&frame.id_str()));
     if let Some(timestamp) = timestamp {
+        if tag.original_version() == Id3v2Version::V3 {
+            let two = |first: u8, second: u8| format!("{first:02}{second:02}");
+            let day = timestamp.day.zip(timestamp.month).map(|(day, month)| two(day, month));
+            let time = timestamp.hour.zip(timestamp.minute).map(|(hour, minute)| two(hour, minute));
+            let year = Some(format!("{:04}", timestamp.year));
+            for (id, value) in [("TYER", year), ("TDAT", day), ("TIME", time)] {
+                set_text(tag, id, value);
+            }
+            return;
+        }
         let frame = TimestampFrame::new(frame_id("TDRC"), encoding, timestamp);
         tag.insert(Frame::Timestamp(frame));
     }

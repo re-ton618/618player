@@ -159,6 +159,9 @@ fn embedded(path: &Path) -> lofty::error::Result<Option<Picture>> {
         .options(
             ParseOptions::new()
                 .read_cover_art(true)
+                // Else the first of the pictures of an ID3v2.3 tag that has
+                // a whole date may not be the first in the file.
+                .implicit_conversions(false)
                 .read_properties(false),
         )
         .read()?;

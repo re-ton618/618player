@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use lofty::aac::AacFile;
-use lofty::config::WriteOptions;
+use lofty::config::{ParseOptions, WriteOptions};
 use lofty::file::AudioFile;
 use lofty::mp4::{Atom, AtomData, AtomIdent};
 use lofty::tag::TagExt;
@@ -670,7 +670,9 @@ fn in_order(path: &Path) -> Vec<(String, String)> {
             all
         }
         "mp3" => {
-            frames(lofty::mpeg::MpegFile::read_from(&mut file, Default::default()).unwrap().id3v2())
+            // Converting, Lofty moves the first frame.
+            let as_written = ParseOptions::new().implicit_conversions(false);
+            frames(lofty::mpeg::MpegFile::read_from(&mut file, as_written).unwrap().id3v2())
         }
         "wav" => {
             let read = lofty::iff::wav::WavFile::read_from(&mut file, Default::default());
@@ -888,7 +890,7 @@ fn an_edit_of_one_field_leaves_everything_else_as_it_was_and_where_it_was() {
         (set(|edit| edit.composer = text("Eve")), &["COMPOSER", "TCOM", "\u{a9}wrt"]),
         (
             set(|edit| edit.date = Change::Set(Date::parse("2011-01-02").unwrap())),
-            &["DATE", "YEAR", "TDRC", "\u{a9}day"],
+            &["DATE", "YEAR", "TDRC", "TYER", "TDAT", "\u{a9}day"],
         ),
         (
             set(|edit| edit.track_number = Change::Set(9)),
