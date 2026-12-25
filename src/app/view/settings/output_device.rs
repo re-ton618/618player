@@ -5,16 +5,14 @@ use nsh_base::{select, theme, SelectEntry, SelectItem};
 use nsh_core::prelude::*;
 
 use super::{CELL_PADDING, CHOSEN_TINT};
-use crate::app::output_device;
+use crate::app::output_device::{self, SYSTEM_DEFAULT};
 use crate::app::store::Store;
 use crate::app::Message;
 use crate::audio::Device;
 use crate::ui::{label_column_row, warning_strip};
 
 const DEVICE_TEXT_SIZE: f32 = 11.0;
-/// The system's default in the list, and the value it has there: no
-/// device's id is empty.
-const SYSTEM_DEFAULT: &str = "System default";
+/// The value of the system's default in the list: no device's id is empty.
 const NO_DEVICE: &str = "";
 /// The list: its rows, its inset above and below them, and the most of it
 /// shown before it scrolls; no narrower than a device's name is long.

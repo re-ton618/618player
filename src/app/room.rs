@@ -54,6 +54,8 @@ pub(super) mod kept;
 mod name;
 mod own;
 mod played;
+mod reacting;
+mod voting;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -70,9 +72,13 @@ use crate::library::received::{About, Received};
 use crate::library::{LibraryCommand, Lyrics, MOST_LINE, MOST_LINES, Track, TrackIdentity};
 use crate::names::shown as kept;
 use crate::platform::room::{
-    Command, Entered, Event, Heard, Invite, Member, Programme, Reply, Requested, Song, Timing,
-    MOST_LISTED, MOST_REQUESTS, MOST_TRACK,
+    Command, Entered, Event, Heard, Invite, Member, Programme, Reacted, Reaction, Reactions, Reply,
+    Requested, Song, Tally, Timing, MOST_LISTED, MOST_PLAYS, MOST_REACTED, MOST_REQUESTS, MOST_TRACK,
 };
+pub(super) use reacting::Badge;
+#[cfg(test)]
+pub(super) use reacting::test_badges;
+pub(super) use voting::Threshold;
 
 /// The tracks kept of what was played in the rooms this player was in, and
 /// the people a room's guests are told of.
@@ -110,6 +116,9 @@ const NOT_AN_INVITE: &str = "That is not a join code.";
 const NAMELESS: &str = "Someone";
 /// What this player is called where it is the one who asked for a track.
 const YOU: &str = "you";
+/// What is said of the track that plays in a room.
+const PLAYING: &str = "Playing";
+const PAUSED: &str = "Paused";
 const NO_SOUND: &str = "This room's host runs an older 618 Player: you see what plays, without \
                         sound.";
 const NOT_PLAYABLE: &str = "This track cannot be played here.";
@@ -145,6 +154,8 @@ pub(super) struct Person {
     /// Its player plays the room's sound: one from before rooms had any
     /// sees what plays, and hears nothing.
     pub(super) sound: bool,
+    /// Its player has its user vote on what plays.
+    pub(super) votes: bool,
     /// What the host lets it do about the queue.
     pub(super) queueing: Queueing,
 }
@@ -178,6 +189,7 @@ impl Programme {
             playing: self.playing.map(song),
             play: self.play,
             by: self.by.map(member),
+            votes: self.votes,
             people: self.people.into_iter().take(MOST_PEOPLE).map(member).collect(),
         }
     }
@@ -262,6 +274,13 @@ pub(super) enum Message {
         track: u32,
         read: Option<Box<Received>>,
     },
+    /// How many guests it takes to skip what plays in this player's rooms.
+    VotesChosen(Threshold),
+    /// The play of this number is to be skipped, says this guest, or is
+    /// not after all.
+    VotePressed { play: u64, skip: bool },
+    /// This reaction to the play of this number is added, or taken back.
+    ReactPressed { play: u64, reaction: Reaction },
     /// What is had from Mornye of what played ([`getting::update`]).
     Get(getting::Message),
     /// The room's track of this number was copied into the library, or
@@ -303,6 +322,10 @@ enum Place {
         /// The number of what plays among all that played in the room, and
         /// the listen of this player's it is ([`Self::play_of`]).
         play: Option<(u64, u64)>,
+        /// The last plays, and what everybody made of them.
+        plays: reacting::Plays,
+        /// The votes to skip the last of them.
+        votes: voting::Votes,
         /// The track whose cover the guests are shown, or will be once
         /// it is read; none while nothing plays.
         covered: Option<i64>,
@@ -353,6 +376,12 @@ struct Hearing {
     /// This player's own number in the room, when its host tells members
     /// by theirs.
     me: Option<u64>,
+    /// The host takes reactions to its last plays, of which this is the
+    /// last.
+    reacts: bool,
+    last_play: Option<u64>,
+    /// The play this player's user wants skipped: the one that is on.
+    voted: Option<u64>,
     /// The files the room sent, the first first.
     copies: Vec<Copy>,
     /// The tracks whose files are too long to be sent, and their bytes.
@@ -398,6 +427,12 @@ impl Hearing {
             _ => member.name.clone(),
         }
     }
+
+    /// Whether the host still takes reactions to `play`.
+    fn takes_reactions_to(&self, play: u64) -> bool {
+        let last = self.last_play.filter(|_| self.reacts && self.me.is_some());
+        last.and_then(|last| last.checked_sub(play)).is_some_and(|ago| ago < MOST_PLAYS as u64)
+    }
 }
 
 /// A track that played in a room this player was a guest of.
@@ -411,16 +446,32 @@ pub(super) struct Played {
     pub(super) by: Option<String>,
     /// How long it is, in milliseconds, once its file is gone that said so.
     long: Option<u64>,
+    /// The room's number of the time it played, while this player is in
+    /// that room: each has a row of its own, and its reactions with it.
+    play: Option<u64>,
+    /// What everybody made of it, by the host's last word.
+    reacted: Vec<Reacted>,
+    /// What this player's user makes of it, once it said so: that is on
+    /// its way to the host, whose word may be of before.
+    mine: Option<Reactions>,
 }
 
-/// A row of what played: the track, and what can be done with it.
+/// A row of a track a room plays or played, and what can be done with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Row {
     pub(super) key: u64,
     pub(super) song: Song,
     pub(super) by: Option<String>,
-    /// It plays in the room now.
-    pub(super) playing: bool,
+    /// What is said of it while it is what plays in the room.
+    pub(super) plays: Option<&'static str>,
+    /// The number of the play it can be reacted to by.
+    pub(super) reacts: Option<u64>,
+    pub(super) badges: Vec<Badge>,
+    /// The votes to skip it, while it is what plays and there can be any.
+    pub(super) votes: Option<Tally>,
+    /// The number of the play this guest can vote to skip, and whether it
+    /// did.
+    pub(super) skips: Option<(u64, bool)>,
     pub(super) cell: Cell,
     /// How far it is on its way from Mornye, once it was asked for.
     pub(super) got: Option<getting::Got>,
@@ -865,6 +916,8 @@ pub(super) struct State {
     played_changed: bool,
     /// Whether the guests of this player's rooms may keep what plays.
     keeping: bool,
+    /// How many of them it takes to skip what plays.
+    threshold: Threshold,
     /// Where kept tracks go: a folder in the library's first.
     keep_in: Option<PathBuf>,
     /// How late this device's output is, in milliseconds, as its user set
@@ -899,6 +952,7 @@ impl Default for State {
             getting: getting::State::default(),
             played_changed: false,
             keeping: false,
+            threshold: Threshold::default(),
             keep_in: None,
             delay_ms: 0,
             last_ticket: 0,
@@ -921,6 +975,9 @@ impl State {
             song,
             by: None,
             long: None,
+            play: None,
+            reacted: Vec::new(),
+            mine: None,
         });
         let played: Vec<Played> = played.collect();
         Self {
@@ -929,6 +986,7 @@ impl State {
             name,
             played,
             keeping: keeping::saved(),
+            threshold: voting::saved(),
             delay_ms: delay::saved(),
             own: own::saved(),
             ..Self::default()
@@ -961,6 +1019,11 @@ impl State {
     /// Whether the guests of this player's rooms may keep what plays.
     pub(super) fn keeping(&self) -> bool {
         self.keeping
+    }
+
+    /// How many guests it takes to skip what plays in this player's rooms.
+    pub(super) fn threshold(&self) -> Threshold {
+        self.threshold
     }
 
     /// Whether this player, a guest, plays its own copy of what a room
@@ -1268,6 +1331,11 @@ impl State {
         ticket > TICKETS
     }
 
+    /// What the engine has the room's track that is heard by.
+    pub(super) fn ticket(&self) -> Option<u64> {
+        Some(self.hearing()?.loaded?.ticket)
+    }
+
     /// Where what plays in the room is, in milliseconds, and how long it
     /// is, as the engine has it; where the host said, while it has not.
     pub(super) fn position_ms(&self) -> u64 {
@@ -1515,6 +1583,31 @@ impl State {
                     .collect();
                 return tracks.into_iter().flat_map(|track| self.keep(track)).collect();
             }
+            (Message::ReactPressed { play, reaction }, Place::Hosting { plays, .. }) => {
+                let Some(by) = plays.of(play) else {
+                    return Vec::new();
+                };
+                let me = Some(Member::HOST);
+                let member = Member {
+                    id: me,
+                    name: called(&self.name),
+                };
+                let reactions = reacting::of(by, me).toggled(reaction);
+                let told = plays.react(play, member, reactions);
+                return told
+                    .map(|by| Effect::Room(Command::Reacted { play, by }))
+                    .into_iter()
+                    .collect();
+            }
+            (Message::ReactPressed { play, reaction }, Place::Guest { hearing, .. }) => {
+                let row = self.played.iter_mut().find(|row| row.play == Some(play));
+                if let Some(row) = row.filter(|_| hearing.takes_reactions_to(play)) {
+                    let now = row.mine.unwrap_or_else(|| reacting::of(&row.reacted, hearing.me));
+                    let reactions = now.toggled(reaction);
+                    row.mine = Some(reactions);
+                    return vec![Effect::Room(Command::React { play, reactions })];
+                }
+            }
             (Message::ListenPressed, Place::Guest { hearing, .. }) => {
                 if hearing.sound && !hearing.tuned {
                     hearing.tuned = true;
@@ -1532,6 +1625,24 @@ impl State {
                     effects.push(Effect::Room(Command::Keeping(keeping)));
                 }
                 return effects;
+            }
+            (Message::VotesChosen(threshold), place) => {
+                if self.threshold == threshold {
+                    return Vec::new();
+                }
+                self.threshold = threshold;
+                // Where nobody votes, no vote is kept for later.
+                if let (Threshold::Off, Place::Hosting { votes, .. }) = (threshold, place) {
+                    *votes = voting::Votes::default();
+                }
+                return vec![Effect::SaveRoomVotes(threshold)];
+            }
+            (Message::VotePressed { play, skip }, Place::Guest { told, hearing, .. }) => {
+                let votes = told.votes.is_some() && hearing.me.is_some();
+                if votes && told.play == Some(play) {
+                    hearing.voted = skip.then_some(play);
+                    return vec![Effect::Room(Command::Vote { play, skip })];
+                }
             }
             // Heard from the next room on: this one was entered as it was.
             (Message::OwnChosen(own), _) => {
@@ -1625,6 +1736,8 @@ impl State {
                     guests: Vec::new(),
                     told: None,
                     play: None,
+                    plays: reacting::Plays::default(),
+                    votes: voting::Votes::default(),
                     covered: None,
                     carried: (None, None),
                     unsent: None,
@@ -1644,6 +1757,7 @@ impl State {
                     sound,
                     keeping,
                     me,
+                    reacts,
                 } = entered;
                 self.place = Place::Guest {
                     host: called(&kept(&host, MOST_NAME)),
@@ -1653,6 +1767,7 @@ impl State {
                         sound,
                         keeping,
                         me,
+                        reacts,
                         // The room takes the player over.
                         tuned: sound,
                         ..Hearing::default()
@@ -1665,7 +1780,12 @@ impl State {
                 return self.leave(Some(kept(&why, MOST_SAID)));
             }
             (
-                Heard::Asked { peer, name, sound },
+                Heard::Asked {
+                    peer,
+                    name,
+                    sound,
+                    votes,
+                },
                 Place::Hosting { asking, guests, .. },
             ) => {
                 let known = |known: &Person| known.id == peer;
@@ -1674,6 +1794,7 @@ impl State {
                         id: peer,
                         name: called(&kept(&name, MOST_NAME)),
                         sound,
+                        votes,
                         queueing: Queueing::No,
                     });
                     // The host may be looking elsewhere: it is to answer.
@@ -1798,25 +1919,105 @@ impl State {
                     *cover = None;
                 }
                 // Let in as what played last still plays, it is the same
-                // row; asked for by another, it is one more.
+                // row; asked for by another, or played again, it is one
+                // more.
                 let entering = *told == Programme::default();
                 *told = programme;
+                let play = told.play;
+                hearing.last_play = play.or(hearing.last_play);
+                hearing.voted = hearing.voted.filter(|_| told.votes.is_some());
+                hearing.voted = hearing.voted.filter(|&voted| Some(voted) == play);
                 let by = told.by.as_ref().map(|by| hearing.called(by));
                 // What plays joins what was played as it starts.
                 if let Some(song) = told.playing.clone() {
                     let song = self.shown(&song);
+                    let both = |last: &Played| play.zip(last.play);
+                    let again = |last: &Played| both(last).is_some_and(|(play, last)| play != last);
+                    // Its tags changed at the host's as it plays: it is
+                    // one play all the same, and what was made of it with
+                    // it.
+                    let same = |last: &Played| both(last).is_some_and(|(play, last)| play == last);
                     match self.played.first_mut() {
-                        Some(last) if last.song == song && (entering || last.by == by) => {
+                        Some(last)
+                            if same(last)
+                                || last.song == song
+                                    && (entering || last.by == by)
+                                    && !again(last) =>
+                        {
+                            if last.song != song {
+                                last.song = song;
+                                self.played_changed = true;
+                            }
                             last.by = by;
+                            last.play = play.or(last.play);
                         }
                         _ => {
                             self.last_played += 1;
                             let key = self.last_played;
-                            self.played.insert(0, Played { key, song, by, long: None });
+                            let played = Played {
+                                key,
+                                song,
+                                by,
+                                long: None,
+                                play,
+                                reacted: Vec::new(),
+                                mine: None,
+                            };
+                            self.played.insert(0, played);
                             self.played.truncate(MOST_PLAYED);
                             self.played_changed = true;
                         }
                     }
+                }
+            }
+            (
+                Heard::Reacted {
+                    peer,
+                    play,
+                    reactions,
+                },
+                Place::Hosting { guests, plays, .. },
+            ) => {
+                // Who it is, is the connection's word and not the guest's.
+                if let Some(guest) = guests.iter().find(|guest| guest.id == peer) {
+                    let member = Member {
+                        id: Some(peer),
+                        name: guest.name.clone(),
+                    };
+                    let told = plays.react(play, member, reactions);
+                    return told
+                        .map(|by| Effect::Room(Command::Reacted { play, by }))
+                        .into_iter()
+                        .collect();
+                }
+            }
+            (
+                Heard::Voted { peer, play, skip },
+                Place::Hosting {
+                    guests,
+                    told: Some(told),
+                    votes,
+                    ..
+                },
+            ) => {
+                // On what plays, and by who can: a vote that comes as the
+                // track changes is on none.
+                let guest = guests.iter().any(|guest| guest.id == peer && guest.votes);
+                if told.play == Some(play) && guest && self.threshold != Threshold::Off {
+                    votes.cast(peer, skip);
+                }
+            }
+            (Heard::Reactions { play, by }, Place::Guest { .. }) => {
+                let row = self.played.iter_mut().find(|row| row.play == Some(play));
+                if let Some(row) = row {
+                    let known = by.into_iter().take(MOST_REACTED).map(|reacted| Reacted {
+                        member: Member {
+                            id: reacted.member.id,
+                            name: called(&kept(&reacted.member.name, MOST_NAME)),
+                        },
+                        ..reacted
+                    });
+                    row.reacted = known.collect();
                 }
             }
             (Heard::Keeping(keeping), Place::Guest { hearing, .. }) => hearing.keeping = keeping,
@@ -2518,9 +2719,13 @@ impl State {
     /// host had not taken goes, and what was taken is done with as far as
     /// it came.
     fn gone(&mut self, peer: u64) -> Vec<Effect> {
-        let Place::Hosting { requests, .. } = &mut self.place else {
+        let Place::Hosting {
+            requests, votes, ..
+        } = &mut self.place
+        else {
             return Vec::new();
         };
+        votes.cast(peer, false);
         requests.retain(|asked| asked.peer != peer || asked.progress != Progress::Asked);
         let cut = |asked: &&mut Asked| asked.peer == peer && asked.progress == Progress::Taken;
         for asked in requests.iter_mut().filter(cut) {
@@ -2717,9 +2922,12 @@ impl State {
         self.place = Place::Outside;
         self.picking = None;
         self.said = said;
-        // Who asked for what goes with the room.
+        // Who asked for what, and what was made of it, goes with the room.
         for played in &mut self.played {
             played.by = None;
+            played.play = None;
+            played.reacted.clear();
+            played.mine = None;
         }
         if offered {
             vec![Effect::ClearRoomFiles(files::folder(self.session))]
@@ -2782,7 +2990,10 @@ impl State {
     /// ([`super::playback::State::listen`]): the next one, when it is
     /// another than the last.
     fn play_of(&mut self, listen: u64) -> Option<u64> {
-        let Place::Hosting { play, .. } = &mut self.place else {
+        let Place::Hosting {
+            play, plays, votes, ..
+        } = &mut self.place
+        else {
             return None;
         };
         match play {
@@ -2790,9 +3001,20 @@ impl State {
             _ => {
                 let number = play.map_or(1, |(_, number)| number + 1);
                 *play = Some((listen, number));
+                plays.begins(number);
+                *votes = voting::Votes::default();
                 Some(number)
             }
         }
+    }
+
+    /// How many of the guests that can vote want what plays skipped, and
+    /// how many it takes: none while nobody can.
+    fn tally(&self) -> Option<Tally> {
+        let Place::Hosting { guests, votes, .. } = &self.place else {
+            return None;
+        };
+        votes.tally(self.threshold, voters(guests))
     }
 
     /// Takes `track` to be the one whose cover the guests are shown, when
@@ -2931,6 +3153,7 @@ pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
         playing,
         play,
         by,
+        votes: play.and_then(|_| model.room.tally()),
         people: guests
             .map(|guest| Member {
                 id: Some(guest.id),
@@ -3180,6 +3403,15 @@ pub(super) fn showing(model: &Model) -> Option<&Song> {
 /// row a track, with what can be done with it.
 pub(super) fn rows(model: &Model) -> Vec<Row> {
     let playing = model.room.playing();
+    let me = model.room.hearing().and_then(|hearing| hearing.me);
+    let takes = |play| model.room.hearing().is_some_and(|hearing| hearing.takes_reactions_to(play));
+    let (votes, skips, voted) = match &model.room.place {
+        Place::Guest { told, hearing, .. } => {
+            let skips = told.play.filter(|_| told.votes.is_some() && hearing.me.is_some());
+            (told.votes.filter(|_| playing.is_some()), skips, hearing.voted)
+        }
+        _ => (None, None, None),
+    };
     let played = model.room.played().iter().zip(model.room.cells()).enumerate();
     let row = |(index, (played, cell)): (usize, (&Played, Cell))| {
         let got = model.room.getting.of(&played.song);
@@ -3187,7 +3419,11 @@ pub(super) fn rows(model: &Model) -> Vec<Row> {
             key: played.key,
             song: played.song.clone(),
             by: played.by.clone(),
-            playing: index == 0 && playing == Some(&played.song),
+            plays: (index == 0 && playing == Some(&played.song)).then_some(PLAYING),
+            reacts: played.play.filter(|&play| takes(play)),
+            badges: reacting::badges(&played.reacted, me, played.mine),
+            votes: votes.filter(|_| index == 0),
+            skips: played.play.filter(|&play| index == 0 && skips == Some(play)).map(|play| (play, voted == Some(play))),
             gets: getting::offered(model, &cell, got.as_ref()),
             got,
             cell,
@@ -3202,17 +3438,33 @@ pub(super) fn getting(model: &Model) -> bool {
     model.room.getting.under_way()
 }
 
-/// What the guests of the room this player hosts are told plays there, with
-/// the guest who asked for it; none while nothing plays, and to a player
-/// that hosts none.
-pub(super) fn hosted(model: &Model) -> Option<(Song, Option<String>)> {
-    match &model.room.place {
-        Place::Hosting { told: Some(told), .. } => {
-            let by = told.by.as_ref().map(|by| by.name.clone());
-            told.playing.clone().map(|song| (song, by))
-        }
-        _ => None,
-    }
+/// What plays in the room this player hosts, as its guests are told, with
+/// the guest who asked for it and what everybody made of it; none while
+/// nothing plays, and to a player that hosts none.
+pub(super) fn hosted(model: &Model) -> Option<Row> {
+    let Place::Hosting { told, plays, .. } = &model.room.place else {
+        return None;
+    };
+    let told = told.as_ref()?;
+    // Stopped, it is no play any more.
+    let play = told.play.and_then(|play| Some((play, plays.of(play)?)));
+    Some(Row {
+        // Another each time something plays: what is open over a row is
+        // about what it showed as it was opened.
+        key: play.map_or(0, |(play, _)| play),
+        song: told.playing.clone()?,
+        by: told.by.as_ref().map(|by| by.name.clone()),
+        plays: Some(if sounding(model) { PLAYING } else { PAUSED }),
+        reacts: play.map(|(play, _)| play),
+        badges: play.map_or_else(Vec::new, |(_, by)| {
+            reacting::badges(by, Some(Member::HOST), None)
+        }),
+        votes: told.votes,
+        skips: None,
+        cell: Cell::None,
+        got: None,
+        gets: false,
+    })
 }
 
 /// What the guest is called that asked for what the playback bar shows, in
@@ -3249,6 +3501,39 @@ pub(super) fn save_name(name: &str) {
 /// Keeps what played in the rooms this player was in for the next launch.
 pub(super) fn save_played(played: &[Song]) {
     played::save(played);
+}
+
+/// Whether the guests of the room this player hosts have voted what plays
+/// away, and there is something to skip to: with nothing after it, as soon
+/// as there is, by the votes there are then. Only while it sounds: paused
+/// by its user or for a phone call, it is skipped once it plays on, and
+/// what is not the track they voted on never is.
+pub(super) fn voted_out(model: &Model) -> bool {
+    let Place::Hosting {
+        guests,
+        play,
+        votes,
+        ..
+    } = &model.room.place
+    else {
+        return false;
+    };
+    let listen = model.playback.listen();
+    votes.pass(model.room.threshold, voters(guests))
+        && model.playback.transport() == Transport::Playing
+        && play.is_some_and(|(voted, _)| listen == Some(voted))
+        && model.queue.following(|id| model.can_play(id)).is_some()
+}
+
+/// How many of `guests` can vote.
+fn voters(guests: &[Person]) -> usize {
+    guests.iter().filter(|guest| guest.votes).count()
+}
+
+/// Keeps how many guests it takes to skip what plays in this player's
+/// rooms.
+pub(super) fn save_votes(threshold: Threshold) {
+    voting::save(threshold);
 }
 
 /// Keeps whether the guests of this player's rooms may keep what plays.
@@ -3357,6 +3642,7 @@ pub(super) mod tests {
             peer,
             name: name.to_owned(),
             sound: true,
+            votes: true,
         }
     }
 
@@ -3393,6 +3679,7 @@ pub(super) mod tests {
             play: None,
             by: None,
             people: people.iter().map(|name| Member::unnumbered(name)).collect(),
+            votes: None,
         }
     }
 
@@ -3693,6 +3980,265 @@ pub(super) mod tests {
         assert!(room.played().is_empty());
     }
 
+    /// A model that hosts a room with Ada (1) and Bo (2) in it, whose track
+    /// `play` plays.
+    fn hosts(play: u64) -> Model {
+        let mut model = Model {
+            room: hosting(),
+            ..Model::default()
+        };
+        for (peer, name) in [(1, "Ada"), (2, "Bo")] {
+            hear(&mut model.room, asked(peer, name));
+            let _ = model.room.update(Message::AcceptPressed(peer));
+        }
+        plays(&mut model, play);
+        model
+    }
+
+    /// The host's next listen begins, and its guests are told.
+    fn plays(model: &mut Model, listen: u64) {
+        let play = model.room.play_of(listen);
+        let _ = model.room.tell(Programme {
+            play,
+            ..programme("One", &["Ada", "Bo"])
+        });
+    }
+
+    fn badges_of(row: &Row) -> Vec<(Reaction, String, bool)> {
+        let badges = row.badges.iter();
+        badges.map(|badge| (badge.reaction, badge.says(), badge.mine)).collect()
+    }
+
+    fn one(reaction: Reaction) -> Reactions {
+        Reactions::default().toggled(reaction)
+    }
+
+    #[test]
+    fn a_host_takes_what_everybody_makes_of_its_last_plays_and_tells_the_whole_of_it() {
+        let mut model = hosts(1);
+        let react = |model: &mut Model, peer, play, reactions| {
+            let reacted = Heard::Reacted { peer, play, reactions };
+            let effects = model.room.update(linked(model.room.session, reacted));
+            match &effects[..] {
+                [] => None,
+                [Effect::Room(Command::Reacted { play, by })] => {
+                    let who = by.iter().map(|reacted| (reacted.member.id, reacted.reactions));
+                    Some((*play, who.collect::<Vec<_>>()))
+                }
+                other => panic!("not told: {other:?}"),
+            }
+        };
+        let (fire, love) = (one(Reaction::Fire), one(Reaction::Love));
+        let press = |play, reaction| Message::ReactPressed { play, reaction };
+        assert_eq!(hosted(&model).unwrap().reacts, Some(1));
+
+        // Each once, however often it is said; the host's own among them.
+        assert_eq!(react(&mut model, 1, 1, fire), Some((1, vec![(Some(1), fire)])));
+        assert_eq!(react(&mut model, 1, 1, fire), None);
+        let effects = model.room.update(press(1, Reaction::Fire));
+        let [Effect::Room(Command::Reacted { play: 1, by })] = &effects[..] else {
+            panic!("not told: {effects:?}");
+        };
+        assert_eq!(by[1].member, Member { id: Some(Member::HOST), name: NAMELESS.to_owned() });
+        let both = fire.toggled(Reaction::Love);
+        let _ = react(&mut model, 2, 1, both);
+        let row = hosted(&model).unwrap();
+        let shown = [
+            (Reaction::Love, "Bo".to_owned(), false),
+            (Reaction::Fire, "You, Ada and Bo".to_owned(), true),
+        ];
+        assert_eq!(badges_of(&row), shown);
+        // Taken back, by a press and by a guest; and nobody who is not in
+        // the room is heard.
+        let _ = model.room.update(press(1, Reaction::Fire));
+        assert_eq!(react(&mut model, 2, 1, Reactions::default()), Some((1, vec![(Some(1), fire)])));
+        assert_eq!(react(&mut model, 9, 1, fire), None);
+
+        // Who leaves stays on what it reacted to.
+        hear(&mut model.room, Heard::Left(1));
+        assert_eq!(badges_of(&hosted(&model).unwrap()), [(Reaction::Fire, "Ada".to_owned(), false)]);
+
+        // The same track again is another play, with none of them; what
+        // comes just after the change still counts for its own.
+        plays(&mut model, 2);
+        assert_eq!(badges_of(&hosted(&model).unwrap()), []);
+        let late = react(&mut model, 2, 1, love);
+        assert_eq!(late, Some((1, vec![(Some(1), fire), (Some(2), love)])));
+        assert_ne!(hosted(&model).unwrap().key, row.key);
+        assert_eq!(badges_of(&hosted(&model).unwrap()), []);
+        // Not for one that never was, nor for one long gone.
+        assert_eq!(react(&mut model, 2, 3, love), None);
+        for listen in 3..=MOST_PLAYS as u64 + 1 {
+            plays(&mut model, listen);
+        }
+        assert_eq!(react(&mut model, 2, 1, fire), None);
+        assert!(react(&mut model, 2, 2, fire).is_some());
+
+        // No more people than are told of.
+        for peer in 10..10 + MOST_REACTED as u64 + 5 {
+            hear(&mut model.room, asked(peer, "Eve"));
+            let _ = model.room.update(Message::AcceptPressed(peer));
+            let _ = react(&mut model, peer, 2, love);
+            hear(&mut model.room, Heard::Left(peer));
+        }
+        let (_, who) = react(&mut model, 2, 2, love).unwrap();
+        assert_eq!(who.len(), MOST_REACTED);
+
+        // Stopped, it is no play; and a room that is left takes nothing.
+        let _ = model.room.tell(programme("One", &[]));
+        let row = hosted(&model).unwrap();
+        assert_eq!((row.reacts, badges_of(&row)), (None, Vec::new()));
+        let _ = model.room.update(Message::LeavePressed);
+        assert_eq!(model.room.update(press(2, Reaction::Fire)), []);
+    }
+
+    #[test]
+    fn a_guest_reacts_to_a_play_and_sees_what_everybody_made_of_each() {
+        let mut model = Model {
+            room: guest(),
+            ..Model::default()
+        };
+        let told = |play| {
+            Heard::Told(Programme {
+                play: Some(play),
+                ..programme("One", &["Ada", "Bo"])
+            })
+        };
+        let by = |id, name: &str, reactions| Reacted {
+            member: Member {
+                id: Some(id),
+                name: name.to_owned(),
+            },
+            reactions,
+        };
+        let (fire, love) = (one(Reaction::Fire), one(Reaction::Love));
+        let sends = |play, reactions| [Effect::Room(Command::React { play, reactions })];
+        let press = |play, reaction| Message::ReactPressed { play, reaction };
+        let shown = |model: &Model| rows(model).iter().map(badges_of).collect::<Vec<_>>();
+        hear(&mut model.room, told(5));
+        assert_eq!(rows(&model)[0].reacts, Some(5));
+
+        // Shown at once; pressed again before the host said anything of
+        // it, neither press is lost.
+        assert_eq!(model.room.update(press(5, Reaction::Fire)), sends(5, fire));
+        assert_eq!(shown(&model), [[(Reaction::Fire, "You".to_owned(), true)]]);
+        let both = fire.toggled(Reaction::Love);
+        assert_eq!(model.room.update(press(5, Reaction::Love)), sends(5, both));
+        // The host's word of the first press does not take the second back.
+        let everybody = vec![by(2, "Bo", fire), by(1, "Ada", fire)];
+        hear(&mut model.room, Heard::Reactions { play: 5, by: everybody });
+        let now = [
+            (Reaction::Love, "You".to_owned(), true),
+            (Reaction::Fire, "You and Bo".to_owned(), true),
+        ];
+        assert_eq!(shown(&model), [now.to_vec()]);
+
+        // Its tags changed as it plays, it is the same row, under its new
+        // name: what is pressed is added to what the user said before.
+        let renamed = Programme {
+            play: Some(5),
+            ..programme("One (Live)", &["Ada", "Bo"])
+        };
+        hear(&mut model.room, Heard::Told(renamed));
+        assert_eq!((shown(&model), rows(&model)[0].song.title.as_str()), (vec![now.to_vec()], "One (Live)"));
+        let more = both.toggled(Reaction::Like);
+        assert_eq!(model.room.update(press(5, Reaction::Like)), sends(5, more));
+        assert_eq!(model.room.update(press(5, Reaction::Like)), sends(5, both));
+
+        // The same track played again by the same one is a row of its own,
+        // with reactions of its own; one that comes late is the first's.
+        hear(&mut model.room, told(6));
+        assert_eq!(shown(&model), [Vec::new(), now.to_vec()]);
+        hear(&mut model.room, Heard::Reactions { play: 5, by: vec![by(2, "\u{202e}Bo\n", love)] });
+        let late = vec![(Reaction::Love, "You and Bo".to_owned(), true), (Reaction::Fire, "You".to_owned(), true)];
+        assert_eq!(shown(&model), [Vec::new(), late]);
+        // Of a play it has no row of, nothing comes.
+        hear(&mut model.room, Heard::Reactions { play: 99, by: vec![by(2, "Bo", love)] });
+        assert_eq!(shown(&model)[0], []);
+        assert_eq!(model.room.update(press(99, Reaction::Fire)), []);
+
+        // A row the host takes no more for is shown, and not pressed.
+        hear(&mut model.room, told(5 + MOST_PLAYS as u64));
+        let last = rows(&model).pop().unwrap();
+        assert_eq!((last.reacts, last.badges.len()), (None, 2));
+        assert_eq!(model.room.update(press(5, Reaction::Fire)), []);
+        assert_eq!(rows(&model)[1].reacts, Some(6));
+
+        // It goes with the room.
+        hear(&mut model.room, Heard::Ended("The host closed the room.".to_owned()));
+        assert!(rows(&model).iter().all(|row| row.badges.is_empty() && row.reacts.is_none()));
+    }
+
+    #[test]
+    fn a_guest_votes_on_what_plays_and_sees_how_many_do() {
+        let mut model = Model {
+            room: guest(),
+            ..Model::default()
+        };
+        let told = |play, votes: Option<(u32, u32)>| {
+            Heard::Told(Programme {
+                play: Some(play),
+                votes: votes.map(|(has, needs)| Tally { has, needs }),
+                ..programme("One", &["Ada", "Bo"])
+            })
+        };
+        let press = |play, skip| Message::VotePressed { play, skip };
+        let sends = |play, skip| [Effect::Room(Command::Vote { play, skip })];
+        let first = |model: &Model| {
+            let row = rows(model).remove(0);
+            (row.skips, row.votes.map(|votes| (votes.has, votes.needs)))
+        };
+        // By a host whose guests do not vote, or from before they could.
+        hear(&mut model.room, told(5, None));
+        assert_eq!(first(&model), (None, None));
+        assert_eq!(model.room.update(press(5, true)), []);
+
+        hear(&mut model.room, told(5, Some((0, 2))));
+        assert_eq!(first(&model), (Some((5, false)), Some((0, 2))));
+        assert_eq!(model.room.update(press(4, true)), []);
+        assert_eq!(model.room.update(press(5, true)), sends(5, true));
+        assert_eq!(first(&model).0, Some((5, true)));
+        hear(&mut model.room, told(5, Some((1, 2))));
+        assert_eq!(first(&model), (Some((5, true)), Some((1, 2))));
+        assert_eq!(model.room.update(press(5, false)), sends(5, false));
+        assert_eq!(first(&model).0, Some((5, false)));
+
+        // Only what plays is voted on, and the vote goes with it.
+        let _ = model.room.update(press(5, true));
+        hear(&mut model.room, told(6, Some((0, 2))));
+        assert_eq!(first(&model), (Some((6, false)), Some((0, 2))));
+        let before = rows(&model).remove(1);
+        assert_eq!((before.skips, before.votes), (None, None));
+        // Turned off and on, the host knows of none.
+        let _ = model.room.update(press(6, true));
+        hear(&mut model.room, told(6, None));
+        hear(&mut model.room, told(6, Some((0, 2))));
+        assert_eq!(first(&model).0, Some((6, false)));
+    }
+
+    #[test]
+    fn a_host_from_before_reactions_is_told_none_and_offers_none() {
+        let mut model = Model::default();
+        let _ = model.room.update(Message::JoinPressed(invite().to_string()));
+        let entered = Entered {
+            reacts: false,
+            ..Entered::test("Studio")
+        };
+        hear(&mut model.room, Heard::Joined(Ok(entered)));
+        let told = Programme {
+            play: Some(5),
+            ..programme("One", &["Ada"])
+        };
+        hear(&mut model.room, Heard::Told(told));
+        assert_eq!(rows(&model)[0].reacts, None);
+        let press = Message::ReactPressed {
+            play: 5,
+            reaction: Reaction::Fire,
+        };
+        assert_eq!(model.room.update(press), []);
+        assert!(rows(&model)[0].badges.is_empty());
+    }
+
     #[test]
     fn a_row_of_what_played_is_the_same_one_as_others_come_over_it() {
         let mut model = Model {
@@ -3701,7 +4247,7 @@ pub(super) mod tests {
         };
         let shown = |model: &Model| -> Vec<(u64, String, bool)> {
             let rows = rows(model).into_iter();
-            rows.map(|row| (row.key, row.song.title, row.playing)).collect()
+            rows.map(|row| (row.key, row.song.title, row.plays.is_some())).collect()
         };
         let row = |key, title: &str, playing| (key, title.to_owned(), playing);
         hear(&mut model.room, Heard::Told(programme("One", &[])));
@@ -4550,6 +5096,7 @@ pub(super) mod tests {
             peer: 1,
             name: "Ada".to_owned(),
             sound: false,
+            votes: false,
         };
         hear(&mut room, silent);
         assert!(!room.asking()[0].sound);

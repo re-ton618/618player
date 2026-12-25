@@ -23,6 +23,10 @@ pub(crate) enum SortColumn {
     Format,
     /// How finely the file holds its sound ([`Track::quality`]).
     Quality,
+    /// Whether the track is a favourite.
+    Favourite,
+    /// How many stars the user gave the track.
+    Rating,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +163,20 @@ fn compare_tracks(
         // Lossy under lossless, each by its own figure; then by bitrate.
         SortColumn::Quality => compare_optional(left.quality(), right.quality(), direction)
             .then_with(|| direction.apply(left.bitrate_kbps.cmp(&right.bitrate_kbps))),
+        // The favourites first either way, by title.
+        SortColumn::Favourite => {
+            let (left_is, right_is) = (left.opinion.favourite.value, right.opinion.favourite.value);
+            right_is
+                .cmp(&left_is)
+                .then_with(|| direction.apply(left.title_key().cmp(right.title_key())))
+        }
+        // Of as many stars, by title; the unrated last either way.
+        SortColumn::Rating => compare_optional(
+            left.opinion.rating.value,
+            right.opinion.rating.value,
+            direction,
+        )
+        .then_with(|| left.title_key().cmp(right.title_key())),
     }
 }
 
@@ -320,6 +338,37 @@ mod tests {
             matching_track_indices(&tracks, "", SortColumn::Year, SortDirection::Descending),
             vec![1, 2, 0]
         );
+    }
+
+    #[test]
+    fn unrated_songs_sort_last_and_favourites_first_in_both_directions() {
+        use crate::library::Rating;
+
+        let said = |id, title, stars, favourite| {
+            let mut track = track(id, title, None, None);
+            track.opinion.rating.value = Rating::of(stars);
+            track.opinion.favourite.value = favourite;
+            track
+        };
+        let tracks = [
+            said(1, "Delta", 0, true),
+            said(2, "Charlie", 5, false),
+            said(3, "Bravo", 1, true),
+            said(4, "Alpha", 0, false),
+            said(5, "Echo", 1, false),
+        ];
+        let sorted = |column, direction| {
+            ids(
+                &tracks,
+                matching_track_indices(&tracks, "", column, direction),
+            )
+        };
+
+        let (up, down) = (SortDirection::Ascending, SortDirection::Descending);
+        assert_eq!(sorted(SortColumn::Rating, up), [3, 5, 2, 4, 1]);
+        assert_eq!(sorted(SortColumn::Rating, down), [2, 3, 5, 4, 1]);
+        assert_eq!(sorted(SortColumn::Favourite, up), [3, 1, 4, 2, 5]);
+        assert_eq!(sorted(SortColumn::Favourite, down), [1, 3, 5, 2, 4]);
     }
 
     #[test]

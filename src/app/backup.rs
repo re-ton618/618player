@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::{
-    albums, artists, dates, deletion, equalizer, keybinds, leveling, lists, tabs, volume_style,
+    albums, artists, crossfade, dates, deletion, equalizer, keybinds, leveling, lists, tabs, volume_style,
 };
 use crate::library::{Leveling, Moment};
 
@@ -71,7 +71,7 @@ struct File {
 /// whether debug information is collected, and whether lyrics are looked up
 /// online: only its own switch says that what plays may be sent, so that
 /// nothing taken up here turns it on.
-const FILES: [File; 20] = [
+const FILES: [File; 23] = [
     File {
         name: "theme-v1.txt",
         shared: true,
@@ -90,6 +90,10 @@ const FILES: [File; 20] = [
     },
     File {
         name: "waveform-v1.txt",
+        shared: true,
+    },
+    File {
+        name: "quality-box-v1.txt",
         shared: true,
     },
     File {
@@ -118,6 +122,10 @@ const FILES: [File; 20] = [
     },
     File {
         name: "leveling-v1.txt",
+        shared: true,
+    },
+    File {
+        name: "crossfade-v1.txt",
         shared: true,
     },
     File {
@@ -150,6 +158,10 @@ const FILES: [File; 20] = [
     },
     File {
         name: "room-own-v1.txt",
+        shared: false,
+    },
+    File {
+        name: "room-votes-v1.txt",
         shared: false,
     },
 ];
@@ -207,8 +219,10 @@ pub(super) struct Restored {
     pub(super) deletion: deletion::Mode,
     pub(super) volume_style: volume_style::Style,
     pub(super) waveform: bool,
+    pub(super) quality_box: bool,
     pub(super) equalizer: equalizer::State,
     pub(super) leveling: Leveling,
+    pub(super) crossfade: u8,
     pub(super) listen_percent: u8,
     pub(super) albums: albums::Preferences,
     pub(super) artists: artists::Preferences,
@@ -361,8 +375,10 @@ pub(super) fn take_up(bundle: &Bundle) -> Result<Restored, String> {
         deletion: deletion::saved(),
         volume_style: volume_style::saved(),
         waveform: super::waveform::saved(),
+        quality_box: super::quality::saved(),
         equalizer: equalizer::saved(),
         leveling: leveling::saved(),
+        crossfade: crossfade::saved(),
         listen_percent: super::listening::saved(),
         albums: albums::saved(),
         artists: artists::saved(),
@@ -560,6 +576,7 @@ mod tests {
             ("room-delay-v1.txt", "618player-room-delay-v1\nmilliseconds=150\n"),
             ("room-keeping-v1.txt", "618player-room-keeping-v1\nguests=listen\n"),
             ("room-own-v1.txt", "618player-room-own-v1\nplays=host\n"),
+            ("room-votes-v1.txt", "618player-room-votes-v1\nskip=one\n"),
         ];
         for (name, contents) in rooms {
             fs::write(home.path().join(name), contents).unwrap();

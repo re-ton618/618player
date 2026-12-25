@@ -9,6 +9,8 @@ use nsh_base::{button, theme, ButtonElement};
 use nsh_core::prelude::*;
 
 use super::split::Split;
+use crate::app::selection;
+use crate::app::store::store;
 use crate::app::tabs::Kind;
 use crate::ui::Icon;
 
@@ -77,11 +79,28 @@ impl Pages {
 /// page shows and the tab group has the room, the system's back button
 /// goes back too.
 pub(super) fn back_bar(pages: Pages, kind: Kind, index: &'static str) -> View {
-    on_back_press(move || pages.split.get_untracked() == Split::Upper && pages.back(kind));
+    bar(pages, kind, index.into(), move || pages.back(kind))
+}
+
+/// The bar over a page of `kind`'s tab: [`back_bar`]'s, which goes back to
+/// `index` by `on_back`; that is false when there was nowhere to go. A name
+/// too long for the bar is cut.
+pub(super) fn bar(
+    pages: Pages,
+    kind: Kind,
+    index: SharedString,
+    on_back: impl Fn() -> bool + Copy + 'static,
+) -> View {
+    let store = store();
+    // What is selected on the page is let go first.
+    on_back_press(move || {
+        pages.split.get_untracked() == Split::Upper && (selection::leave(store, kind) || on_back())
+    });
 
     let back: ButtonElement = button()
         .h_full()
-        .flex_shrink_0()
+        .flex_shrink(1.0)
+        .min_w(px(0.0))
         .flex_row()
         .items_center()
         .gap(px(BACK_GAP))
@@ -95,7 +114,8 @@ pub(super) fn back_bar(pages: Pages, kind: Kind, index: &'static str) -> View {
         .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
         .accessibility_label(format!("Back to {index}"))
         .on_press(move || {
-            pages.back(kind);
+            selection::leave(store, kind);
+            on_back();
         })
         .child(
             Icon::Back
@@ -104,6 +124,8 @@ pub(super) fn back_bar(pages: Pages, kind: Kind, index: &'static str) -> View {
         )
         .child(
             text(format!("Back to {index}"))
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .text_size(px(BACK_TEXT_SIZE))
                 .number_of_lines(1)
                 .text_color(move || theme().foreground),
@@ -124,12 +146,14 @@ pub(super) fn back_bar(pages: Pages, kind: Kind, index: &'static str) -> View {
 /// A row of an index, with its bottom line: `name` over `detail`, muted,
 /// both whole however long, and the chevron that says a press opens its
 /// page.
-pub(super) fn index_row(
+pub(super) fn index_row<M>(
     name: SharedString,
     detail: SharedString,
-    on_press: impl Fn() + 'static,
-) -> ButtonElement {
-    button()
+    on_press: impl IntoListener<PressEvent, M>,
+) -> View {
+    // A view rather than a button, whose press does not tell its clicks.
+    view()
+        .role(AccessibilityRole::Button)
         .w_full()
         .min_h(px(ROW_MIN_HEIGHT))
         .flex_shrink_0()
@@ -144,7 +168,7 @@ pub(super) fn index_row(
         .hover(|s| s.bg(move || theme().card))
         .active(|s| s.bg(move || theme().border))
         .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
-        .accessibility_label(format!("{name}, {detail}"))
+        .label(format!("{name}, {detail}"))
         .on_press(on_press)
         .child(
             view()

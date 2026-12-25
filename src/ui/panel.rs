@@ -33,6 +33,18 @@ pub(crate) fn window_panel(
     most: (f32, f32),
     content: impl FnOnce(PanelFit) -> View,
 ) -> impl IntoElement {
+    window_panel_leaving(labels, close, close, most, content)
+}
+
+/// A [`window_panel`] that Escape, and a phone's Back, `leave` rather than
+/// close: there may be something in it to leave first.
+pub(crate) fn window_panel_leaving(
+    labels: (&'static str, &'static str),
+    leave: impl Fn() + Copy + 'static,
+    close: impl Fn() + Copy + 'static,
+    most: (f32, f32),
+    content: impl FnOnce(PanelFit) -> View,
+) -> impl IntoElement {
     let (label, close_label) = labels;
     let (most_across, most_down) = most;
     // The room the window has, once it is laid out.
@@ -58,7 +70,7 @@ pub(crate) fn window_panel(
     dialog()
         .animation(ModalAnimation::Fade)
         .label(label)
-        .on_cancel(close)
+        .on_cancel(leave)
         .child(
             view()
                 .flex_1()

@@ -15,13 +15,14 @@ use super::track_rows::row_height;
 use super::BAR_ICON_SIZE;
 use crate::app::albums::{Size, Summary, Tile};
 use crate::app::listing::Listing;
+use crate::app::selection::leave_or;
 use crate::app::store::{store, Store};
 use crate::app::thumbnails::Source;
-use crate::app::{tag_editor, Message};
+use crate::app::{tag_editor, Layout, Message};
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
-    caption, chrome_button, menu_divider, menu_row, strip, subject_menu, window_panel, Icon,
-    PanelFit, Tone, SHOW_IN_FOLDER,
+    caption, chrome_button, menu_divider, menu_row, strip, subject_menu,
+    window_panel_leaving, Icon, PanelFit, Tone, SHOW_IN_FOLDER,
 };
 
 /// The block under a tile's cover: the album's name over who is on it,
@@ -50,7 +51,8 @@ pub(super) const HEADER_PADDING_Y: f32 = 14.0;
 pub(super) const CLOSE_CELL_SIZE: f32 = 32.0;
 pub(super) const NAME_TEXT_SIZE: f32 = 20.0;
 pub(super) const ARTIST_TEXT_SIZE: f32 = 12.0;
-pub(super) const STAT_GAP: f32 = 28.0;
+const STAT_GAP: f32 = 28.0;
+const STAT_GAP_ON_A_PHONE: f32 = 12.0;
 const STAT_TEXT_SIZE: f32 = 12.0;
 const TAG_TEXT_SIZE: f32 = 9.0;
 const TAG_LETTER_SPACING: f32 = 0.8;
@@ -246,8 +248,7 @@ fn tile(store: Store, at: Position, side: Memo<f32>, columns: Memo<u32>) -> impl
                     ask(&Message::ShowAlbumInFolderPressed)
                 }))
             })
-            // The tags its tracks share: no list selects several tracks, so
-            // an album or a playlist is what several are edited by.
+            // The tags its tracks share.
             .when(tag_editor::OFFERED, |menu| {
                 menu.child(menu_row("Edit Tags\u{2026}", move || {
                     ask(&|album| Message::TagEditor(tag_editor::Message::AlbumPressed(album)))
@@ -309,7 +310,9 @@ pub(super) fn overlay(
             .child(header)
             .child(track_list(listing))
     };
-    window_panel(labels, close, most, panel)
+    // Escape and a phone's Back let go of what is selected first.
+    let cancel = move || leave_or(store, listing, close);
+    window_panel_leaving(labels, cancel, close, most, panel)
 }
 
 /// What the open album tells of itself, on `card` with its bottom line:
@@ -348,11 +351,7 @@ fn header(store: Store, close: impl Fn() + Copy + 'static) -> View {
                 .number_of_lines(1)
                 .text_color(move || theme().muted_foreground),
         );
-    let stats = view()
-        .w_full()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(STAT_GAP))
+    let stats = stats_row()
         .child(stat(
             "TRACKS",
             read(|summary| summary.tracks.to_string().into()),
@@ -454,6 +453,22 @@ pub(super) fn tag(label: &'static str) -> Text {
     caption(label, TAG_TEXT_SIZE)
         .letter_spacing(AbsoluteLength::from(px(TAG_LETTER_SPACING)))
         .text_color(move || theme().muted_foreground)
+}
+
+/// The row of [`stat`]s of a panel's header, always one line of them: the
+/// header has no height for a second. They stand closer on a phone, where
+/// the width left beside the cover holds four only so, and with the room
+/// under the cell that closes the panel, which is no lower than itself.
+pub(super) fn stats_row() -> View {
+    let (gap, under) = match Layout::current() {
+        Layout::Desktop => (STAT_GAP, 0.0),
+        Layout::Mobile => (STAT_GAP_ON_A_PHONE, CLOSE_CELL_SIZE),
+    };
+    view()
+        .flex_row()
+        .overflow_hidden()
+        .gap(px(gap))
+        .mr(px(-under))
 }
 
 /// A figure of the header: its tag over it.

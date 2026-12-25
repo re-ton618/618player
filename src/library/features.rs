@@ -1,5 +1,5 @@
 //! What the analysis told of each track, kept in the library database in
-//! a table of its own ([`super::migrations`], step 5), and what goes with
+//! a table of its own ([`super::migrations`]), and what goes with
 //! it there: whether the user paused the analysis, and the mixes made
 //! for the day.
 //!

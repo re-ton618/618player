@@ -75,7 +75,7 @@ impl Category {
                 "Shuffle, repeat, the volume, ReplayGain, and when a track counts as played."
             }
             Self::Playback => {
-                "Shuffle, repeat, the output, ReplayGain, and when a track counts as played."
+                "Shuffle, repeat, the output, ReplayGain, crossfade, and when a track counts as played."
             }
             Self::Lists => "How rows and dates read, and the columns of each list.",
             Self::Albums => "Cover size and order of the albums, and the open album's cover.",

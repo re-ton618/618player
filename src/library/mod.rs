@@ -23,6 +23,7 @@ mod lyrics;
 pub(crate) mod m3u;
 mod metadata;
 mod migrations;
+mod opinion;
 /// The day's mixes, made of the library, the listens and the analysis.
 pub(crate) mod mixes;
 pub(crate) mod received;
@@ -58,6 +59,9 @@ pub(crate) use leveling::{Gains, Leveling};
 pub(crate) use listens::{Listen, ListenEnd, Moment};
 pub(crate) use scanner::{is_supported_audio, modified_ns};
 pub(crate) use mixes::{Awaited, Mix, Mixes, Rule};
+pub(crate) use opinion::{Opinion, Rating};
+#[cfg(test)]
+pub(crate) use opinion::Said;
 pub(crate) use search::Search;
 pub(crate) use service::Library;
 pub(crate) use stats::{Bar, Entry, Period, Report};
@@ -116,12 +120,15 @@ pub(crate) enum LibraryCommand {
     },
     RemoveFromPlaylist {
         playlist: i64,
-        track: i64,
+        tracks: Vec<i64>,
     },
     /// What is known of a listen: while it is under way, and when it ends.
     /// The first word of it that says it counted counts a play of its
     /// track.
     RecordListen(Listen),
+    /// Keeps what the user said of these tracks, each of the two (a
+    /// favourite, the rating) where it is the later word.
+    KeepOpinions(Vec<(i64, Opinion)>),
     /// Works out the listening stats of the period, told back as
     /// [`LibraryEvent::Stats`].
     Stats(Period),
@@ -183,7 +190,19 @@ pub(crate) enum LibraryCommand {
     /// meanwhile: [`LibraryEvent::TagsWriting`] tells how far it is. Told
     /// back as [`LibraryEvent::TagsWritten`], after the tracks that were
     /// written are told as changed. Their tags are read again at once.
-    WriteTags(Vec<TagEdit>),
+    /// What takes them back is kept until the next of these, or until it
+    /// is forgotten.
+    WriteTags { ticket: u64, edits: Vec<TagEdit> },
+    /// Gives the files the write `of` wrote back the tags they had, but
+    /// for those of the tracks in `leave`: a write like any other, told
+    /// back as one, under a ticket of its own.
+    UndoTags {
+        ticket: u64,
+        of: u64,
+        leave: Vec<i64>,
+    },
+    /// What takes back this write is not asked for any more.
+    ForgetTagUndo(u64),
     /// Looks for what was kept of looking up the lyrics of this track, told
     /// back as [`LibraryEvent::LyricsLookup`].
     FindLyricsLookup(i64),
@@ -203,7 +222,7 @@ pub(crate) struct TagEdit {
     pub(crate) edit: tag_writer::Edit,
 }
 
-/// What became of one [`TagEdit`].
+/// What became of one [`TagEdit`], or of taking one back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TagsWritten {
     pub(crate) track: i64,
@@ -228,6 +247,9 @@ pub(crate) enum LibraryEvent {
     Changed(Vec<Track>),
     /// Tracks whose tags were just read.
     MetadataBatch(Vec<Track>),
+    /// What is thought of these tracks now, for another reason than the
+    /// app having said it of them: copies of a song were merged.
+    Opinions(Vec<(i64, Opinion)>),
     /// Every playlist, by name: at once, and whenever one changes.
     Playlists(Vec<Playlist>),
     /// The playlist of a [`LibraryCommand::ImportPlaylist`] was made, or why
@@ -266,12 +288,22 @@ pub(crate) enum LibraryEvent {
     Scan(Scan),
     /// The mixes of the day that was asked for.
     Mixes(Box<Mixes>),
-    /// How far the writing of a [`LibraryCommand::WriteTags`] is, after
-    /// each of its files: how many are done, of how many.
-    TagsWriting { done: usize, total: usize },
-    /// What became of every edit of a [`LibraryCommand::WriteTags`], in
-    /// the order they were asked.
-    TagsWritten(Vec<TagsWritten>),
+    /// How far a [`LibraryCommand::WriteTags`] or a
+    /// [`LibraryCommand::UndoTags`] is, after each of its files: how many
+    /// are done, of how many.
+    TagsWriting {
+        ticket: u64,
+        done: usize,
+        total: usize,
+    },
+    /// What became of every file of one of them, in the order they were
+    /// written.
+    TagsWritten {
+        ticket: u64,
+        written: Vec<TagsWritten>,
+        /// All that was written can be taken back.
+        undoable: bool,
+    },
     /// What was kept of looking up the lyrics of a track, or none.
     LyricsLookup {
         track: i64,

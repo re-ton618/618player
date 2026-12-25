@@ -17,6 +17,12 @@ const TO_TRASH: &str = if cfg!(windows) {
     "Move to Trash"
 };
 
+const TO_TRASH_ASKING: &str = if cfg!(windows) {
+    "Move to Recycle Bin\u{2026}"
+} else {
+    "Move to Trash\u{2026}"
+};
+
 /// Where a file the user deletes goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Mode {
@@ -50,17 +56,57 @@ impl Mode {
         }
     }
 
-    /// What a track's menu offers: the move to the trash, or the deletion
-    /// that asks first.
+    /// What the question before it is answered with.
+    pub(super) const fn verb(self) -> &'static str {
+        match self {
+            Self::Trash => "Move",
+            Self::Permanent => "Delete",
+        }
+    }
+
+    /// What the menu of so many songs offers for their files: the move to
+    /// the trash, or the deletion for good, which asks first, as either
+    /// does for more than one.
     #[cfg_attr(
         target_os = "android",
         allow(dead_code, reason = "a phone deletes no files")
     )]
-    pub(super) const fn action(self) -> &'static str {
+    pub(super) const fn action(self, files: usize) -> &'static str {
         match self {
+            Self::Trash if files > 1 => TO_TRASH_ASKING,
             Self::Trash => TO_TRASH,
             Self::Permanent => "Delete from Disk\u{2026}",
         }
+    }
+}
+
+/// A track's file that is to be deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct File {
+    pub(super) track: i64,
+    pub(super) path: PathBuf,
+    pub(super) title: String,
+}
+
+/// What is asked before `files` are deleted as `mode` says, and what is
+/// said under it; nothing for one that goes to the trash.
+pub(super) fn question(files: &[File], mode: Mode) -> Option<(String, String)> {
+    let trash = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
+    let count = files.len();
+    match (files, mode) {
+        ([] | [_], Mode::Trash) => None,
+        ([file], Mode::Permanent) => Some((
+            format!("Delete \u{201c}{}\u{201d} from disk?", file.title),
+            "The file is deleted for good; it cannot be taken back.".to_owned(),
+        )),
+        (_, Mode::Trash) => Some((
+            format!("Move {count} files to the {trash}?"),
+            format!("They can be taken back from the {trash}."),
+        )),
+        (_, Mode::Permanent) => Some((
+            format!("Delete {count} files from disk?"),
+            "The files are deleted for good; they cannot be taken back.".to_owned(),
+        )),
     }
 }
 
@@ -157,15 +203,33 @@ mod tests {
     }
 
     #[test]
+    fn several_files_are_asked_about_once_by_how_many_they_are() {
+        let files: Vec<File> = (0..3)
+            .map(|track| File {
+                track,
+                path: PathBuf::from("/music/a.flac"),
+                title: "A".to_owned(),
+            })
+            .collect();
+        assert_eq!(question(&files[..1], Mode::Trash), None);
+        let asked = |count: usize, mode| question(&files[..count], mode).unwrap().0;
+        assert_eq!(asked(1, Mode::Permanent), "Delete \u{201c}A\u{201d} from disk?");
+        assert_eq!(asked(3, Mode::Permanent), "Delete 3 files from disk?");
+        assert!(asked(3, Mode::Trash).starts_with("Move 3 files to the "));
+    }
+
+    #[test]
     fn the_menu_asks_before_deleting_for_good() {
-        assert_eq!(Mode::Permanent.action(), "Delete from Disk\u{2026}");
+        assert_eq!(Mode::Permanent.action(1), "Delete from Disk\u{2026}");
         assert_eq!(Mode::Permanent.label(), "Delete permanently");
         let trash = if cfg!(windows) {
             "Move to Recycle Bin"
         } else {
             "Move to Trash"
         };
-        assert_eq!(Mode::Trash.action(), trash);
+        assert_eq!(Mode::Trash.action(1), trash);
+        // Several files are asked about wherever they go.
+        assert_eq!(Mode::Trash.action(2), format!("{trash}\u{2026}"));
         assert_eq!(Mode::Trash.label(), trash);
     }
 }
