@@ -16,7 +16,7 @@ use nsh_android::jni::{JNIEnv, NativeMethod};
 /// `Playback`, as its class loader names it.
 const CLASS: &str = "com.player618.media.Playback";
 const UPDATE: &str = "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;\
-                      Ljava/lang/String;Ljava/lang/String;JJZ)V";
+                      Ljava/lang/String;Ljava/lang/String;JJZZ)V";
 
 /// What the system shows as playing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,9 +34,13 @@ pub(crate) struct NowPlaying {
     /// Where it is now: the system moves on from here while it plays.
     pub(crate) position_ms: u64,
     pub(crate) playing: bool,
+    /// It is paused only until an interruption is over: the foreground
+    /// service and the claim to the sound are kept for it.
+    pub(crate) waiting: bool,
 }
 
-/// What the user asked of the system's controls (`Playback`'s codes).
+/// What the user asked of the system's controls, and what became of the
+/// sound from outside the app (`Playback`'s codes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Remote {
     Play,
@@ -49,6 +53,15 @@ pub(crate) enum Remote {
     /// The app's activity went for good (swiped away from the recent apps):
     /// playback stops with it.
     Stop,
+    /// The headphones went, or another app took the sound for good.
+    Lost,
+    /// A call or another app has the sound for a while.
+    Interrupted,
+    /// Something short is said over the music, a direction or a
+    /// notification.
+    Lowered,
+    /// The sound is the app's again, after either of the two.
+    Restored,
 }
 
 impl Remote {
@@ -61,6 +74,10 @@ impl Remote {
             5 => Self::Previous,
             6 => Self::Seek(u64::try_from(value).unwrap_or(0)),
             7 => Self::Stop,
+            8 => Self::Lost,
+            9 => Self::Interrupted,
+            10 => Self::Lowered,
+            11 => Self::Restored,
             _ => return None,
         })
     }
@@ -72,8 +89,8 @@ type Listener = Box<dyn Fn(Remote) + Send + Sync>;
 /// takes it over from the last one's.
 static LISTENER: Mutex<Option<Listener>> = Mutex::new(None);
 
-/// Has `listener` hear what the user asks of the system's controls, on the
-/// main thread.
+/// Has `listener` hear what the user asks of the system's controls and what
+/// becomes of the sound, on the main thread.
 pub(crate) fn listen(listener: impl Fn(Remote) + Send + Sync + 'static) {
     *LISTENER.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(listener));
 }
@@ -103,6 +120,7 @@ pub(crate) fn show(now: Option<&NowPlaying>) {
             JValue::Long(now.duration_ms.map_or(0, millis)),
             JValue::Long(millis(now.position_ms)),
             JValue::Bool(u8::from(now.playing)),
+            JValue::Bool(u8::from(now.waiting)),
         ])
         .map(drop)
     });
@@ -134,7 +152,8 @@ fn text<'local>(env: &mut JNIEnv<'local>, value: Option<&str>) -> Result<JObject
     }
 }
 
-/// `Playback.command`: what the user asked, on the main thread.
+/// `Playback.command`: what the user asked or the system said, on the main
+/// thread.
 extern "system" fn command(_: JNIEnv<'_>, _: JClass<'_>, code: jint, value: jlong) {
     let Some(remote) = Remote::of(code, value) else {
         return;

@@ -2,7 +2,8 @@
 //! headset buttons; Windows' flyout, lock screen and media keys; Linux's
 //! MPRIS player, [`crate::platform::media`]): they show what the model
 //! says plays, and what the user asks of them comes back as the messages
-//! the app's own buttons send.
+//! the app's own buttons send. A phone tells the same way what becomes of
+//! the sound from outside the app ([`super::interruption`]).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -12,8 +13,8 @@ use nsh_core::prelude::*;
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::playback::Transport;
-use super::{Message, Model, Store};
-use crate::audio;
+use super::{Message, Model, Store, interruption};
+use crate::audio::{self, Hush};
 use crate::platform::media::{self, NowPlaying, Remote};
 
 /// How far the position may be from where the system reckons it is (it
@@ -24,18 +25,16 @@ const DRIFT_MS: u64 = 1_500;
 /// Shows what plays in the system's controls, and has them drive `store`.
 /// `player` is the engine's ([`audio::Player::sender`]).
 pub(super) fn bind(store: Store, player: std::sync::mpsc::Sender<audio::Command>) {
-    let playing = store.select(super::room::sounding);
     let (remotes, mut asked) = unbounded_channel();
     media::listen(move |remote| {
-        if remote == Remote::Stop {
-            // Straight to the engine: the store may have gone with the UI.
-            player.send(audio::Command::Pause).ok();
+        if let Some(command) = at_once(remote) {
+            player.send(command).ok();
         }
         remotes.send(remote).ok();
     });
     spawn(async move {
         while let Some(remote) = asked.recv().await {
-            if let Some(message) = message(remote, playing.get_untracked()) {
+            if let Some(message) = message(remote) {
                 store.dispatch(message);
             }
             if remote == Remote::Stop {
@@ -101,6 +100,7 @@ fn shown(model: &Model) -> Option<NowPlaying> {
             duration_ms: model.room.duration_ms(),
             position_ms: 0,
             playing: model.room.listening(),
+            waiting: model.interruption.waiting(),
         });
     }
     let transport = model.playback.transport();
@@ -118,17 +118,40 @@ fn shown(model: &Model) -> Option<NowPlaying> {
         duration_ms: model.playback.duration_ms(),
         position_ms: 0,
         playing: transport == Transport::Playing,
+        waiting: model.interruption.waiting(),
     })
 }
 
-/// The app's message for what the user asked, while what plays sounds
-/// (`playing`) or does not.
-fn message(remote: Remote, playing: bool) -> Option<Message> {
+/// What goes straight to the engine, before the store hears of it: the
+/// store may have gone with the UI, and an output that breaks as the
+/// headphones go must not be opened again on the speaker first.
+fn at_once(remote: Remote) -> Option<audio::Command> {
+    match remote {
+        Remote::Stop | Remote::Lost => Some(audio::Command::Pause),
+        Remote::Interrupted => Some(audio::Command::Hush(Hush::Silent)),
+        Remote::Lowered => Some(audio::Command::Hush(Hush::Lowered)),
+        Remote::Restored => Some(audio::Command::Hush(Hush::Off)),
+        Remote::Play
+        | Remote::Pause
+        | Remote::Toggle
+        | Remote::Next
+        | Remote::Previous
+        | Remote::Seek(_) => None,
+    }
+}
+
+/// The app's message for what the user asked or what became of the sound.
+fn message(remote: Remote) -> Option<Message> {
+    let sound = |message| Some(Message::Interruption(message));
     match remote {
         Remote::Toggle => Some(Message::PlayPausePressed),
-        Remote::Play if !playing => Some(Message::PlayPausePressed),
-        Remote::Pause | Remote::Stop if playing => Some(Message::PlayPausePressed),
-        Remote::Play | Remote::Pause | Remote::Stop => None,
+        Remote::Play => sound(interruption::Message::Play),
+        // A pause during a call is one its end does not undo.
+        Remote::Pause | Remote::Stop | Remote::Lost => sound(interruption::Message::StayPaused),
+        Remote::Interrupted => sound(interruption::Message::Interrupted),
+        Remote::Restored => sound(interruption::Message::Restored),
+        // It plays on, and the engine alone knows.
+        Remote::Lowered => None,
         Remote::Next => Some(Message::NextPressed),
         Remote::Previous => Some(Message::PreviousPressed),
         Remote::Seek(position_ms) => Some(Message::PositionChanged(position_ms)),
