@@ -1,9 +1,11 @@
 //! A cell that shows what is chosen and opens a list to choose from.
 
-use nsh_base::{SelectElement, SelectEntry, SelectItem, select, theme};
+use nsh_base::{SelectElement, SelectEntry, SelectEvent, SelectItem, select, theme};
 use nsh_core::prelude::*;
 
 use super::Icon;
+use super::menus::{open_changed, open_state};
+use crate::app::Layout;
 use crate::theme::text_faint;
 
 const CELL_PADDING: f32 = 10.0;
@@ -55,7 +57,7 @@ pub(crate) fn dropdown(
                 .text_color(move || theme().foreground),
         )
         .child(Icon::SortDescending.view(CHEVRON_SIZE).text_color(text_faint));
-    select()
+    let list = select()
         .items(items)
         .value(chosen)
         .on_change(move |value: &Option<SharedString>| {
@@ -80,6 +82,17 @@ pub(crate) fn dropdown(
             let value = entry.value.clone();
             let current = computed(move || chosen() == value);
             row(entry.title.clone(), current)
+        });
+    if Layout::current() == Layout::Desktop {
+        return list;
+    }
+    // A phone's Back closes the list, not the panel it is opened in.
+    let open = open_state();
+    list.open(move || Some(open.get()))
+        .on_open_change(move |event: &SelectEvent| {
+            if let SelectEvent::OpenChange(next, _) = event {
+                open_changed(open, *next);
+            }
         })
 }
 
