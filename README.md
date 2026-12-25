@@ -53,6 +53,7 @@ The gaps stay in the table. Rows where 618player brings its own take come first,
 | Platforms | Windows, Linux, Android (macOS from source, no release) | Windows, macOS, Android, iOS | Windows | Windows, macOS, Linux, Android |
 | Source | Open (GPL-3.0) | Closed, free | Closed, free | Open (EUPL-1.2) |
 | Listen Together | Rooms by invite or link: ask for songs, react, vote to skip | Not listed | Not listed | Jam rooms, through a Kopuzer server you run |
+| Sync between your devices | Songs, playlists, favourites and ratings, both ways, on your own network (a phone needs Android 11 to receive songs) | Copies songs one way, with an add-on | Songs, playlists and podcasts to phones and players; play counts and ratings with its Wi-Fi app | Favourites, play counts and settings through an account, no audio files |
 | Equalizer | 5–31 bands, parametric, AutoEq import | 18-band graphic, DSP chain | 10/15-band, DSP plug-ins | 10-band |
 | Tiling layout | Resize, split, place any view, by mouse or keyboard | Any number of panes, in its layout editor | Panels can be moved | Not listed |
 | Visualizer | 9 GPU styles | Spectrum, oscilloscope | Add-ons | Not listed |
@@ -83,8 +84,8 @@ Checked on 25 December 2026. "Not listed" means it was not found in the places
 below, not that it cannot be done. "Add-on" is a separate download.
 Something wrong or out of date? [Open an issue](https://github.com/re-ton618/618player/issues).
 
-- **foobar2000:** its [site](https://www.foobar2000.org/), [change log](https://www.foobar2000.org/changelog), [components](https://www.foobar2000.org/components), [autoplaylists](https://wiki.hydrogenaudio.org/index.php?title=Foobar2000:Autoplaylist) and [foo_timesleep](https://github.com/yuki-kanemaru/foo_timesleep)
-- **MusicBee:** its [site](https://getmusicbee.com/) and [wiki](https://musicbee.fandom.com/)
+- **foobar2000:** its [site](https://www.foobar2000.org/), [change log](https://www.foobar2000.org/changelog), [components](https://www.foobar2000.org/components) (sync: [Onewaysync](https://www.foobar2000.org/components/view/foo_ows)), [autoplaylists](https://wiki.hydrogenaudio.org/index.php?title=Foobar2000:Autoplaylist) and [foo_timesleep](https://github.com/yuki-kanemaru/foo_timesleep)
+- **MusicBee:** its [site](https://getmusicbee.com/) and [wiki](https://musicbee.fandom.com/) (sync: [Devices](https://musicbee.fandom.com/wiki/Devices))
 - **Kopuz:** its [features](https://kopuz.moe/features), [releases](https://github.com/Kopuz-org/kopuz/releases) and the [source of 1.4.0](https://github.com/Kopuz-org/kopuz/tree/v1.4.0)
 
 ## What goes online
@@ -96,6 +97,7 @@ There is no account and no server of ours. The app connects for these:
 | Updates | It asks GitHub for a newer version |
 | Listen Together | While you are in a room, its players connect to each other, through a relay where they cannot do so directly, and the host's app sends the songs to the others. With trusted friends, the app also looks whether one of them has a room open |
 | Lyrics | Off until you turn it on: a song's title, artist, album and length go to [LRCLIB](https://lrclib.net) when it has no lyrics |
+| Sync | Nothing goes online. Two devices you paired with a six-digit code talk to each other on your own network, through no server |
 | MusicBrainz | Only when you look a song or album up: its title, artist, album and MusicBrainz ids go to [MusicBrainz](https://musicbrainz.org). Covers come from the [Cover Art Archive](https://coverartarchive.org) |
 | Discord status | Off until you turn it on: Discord gets what plays, and its cover is looked up on iTunes |
 | Mornye | Only once paired: your searches go to Deezer's catalog, and what you pick goes to your Mornye |
