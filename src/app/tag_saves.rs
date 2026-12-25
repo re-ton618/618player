@@ -261,6 +261,24 @@ fn undo(model: &mut Model) -> Vec<Effect> {
     vec![Effect::Library(LibraryCommand::UndoTags { ticket, of, leave })]
 }
 
+/// Takes the save `ticket` back at once, for whoever made it and has it
+/// only whole: what the undo is known by in the library's events. None
+/// when it cannot be taken back.
+pub(super) fn take_back(model: &mut Model, ticket: u64) -> Option<(u64, Vec<Effect>)> {
+    let offered = matches!(
+        &model.tag_saves.notice,
+        Some(Notice::Saved { ticket: saved, .. }) if *saved == ticket
+    );
+    if !offered {
+        return None;
+    }
+    let effects = undo(model);
+    match &model.tag_saves.notice {
+        Some(Notice::Undoing { ticket, .. }) => Some((*ticket, effects)),
+        _ => None,
+    }
+}
+
 /// The notice goes, and with it what it offered.
 fn end(model: &mut Model) -> Vec<Effect> {
     let state = &mut model.tag_saves;
@@ -411,6 +429,7 @@ fn ticking(model: &Model) -> bool {
 /// opened from.
 fn covered(model: &Model) -> bool {
     model.tag_editor.editor().is_some()
+        || model.musicbrainz.look().is_some()
         || model.albums.opened().is_some()
         || model.artists.opened().is_some()
         || model.genres.opened().is_some()

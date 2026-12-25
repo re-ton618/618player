@@ -26,6 +26,7 @@ use super::super::tag_writer::{Change as Written, Cover, Date, Edit, Inspected, 
 use super::cover::{Embedded, Found, Picture};
 use super::matching::Match;
 use super::Release;
+use super::super::TagEdit;
 
 /// A tag that MusicBrainz knows of a song.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +99,7 @@ pub(crate) struct Change {
 pub(crate) enum Stays {
     /// The release has no track that is it.
     NoCounterpart,
-    /// Its file cannot be written: why.
+    /// Its file cannot be written, or was not: why.
     Unwritable(String),
 }
 
@@ -198,16 +199,6 @@ pub(crate) struct Comparison {
     /// The fields that are shown song by song, though every song's is the
     /// same.
     split: Vec<Field>,
-}
-
-/// What the user took of a lookup for one song: what a save writes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Accepted {
-    pub(crate) track: i64,
-    pub(crate) edit: Edit,
-    /// The ids to write; none where the file's stay as they are.
-    pub(crate) recording: Option<String>,
-    pub(crate) release: Option<String>,
 }
 
 impl Comparison {
@@ -337,8 +328,10 @@ impl Comparison {
     pub(crate) fn release_withheld(&self) -> Option<&'static str> {
         if !self.whole_album {
             Some("Only written when every song of the album is looked up")
-        } else if self.songs.iter().any(|song| song.stays.is_some()) {
+        } else if self.songs.iter().any(|song| song.stays == Some(Stays::NoCounterpart)) {
             Some("Only written when every song of the album has a counterpart")
+        } else if self.songs.iter().any(|song| song.stays.is_some()) {
+            Some("Only written when every song of the album can be written")
         } else if self.songs.iter().any(|song| song.left) {
             Some("Only written when no song of the album is left out")
         } else {
@@ -371,14 +364,19 @@ impl Comparison {
     /// but for the fields `without`; and still that of the songs of it that
     /// are not here.
     fn stays_one(&self, without: &[Field]) -> bool {
+        self.one_album(without, &[])
+    }
+
+    /// [`Self::stays_one`], with the songs of these places not written.
+    fn one_album(&self, without: &[Field], unwritten: &[usize]) -> bool {
         // Songs of no album leave none.
         if self.guessed {
             return true;
         }
         let release = self.release_goes().then_some(&self.release);
-        let mut keys = self.songs.iter().map(|song| {
+        let mut keys = self.songs.iter().enumerate().map(|(index, song)| {
             let mut filed = song.filed.clone();
-            if song.accepted() {
+            if song.accepted() && !unwritten.contains(&index) {
                 let now = |field| {
                     let change = song.change(field).filter(|change| change.taken);
                     change.filter(|_| !without.contains(&field)).map(|change| &change.now)
@@ -400,6 +398,47 @@ impl Comparison {
             return true;
         };
         keys.all(|key| key == first)
+    }
+
+    /// The library files the songs so now, and has other songs of their
+    /// album or not.
+    pub(crate) fn refile(&mut self, filed: Vec<Filed>, whole_album: bool) {
+        for (song, filed) in self.songs.iter_mut().zip(filed) {
+            song.filed = filed;
+        }
+        self.whole_album = whole_album;
+        self.settle();
+    }
+
+    /// Nothing is written into this song after all: why.
+    pub(crate) fn keep_out(&mut self, song: usize, why: String) {
+        if let Some(song) = self.songs.get_mut(song) {
+            song.stays = Some(Stays::Unwritable(why));
+        }
+        self.settle();
+    }
+
+    /// Whether anything the album is told by is written.
+    pub(crate) fn refiles(&self) -> bool {
+        self.accepted().iter().any(|song| {
+            let edit = &song.edit;
+            !(edit.release_id.is_keep() && edit.album.is_keep() && edit.album_artist.is_keep())
+        })
+    }
+
+    /// Whether the album came apart when all that is taken was written but
+    /// into the songs of these places.
+    pub(crate) fn apart_without(&self, unwritten: &[usize]) -> bool {
+        !self.one_album(&self.withheld, unwritten)
+    }
+
+    /// Whether the cover goes into any song.
+    pub(crate) fn writes_cover(&self) -> bool {
+        self.accepted().iter().any(|song| song.edit.changes_cover())
+    }
+
+    pub(crate) fn found_cover(&self) -> Option<&Found> {
+        self.cover.as_ref()
     }
 
     /// Whether the id of the release is written.
@@ -523,7 +562,7 @@ impl Comparison {
 
     /// What the user took, for each song anything is taken for. This is
     /// what a save writes, and the one place that says so.
-    pub(crate) fn accepted(&self) -> Vec<Accepted> {
+    pub(crate) fn accepted(&self) -> Vec<TagEdit> {
         let release = self.release_goes().then_some(&self.release);
         let cover: Option<&Cover> = self.cover.as_ref().map(|cover| &cover.cover);
         let songs = self.songs.iter().filter(|song| song.accepted());
@@ -542,7 +581,8 @@ impl Comparison {
             };
             let cover = cover.filter(|_| taken(Field::Cover).is_some());
             let date = taken(Field::Date).and_then(|change| Date::parse(&change.now));
-            Accepted {
+            let release = release.filter(|&id| song.filed.release.as_ref() != Some(id));
+            TagEdit {
                 track: song.track,
                 edit: Edit {
                     title: text(Field::Title),
@@ -555,38 +595,36 @@ impl Comparison {
                     disc_number: number(Field::DiscNumber),
                     disc_total: number(Field::DiscTotal),
                     cover: cover.cloned().map_or(Written::Keep, Written::Set),
+                    recording_id: text(Field::Recording),
+                    release_id: release.cloned().map_or(Written::Keep, Written::Set),
                     ..Edit::default()
                 },
-                recording: taken(Field::Recording).map(|change| change.now.clone()),
-                release: release.filter(|&id| song.filed.release.as_ref() != Some(id)).cloned(),
             }
         });
-        accepted.filter(Accepted::changes_something).collect()
+        accepted.filter(|song| !song.edit.is_empty()).collect()
     }
 }
 
-impl Accepted {
-    fn changes_something(&self) -> bool {
-        !self.edit.is_empty() || self.recording.is_some() || self.release.is_some()
-    }
-
-    /// How many tags it changes.
-    pub(crate) fn count(&self) -> usize {
-        let edit = &self.edit;
-        let texts = [&edit.title, &edit.artist, &edit.album, &edit.album_artist];
-        let numbers = [
-            &edit.track_number,
-            &edit.track_total,
-            &edit.disc_number,
-            &edit.disc_total,
-        ];
-        texts.iter().filter(|change| !change.is_keep()).count()
-            + numbers.iter().filter(|change| !change.is_keep()).count()
-            + usize::from(!edit.date.is_keep())
-            + usize::from(!edit.cover.is_keep())
-            + usize::from(self.recording.is_some())
-            + usize::from(self.release.is_some())
-    }
+/// How many tags `edit` changes.
+pub(crate) fn count(edit: &Edit) -> usize {
+    let texts = [
+        &edit.title,
+        &edit.artist,
+        &edit.album,
+        &edit.album_artist,
+        &edit.recording_id,
+        &edit.release_id,
+    ];
+    let numbers = [
+        &edit.track_number,
+        &edit.track_total,
+        &edit.disc_number,
+        &edit.disc_total,
+    ];
+    texts.iter().filter(|change| !change.is_keep()).count()
+        + numbers.iter().filter(|change| !change.is_keep()).count()
+        + usize::from(!edit.date.is_keep())
+        + usize::from(!edit.cover.is_keep())
 }
 
 /// What the track of `release` says of a song that its file, which says
@@ -814,9 +852,9 @@ mod tests {
         assert_eq!(comparison.release_change(), Some((None, DISCOVERY_CD_ID)));
         let accepted = comparison.accepted();
         assert_eq!(accepted.len(), 14);
-        assert!(accepted.iter().all(|song| song.edit.is_empty() && song.count() == 2));
-        assert_eq!(accepted[0].recording.as_deref(), Some(ONE_MORE_TIME_ID));
-        assert_eq!(accepted[13].release.as_deref(), Some(DISCOVERY_CD_ID));
+        assert!(accepted.iter().all(|song| super::count(&song.edit) == 2));
+        assert_eq!(accepted[0].edit.recording_id, Written::Set(ONE_MORE_TIME_ID.to_owned()));
+        assert_eq!(accepted[13].edit.release_id, Written::Set(DISCOVERY_CD_ID.to_owned()));
     }
 
     #[test]
@@ -945,7 +983,7 @@ mod tests {
     fn the_id_of_the_release_goes_into_every_song_of_the_album_or_into_none() {
         let written = |comparison: &Comparison| {
             let accepted = comparison.accepted();
-            let ids = accepted.iter().filter(|song| song.release.is_some());
+            let ids = accepted.iter().filter(|song| !song.edit.release_id.is_keep());
             (ids.count(), comparison.release_withheld().is_some())
         };
         let mut comparison = compared(DISCOVERY_CD, files(), true);
@@ -1053,7 +1091,9 @@ mod tests {
                 if let Written::Set(artist) = &written.edit.album_artist {
                     filed.artist = Some(artist.clone());
                 }
-                filed.release = written.release.clone().or(filed.release);
+                if let Written::Set(release) = &written.edit.release_id {
+                    filed.release = Some(release.clone());
+                }
             }
             filed
         });
@@ -1198,7 +1238,7 @@ mod tests {
         comparison.toggle_song(0);
         comparison.toggle(0, Field::Recording);
         comparison.toggle_song(0);
-        assert!(comparison.accepted()[0].recording.is_some());
+        assert!(!comparison.accepted()[0].edit.recording_id.is_keep());
     }
 
     #[test]

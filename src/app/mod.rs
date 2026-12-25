@@ -1046,6 +1046,7 @@ impl Model {
                 } => {
                     tag_editor::writing(self, ticket, done, total);
                     tag_saves::writing(self, ticket, done, total);
+                    musicbrainz::writing(self, ticket, done, total);
                 }
                 LibraryEvent::TagsWritten {
                     ticket,
@@ -1053,7 +1054,9 @@ impl Model {
                     undoable,
                 } => {
                     tag_editor::written(self, ticket, &written);
-                    return tag_saves::written(self, ticket, &written, undoable);
+                    let mut effects = tag_saves::written(self, ticket, &written, undoable);
+                    effects.extend(musicbrainz::written(self, ticket, &written));
+                    return effects;
                 }
                 LibraryEvent::LyricsLookup { track, lookup } => {
                     lyrics_lookup::told(self, track, lookup);

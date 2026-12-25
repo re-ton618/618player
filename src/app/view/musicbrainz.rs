@@ -3,8 +3,9 @@
 //! how far the lookup is; then come the release the songs are compared
 //! with, the others that were found while they are asked for, and what the
 //! release would change, a line a change: what the file says, and what
-//! MusicBrainz does. Every change is taken until a press leaves it out.
-//! Escape, a press outside it and the closing cell close it, and nothing
+//! MusicBrainz does. Every change is taken until a press leaves it out,
+//! and Save writes them; a save that did not write every song stays, to say
+//! which and why. Escape, a press outside it and the closing cell close it, and nothing
 //! more is asked then.
 
 use nsh_base::{ButtonElement, button, theme};
@@ -16,12 +17,12 @@ use super::format::length;
 use crate::app::musicbrainz::{Candidate, Line, Look, Message as LookMessage, Status};
 use crate::app::store::{Store, store};
 use crate::app::{Message, Model};
-use crate::library::musicbrainz::changes::{Field, Line as Changed, Stays};
+use crate::library::musicbrainz::changes::{Field, Line as Changed, Stays, count};
 use crate::library::musicbrainz::cover::Picture;
 use crate::library::musicbrainz::matching::Sureness;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
-    self, Icon, PanelFit, Tone, caption, chrome_button, hint, strip, warning_strip, window_panel,
+    self, Icon, PanelFit, Tone, caption, chrome_accent_button, chrome_button, hint, strip, warning_strip, window_panel,
 };
 
 const LABEL: &str = "Look up on MusicBrainz";
@@ -59,7 +60,8 @@ const LABEL_WIDTH: f32 = 96.0;
 const SPLIT_WIDTH: f32 = 76.0;
 /// What is left out is drawn this faint.
 const LEFT_OPACITY: f32 = 0.45;
-/// The row that says how much is taken.
+const LEFT_PADDING_Y: f32 = 6.0;
+/// The row that says how much is taken, with Save at its end.
 const SUMMARY_HEIGHT: f32 = 32.0 + CHROME_BORDER_WIDTH;
 
 /// The lookup, while the model has one.
@@ -91,11 +93,11 @@ fn panel(store: Store) -> impl IntoElement {
     let title = store.peek(|model| model.musicbrainz.look().map(Look::title).unwrap_or_default());
     let status = of(store, None, |look| Some(look.status()));
     let cover = of(store, None, Look::cover_said);
-    let count = of(store, 0, |look| look.lines().len());
+    let rows = of(store, 0, |look| look.lines().len());
     let taken = of(store, None, |look| {
-        look.comparison().map(|_| {
+        look.comparison().filter(|_| !look.over()).map(|_| {
             let accepted = look.accepted();
-            let changes: usize = accepted.iter().map(|song| song.count()).sum();
+            let changes: usize = accepted.iter().map(|song| count(&song.edit)).sum();
             (changes, accepted.len())
         })
     });
@@ -111,6 +113,7 @@ fn panel(store: Store) -> impl IntoElement {
         })
     });
     let compared = computed(move || taken.with(Option::is_some));
+    let unsavable = of(store, true, |look| !look.open() || look.accepted().is_empty());
 
     let content = move |PanelFit { width, height, .. }: PanelFit| {
         view()
@@ -155,7 +158,7 @@ fn panel(store: Store) -> impl IntoElement {
                 cover.get().map(|status| said(store, status, || LookMessage::CoverRetryPressed))
             }))
             .child(
-                list(move || count.get(), move |at| line(store, at))
+                list(move || rows.get(), move |at| line(store, at))
                     .estimated_item_size(px(CHANGE_HEIGHT))
                     .flex_1(),
             )
@@ -169,14 +172,30 @@ fn panel(store: Store) -> impl IntoElement {
                     .bg(move || theme().card)
                     .border_t_1()
                     .border_color(border)
-                    .px(px(PADDING))
-                    .role(AccessibilityRole::Text)
                     .child(
-                        text(summary)
-                            .text_size(px(TEXT_SIZE))
-                            .number_of_lines(1)
-                            .tabular_nums()
-                            .text_color(move || theme().muted_foreground),
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .px(px(PADDING))
+                            .role(AccessibilityRole::Text)
+                            .child(
+                                text(summary)
+                                    .text_size(px(TEXT_SIZE))
+                                    .number_of_lines(1)
+                                    .tabular_nums()
+                                    .text_color(move || theme().muted_foreground),
+                            ),
+                    )
+                    .child(
+                        chrome_accent_button("Save", move || {
+                            send(store, LookMessage::SavePressed);
+                        })
+                        .h_full()
+                        .flex_shrink_0()
+                        .disabled(unsavable)
+                        .style_when(unsavable, |s| s.opacity(LEFT_OPACITY))
+                        .border_l_1()
+                        .border_color(border),
                     )
             }))
     };
@@ -240,6 +259,11 @@ enum Row {
         picked: bool,
     },
     Changes,
+    /// A song that was not saved, and why.
+    Left {
+        title: String,
+        why: String,
+    },
     Cover {
         line: Changed,
         /// What the song has and the release does: each its picture and
@@ -289,6 +313,12 @@ impl Row {
                 candidate.map_or(Self::Nothing, |found| release_row(look, found))
             }
             Line::Changes => Self::Changes,
+            Line::Left(place) => {
+                look.left(*place).map_or(Self::Nothing, |(title, why)| Self::Left {
+                    title: title.clone(),
+                    why: why.clone(),
+                })
+            }
             Line::Changed(line) => changed_row(look, *line).unwrap_or_default(),
         }
     }
@@ -461,6 +491,7 @@ fn line(store: Store, at: Position) -> impl IntoElement {
                 picked,
             } => release(store, id, [name, details, said], doubt, picked).into_element(),
             Row::Changes => changes().into_element(),
+            Row::Left { title, why } => left(title, why).into_element(),
             Row::Cover {
                 line,
                 was,
@@ -644,6 +675,29 @@ fn release(
         send(store, LookMessage::ReleasePressed(id.clone()));
     });
     framed(RELEASE_HEIGHT).child(row.child(tick(picked)).child(names).child(said))
+}
+
+/// A song that was not saved: its title over the reason, which wraps.
+fn left(title: String, why: String) -> View {
+    view()
+        .w_full()
+        .px(px(PADDING))
+        .py(px(LEFT_PADDING_Y))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .role(AccessibilityRole::Text)
+        .child(
+            text(title)
+                .text_size(px(NAME_TEXT_SIZE))
+                .number_of_lines(1)
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            text(why)
+                .text_size(px(TEXT_SIZE))
+                .line_height(nsh_core::LineHeight::Multiple(1.5))
+                .text_color(tokens::warning),
+        )
 }
 
 /// The titles over the changes: what the files say, and what MusicBrainz

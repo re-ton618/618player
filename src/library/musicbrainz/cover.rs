@@ -82,6 +82,16 @@ pub(crate) fn compare(bytes: Vec<u8>, paths: &[PathBuf]) -> Result<Found, String
         return Err("It does not read as a cover.".to_owned());
     }
     let cover = Cover::from_bytes(bytes)?;
+    let songs = embedded(&cover, paths);
+    Ok(Found {
+        cover,
+        picture,
+        songs,
+    })
+}
+
+/// The cover each of the files at `paths` has, beside the release's.
+pub(crate) fn embedded(cover: &Cover, paths: &[PathBuf]) -> Vec<Embedded> {
     // The songs of an album mostly have one picture: it is shown from one.
     let mut last: Option<(Vec<u8>, Picture)> = None;
     let songs = paths.iter().map(|path| {
@@ -99,10 +109,5 @@ pub(crate) fn compare(bytes: Vec<u8>, paths: &[PathBuf]) -> Result<Found, String
         last = Some((embedded, picture.clone()));
         Embedded::Other(picture)
     });
-    let songs = songs.collect();
-    Ok(Found {
-        cover,
-        picture,
-        songs,
-    })
+    songs.collect()
 }
