@@ -13,6 +13,7 @@ mod panel;
 mod progress;
 mod rows;
 mod scrollbar;
+mod scrolling;
 
 use nsh_base::{theme, ButtonElement};
 use nsh_core::prelude::*;
@@ -21,17 +22,18 @@ pub(crate) use dialogs::{dialog_open, track_dialogs, tracked_dialog};
 pub(crate) use dropdown::dropdown;
 pub(crate) use icons::Icon;
 pub(crate) use menus::{
-    bar_menu, menu_choice, menu_divider, menu_line, menu_row, menu_submenu, menu_submenu_showing,
-    subject_menu, MenuRows, ROW_HEIGHT as MENU_ROW_HEIGHT, SHOW_IN_FOLDER,
+    bar_menu, close_menu, menu_choice, menu_divider, menu_line, menu_row, menu_submenu,
+    menu_submenu_showing, subject_menu, MenuRows, SHOW_IN_FOLDER,
 };
 pub(crate) use panel::{window_panel, window_view, PanelFit};
 pub(crate) use progress::{progress_fill, progress_line};
 pub(crate) use rows::{
-    accent_button, button, choice, field, label_column_row, section_title, select_once_open,
-    Field,
+    accent_button, button, choice, choices_row, field, label_column_row, section_title,
+    select_once_open, wrap, Field,
     LABEL_COLUMN_WIDTH, ROW_HEIGHT,
 };
 pub(crate) use scrollbar::use_app_scrollbars;
+pub(crate) use scrolling::{list, put_keyboard_away, scroll};
 
 use crate::theme as tokens;
 

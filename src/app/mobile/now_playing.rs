@@ -19,11 +19,11 @@ use crate::app::lyrics::{current_line, current_lyrics, Shown};
 use crate::app::room;
 use crate::app::selection::About;
 use crate::app::store::{store, Store};
-use crate::app::view::{current_artwork, current_details, favourite, rating, Details};
+use crate::app::view::{current_artwork, current_details, favourite, rating, Details, LARGE_TEXT};
 use crate::app::Message;
 use crate::library::Lyrics;
 use crate::theme as tokens;
-use crate::ui::{bar_menu, caption, chrome_glyph, menu_divider, menu_row, strip, Icon, Tone};
+use crate::ui::{bar_menu, caption, chrome_glyph, list, menu_divider, menu_row, strip, Icon, Tone};
 
 /// The shut sheet, its lines included.
 pub(super) const BAR_HEIGHT: f32 = ROW_HEIGHT + 2.0;
@@ -44,7 +44,6 @@ const BADGES_PADDING: f32 = 10.0;
 /// and its left line.
 const ADD_WIDTH: f32 = ROW_HEIGHT + 1.0;
 const ADD_ICON_SIZE: f32 = 18.0;
-const MENU_ROW_HEIGHT: f32 = 44.0;
 /// The least room the track's name, who made it, its album and its format
 /// are left under the artwork; they fill whatever the artwork leaves.
 const IDENTITY_HEIGHT: f32 = 116.0;
@@ -200,8 +199,11 @@ pub(super) fn bar(drag: impl Fn(View) -> View, open: impl Fn() + 'static) -> imp
             .child(art)
             .child(names)
             .child(dynamic(move || {
+                // Large text leaves the name the room; the open sheet has
+                // the format.
                 details
                     .get()
+                    .filter(|_| font_scale() < LARGE_TEXT)
                     .and_then(|details| badges(&details))
                     .map(IntoElement::into_element)
                     .unwrap_or_else(|| view().into_element())
@@ -287,8 +289,7 @@ fn track_menu(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
     .child(
         menu_row("New Playlist\u{2026}", move || {
             ask(&|id| Message::NewPlaylistPressed(vec![id]))
-        })
-        .h(px(MENU_ROW_HEIGHT)),
+        }),
     )
     .child(when(
         move || playlists.with(|list| !list.is_empty()),
@@ -305,7 +306,6 @@ fn track_menu(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
                     tracks: vec![track],
                 })
             })
-            .h(px(MENU_ROW_HEIGHT))
         },
     ))
     // About the track that played when the menu opened: the next one may
@@ -315,8 +315,8 @@ fn track_menu(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
             let about = store.peek(|model| About::of_tracks(model, vec![id]));
             [
                 menu_divider().into_element(),
-                favourite(store, &about, MENU_ROW_HEIGHT).into_element(),
-                rating(store, &about, MENU_ROW_HEIGHT).into_element(),
+                favourite(store, &about).into_element(),
+                rating(store, &about).into_element(),
             ]
         });
         rows.into_iter().flatten().collect::<Vec<_>>()

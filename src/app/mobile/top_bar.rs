@@ -15,6 +15,7 @@ use crate::ui::{chrome_button, selection, Icon, Tone};
 const SEARCH_PADDING: f32 = 14.0;
 const SEARCH_ICON_GAP: f32 = 10.0;
 const SEARCH_TEXT_SIZE: f32 = 15.0;
+const CLEAR_ICON_SIZE: f32 = 14.0;
 /// What the search offers, in rows as tall as a finger presses.
 const OFFERS: OffersLook = OffersLook {
     row_height: 44.0,
@@ -24,8 +25,9 @@ const OFFERS: OffersLook = OffersLook {
 const SETTINGS_WIDTH: f32 = TOP_BAR_HEIGHT - 2.0 + 1.0;
 
 /// The screen's top bar: settings on the left, the search across the
-/// rest, and at its end, in a room, the cell that says so. No window buttons: the system owns the window. Settings open in
-/// the upper tab group unless they are open in the lower, and the group
+/// rest, and at its end the cell that empties it and, in a room, the cell
+/// that says so. No window buttons: the system owns the window. Settings
+/// open in the upper tab group unless they are open in the lower, and the group
 /// they are in takes the room when it was its header alone; so does the
 /// upper group when the search is typed in.
 pub(super) fn top_bar(split: Signal<Split>) -> impl IntoElement {
@@ -55,6 +57,7 @@ pub(super) fn top_bar(split: Signal<Split>) -> impl IntoElement {
     .border_color(border);
 
     let query = store.select(|model| bar::text(model).to_owned());
+    let typed = store.select(|model| !bar::text(model).is_empty());
     let focused = signal(false);
     let (cell, input_field) = (element_ref(), element_ref());
     // The offers are as wide as the search is.
@@ -105,6 +108,10 @@ pub(super) fn top_bar(split: Signal<Split>) -> impl IntoElement {
         .gap(px(SEARCH_ICON_GAP))
         .px(px(SEARCH_PADDING))
         .focus_within(|s| s.bg(move || theme().popover))
+        // All of it is typed in, not the line of text alone. The field is
+        // what a screen reader and a keyboard come to.
+        .focusable(false)
+        .on_press(move || input_field.focus())
         .child(
             Icon::Search
                 .view(BAR_ICON_SIZE)
@@ -112,6 +119,20 @@ pub(super) fn top_bar(split: Signal<Split>) -> impl IntoElement {
         )
         .child(field)
         .child(offers);
+
+    // While there is something in it, the cell that empties it.
+    let clear = when(typed, move || {
+        chrome_button(
+            Icon::Close,
+            CLEAR_ICON_SIZE,
+            "Clear search",
+            Tone::Quiet,
+            move || store.dispatch(Message::SearchChanged(String::new())),
+        )
+        .w(px(SETTINGS_WIDTH))
+        .border_l_1()
+        .border_color(border)
+    });
 
     // In a room, the cell that says so, at the bar's end: its menu opens
     // the Listen Together tab above.
@@ -143,6 +164,7 @@ pub(super) fn top_bar(split: Signal<Split>) -> impl IntoElement {
         .border_color(border)
         .child(settings)
         .child(search)
+        .child(clear)
         .child(sleep_timer)
         .child(room)
 }

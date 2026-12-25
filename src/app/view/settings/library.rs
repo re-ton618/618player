@@ -91,9 +91,10 @@ fn lyrics(store: Store) -> View {
         .w_full()
         .child(section_title("Lyrics"))
         .child(
-            ui::label_column_row("Look up missing lyrics online")
-                .child(look_up("Off", false))
-                .child(look_up("On", true)),
+            ui::choices_row("Look up missing lyrics online", [
+                look_up("Off", false),
+                look_up("On", true),
+            ]),
         )
         .child(
             ui::strip(
@@ -127,9 +128,7 @@ fn deletion(store: Store) -> View {
         .w_full()
         .child(section_title("Files"))
         .child(
-            ui::label_column_row("When deleting a file")
-                .child(mode(Mode::Trash))
-                .child(mode(Mode::Permanent)),
+            ui::choices_row("When deleting a file", [mode(Mode::Trash), mode(Mode::Permanent)]),
         )
         .child(
             ui::label_column_row("The same song more than once")

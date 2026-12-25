@@ -8,10 +8,10 @@ use super::{CELL_PADDING, TAG_LETTER_SPACING, TAG_TEXT_SIZE};
 use crate::app::dates::{self, Hours, Style};
 use crate::app::lists::{Column, Density, List};
 use crate::app::store::Store;
-use crate::app::{Layout, Message};
+use crate::app::Message;
 use crate::theme::CHROME_BORDER_WIDTH;
 use crate::ui::{
-    self, caption, chrome_button, chrome_text_button, label_column_row, section_title, Icon, Tone,
+    self, caption, choices_row, chrome_button, chrome_text_button, section_title, Icon, Tone,
 };
 
 /// A column's line, 28 and its bottom line; the cells that move it are
@@ -21,7 +21,6 @@ const COLUMN_TEXT_SIZE: f32 = 11.0;
 const MOVE_ICON_SIZE: f32 = 10.0;
 /// The cell that shows or hides a column: room for "HIDDEN".
 const SHOWN_CELL_WIDTH: f32 = 72.0;
-const LISTS_A_ROW_ON_A_PHONE: usize = 4;
 
 /// Lists: the rows' density; how a date is written, with the time of day
 /// or without, on which clock; then the columns of the chosen list, the
@@ -65,11 +64,6 @@ pub(super) fn page(store: Store) -> View {
         .border_l_1()
         .border_color(border)
     };
-    // Side by side, their names do not fit the width of a phone.
-    let lists_a_row = match Layout::current() {
-        Layout::Desktop => List::ALL.len(),
-        Layout::Mobile => LISTS_A_ROW_ON_A_PHONE,
-    };
     let reset = chrome_text_button("Reset", move || {
         store.dispatch(Message::ListColumnsReset(list.get_untracked()))
     })
@@ -80,54 +74,51 @@ pub(super) fn page(store: Store) -> View {
         .w_full()
         .child(section_title("Rows"))
         .child(
-            label_column_row("Style")
-                .child(rows(Density::Detailed))
-                .child(rows(Density::Compact)),
+            choices_row("Style", [rows(Density::Detailed), rows(Density::Compact)]),
         )
         .child(section_title("Dates"))
         .child(
-            label_column_row("Format")
-                .child(date("Dec 1, 2026", |format| dates::Format {
+            choices_row("Format", [
+                date("Dec 1, 2026", |format| dates::Format {
                     style: Style::Short,
                     ..format
-                }))
-                .child(date("2026-12-01", |format| dates::Format {
+                }),
+                date("2026-12-01", |format| dates::Format {
                     style: Style::Iso,
                     ..format
-                }))
-                .child(date("12/01/26", |format| dates::Format {
+                }),
+                date("12/01/26", |format| dates::Format {
                     style: Style::Numeric,
                     ..format
-                })),
+                }),
+            ]),
         )
         .child(
-            label_column_row("Time")
-                .child(date("Hidden", |format| dates::Format {
+            choices_row("Time", [
+                date("Hidden", |format| dates::Format {
                     time: false,
                     ..format
-                }))
-                .child(date("Shown", |format| dates::Format {
+                }),
+                date("Shown", |format| dates::Format {
                     time: true,
                     ..format
-                })),
+                }),
+            ]),
         )
         .child(
-            label_column_row("Clock")
-                .child(date("12-hour", |format| dates::Format {
+            choices_row("Clock", [
+                date("12-hour", |format| dates::Format {
                     hours: Hours::Twelve,
                     ..format
-                }))
-                .child(date("24-hour", |format| dates::Format {
+                }),
+                date("24-hour", |format| dates::Format {
                     hours: Hours::TwentyFour,
                     ..format
-                })),
+                }),
+            ]),
         )
         .child(section_title("Columns").child(reset))
-        .children(List::ALL.chunks(lists_a_row).enumerate().map(|(row, lists)| {
-            // Only the first of the rows has the label.
-            label_column_row(if row == 0 { "List" } else { "" })
-                .children(lists.iter().copied().map(of_list))
-        }))
+        .child(choices_row("List", List::ALL.map(of_list)))
         .child(columns(store, None))
 }
 

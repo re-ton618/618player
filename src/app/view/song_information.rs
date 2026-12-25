@@ -10,7 +10,7 @@ use crate::app::{dates, room, tag_editor, Message, Model};
 use crate::library::{MetadataState, Track};
 use crate::platform::room::Song;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
-use crate::ui::{caption, chrome_text_button, hint, strip, warning_strip};
+use crate::ui::{caption, chrome_text_button, hint, scroll, strip, warning_strip};
 
 /// The card on the left: the artwork as a square across its width, its
 /// right line outside.
@@ -62,20 +62,20 @@ pub(in crate::app) struct Details {
     /// That a guest of the room it plays in asked for it, and which.
     pub(in crate::app) added: Option<SharedString>,
     /// What is wrong with what is known of it.
-    notice: Option<SharedString>,
-    sections: Vec<Section>,
+    pub(in crate::app) notice: Option<SharedString>,
+    pub(in crate::app) sections: Vec<Section>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct Section {
-    title: &'static str,
-    fields: Vec<Field>,
+pub(in crate::app) struct Section {
+    pub(in crate::app) title: &'static str,
+    pub(in crate::app) fields: Vec<Field>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct Field {
-    name: &'static str,
-    value: SharedString,
+pub(in crate::app) struct Field {
+    pub(in crate::app) name: &'static str,
+    pub(in crate::app) value: SharedString,
     /// It may run longer than its cell: a tooltip holds the whole of it.
     long: bool,
 }

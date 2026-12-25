@@ -22,7 +22,8 @@ use crate::library::musicbrainz::cover::Picture;
 use crate::library::musicbrainz::matching::Sureness;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
 use crate::ui::{
-    self, Icon, PanelFit, Tone, caption, chrome_accent_button, chrome_button, hint, strip, warning_strip, window_panel,
+    self, caption, chrome_accent_button, chrome_button, hint, list, strip, warning_strip,
+    window_panel, Icon, PanelFit, Tone,
 };
 
 const LABEL: &str = "Look up on MusicBrainz";

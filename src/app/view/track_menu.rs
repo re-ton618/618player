@@ -15,7 +15,7 @@ use crate::app::{musicbrainz, opinions, tag_editor, Layout, Message};
 use crate::library::Rating;
 use crate::ui::{
     menu_choice, menu_divider, menu_line, menu_row, menu_submenu, menu_submenu_showing,
-    subject_menu, Icon, MenuRows, MENU_ROW_HEIGHT, SHOW_IN_FOLDER,
+    subject_menu, Icon, MenuRows, SHOW_IN_FOLDER,
 };
 
 const MIXED_TEXT_SIZE: f32 = 11.0;
@@ -79,8 +79,8 @@ fn rows(menu: MenuRows, store: Store, item: Item, about: &About) -> MenuRows {
         menu.child(menu_row("Remove from Playlist", remove))
     })
     .child(menu_divider())
-    .child(favourite(store, about, MENU_ROW_HEIGHT))
-    .child(rating(store, about, MENU_ROW_HEIGHT))
+    .child(favourite(store, about))
+    .child(rating(store, about))
     .when(selects, |menu| {
         menu.child(menu_divider()).child(menu_row("Select", move || {
             store.dispatch(Message::Selection(selection::Message::SelectPressed(item)))
@@ -164,8 +164,8 @@ fn add_to_playlist(store: Store, about: &About) -> impl IntoElement {
 
 /// The row that makes the songs favourites, or no longer once all of them
 /// are: it ends with the favourites' mark while they are, and with a line
-/// while only some are. `height` tall, as the menu's other rows are.
-pub(in crate::app) fn favourite(store: Store, about: &About, height: f32) -> impl IntoElement {
+/// while only some are.
+pub(in crate::app) fn favourite(store: Store, about: &About) -> impl IntoElement {
     let songs = Rc::clone(&about.songs);
     let favourites = about.favourites;
     let chosen = match favourites {
@@ -179,13 +179,11 @@ pub(in crate::app) fn favourite(store: Store, about: &About, height: f32) -> imp
             favourite: favourites != Of::All,
         }))
     })
-    .h(px(height))
 }
 
 /// The row that ends with the songs' stars, or says that they differ, and
-/// the menu beside it that gives them others, or none; the rows of both
-/// `height` tall.
-pub(in crate::app) fn rating(store: Store, about: &About, height: f32) -> impl IntoElement {
+/// the menu beside it that gives them others, or none.
+pub(in crate::app) fn rating(store: Store, about: &About) -> impl IntoElement {
     let shared = about.rating;
     let choice = |label: &'static str, rating: Option<Rating>| {
         let songs = Rc::clone(&about.songs);
@@ -196,7 +194,6 @@ pub(in crate::app) fn rating(store: Store, about: &About, height: f32) -> impl I
             }))
         })
         .role(AccessibilityRole::MenuItemRadio)
-        .h(px(height))
     };
     let stars = Rating::ALL.map(|rating| {
         let label = match rating.stars() {
@@ -217,7 +214,7 @@ pub(in crate::app) fn rating(store: Store, about: &About, height: f32) -> impl I
             .text_color(move || theme().muted_foreground)
             .into_element(),
     };
-    menu_submenu_showing("Rating", height, given)
+    menu_submenu_showing("Rating", given)
         .children(stars)
         .child(menu_divider())
         .child(choice("No Rating", None))

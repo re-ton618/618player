@@ -24,6 +24,15 @@ impl Split {
         }
     }
 
+    /// The split once the system's back button was pressed: the open sheet
+    /// shuts. None when there is nothing here to go back from.
+    pub(super) fn back(self) -> Option<Self> {
+        match self {
+            Self::Upper => None,
+            Self::Lower => Some(Self::Upper),
+        }
+    }
+
     /// The region that is shut.
     pub(super) fn collapsed(self) -> Half {
         match self {
@@ -59,6 +68,12 @@ mod tests {
         }
         assert_eq!(Split::Upper.collapsed(), Half::Lower);
         assert_eq!(Split::Lower.collapsed(), Half::Upper);
+    }
+
+    #[test]
+    fn back_shuts_the_open_sheet_and_goes_nowhere_from_the_tabs() {
+        assert_eq!(Split::Lower.back(), Some(Split::Upper));
+        assert_eq!(Split::Upper.back(), None);
     }
 
     #[test]

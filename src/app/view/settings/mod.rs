@@ -24,6 +24,7 @@ use crate::app::settings_tab::Category;
 use crate::app::store::{store, Store};
 use crate::app::Message;
 use crate::theme::CHROME_BORDER_WIDTH;
+use crate::ui::scroll;
 
 /// The category list, its right edge included: as wide as a tab, so its
 /// edge runs on from the first tab's.
