@@ -49,7 +49,11 @@ fn send(store: Store, songs: &Rc<[i64]>, message: fn(Vec<i64>) -> Message) -> im
 
 fn rows(menu: MenuRows, store: Store, item: Item, about: &About) -> MenuRows {
     let one = about.songs.first().copied().filter(|_| about.rows == 1);
-    let in_playlist = matches!(item, Item::Listed(Listing::Playlist, _));
+    // Out of one that fills itself no song is taken by hand.
+    let in_playlist = matches!(item, Item::Listed(Listing::Playlist, _))
+        && store.peek(|model| {
+            model.playlists.chosen().is_some_and(|playlist| playlist.smart.is_none())
+        });
     // Files that are gone, which the queue still names, can be thought of
     // and kept in a playlist, but not played or shown.
     let present = !about.files.is_empty();
@@ -122,8 +126,7 @@ fn add_to_playlist(store: Store, about: &About) -> impl IntoElement {
     let playlists = store.select(|model| {
         model
             .playlists
-            .list()
-            .iter()
+            .by_hand()
             .map(|playlist| (playlist.id, SharedString::from(playlist.name.clone())))
             .collect::<Vec<_>>()
     });

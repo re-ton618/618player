@@ -569,6 +569,7 @@ fn bound(model: &Model, updating: bool) -> (bool, bool) {
     let busy = updating
         || model.tag_editor.editor().is_some()
         || model.playlists.prompt.is_some()
+        || model.playlists.editor.is_some()
         || model.playlists.notice().is_some()
         || model.opening.is_some()
         || model.room.picking().is_some()
@@ -769,6 +770,7 @@ mod tests {
                 id: *id,
                 name: id.to_string(),
                 tracks: tracks.to_vec(),
+                smart: None,
             })
             .collect();
         app_send(app, AppMessage::LibraryEvent(LibraryEvent::Playlists(list)));

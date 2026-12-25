@@ -17,6 +17,7 @@ use super::migrations;
 use super::opinion::{Opinion, Rating, Said};
 use super::scanner::{DiscoveredTrack, is_within, path_key, supports_embedded_metadata};
 use super::Playlist;
+use super::smart::Kept;
 use super::track::{FileRecord, Metadata, MetadataState, ReplayGain, Track, TrackUpdate};
 
 pub(super) type CacheResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -231,13 +232,22 @@ impl Cache {
     pub(super) fn playlists(&self) -> CacheResult<Vec<Playlist>> {
         let mut statement = self
             .connection
-            .prepare("SELECT id, name FROM playlists ORDER BY name COLLATE NOCASE, id")?;
+            .prepare("SELECT id, name, smart FROM playlists ORDER BY name COLLATE NOCASE, id")?;
         let mut playlists: Vec<Playlist> = statement
             .query_map([], |row| {
                 Ok(Playlist {
                     id: row.get(0)?,
                     name: row.get(1)?,
                     tracks: Vec::new(),
+                    // Whatever is there: a playlist is not lost to what it
+                    // fills itself by being damaged.
+                    smart: match row.get_ref(2)? {
+                        ValueRef::Null => None,
+                        ValueRef::Text(text) | ValueRef::Blob(text) => {
+                            Some(Kept::read(String::from_utf8_lossy(text).into_owned()))
+                        }
+                        other => Some(Kept::read(format!("{other:?}"))),
+                    },
                 })
             })?
             .collect::<Result<_, _>>()?;
@@ -275,6 +285,34 @@ impl Cache {
         Ok(id)
     }
 
+    /// Makes a playlist of `name` that fills itself by `smart`.
+    pub(super) fn create_smart_playlist(&mut self, name: &str, smart: &Kept) -> CacheResult<()> {
+        self.connection.execute(
+            "INSERT INTO playlists (name, smart) VALUES (?1, ?2)",
+            params![name, smart.text()],
+        )?;
+        Ok(())
+    }
+
+    /// Has the playlist, one that fills itself, do so by `smart`.
+    pub(super) fn set_smart_playlist(&mut self, id: i64, smart: &Kept) -> CacheResult<()> {
+        self.connection.execute(
+            "UPDATE playlists SET smart = ?2, updated_at = unixepoch()
+             WHERE id = ?1 AND smart IS NOT NULL",
+            params![id, smart.text()],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the playlist fills itself: no track is put in it by hand.
+    fn fills_itself(&self, id: i64) -> CacheResult<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM playlists WHERE id = ?1 AND smart IS NOT NULL)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(super) fn rename_playlist(&mut self, id: i64, name: &str) -> CacheResult<()> {
         self.connection.execute(
             "UPDATE playlists SET name = ?2, updated_at = unixepoch() WHERE id = ?1",
@@ -297,7 +335,7 @@ impl Cache {
         let mut order = self.playlist_tracks(id)?;
         let before = order.len();
         self.append_known(&mut order, tracks);
-        if order.len() == before {
+        if order.len() == before || self.fills_itself(id)? {
             return Ok(());
         }
         let transaction = self.connection.transaction()?;
@@ -2312,6 +2350,43 @@ mod tests {
             )?,
             0
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_playlist_that_fills_itself_is_kept_as_its_rules_whatever_becomes_of_them() -> CacheResult<()> {
+        let (directory, mut cache, folder) = library()?;
+        let root = directory.path();
+        let scanned = scan(&mut cache, folder, root, vec![file(root, "a.flac", 1, None)]);
+        let a = scanned.changed[0].id;
+        let kept = |limit: &str| {
+            let text = r#"{"version":1,"rules":{"version":1,"all":true,"conditions":[]},"sort":{"by":"title","descending":false},"limit":LIMIT}"#;
+            Kept::read(text.replace("LIMIT", limit))
+        };
+        assert!(kept("null").smart().is_some());
+        cache.create_smart_playlist("Smart", &kept("null"))?;
+        let hand = cache.create_playlist("By hand", &[a])?;
+        let smart = cache.playlists()?.iter().find(|playlist| playlist.id != hand).unwrap().id;
+        cache.set_smart_playlist(smart, &kept(r#"{"songs":5}"#))?;
+        // Neither turns into the other.
+        cache.set_smart_playlist(hand, &kept("null"))?;
+        cache.add_to_playlist(smart, &[a])?;
+        cache.rename_playlist(smart, "Zmart")?;
+
+        drop(cache);
+        let cache = Cache::open_at(&root.join("library.sqlite3"))?;
+        let playlists = cache.playlists()?;
+        assert_eq!((playlists[0].smart.is_none(), &playlists[0].tracks), (true, &vec![a]));
+        assert_eq!((playlists[1].name.as_str(), playlists[1].tracks.len()), ("Zmart", 0));
+        assert_eq!(playlists[1].smart, Some(kept(r#"{"songs":5}"#)));
+
+        // What no build wrote, or a newer one did, loses no playlist.
+        for damaged in ["'{'", "x'ff00'", "5", "'{\"version\":2}'", "''"] {
+            cache.connection.execute(&format!("UPDATE playlists SET smart = {damaged} WHERE id = ?1"), [smart])?;
+            let playlists = cache.playlists()?;
+            assert_eq!(playlists.len(), 2, "{damaged}");
+            assert!(playlists[1].smart.as_ref().unwrap().why().is_some(), "{damaged}");
+        }
         Ok(())
     }
 

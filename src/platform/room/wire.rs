@@ -48,9 +48,16 @@
 //! whether it wants a play skipped ([`Frame::Vote`]). The host counts, and
 //! tells with what plays how many do and how many it takes.
 //!
+//! Two players that know of trusted friends both say so as they ask and
+//! accept (`"friends"`), and then pass letters between them
+//! ([`Frame::Friend`]), a guest while it waits to be let in too. What is in
+//! them is for [`super::friends`] alone, and so is what a guest says of it
+//! as it asks, which is the same to look at whoever it knows.
+//!
 //! What comes in is another player's word: a frame is no longer than
 //! [`MOST_FRAME`], and one that does not read as a frame is none.
 
+use std::fmt;
 use std::io::Cursor;
 
 use image::{ImageFormat, ImageReader};
@@ -81,6 +88,12 @@ const PLAYS: u64 = 1;
 const VOTES: u64 = 1;
 /// The version of how reactions to what plays are spoken of.
 const REACTS: u64 = 1;
+/// The version of how trusted friends are spoken of.
+const FRIENDS: u64 = 1;
+/// The bytes of what a guest greets with as it asks, and of a letter
+/// between friends, at most: neither is ever longer.
+const MOST_GREETING: usize = 2048;
+const MOST_LETTER: usize = 512;
 /// The bytes of a name a song is told by, at most: its title, its artist
 /// or its album. A song told by a longer one is not told.
 const MOST_NAMED: usize = 1024;
@@ -107,6 +120,16 @@ pub(super) struct Stand {
     pub(super) at: u64,
 }
 
+/// What is between two friends: the link passes it on, and no log says it.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Sealed(pub(super) String);
+
+impl fmt::Debug for Sealed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Sealed({} bytes)", self.0.len())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Frame {
     Ask {
@@ -124,6 +147,9 @@ pub(super) enum Frame {
         reacts: bool,
         /// The guest's player has its user vote to skip what plays.
         votes: bool,
+        /// The guest's player knows of trusted friends: what it greets the
+        /// host with, should that be one.
+        friends: Option<Sealed>,
     },
     Accepted {
         host: String,
@@ -136,7 +162,11 @@ pub(super) enum Frame {
         me: Option<u64>,
         /// The host takes reactions, and tells everybody's.
         reacts: bool,
+        /// The host's player knows of trusted friends.
+        friends: bool,
     },
+    /// A letter from one end to the other about their being friends.
+    Friend(Sealed),
     Declined,
     Told(Programme),
     /// The cover of what plays, a JPEG, or that it has none.
@@ -261,6 +291,7 @@ impl Frame {
                 plays,
                 reacts,
                 votes,
+                friends,
             } => json!({
                 "is": "ask",
                 "secret": hex(secret),
@@ -270,6 +301,7 @@ impl Frame {
                 "plays": plays.then_some(PLAYS),
                 "reacts": reacts.then_some(REACTS),
                 "votes": votes.then_some(VOTES),
+                "friends": friends.as_ref().map(|greeting| &greeting.0),
             }),
             Self::Accepted {
                 host,
@@ -277,6 +309,7 @@ impl Frame {
                 keeping,
                 me,
                 reacts,
+                friends,
             } => json!({
                 "is": "accepted",
                 "host": host,
@@ -285,7 +318,9 @@ impl Frame {
                 "plays": me.map(|_| PLAYS),
                 "you": me,
                 "reacts": reacts.then_some(REACTS),
+                "friends": friends.then_some(FRIENDS),
             }),
+            Self::Friend(letter) => json!({ "is": "friend", "say": letter.0 }),
             Self::Vote { play, skip } => json!({ "is": "vote", "play": play, "skip": skip }),
             Self::React { play, reactions } => json!({
                 "is": "react",
@@ -423,6 +458,9 @@ impl Frame {
                 plays: number("plays") == Some(PLAYS),
                 reacts: number("reacts") == Some(REACTS),
                 votes: number("votes") == Some(VOTES),
+                friends: text("friends")
+                    .filter(|greeting| greeting.len() <= MOST_GREETING)
+                    .map(Sealed),
             }),
             "accepted" => Some(Self::Accepted {
                 host: text("host")?,
@@ -430,7 +468,11 @@ impl Frame {
                 keeping: flag("keeping").unwrap_or(false),
                 me: number("you").filter(|_| number("plays") == Some(PLAYS)),
                 reacts: number("reacts") == Some(REACTS),
+                friends: number("friends") == Some(FRIENDS),
             }),
+            "friend" => text("say")
+                .filter(|letter| letter.len() <= MOST_LETTER)
+                .map(|letter| Self::Friend(Sealed(letter))),
             "vote" => Some(Self::Vote {
                 play: number("play")?,
                 skip: flag("skip")?,
@@ -904,6 +946,7 @@ mod tests {
                 plays: true,
                 reacts: true,
                 votes: true,
+                friends: Some(Sealed("5e".repeat(1024))),
             },
             Frame::Ask {
                 secret: [0xa5; SECRET_LENGTH],
@@ -913,6 +956,7 @@ mod tests {
                 plays: false,
                 reacts: false,
                 votes: false,
+                friends: None,
             },
             Frame::Named {
                 track: 3,
@@ -932,6 +976,7 @@ mod tests {
                 keeping: true,
                 me: Some(3),
                 reacts: true,
+                friends: true,
             },
             Frame::Accepted {
                 host: "Studio".to_owned(),
@@ -939,7 +984,9 @@ mod tests {
                 keeping: false,
                 me: None,
                 reacts: false,
+                friends: false,
             },
+            Frame::Friend(Sealed("wish".to_owned())),
             Frame::Declined,
             Frame::Offer {
                 track: 7,
@@ -1221,6 +1268,7 @@ mod tests {
             keeping: false,
             me: None,
             reacts: false,
+            friends: false,
         };
         assert_eq!(
             Frame::read(br#"{"is":"accepted","host":"Studio"}"#),
@@ -1241,6 +1289,7 @@ mod tests {
             plays: true,
             reacts: true,
             votes: true,
+            friends: Some(Sealed("5e".repeat(1024))),
         };
         let said: Value = serde_json::from_slice(body(&ask.written())).unwrap();
         assert_eq!(said["is"], "ask");
@@ -1310,6 +1359,7 @@ mod tests {
             plays: false,
             reacts: false,
             votes: false,
+            friends: None,
         };
         let accepted = |sound| Frame::Accepted {
             host: "Studio".to_owned(),
@@ -1317,6 +1367,7 @@ mod tests {
             keeping: sound,
             me: None,
             reacts: false,
+            friends: false,
         };
         let reply = |reply| Frame::Reply { request: 5, reply };
         let two = Requested {
@@ -1492,7 +1543,8 @@ mod tests {
         // own copies are played, which is said to be not, and for the
         // numbers of members and plays, for who asked for what plays and
         // for reactions, of which there are none.
-        const BEYOND: [&str; 8] = ["own", "plays", "you", "play", "members", "by", "reacts", "votes"];
+        const BEYOND: [&str; 9] =
+            ["own", "plays", "you", "play", "members", "by", "reacts", "votes", "friends"];
         let released = wrote_0_1_14();
         let (mut asked, mut requested) = (None, None);
         for (released, frame) in &released {
@@ -1514,6 +1566,7 @@ mod tests {
             plays: true,
             reacts: true,
             votes: true,
+            friends: Some(Sealed("5e".repeat(1024))),
         };
         for own in [false, true] {
             let said = said(&ask(own));
@@ -1859,5 +1912,33 @@ mod tests {
             panic!("not more of a request");
         };
         assert_eq!(tracks.len(), MOST_LISTED);
+    }
+
+    #[test]
+    fn what_friends_say_is_no_longer_than_it_is_and_in_no_log() {
+        let sealed = |length: usize| Sealed("5".repeat(length));
+        let ask = |friends| Frame::Ask {
+            secret: [0xa5; SECRET_LENGTH],
+            // Forty characters, each as long as one is written.
+            name: "\u{10ffff}".repeat(40),
+            sound: true,
+            own: true,
+            plays: true,
+            reacts: true,
+            votes: true,
+            friends,
+        };
+        // A host of any version reads this much as it is asked.
+        assert!(ask(Some(sealed(MOST_GREETING))).written().len() < 3072);
+        assert_eq!(said(&ask(None))["friends"], Value::Null);
+        // Nobody's is longer: a guest that says more is one like any other.
+        let long = ask(Some(sealed(MOST_GREETING + 1))).written();
+        let read = Frame::read(body(&long));
+        assert!(matches!(read, Some(Frame::Ask { friends: None, .. })), "{read:?}");
+        assert_eq!(Frame::read(body(&Frame::Friend(sealed(MOST_LETTER + 1)).written())), None);
+        let letter = Frame::Friend(sealed(MOST_LETTER));
+        assert_eq!(Frame::read(body(&letter.written())), Some(letter.clone()));
+
+        assert_eq!(format!("{letter:?}"), "Friend(Sealed(512 bytes))");
     }
 }

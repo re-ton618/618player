@@ -299,6 +299,8 @@ fn only_writes(command: &LibraryCommand) -> bool {
     match command {
         LibraryCommand::CreatePlaylist { .. }
         | LibraryCommand::ImportPlaylist { .. }
+        | LibraryCommand::CreateSmartPlaylist { .. }
+        | LibraryCommand::SetSmartPlaylist { .. }
         | LibraryCommand::RenamePlaylist { .. }
         | LibraryCommand::DeletePlaylist(_)
         | LibraryCommand::AddToPlaylist { .. }
@@ -393,6 +395,14 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<'_, E> {
                 let made = made.map_err(|error| error.to_string());
                 self.emit(LibraryEvent::PlaylistImported { ticket, made });
                 self.refresh_playlists();
+            }
+            LibraryCommand::CreateSmartPlaylist { name, smart } => {
+                let done = self.cache.create_smart_playlist(&name, &smart);
+                self.playlists_changed(done);
+            }
+            LibraryCommand::SetSmartPlaylist { playlist, smart } => {
+                let done = self.cache.set_smart_playlist(playlist, &smart);
+                self.playlists_changed(done);
             }
             LibraryCommand::RenamePlaylist { playlist, name } => {
                 let done = self.cache.rename_playlist(playlist, &name);

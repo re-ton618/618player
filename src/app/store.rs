@@ -23,6 +23,7 @@ use crate::audio;
 use crate::audio::waveform::Shape;
 use crate::library::{self, Library, m3u, tag_writer};
 use crate::platform::mornye;
+use crate::platform::room::friends::Friends;
 use crate::platform::room::Link;
 
 /// How many deleted files are told at a time.
@@ -71,6 +72,8 @@ pub(crate) struct Store {
     session: Stored<session::Writer>,
     /// What carries the room this player hosts or is in.
     room: Stored<Link>,
+    /// What shows the room to trusted friends, and looks for theirs.
+    friends: Stored<Friends>,
     /// The covers the lists show beside their tracks.
     thumbnails: Thumbnails,
     /// The covers of the Albums tab's tiles.
@@ -93,6 +96,7 @@ impl Store {
         let (events, mut reports) = unbounded_channel();
         let (library_events, mut library_reports) = unbounded_channel();
         let (room_events, mut room_reports) = unbounded_channel();
+        let (friend_events, mut friend_reports) = unbounded_channel();
         let model = Model::restored();
         // The theme the last run was in, before anything is drawn; a
         // cover's, if it follows the album art, once one is read.
@@ -108,6 +112,8 @@ impl Store {
         player.send(audio::Command::Equalizer(model.equalizer.curve()));
         let player_for_media = player.sender();
         let scans = model.playback.leveling.chosen() != library::Leveling::Off;
+        let friends = Friends::spawn(move |event| friend_events.send(event).is_ok());
+        let link = Link::spawn(heard, friends.book(), move |event| room_events.send(event).is_ok());
         let store = Self {
             model: signal_with(model, SignalEquals::Never),
             lists: Listing::ALL.map(|_| element_ref()),
@@ -126,9 +132,8 @@ impl Store {
                 library_events.send(event).is_ok()
             })),
             session: stored(session::Writer::spawn()),
-            room: stored(Link::spawn(heard, move |event| {
-                room_events.send(event).is_ok()
-            })),
+            room: stored(link),
+            friends: stored(friends),
             thumbnails: Thumbnails::new(Limits::ROWS),
             album_covers: Thumbnails::new(Limits::TILES),
             waveforms: Waveforms::new(),
@@ -149,6 +154,11 @@ impl Store {
                 store.dispatch(Message::Room(RoomMessage::Linked(event)));
             }
         });
+        spawn(async move {
+            while let Some(event) = friend_reports.recv().await {
+                store.dispatch(Message::Friends(super::friends::Message::Told(event)));
+            }
+        });
         // What a run that was killed left of its rooms' files.
         let _ = std::thread::Builder::new()
             .name("room-files".to_owned())
@@ -157,6 +167,8 @@ impl Store {
         super::selection::bind(store);
         super::media_session::bind(store, player_for_media);
         super::sleep_timer::bind(store);
+        super::friends::bind(store);
+        super::smart::bind(store);
         super::tag_saves::bind(store);
         super::links::bind(store);
         store.request_audio_access();
@@ -594,7 +606,15 @@ impl Store {
                     self.room.with(|room| room.send(command));
                 }
                 Effect::LoadRoomCover { track, path } => self.load_room_cover(track, path),
-                Effect::AwaitRoomLeft => self.room.with(|room| room.wait_until_left()),
+                Effect::AwaitRoomLeft => {
+                    self.room.with(|room| room.wait_until_left());
+                    self.friends.with(|friends| friends.wait_until_hidden());
+                }
+                Effect::Friends(command) => self.friends.with(|friends| friends.send(command)),
+                Effect::ConfirmFriendRemoval { friend, called } => {
+                    self.confirm_friend_removal(friend, called);
+                }
+                Effect::SaveFriendsChoices(choices) => super::friends::save(choices),
                 Effect::SaveRoomName(name) => super::room::save_name(&name),
                 Effect::SaveRoomPlayed(played) => super::room::save_played(&played),
                 Effect::SaveRoomKeeping(keeping) => super::room::save_keeping(keeping),
@@ -647,6 +667,13 @@ impl Store {
                     spawn(async move {
                         let _ = blocking(move || std::thread::sleep(after)).await;
                         store.dispatch(Message::Links(super::links::Message::Ready(turn)));
+                    });
+                }
+                Effect::SettleRoom { turn, after } => {
+                    let store = *self;
+                    spawn(async move {
+                        let _ = blocking(move || std::thread::sleep(after)).await;
+                        store.dispatch(Message::Room(RoomMessage::Settled(turn)));
                     });
                 }
                 Effect::ForgetRoomAnswer {
@@ -741,7 +768,11 @@ impl Store {
                 Effect::RemoveDuplicateFiles { removals, mode } => {
                     self.remove_duplicate_files(removals, mode);
                 }
-                Effect::BackUp { folders, at } => self.back_up(folders, at),
+                Effect::BackUp {
+                    folders,
+                    playlists,
+                    at,
+                } => self.back_up(folders, playlists, at),
                 Effect::PickBackup => self.pick_backup(),
                 Effect::CopyPreferences(folders) => self.copy_preferences(folders),
                 Effect::PastePreferences => self.paste_preferences(),
@@ -956,6 +987,30 @@ impl Store {
         });
     }
 
+    /// Asks the user, in the system's alert, whether to trust the friend no
+    /// more: that ends it on both sides, and takes both to begin again.
+    fn confirm_friend_removal(&self, friend: crate::platform::room::friends::FriendId, called: String) {
+        let store = *self;
+        spawn(async move {
+            let answer = alert_dialog()
+                .title(format!("Stop trusting {called}?"))
+                .description(
+                    "You are asked again before they come into your room, and they no longer see \
+                     when you have one open. To trust each other again, both of you have to say \
+                     so in a room.",
+                )
+                .cancel("cancel", "Cancel")
+                .destructive("remove", "Stop trusting")
+                .show();
+            let sure = answer
+                .await
+                .is_ok_and(|answer| answer.action.as_deref() == Some("remove"));
+            if sure {
+                store.dispatch(Message::Friends(super::friends::Message::RemoveConfirmed(friend)));
+            }
+        });
+    }
+
     /// Reads what the file of a room's track says of itself off the UI
     /// thread: its tags, its kind and its cover. One that cannot be read
     /// tells nothing.
@@ -1131,7 +1186,12 @@ impl Store {
     /// Asks the user where to back the settings up to, in the system's
     /// dialog, and writes the backup there off the UI thread. Nothing when
     /// the user chose nowhere.
-    fn back_up(&self, folders: Vec<std::path::PathBuf>, at: crate::library::Moment) {
+    fn back_up(
+        &self,
+        folders: Vec<std::path::PathBuf>,
+        playlists: Vec<backup::SmartPlaylist>,
+        at: crate::library::Moment,
+    ) {
         let store = *self;
         let day = at.local().format("%Y-%m-%d");
         let dialog = file_dialog()
@@ -1148,7 +1208,7 @@ impl Store {
                     return;
                 }
             };
-            let done = blocking(move || backup::back_up(&path, &folders, at))
+            let done = blocking(move || backup::back_up(&path, &folders, &playlists, at))
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()));
             store.dispatch(Message::BackedUp(done.map(|()| at)));

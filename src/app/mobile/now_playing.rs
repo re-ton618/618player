@@ -266,8 +266,7 @@ fn track_menu(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
     let playlists = store.select(|model| {
         model
             .playlists
-            .list()
-            .iter()
+            .by_hand()
             .map(|playlist| (playlist.id, SharedString::from(playlist.name.clone())))
             .collect::<Vec<_>>()
     });

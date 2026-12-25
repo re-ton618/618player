@@ -21,6 +21,10 @@
 //! which says what became of it and goes a moment after the host's last
 //! word.
 //!
+//! Over all of it are the friends with a room open, each beside the cell
+//! that joins it. Who in the room is a trusted friend is said under their
+//! name, and the menu of their row is where the user says whom they trust.
+//!
 //! Two pieces are side by side, one under the other where the tab is
 //! narrow, and no taller than the tab leaves them room for: a list that is
 //! longer scrolls in its piece.
@@ -30,13 +34,16 @@ use nsh_core::prelude::*;
 
 use super::mornye::{action, names, row};
 use crate::app::room::{
-    hosted, rows, Answer, Badge, Cell, Message as RoomMessage, Own, Person, Picking, Queueing, Request, Row,
-    Stage, Standing, Threshold,
+    hosted, rows, Answer, Badge, Cell, Message as RoomMessage, Offer, Own, Person, Picking, Queueing, Remark,
+    Request, Row, Stage, Standing, Threshold, Trust,
 };
+use crate::app::friends::Message as FriendsMessage;
+use crate::app::links::Message as LinksMessage;
 use crate::app::room::getting::{Got, Message as GetMessage};
 use crate::app::store::{store, Store};
 use crate::app::Message;
-use crate::platform::room::{Reaction, Song, Tally};
+use crate::platform::room::friends::{Friend, FriendId, Word};
+use crate::platform::room::{Member, Reaction, Song, Tally};
 use crate::ui::{self, hint, Icon, Tone};
 
 /// A piece: at most this wide and, beside another, at least this wide;
@@ -74,6 +81,14 @@ const WHO_LINES: u32 = 3;
 /// The glyph of a request's cell, and the mark that says a guest's cell
 /// opens a menu, with the room between it and what the cell says.
 const REQUEST_ICON_SIZE: f32 = 12.0;
+/// The mark of a trusted friend under their name, and what is above and
+/// below the two.
+const FRIEND_MARK_SIZE: f32 = 9.0;
+const FRIEND_TEXT_SIZE: f32 = 10.0;
+const FRIEND_GAP: f32 = 3.0;
+/// A cell that says yes, until it takes a press.
+const UNREADY_OPACITY: f32 = 0.35;
+const NAME_PADDING: f32 = 5.0;
 const MENU_MARK_SIZE: f32 = 8.0;
 const MENU_MARK_GAP: f32 = 4.0;
 /// The tint of a row whose request failed: 12% of the destructive color.
@@ -123,10 +138,26 @@ pub(super) fn room() -> impl IntoElement {
         width.get() >= 2.0 * PIECE_MIN_WIDTH + PIECE_GAP + 2.0 * PIECE_MARGIN
     });
 
+    // The friends' rooms this player is not in.
+    let open = store.select(|model| {
+        let friends = model.friends.open().filter(|friend| {
+            model.friends.invite(friend.id).is_some_and(|invite| !model.room.is_in(invite))
+        });
+        let named = friends.filter_map(|friend| Some((friend.id, model.friends.called(friend.id)?)));
+        named.collect::<Vec<_>>()
+    });
+    let any_open = computed(move || open.with(|open| !open.is_empty()));
+    let unwritten = store.select(|model| friends_unwritten(model.friends.unwritten()));
+    let any_unwritten = computed(move || unwritten.with(Option::is_some));
+    let still = move || SharedString::from(unwritten.get().unwrap_or_default());
+
     view()
         .flex_1()
         .min_h(px(0.0))
         .overflow_hidden()
+        .child(when(any_unwritten, move || {
+            ui::warning_strip(still).border_b_1().border_color(move || theme().border)
+        }))
         .on_layout(move |frame: &Bounds<Points>| {
             let now = frame.size.width.0;
             if width.get_untracked() != now {
@@ -137,7 +168,9 @@ pub(super) fn room() -> impl IntoElement {
             let (stage, second) = (stage.get(), second.get());
             let beside = second.is_some() && wide.get();
             let pieces = view()
-                .size_full()
+                .w_full()
+                .flex_1()
+                .min_h(px(0.0))
                 .p(px(PIECE_MARGIN))
                 .gap(px(PIECE_GAP));
             let pieces = if beside {
@@ -172,14 +205,23 @@ pub(super) fn room() -> impl IntoElement {
                 piece(beside, false).child(own)
             };
             let pieces = pieces.child(first);
-            match second {
+            let pieces = match second {
                 Some(Beside::Participants) => {
                     pieces.child(piece(beside, true).child(participants(store)))
                 }
                 Some(Beside::Played) => pieces.child(piece(beside, true).child(played(store))),
                 None => pieces,
-            }
-            .into_element()
+            };
+            let friends = any_open.get().then(|| {
+                view()
+                    .w_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .px(px(PIECE_MARGIN))
+                    .pt(px(PIECE_MARGIN))
+                    .child(piece(false, false).child(friends_rooms(store, open)))
+            });
+            view().size_full().children(friends).child(pieces).into_element()
         }))
 }
 
@@ -529,10 +571,44 @@ fn copy(
     })
 }
 
+/// The friends with a room open that this player is not in, each beside the
+/// cell that joins it.
+fn friends_rooms(store: Store, open: Memo<Vec<(FriendId, String)>>) -> View {
+    let rows = dynamic(move || {
+        open.get()
+            .into_iter()
+            .fold(view().w_full(), |list, (id, called)| {
+                list.child(somebody(format!("{called} has a room open"), false).child(cell("Join", true, move || {
+                    store.dispatch(Message::Links(LinksMessage::FriendPressed(id)));
+                })))
+            })
+            .into_element()
+    });
+    listing()
+        .child(title("Trusted friends"))
+        .child(list(rows, Some(PEOPLE_OVER)))
+}
+
+/// What the user is to know while who they trust no more is on the list on
+/// disk still; none when nobody is.
+pub(super) fn friends_unwritten(unwritten: &[Friend]) -> Option<String> {
+    let who = match unwritten {
+        [] => return None,
+        [friend] if friend.name.is_empty() => "Someone is no longer a trusted friend".to_owned(),
+        [friend] => format!("{} is no longer a trusted friend", friend.name),
+        _ => "Some friends are no longer trusted".to_owned(),
+    };
+    Some(format!(
+        "{who}, but this could not be saved. 618player keeps trying: leave it open until this message \
+         is gone."
+    ))
+}
+
 /// A host's room participants: who asks to be let in, each beside the
 /// cells that accept and decline, then who is in, each beside the cell
-/// that says what they are let do about the queue and the cell that
-/// removes; one line that says so while there is nobody.
+/// that says what they are let do about the queue, the cell that removes
+/// and the menu of what the user may say to them; one line that says so
+/// while there is nobody.
 fn participants(store: Store) -> View {
     let people = store.select(|model| (model.room.asking().to_vec(), model.room.guests().to_vec()));
     let rows = dynamic(move || {
@@ -541,26 +617,23 @@ fn participants(store: Store) -> View {
             return nothing("Nobody is in the room yet.").into_element();
         }
         let list = asking.into_iter().fold(view().w_full(), |list, person| {
-            let Person { id, name, .. } = person;
+            let id = person.id;
+            let name = person.called();
             list.child(
-                person_row(format!("{name} asks to be let in"))
-                    .child(cell("Accept", true, move || {
+                somebody(format!("{name} asks to be let in"), person.trust.is_friend())
+                    .child(yes_cell(store, id, "Accept", move || {
                         store.dispatch(Message::Room(RoomMessage::AcceptPressed(id)));
                     }))
                     .child(cell("Decline", false, move || {
                         store.dispatch(Message::Room(RoomMessage::DeclinePressed(id)));
                     })),
             )
+            .children(remarks(&person.trust, name))
         });
         let list = guests.into_iter().fold(list, |list, person| {
-            let Person {
-                id,
-                name,
-                sound,
-                queueing,
-                votes: _,
-            } = person;
-            let shown = person_row(name);
+            let Person { id, sound, queueing, .. } = person;
+            let name = person.called().to_owned();
+            let shown = somebody(name.clone(), person.trust.is_friend());
             // A player from before rooms had sound sees what plays, and
             // asks for nothing.
             let shown = if sound {
@@ -568,9 +641,14 @@ fn participants(store: Store) -> View {
             } else {
                 shown.child(label_cell("No sound: older version"))
             };
-            list.child(shown.child(cell("Remove", false, move || {
-                store.dispatch(Message::Room(RoomMessage::RemovePressed(id)));
-            })))
+            let shown = shown
+                .child(cell("Remove", false, move || {
+                    store.dispatch(Message::Room(RoomMessage::RemovePressed(id)));
+                }))
+                .children(trust_menu(store, id, &person.trust));
+            list.child(shown)
+                .children(remarks(&person.trust, &name))
+                .children(wish(store, id, &person.trust, &name))
         });
         list.into_element()
     });
@@ -578,6 +656,107 @@ fn participants(store: Store) -> View {
     listing()
         .child(title("Room participants"))
         .child(list(rows, None))
+}
+
+/// The row of somebody in the room: what they are called, all of it, as
+/// the end of a friend's name may be what warns of it, and under it that
+/// they are a trusted friend, which no name can say. The caller adds its
+/// cells.
+fn somebody(said: String, friend: bool) -> View {
+    let mark = friend.then(|| {
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(FRIEND_GAP))
+            .child(Icon::Check.view(FRIEND_MARK_SIZE).text_color(move || theme().primary))
+            .child(
+                text("Trusted friend")
+                    .text_size(px(FRIEND_TEXT_SIZE))
+                    .number_of_lines(1)
+                    .text_color(move || theme().primary),
+            )
+    });
+    let least = if friend { SONG_HEIGHT } else { ui::ROW_HEIGHT };
+    view()
+        .w_full()
+        .min_h(px(least + 1.0))
+        .flex_shrink_0()
+        .flex_row()
+        .border_t_1()
+        .border_color(move || theme().border)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .px(px(CELL_PADDING))
+                .py(px(NAME_PADDING))
+                .gap(px(FRIEND_GAP))
+                .justify_center()
+                .child(
+                    text(said)
+                        .text_size(px(TEXT_SIZE))
+                        .text_color(move || theme().foreground),
+                )
+                .children(mark),
+        )
+}
+
+/// What is said of the person called `name` under their row, where there is
+/// something their row does not say.
+fn remarks(trust: &Trust, name: &str) -> Vec<View> {
+    let strip = |remark| match remark {
+        Remark::Beware(said) => ui::warning_strip(said),
+        Remark::Says(said) => ui::strip(said),
+    };
+    trust.remarks(name).into_iter().map(strip).collect()
+}
+
+/// A trailing cell of `peer`'s row that says yes to them: muted, and taking
+/// no press, for a moment after the row came or moved.
+fn yes_cell(store: Store, peer: u64, says: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
+    let settled = store.select(move |model| model.room.is_settled(peer));
+    action(says, true, on_press)
+        .w(px(ACTION_WIDTH))
+        .h_full()
+        .border_l_1()
+        .border_color(move || theme().border)
+        .disabled(move || !settled.get())
+        .opacity(move || if settled.get() { 1.0 } else { UNREADY_OPACITY })
+}
+
+/// The row under a person's who wants the two to trust each other: that,
+/// beside the cells that say no and yes.
+fn wish(store: Store, peer: u64, trust: &Trust, name: &str) -> Option<View> {
+    let say = move |word| {
+        move || store.dispatch(Message::Room(RoomMessage::TrustPressed(peer, word)))
+    };
+    Some(
+        somebody(trust.asks(name)?, false)
+            .child(cell("No", false, say(Word::No)))
+            .child(yes_cell(store, peer, "Trust", say(Word::Trust))),
+    )
+}
+
+/// The menu at the end of a person's row of what the user may say to them
+/// about trust; none where there is nothing.
+fn trust_menu(store: Store, peer: u64, trust: &Trust) -> Option<View> {
+    let offers = trust.offers();
+    if offers.is_empty() {
+        return None;
+    }
+    let trigger = ui::chrome_glyph(Icon::SortDescending, REQUEST_ICON_SIZE, "Trust menu", Tone::Quiet)
+        .w(px(MENU_CELL_WIDTH))
+        .border_l_1()
+        .border_color(move || theme().border);
+    let menu = offers.into_iter().fold(ui::bar_menu(trigger), |menu, offer| {
+        menu.child(ui::menu_row(offer.label(), move || {
+            store.dispatch(match offer {
+                Offer::Say(word) => Message::Room(RoomMessage::TrustPressed(peer, word)),
+                Offer::Remove(friend) => Message::Friends(FriendsMessage::RemovePressed(friend)),
+            });
+        }))
+    });
+    Some(view().flex_shrink_0().child(menu))
 }
 
 /// A person's row: what is said of them, on one line and whole on hover;
@@ -754,7 +933,7 @@ fn icon_cell(
 fn label_cell(says: impl Into<SharedString>) -> View {
     let says: SharedString = says.into();
     view()
-        .h_full()
+        .self_stretch()
         .flex_shrink_0()
         .px(px(CELL_PADDING))
         .justify_center()
@@ -774,13 +953,20 @@ fn label_cell(says: impl Into<SharedString>) -> View {
 fn guest(store: Store, joining: Signal<bool>, beside: bool) -> View {
     let people = store.select(|model| {
         let host = model.room.host().unwrap_or_default().to_owned();
-        (host, model.room.listeners())
+        let trust = model.room.host_trust().cloned().unwrap_or_default();
+        (host, trust, model.room.listeners())
     });
     let rows = dynamic(move || {
-        let (host, listeners) = people.get();
+        let (host, trust, listeners) = people.get();
         let list = view()
             .w_full()
-            .child(person_row(host).child(label_cell("Host")));
+            .child(
+                somebody(host.clone(), trust.is_friend())
+                    .child(label_cell("Host"))
+                    .children(trust_menu(store, Member::HOST, &trust)),
+            )
+            .children(remarks(&trust, &host))
+            .children(wish(store, Member::HOST, &trust, &host));
         listeners
             .into_iter()
             .fold(list, |list, name| list.child(person_row(name)))
@@ -809,6 +995,17 @@ fn guest(store: Store, joining: Signal<bool>, beside: bool) -> View {
             .flex_1()
             .h_full(),
         )
+    };
+
+    // The friend this was to be the room of, when it is another's.
+    let not_of = store.select(|model| model.friends.called(model.room.not_of()?));
+    let is_not = computed(move || not_of.with(Option::is_some));
+    let whose = move || {
+        let friend = not_of.get().unwrap_or_default();
+        SharedString::from(format!(
+            "You joined the room {friend} has open, but its host is not recognized as {friend}. It \
+             may be somebody else's room."
+        ))
     };
 
     // How late this device's output is, for who hears the room: wireless
@@ -858,6 +1055,9 @@ fn guest(store: Store, joining: Signal<bool>, beside: bool) -> View {
 
     listing()
         .child(title("Room participants"))
+        .child(when(is_not, move || {
+            ui::warning_strip(whose).border_t_1().border_color(move || theme().border)
+        }))
         .child(list(rows, (!beside).then_some(PEOPLE_OVER)))
         .child(when(hears, delayed))
         .child(when(noted, move || {
@@ -1348,6 +1548,14 @@ mod tests {
 
     fn byline(row: &Row) -> String {
         super::byline(&row.song, row.by.as_deref())
+    }
+
+    #[test]
+    fn a_removal_that_is_not_written_is_told_whoever_ended_it() {
+        let ada = crate::platform::room::friends::test_friend(1, "Ada");
+        let said = friends_unwritten(&[ada]).unwrap();
+        assert!(said.starts_with("Ada is no longer a trusted friend, but"), "{said}");
+        assert_eq!(friends_unwritten(&[]), None);
     }
 
     #[test]
