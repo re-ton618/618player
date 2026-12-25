@@ -6,13 +6,16 @@ mod dates;
 mod deletion;
 mod duplicates;
 mod equalizer;
+mod genres;
 mod input;
+mod interruption;
 mod keybinds;
 mod layout;
 mod listening;
 mod listing;
 mod lists;
 mod lyrics;
+mod lyrics_lookup;
 mod media_session;
 mod mixes_tab;
 mod mobile;
@@ -166,8 +169,13 @@ pub(crate) struct Model {
     albums: albums::State,
     /// What the Artists tab shows, and the artist open over the window.
     artists: artists::State,
+    /// What the Genres tab shows, and the genre open over the window.
+    genres: genres::State,
     /// The current track's lyrics, which the Now Playing tab shows.
     lyrics: lyrics::State,
+    /// Looking them up online for a track that has none (the Settings
+    /// tab turns it on).
+    lyrics_lookup: lyrics_lookup::State,
     /// What the Stats tab shows.
     stats: stats_tab::State,
     /// The songs the library has more than one file of, and what is
@@ -175,6 +183,8 @@ pub(crate) struct Model {
     duplicates: duplicates::State,
     /// The timer that pauses what plays, whether its tab is open or not.
     sleep_timer: sleep_timer::State,
+    /// What a call or another app that has the sound left of playback.
+    interruption: interruption::State,
     /// What the Mixes tab shows, and the mix open over the window.
     mixes: mixes_tab::State,
     /// When each listen under way started, by its serial: what names it
@@ -236,10 +246,13 @@ impl Default for Model {
             tag_editor: tag_editor::State::default(),
             albums: albums::State::default(),
             artists: artists::State::default(),
+            genres: genres::State::default(),
             lyrics: lyrics::State::default(),
+            lyrics_lookup: lyrics_lookup::State::default(),
             stats: stats_tab::State::default(),
             duplicates: duplicates::State::default(),
             sleep_timer: sleep_timer::State::default(),
+            interruption: interruption::State::default(),
             mixes: mixes_tab::State::default(),
             listens: HashMap::new(),
             clock: Moment::now,
@@ -501,6 +514,8 @@ enum Message {
     ArtistClosed,
     /// The Mixes tab was used, or the mix open over the window.
     Mixes(mixes_tab::Message),
+    /// The Genres tab was used, or the genre open over the window.
+    Genres(genres::Message),
     /// The artist's songs are to play from the first, as the queue.
     ArtistPlayPressed(SharedString),
     /// The artist's songs are to play right after the current one
@@ -547,6 +562,9 @@ enum Message {
     FileDeleted(i64),
     /// The Duplicates tab was used, or what it asked for came back.
     Duplicates(duplicates::Message),
+    /// Looking up lyrics was turned on or off (the Settings tab), or what
+    /// it asked for came back.
+    LyricsLookup(lyrics_lookup::Message),
     /// Every setting is to be backed up to a file the user chooses.
     BackUpPressed,
     /// A backup the user chooses is to be taken up.
@@ -567,6 +585,8 @@ enum Message {
     },
     /// The sleep timer was set or called off, or is to look at the clock.
     SleepTimer(sleep_timer::Message),
+    /// The sound was taken from outside the app, or is its own again.
+    Interruption(interruption::Message),
     /// The tag editor was asked for or used, or what it asked for came
     /// back.
     TagEditor(tag_editor::Message),
@@ -585,6 +605,8 @@ enum Effect {
     PlaylistFile(playlists::FileRequest),
     /// Reads the current track's lyrics.
     LoadLyrics(lyrics::Request),
+    /// What looking up lyrics asks for.
+    LyricsLookup(lyrics_lookup::Work),
     ScrollToTop(Listing),
     Player(audio::Command),
     /// Plays a short sound that tells the user something happened.
@@ -637,6 +659,18 @@ enum Effect {
     /// Asks the Mornye paired with to download the found track; how many
     /// tracks it queued comes back as [`Message::MornyeQueued`].
     FetchInMornye(crate::platform::mornye::Found),
+    /// Searches the catalog for a song that played in a room; what it has
+    /// comes back as [`room::getting::Message::Searched`].
+    SearchForRoom {
+        get: u64,
+        query: String,
+    },
+    /// Asks the Mornye paired with for that song, as it was found; how many
+    /// tracks it queued comes back as [`room::getting::Message::Asked`].
+    FetchForRoom {
+        get: u64,
+        found: crate::platform::mornye::Found,
+    },
     /// Asks the Mornye paired with for its downloads after this long; they
     /// come back as [`Message::MornyeWatched`].
     WatchMornye(std::time::Duration),
@@ -742,6 +776,8 @@ enum Effect {
     SaveArtistPreferences(artists::Preferences),
     /// Scrolls the Artists tab's grid to its top.
     ScrollArtistsToTop,
+    /// Scrolls the Genres tab's grid to its top.
+    ScrollGenresToTop,
     /// Shows the file or folder at the path selected in the system's file
     /// manager.
     ShowInFolder(PathBuf),
@@ -802,13 +838,16 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     let closing = matches!(message, Message::Closing);
     if matches!(message, Message::LibraryEvent(_)) {
         model.mornye.library_changed();
+        model.lyrics_lookup.library_changed();
     }
     if let Message::LibraryEvent(event) = &message {
         model.duplicates.library_changed(event);
     }
     let (held, tuned) = (model.room.holds_engine(), model.room.tuned());
+    let had_guests = interruption::has_guests(model);
     let mut effects = model.handle(message);
     model.share_engine(held, tuned, &mut effects);
+    effects.extend(interruption::settle(model, had_guests));
     // A room left as the app goes: its link is told first, and waited for
     // last, once the rest of what closing waits for is done.
     let leave = Effect::Room(crate::platform::room::Command::Leave);
@@ -825,6 +864,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     model.sync_catalog();
     model.sync_albums();
     model.sync_artists();
+    genres::sync(model);
     model.sync_listings();
     effects.extend(model.sync_stats());
     effects.extend(model.sync_duplicates());
@@ -832,6 +872,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     effects.extend(model.sync_queued());
     effects.extend(model.sync_playlist_artwork());
     effects.extend(model.sync_lyrics());
+    effects.extend(lyrics_lookup::sync(model));
     effects.extend(model.sync_mornye());
     effects.extend(room::sync(model));
     effects.extend(model.save_session(closing));
@@ -924,6 +965,9 @@ impl Model {
                 LibraryEvent::TagsWritten(written) => {
                     return tag_editor::written(self, written);
                 }
+                LibraryEvent::LyricsLookup { track, lookup } => {
+                    lyrics_lookup::told(self, track, lookup);
+                }
                 LibraryEvent::Failed(error) => {
                     crate::platform::report_error(&format!("Library failed: {error}"));
                     // Whatever it failed at, no tab waits for it.
@@ -940,10 +984,15 @@ impl Model {
                 self.mark_all_stale();
                 self.albums.mark_stale();
                 self.artists.mark_stale();
+                self.genres.mark_stale();
                 return Listing::ALL
                     .map(Effect::ScrollToTop)
                     .into_iter()
-                    .chain([Effect::ScrollAlbumsToTop, Effect::ScrollArtistsToTop])
+                    .chain([
+                        Effect::ScrollAlbumsToTop,
+                        Effect::ScrollArtistsToTop,
+                        Effect::ScrollGenresToTop,
+                    ])
                     .collect();
             }
             Message::SortChanged(column) => {
@@ -969,7 +1018,7 @@ impl Model {
             }
             Message::PlayNextPressed(track_id) => {
                 if self.track_positions.contains_key(&track_id) {
-                    self.queue.play_next(track_id);
+                    self.queue.play_next([track_id]);
                 }
             }
             Message::AddToQueuePressed(track_id) => {
@@ -1028,6 +1077,9 @@ impl Model {
                 };
             }
             Message::PlayPausePressed => {
+                if self.interruption.let_go() {
+                    return Vec::new();
+                }
                 // A guest's bar is its room's: it stops and starts
                 // listening.
                 if let Some(effects) = self.room.toggle() {
@@ -1271,6 +1323,7 @@ impl Model {
                     room::Message::PlaylistPicked(playlist) => {
                         room::request_playlist(self, playlist)
                     }
+                    room::Message::Get(message) => room::getting::update(self, message),
                     message => self.room.update(message),
                 };
                 // What a guest picks a track from is listed anew when it
@@ -1473,6 +1526,7 @@ impl Model {
                 }
             }
             Message::Mixes(message) => return mixes_tab::update(self, message),
+            Message::Genres(message) => return genres::update(self, message),
             Message::ArtistPlayPressed(artist) => {
                 let listed = self.artist_tracks(&artist);
                 if let Some(&first) = listed.first() {
@@ -1493,8 +1547,10 @@ impl Model {
                 if self.artists.preferences.order != order {
                     self.artists.preferences.order = order;
                     self.artists.mark_stale();
+                    self.genres.mark_stale();
                     let mut effects = self.save_artist_preferences();
                     effects.push(Effect::ScrollArtistsToTop);
+                    effects.push(Effect::ScrollGenresToTop);
                     return effects;
                 }
             }
@@ -1514,8 +1570,10 @@ impl Model {
                 if self.artists.preferences.songs != order {
                     self.artists.preferences.songs = order;
                     self.mark_stale(Listing::Artist);
+                    self.mark_stale(Listing::Genre);
                     let mut effects = self.save_artist_preferences();
                     effects.push(Effect::ScrollToTop(Listing::Artist));
+                    effects.push(Effect::ScrollToTop(Listing::Genre));
                     return effects;
                 }
             }
@@ -1571,11 +1629,13 @@ impl Model {
             }
             Message::FileDeleted(track_id) => return self.file_deleted(track_id),
             Message::Duplicates(message) => return duplicates::update(self, message),
+            Message::LyricsLookup(message) => return lyrics_lookup::update(self, message),
             Message::TagEditor(message) => return tag_editor::update(self, message),
             // The session is given out by `update`, which also waits for
             // the room to be left.
             Message::Closing => return self.room.close(),
             Message::SleepTimer(message) => return sleep_timer::update(self, message),
+            Message::Interruption(message) => return interruption::update(self, message),
         }
 
         Vec::new()
@@ -1700,6 +1760,7 @@ impl Model {
         self.albums.mark_stale();
         self.artists.preferences = artists;
         self.artists.tracks_changed();
+        self.genres.mark_stale();
         if let Some(tabs) = tabs {
             self.tabs = match Layout::current() {
                 Layout::Mobile => tabs.stacked(),
@@ -1720,15 +1781,11 @@ impl Model {
         effects
     }
 
-    /// `listed` plays right after the current track (`next`), in its
-    /// order, or after everything queued.
+    /// `listed` plays, in its order, up next (`next`) or after everything
+    /// queued.
     fn enqueue(&mut self, listed: Vec<i64>, next: bool) {
         if next {
-            // The last first: each goes right behind the current one, so
-            // they come in their order.
-            for &track_id in listed.iter().rev() {
-                self.queue.play_next(track_id);
-            }
+            self.queue.play_next(listed);
         } else {
             for track_id in listed {
                 self.queue.add(track_id);
@@ -1753,6 +1810,7 @@ impl Model {
             adaptive_theme: theme.adaptive,
             discord_presence: crate::platform::presence::saved(),
             mornye: mornye::State::restored(),
+            lyrics_lookup: lyrics_lookup::State::restored(),
             room: room::State::restored(),
             list_preferences: lists::saved(),
             dates: dates::saved(),
@@ -1907,10 +1965,11 @@ impl Model {
 
     /// Gives Mornye's downloads that ended the library's tracks they
     /// became, and asks Mornye how far its downloads are while its tab
-    /// shows.
+    /// shows or something that played in a room is had from it.
     fn sync_mornye(&mut self) -> Option<Effect> {
         self.mornye.match_tracks(&self.tracks);
-        self.mornye.watch(self.tabs.shows(tabs::Kind::Mornye))
+        room::getting::follow(self);
+        self.mornye.watch(self.tabs.shows(tabs::Kind::Mornye) || room::getting(self))
     }
 
     /// Asks the library for the Stats tab's stats while it shows and they
@@ -2282,7 +2341,11 @@ impl Model {
             Listing::Library | Listing::Request => Some((self.sort_column, self.sort_direction)),
             Listing::RecentlyAdded => Some((SortColumn::Added, SortDirection::Descending)),
             Listing::MostPlayed => Some((SortColumn::Plays, SortDirection::Descending)),
-            Listing::Playlist | Listing::Album | Listing::Artist | Listing::Mix => None,
+            Listing::Playlist
+            | Listing::Album
+            | Listing::Artist
+            | Listing::Mix
+            | Listing::Genre => None,
         }
     }
 
@@ -2305,6 +2368,7 @@ impl Model {
         self.stale_catalog = true;
         self.albums.tracks_changed();
         self.artists.tracks_changed();
+        self.genres.tracks_changed();
         self.retagged = false;
     }
 
@@ -2333,6 +2397,7 @@ impl Model {
             Listing::Album => self.albums.opened().is_some(),
             Listing::Artist => self.artists.opened().is_some(),
             Listing::Mix => self.mixes.opened().is_some(),
+            Listing::Genre => self.genres.opened().is_some(),
             Listing::Request => self.room.picking() == Some(room::Picking::Song),
         }
     }
@@ -2451,6 +2516,9 @@ impl Model {
         }
         if listing == Listing::Mix {
             return mixes_tab::rows(self);
+        }
+        if listing == Listing::Genre {
+            return genres::rows(self);
         }
         if listing == Listing::Request {
             // The library as it is sorted, searched for what the guest
@@ -3563,18 +3631,18 @@ mod tests {
 
         /// What `effects` have the room's link tell its guests: the name of
         /// what plays, and who is in.
-        fn told(effects: &[Effect]) -> Option<(Option<&str>, &[String])> {
+        fn told(effects: &[Effect]) -> Option<(Option<&str>, Vec<&str>)> {
             let told = effects.iter().find_map(|effect| match effect {
                 Effect::Room(Command::Tell(programme)) => Some(programme),
                 _ => None,
             });
-            told.map(|Programme { playing, people }| {
+            told.map(|Programme { playing, people, .. }| {
                 let playing = playing.as_ref().map(|song| song.title.as_str());
-                (playing, people.as_slice())
+                (playing, people.iter().map(|member| member.name.as_str()).collect())
             })
         }
         let linked = |heard| Message::Room(room::Message::Linked(Event { session: 1, heard }));
-        let nobody: &[String] = &[];
+        let nobody: Vec<&str> = Vec::new();
 
         let mut app = app_with_tracks(4);
         // Nobody hosts: playing tells nobody.
@@ -3584,7 +3652,7 @@ mod tests {
         let opened = Command::Open {
             session: 1,
             name: "Someone".to_owned(),
-            keeping: true,
+            keeping: false,
         };
         assert_eq!(
             update(&mut app, Message::Room(room::Message::CreatePressed)),
@@ -3597,13 +3665,13 @@ mod tests {
             path: track_path(track),
         };
         let effects = update(&mut app, linked(Heard::Opened(Ok(test_invite()))));
-        assert_eq!(told(&effects), Some((Some("Track 001"), nobody)));
+        assert_eq!(told(&effects), Some((Some("Track 001"), nobody.clone())));
         assert!(effects.contains(&read(1)));
         let effects = update(&mut app, Message::VolumeChanged(40));
         assert_eq!(told(&effects), None);
         assert!(!effects.contains(&read(1)));
         let effects = update(&mut app, Message::TrackPressed(Listing::Library, 2));
-        assert_eq!(told(&effects), Some((Some("Track 002"), nobody)));
+        assert_eq!(told(&effects), Some((Some("Track 002"), nobody.clone())));
         // The cover of the track before is taken down at once; read late,
         // it is shown to nobody, and this track's to the guests.
         assert!(effects.contains(&Effect::Room(Command::Show(None))));
@@ -3630,8 +3698,7 @@ mod tests {
             accepted: true,
         };
         assert_eq!(effects.first(), Some(&Effect::Room(accepted)));
-        let ada = ["Ada".to_owned()];
-        assert_eq!(told(&effects), Some((Some("Track 002"), ada.as_slice())));
+        assert_eq!(told(&effects), Some((Some("Track 002"), vec!["Ada"])));
         let effects = update(&mut app, linked(Heard::Left(1)));
         assert_eq!(told(&effects), Some((Some("Track 002"), nobody)));
 
@@ -3644,6 +3711,86 @@ mod tests {
         let effects = update(&mut app, Message::Closing);
         assert!(!effects.contains(&Effect::Room(Command::Leave)));
         assert!(!effects.contains(&Effect::AwaitRoomLeft));
+    }
+
+    #[test]
+    fn each_time_a_track_plays_in_a_room_has_a_number_of_its_own() {
+        use crate::platform::room::{test_invite, Command, Event, Heard, Member};
+
+        /// The track the room was last told plays, the number of that, and
+        /// the numbers of who is in; when it was told anything.
+        fn told(effects: &[Effect]) -> Option<(String, Option<u64>, Vec<Option<u64>>)> {
+            room_commands(effects).into_iter().rev().find_map(|command| match command {
+                Command::Tell(told) => Some((
+                    told.playing?.title,
+                    told.play,
+                    told.people.iter().map(|Member { id, .. }| *id).collect(),
+                )),
+                _ => None,
+            })
+        }
+        let linked = |heard| Message::Room(room::Message::Linked(Event { session: 1, heard }));
+        let one = |play| Some(("Track 001".to_owned(), Some(play), vec![Some(7)]));
+
+        let mut app = app_with_tracks(2);
+        let _ = update(&mut app, Message::TrackPressed(Listing::Library, 1));
+        let _ = update(&mut app, Message::Room(room::Message::CreatePressed));
+        let _ = update(&mut app, linked(Heard::Opened(Ok(test_invite()))));
+        let ada = Heard::Asked {
+            peer: 7,
+            name: "Ada".to_owned(),
+            sound: true,
+        };
+        let _ = update(&mut app, linked(ada));
+        let effects = update(&mut app, Message::Room(room::Message::AcceptPressed(7)));
+        assert_eq!(told(&effects), one(1));
+
+        // Sought through and paused, it is the same time it plays.
+        for message in [
+            Message::PositionChanged(9_000),
+            Message::PlayPausePressed,
+            Message::PlayPausePressed,
+            Message::PositionChanged(0),
+        ] {
+            assert_eq!(told(&update(&mut app, message)), None);
+        }
+        // Repeated by itself, and pressed again, it is another.
+        let _ = update(&mut app, Message::RepeatPressed);
+        let effects = update(&mut app, Message::RepeatPressed);
+        assert_eq!(app.queue.repeat(), queue::Repeat::One);
+        let started = audio::Event::Started {
+            ticket: queued(&effects).unwrap().0,
+            duration: None,
+        };
+        let effects = update(&mut app, Message::Player(started));
+        assert_eq!(told(&effects), one(2));
+        let effects = update(&mut app, Message::TrackPressed(Listing::Library, 1));
+        assert_eq!(told(&effects), one(3));
+
+        // The queue at its end, the last track still shows and plays no
+        // more: it has no number, and none is spent on it.
+        let _ = update(&mut app, Message::RepeatPressed);
+        let effects = update(&mut app, Message::NextPressed);
+        let two = |play| Some(("Track 002".to_owned(), play, vec![Some(7)]));
+        assert_eq!(told(&effects), two(Some(4)));
+        let finished = audio::Event::Finished {
+            ticket: loaded(&effects).0,
+        };
+        let effects = update(&mut app, Message::Player(finished));
+        assert_eq!(told(&effects), two(None));
+        assert_eq!(told(&update(&mut app, Message::VolumeChanged(40))), None);
+        let effects = update(&mut app, Message::PlayPausePressed);
+        assert_eq!(told(&effects), two(Some(5)));
+
+        // Paused and taken out of the queue, the one behind it shows and
+        // waits: it has its number once it plays, and not the last one's.
+        let effects = update(&mut app, Message::TrackPressed(Listing::Library, 1));
+        assert_eq!(told(&effects), one(6));
+        let _ = update(&mut app, Message::PlayPausePressed);
+        let effects = remove_entry(&mut app, 1);
+        assert_eq!(told(&effects), two(None));
+        let effects = update(&mut app, Message::PlayPausePressed);
+        assert_eq!(told(&effects), two(Some(7)));
     }
 
     /// What `effects` ask of a room's link.
@@ -3974,7 +4121,7 @@ mod tests {
         };
         let told = Heard::Told(Programme {
             playing: Some(song.clone()),
-            people: Vec::new(),
+            ..Programme::default()
         });
 
         // A host from before rooms had sound: it tells what plays.
@@ -4014,7 +4161,7 @@ mod tests {
         };
         let told = Heard::Told(Programme {
             playing: Some(song.clone()),
-            people: Vec::new(),
+            ..Programme::default()
         });
         let folder = tempfile::tempdir().unwrap();
         let source = Arriving::create(folder.path().join("1"), 1_000).unwrap();
@@ -4237,7 +4384,7 @@ mod tests {
                 album: "album".to_owned(),
                 year: None,
             }),
-            people: Vec::new(),
+            ..Programme::default()
         });
         let _ = update(&mut guest, linked(told));
         let _ = update(&mut guest, linked(named(1, song(2))));
@@ -4427,6 +4574,126 @@ mod tests {
     }
 
     #[test]
+    fn what_a_guest_added_says_so_until_its_room_is_left() {
+        use crate::platform::room::{
+            test_invite, Command, Event, Heard, Member, Programme, Recording, Requested, Song,
+        };
+
+        /// What the guests were last told of who asked for what plays.
+        fn told(effects: &[Effect]) -> Option<Programme> {
+            room_commands(effects).into_iter().rev().find_map(|command| match command {
+                Command::Tell(told) => Some(told),
+                _ => None,
+            })
+        }
+        /// The queue's tracks, each with who is said to have added it.
+        fn queue(app: &Model) -> Vec<(i64, Option<&str>)> {
+            let entries = app.queue.entries().iter();
+            let adder = |key| app.room.adder(key).map(|member| member.name.as_str());
+            entries.map(|entry| (entry.track_id, adder(entry.key))).collect()
+        }
+        let linked = |heard| Message::Room(room::Message::Linked(Event { session: 1, heard }));
+        // A guest asks for the host's track 5, which its library holds.
+        let asks = |app: &mut Model, peer, request| {
+            let requested = Heard::Requested {
+                peer,
+                request,
+                list: None,
+                tracks: vec![Requested {
+                    song: Song {
+                        title: "Track 005".to_owned(),
+                        artist: "Someone".to_owned(),
+                        album: String::new(),
+                        year: None,
+                    },
+                    size: 9,
+                    recording: Recording::default(),
+                }],
+            };
+            answered(app, linked(requested), vec![Some(5)])
+        };
+
+        let mut app = app_with_tracks(6);
+        let _ = update(&mut app, Message::Room(room::Message::CreatePressed));
+        let _ = update(&mut app, linked(Heard::Opened(Ok(test_invite()))));
+        for (peer, name) in [(1, "Ada"), (2, "Bo")] {
+            let asked = Heard::Asked {
+                peer,
+                name: name.to_owned(),
+                sound: true,
+            };
+            let _ = update(&mut app, linked(asked));
+            let _ = update(&mut app, Message::Room(room::Message::AcceptPressed(peer)));
+            let all = room::Message::QueueingChosen(peer, room::Queueing::All);
+            let _ = update(&mut app, Message::Room(all));
+        }
+        let effects = update(&mut app, Message::TrackPressed(Listing::Library, 1));
+        assert_eq!(told(&effects).and_then(|told| told.by), None);
+        assert!(!app.room.has_added());
+
+        // The same track asked for by two is each one's own, and what the
+        // host puts up next itself is nobody's.
+        let _ = asks(&mut app, 1, 1);
+        let _ = asks(&mut app, 2, 1);
+        let _ = update(&mut app, Message::PlayNextPressed(6));
+        assert!(app.room.has_added());
+        let (ada, bo) = (Some("Ada"), Some("Bo"));
+        let rest = [(2, None), (3, None), (4, None), (5, None), (6, None)];
+        let mut expected = vec![(1, None), (6, None), (5, ada), (5, bo)];
+        expected.extend(rest);
+        assert_eq!(queue(&app), expected);
+        assert_eq!(room::added_by(&app), None);
+
+        // Shuffled and moved about, it is each one's still; and it stays
+        // when who asked leaves the room.
+        let key = app.queue.entries()[3].key;
+        let _ = update(&mut app, Message::QueueMovePressed { key, to: 1 });
+        let _ = update(&mut app, Message::ShufflePressed);
+        let mut marked: Vec<_> = queue(&app).into_iter().filter(|(_, by)| by.is_some()).collect();
+        marked.sort_unstable();
+        assert_eq!(marked, [(5, ada), (5, bo)]);
+        let _ = update(&mut app, Message::ShufflePressed);
+        let _ = update(&mut app, linked(Heard::Left(1)));
+
+        // As each plays the guests are told whose it is, though the track
+        // is the same one.
+        let play = |app: &mut Model, by: &str| {
+            let mut entries = app.queue.entries().iter();
+            let adder = |key| app.room.adder(key).map(|member| member.name.as_str());
+            let key = entries.find(|entry| adder(entry.key) == Some(by)).unwrap().key;
+            let effects = update(app, Message::QueueEntryPressed(key));
+            assert_eq!(room::added_by(app).as_deref(), Some(by));
+            let details = view::current_details(app).unwrap();
+            assert_eq!(details.added.as_deref(), Some(format!("Added by {by}").as_str()));
+            let (song, adder) = room::hosted(app).unwrap();
+            assert_eq!((song.title.as_str(), adder.as_deref()), ("Track 005", Some(by)));
+            told(&effects).unwrap()
+        };
+        let member = |id, name: &str| Some(Member { id: Some(id), name: name.to_owned() });
+        let first = play(&mut app, "Ada");
+        let second = play(&mut app, "Bo");
+        assert_eq!((first.by, second.by), (member(1, "Ada"), member(2, "Bo")));
+        assert_eq!(first.playing, second.playing);
+        assert_ne!(first.play, second.play);
+
+        // Removed, one is gone; with another queue, all of them.
+        let key = app.queue.current().unwrap().key;
+        let _ = update(&mut app, Message::QueueRemovePressed(key));
+        assert_eq!(app.room.adder(key), None);
+        assert!(app.room.has_added());
+        let effects = update(&mut app, Message::TrackPressed(Listing::Library, 5));
+        assert_eq!(told(&effects).unwrap().by, None);
+        assert!(!app.room.has_added());
+
+        // And it goes with the room, what is queued staying.
+        let _ = asks(&mut app, 2, 2);
+        assert!(app.room.has_added());
+        let _ = update(&mut app, Message::Room(room::Message::LeavePressed));
+        assert!(!app.room.has_added());
+        assert!(queue(&app).iter().all(|(_, by)| by.is_none()));
+    }
+
+    #[test]
     fn a_guest_is_shown_what_the_rooms_track_says_of_itself_where_its_own_was() {
         use crate::audio::{Arriving, Timeline};
         use crate::library::received::{About, Received};
@@ -4440,7 +4707,7 @@ mod tests {
                 album: "Songs".to_owned(),
                 year: Some(1997),
             }),
-            people: Vec::new(),
+            ..Programme::default()
         });
         let folder = tempfile::tempdir().unwrap();
         let source = Arriving::create(folder.path().join("1"), 1_000).unwrap();
@@ -5050,6 +5317,7 @@ mod tests {
                     | audio::Command::QueueStream { .. }
                     | audio::Command::Follow { .. }
                     | audio::Command::Volume(_)
+                    | audio::Command::Hush(_)
                     | audio::Command::Equalizer(_) => {}
                 }
             }
@@ -5835,9 +6103,20 @@ mod tests {
         assert_eq!(queued_ids(&app), [4, 1, 2, 3, 4]);
         assert_eq!(current_id(&app), Some(4));
 
+        // Put up next again, it is behind what was put there before.
+        let _ = update(&mut app, Message::PlayNextPressed(4));
+        let again = Message::AlbumQueuePressed {
+            album: album.clone(),
+            next: true,
+        };
+        let _ = update(&mut app, again);
+        assert_eq!(queued_ids(&app), [4, 1, 2, 3, 4, 1, 2, 3, 4]);
+        let _ = update(&mut app, Message::AlbumPlayPressed(album));
+        assert_eq!(queued_ids(&app), [1, 2, 3]);
+
         // An album the library does not have queues nothing.
         let _ = update(&mut app, Message::AlbumPlayPressed("no such album".into()));
-        assert_eq!(queued_ids(&app), [4, 1, 2, 3, 4]);
+        assert_eq!(queued_ids(&app), [1, 2, 3]);
     }
 
     #[test]

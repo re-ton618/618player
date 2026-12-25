@@ -1,7 +1,8 @@
 //! The Listen Together tab: floating pieces, as the Mornye tab's one. In no
 //! room, Listen Together: the cell that opens a room and the cell that joins
 //! one, which gives way to the row a friend's join code is pasted in, over
-//! what this player is called in a room. Hosting, the room's join code
+//! what this player is called in a room and whether the guests of the one
+//! it opens may keep its tracks. Hosting, what plays, the room's join code
 //! beside the cell that copies it and the cell that closes the room, and in
 //! a second piece the room's participants: who asks to be let in and who
 //! is in, each beside what the host may do with them, and what it lets
@@ -11,8 +12,9 @@
 //! participants over how the room is heard here, when that is not simply
 //! the room, and the cell that leaves; and in a second piece what played
 //! in the room, the last first, which stays to look back in once the room
-//! is left. A track of the room the guest is in has the cell that keeps
-//! its file there: what is not kept goes with the room. A guest its host
+//! is left. A track of it has a menu of what can be done with it: its file
+//! kept, in the room it came in, as what is not kept goes with the room; or
+//! the song had from the user's own Mornye. A guest its host
 //! lets has, over what played, the cells that ask for a track of its own
 //! or a playlist to be queued, and a row for each thing it asked for,
 //! which says what became of it and goes a moment after the host's last
@@ -22,13 +24,15 @@
 //! narrow, and no taller than the tab leaves them room for: a list that is
 //! longer scrolls in its piece.
 
-use nsh_base::{button, theme};
+use nsh_base::{button, theme, ButtonElement};
 use nsh_core::prelude::*;
 
 use super::mornye::{action, names, row};
 use crate::app::room::{
-    Answer, Cell, Message as RoomMessage, Own, Person, Picking, Queueing, Request, Stage, Standing,
+    hosted, rows, Answer, Cell, Message as RoomMessage, Own, Person, Picking, Queueing, Request, Row,
+    Stage, Standing,
 };
+use crate::app::room::getting::{Got, Message as GetMessage};
 use crate::app::store::{store, Store};
 use crate::app::Message;
 use crate::platform::room::Song;
@@ -54,6 +58,8 @@ const SONG_HEIGHT: f32 = 44.0;
 const TITLE_HEIGHT: f32 = 28.0;
 const TITLE_TEXT_SIZE: f32 = 10.0;
 const TITLE_LETTER_SPACING: f32 = 0.8;
+/// The cell that opens a song's menu.
+const MENU_CELL_WIDTH: f32 = 36.0;
 /// The glyph of a request's cell, and the mark that says a guest's cell
 /// opens a menu, with the room between it and what the cell says.
 const REQUEST_ICON_SIZE: f32 = 12.0;
@@ -65,6 +71,8 @@ const FAILED_TINT: f32 = 0.12;
 /// a name as long as one is shown.
 const CODE_LENGTH: u32 = 256;
 const NAME_LENGTH: u32 = 40;
+/// What the choice of [`guests_keep`] is called, here and in Settings.
+pub(super) const GUESTS_KEEP: &str = "Guests keep tracks";
 
 /// What the second piece shows, beside the room's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,8 +218,9 @@ fn list(rows: impl IntoElement, most: Option<f32>) -> impl IntoElement {
 
 /// In no room: Listen Together, the cells that open a room and that join
 /// one, or the row a join code is pasted in once that one is pressed; what
-/// this player is called in a room; and why the last room was not opened
-/// or joined, or ended.
+/// this player is called in a room; unless one is being joined, whether
+/// the guests of the one that is opened may keep its tracks; and why the
+/// last room was not opened or joined, or ended.
 fn outside(store: Store, pasted: Signal<String>, joining: Signal<bool>) -> View {
     let border = move || theme().border;
     let name = store.select(|model| model.room.name().to_owned());
@@ -259,9 +268,29 @@ fn outside(store: Store, pasted: Signal<String>, joining: Signal<bool>) -> View 
             }
         }))
         .child(named)
+        .child(when(computed(move || !joining.get()), move || {
+            let [off, on] = guests_keep(store);
+            row(ui::ROW_HEIGHT)
+                .child(label(GUESTS_KEEP))
+                .child(off)
+                .child(on.border_l_1().border_color(border))
+        }))
         .child(when(wrong, move || {
             ui::warning_strip(why).border_t_1().border_color(border)
         }))
+}
+
+/// The cells that choose whether the guests of this player's rooms only
+/// listen to what plays or keep it: a room's files are its host's to give.
+pub(super) fn guests_keep(store: Store) -> [ButtonElement; 2] {
+    let keeping = store.select(|model| model.room.keeping());
+    [("Off", false), ("On", true)].map(|(label, on)| {
+        ui::choice(
+            label,
+            move || keeping.get() == on,
+            move || store.dispatch(Message::Room(RoomMessage::KeepingChosen(on))),
+        )
+    })
 }
 
 /// The row a friend's join code is pasted in, beside the cell that joins
@@ -307,10 +336,10 @@ fn entry(store: Store, pasted: Signal<String>, joining: Signal<bool>) -> View {
 }
 
 /// The cell that names what the rest of its row holds, as wide as a
-/// setting's label, with its right edge.
+/// setting's label, wider when the name needs it, with its right edge.
 fn label(says: &'static str) -> View {
     view()
-        .w(px(ui::LABEL_COLUMN_WIDTH))
+        .min_w(px(ui::LABEL_COLUMN_WIDTH))
         .h_full()
         .flex_shrink_0()
         .px(px(CELL_PADDING))
@@ -360,7 +389,7 @@ fn waiting(store: Store, said: &'static str) -> View {
     )
 }
 
-/// Hosting: that the room is open, its join code (whole on hover) beside
+/// Hosting: that the room is open, what plays there, its join code (whole on hover) beside
 /// the cell that copies it, and the cell that closes the room.
 fn hosting(store: Store) -> View {
     let invite = store.select(|model| {
@@ -388,6 +417,20 @@ fn hosting(store: Store) -> View {
                 ),
         )
         .child(copy(move || invite.get_untracked(), copied, || false));
+    // What plays, as the guests see it.
+    let hosted = store.select(hosted);
+    let sounds = store.select(crate::app::room::sounding);
+    let plays = computed(move || hosted.with(Option::is_some));
+    let playing = when(plays, move || {
+        row(SONG_HEIGHT)
+            .child(dynamic(move || {
+                let (song, by) = hosted.get()?;
+                Some(names(song.title.clone(), byline(&song, by.as_deref())))
+            }))
+            .child(dynamic(move || {
+                label_cell(if sounds.get() { "Playing" } else { "Paused" }).into_element()
+            }))
+    });
     let close = row(ui::ROW_HEIGHT).child(
         action("Close the room", false, move || {
             store.dispatch(Message::Room(RoomMessage::LeavePressed));
@@ -409,6 +452,7 @@ fn hosting(store: Store) -> View {
     view()
         .w_full()
         .child(title("Room open for other listeners"))
+        .child(playing)
         .child(code)
         .child(close)
         .child(when(noted, move || {
@@ -698,7 +742,7 @@ fn label_cell(says: impl Into<SharedString>) -> View {
 fn guest(store: Store, joining: Signal<bool>, beside: bool) -> View {
     let people = store.select(|model| {
         let host = model.room.host().unwrap_or_default().to_owned();
-        (host, model.room.listeners().to_vec())
+        (host, model.room.listeners())
     });
     let rows = dynamic(move || {
         let (host, listeners) = people.get();
@@ -794,29 +838,27 @@ fn guest(store: Store, joining: Signal<bool>, beside: bool) -> View {
 }
 
 /// What played in the rooms this player was a guest of, the last first: a
-/// row a track, its name over its tags, the one that plays now marked.
-/// A track of the room this player is in has, at the end of its row, the
-/// cell that keeps its file, or what became of it. Under the title, a
+/// row a track ([`played_row`]). Under the title, a
 /// guest its host lets has the cells that ask for a track of its own, or a
 /// playlist, to be queued; and over what played, a row for each thing it
 /// asked for, with what became of it. A line says so where the host lets
 /// nothing be kept. The title has the cells that keep every track, copy
 /// the list and clear it.
 fn played(store: Store) -> View {
-    let songs = store.select(|model| (model.room.played().to_vec(), model.room.playing().cloned()));
-    let cells = store.select(|model| model.room.cells());
+    let songs = store.select(rows);
     let keeps = store.select(|model| model.room.keeps());
     let may_ask = store.select(|model| model.room.may_ask());
     let own = store.select(|model| model.room.asked_for().to_vec());
     let keepable = computed(move || {
-        cells.with(|cells| cells.iter().any(|cell| matches!(cell, Cell::Keep(_))))
+        songs.with(|rows| rows.iter().any(|row| matches!(row.cell, Cell::Keep(_))))
     });
-    let empty = move || songs.with(|(played, _)| played.is_empty());
+    let empty = move || songs.with(Vec::is_empty);
     // What is on the clipboard is the list as it was: no longer, once it
     // changed.
     let copied = signal(false);
+    let list_written = computed(move || songs.with(|played| written(played)));
     effect(move || {
-        songs.with(|_| ());
+        list_written.with(|_| ());
         copied.set(false);
     });
 
@@ -831,7 +873,7 @@ fn played(store: Store) -> View {
             .border_color(move || theme().border)
         }))
         .child(copy(
-            move || songs.with_untracked(|(played, _)| written(played)),
+            move || list_written.get_untracked(),
             copied,
             empty,
         ))
@@ -845,45 +887,23 @@ fn played(store: Store) -> View {
             .border_color(move || theme().border)
             .disabled(empty),
         );
-    let rows = dynamic(move || {
-        let (played, playing) = songs.get();
+    // What this player asked for, over what played: each row of that stays
+    // the one it is as it changes, and as others come over it, so that the
+    // menu open on it does.
+    let asked = dynamic(move || {
         let own = own.get();
-        if played.is_empty() && own.is_empty() {
+        if own.is_empty() && empty() {
             return nothing("Nothing has played yet.").into_element();
         }
-        // What this player asked for, over what played.
-        let asked = own.into_iter().fold(view().w_full(), |list, own| list.child(own_row(own)));
-        let cells = cells.get();
-        let rows = played.into_iter().enumerate();
-        rows.fold(asked, |list, (index, song)| {
-            let now = index == 0 && playing.as_ref() == Some(&song);
-            let shown = row(SONG_HEIGHT).child(names(song.title.clone(), byline(&song)));
-            let shown = if now {
-                shown.child(label_cell("Playing"))
-            } else {
-                shown
-            };
-            let keep = |track: u32| {
-                move || store.dispatch(Message::Room(RoomMessage::KeepPressed(track)))
-            };
-            list.child(match cells.get(index).cloned().unwrap_or(Cell::None) {
-                Cell::None => shown,
-                Cell::Receiving => shown.child(label_cell("Receiving")),
-                Cell::Own => shown.child(label_cell("From your library")),
-                Cell::Keep(track) => shown.child(cell("Keep", true, keep(track))),
-                Cell::Keeping => shown.child(label_cell("Keeping")),
-                Cell::Kept => shown.child(label_cell("Kept")),
-                Cell::Failed(track, why) => shown.child(
-                    view()
-                        .h_full()
-                        .flex_shrink_0()
-                        .tooltip(hint(why))
-                        .child(cell("Retry", false, keep(track))),
-                ),
-            })
-        })
-        .into_element()
+        let rows = own.into_iter().fold(view().w_full(), |list, own| list.child(own_row(own)));
+        rows.into_element()
     });
+    let keys = computed(move || songs.with(|rows| rows.iter().map(|row| row.key).collect::<Vec<_>>()));
+    let rows = view().w_full().child(asked).child(each(
+        keys,
+        |key: &u64| *key,
+        move |key, _| played_row(store, songs, key.get_untracked()),
+    ));
     // What a guest its host lets asks for: a track of its own, or a
     // playlist, each picked over the window.
     let pick = move |picking: Picking| {
@@ -916,6 +936,107 @@ fn played(store: Store) -> View {
         .child(list(rows, None))
 }
 
+/// A track that played: its name over its tags and the guest who asked for
+/// it, whether it plays now, what became of its file or how far it is on
+/// its way from Mornye, and at the end the menu of what can be done with
+/// it.
+fn played_row(store: Store, songs: Memo<Vec<Row>>, key: u64) -> View {
+    let shown = computed(move || songs.with(|rows| rows.iter().find(|row| row.key == key).cloned()));
+    let said = computed(move || {
+        let named = |row: &Row| (row.song.title.clone(), byline(&row.song, row.by.as_deref()));
+        shown.with(|row| row.as_ref().map(named).unwrap_or_default())
+    });
+    let playing = computed(move || shown.with(|row| row.as_ref().is_some_and(|row| row.playing)));
+    let stood = computed(move || shown.with(|row| row.as_ref().map(standing).unwrap_or_default()));
+    row(SONG_HEIGHT)
+        .child(dynamic(move || {
+            let (title, byline) = said.get();
+            names(title, byline).into_element()
+        }))
+        .child(when(playing, || label_cell("Playing")))
+        .child(dynamic(move || {
+            let labels = stood.get().into_iter().map(|(says, why)| match why {
+                Some(why) => label_cell(says).tooltip(hint(why)),
+                None => label_cell(says),
+            });
+            let labels = view().h_full().flex_shrink_0().flex_row().children(labels.collect::<Vec<_>>());
+            labels.into_element()
+        }))
+        .child(song_menu(store, shown))
+}
+
+/// What the end of a row says became of its track: each in a word or two,
+/// with why it went wrong when it did.
+fn standing(row: &Row) -> Vec<(String, Option<String>)> {
+    let says = |says: &str| Some((says.to_owned(), None));
+    let got = row.got.as_ref().map(|got| match got {
+        Got::Coming(far) => (far.clone(), None),
+        Got::Sent => ("Sent to Mornye".to_owned(), None),
+        Got::Fetched => ("Fetched".to_owned(), None),
+        Got::Had => ("Had it already".to_owned(), None),
+        Got::Failed(why) => ("Not fetched".to_owned(), Some(why.clone())),
+    });
+    let kept = match &row.cell {
+        Cell::None | Cell::Keep(_) => None,
+        // Its way from Mornye is what the user asked for.
+        Cell::Receiving if got.is_some() => None,
+        Cell::Receiving => says("Receiving"),
+        Cell::Own => says("From your library"),
+        Cell::Keeping => says("Keeping"),
+        Cell::Kept => says("Kept"),
+        Cell::Failed(_, why) => Some(("Not kept".to_owned(), Some(why.clone()))),
+    };
+    kept.into_iter().chain(got).collect()
+}
+
+/// The cell at the end of a track's row: pressed, the menu of what can be
+/// done with the track. There is none where nothing can.
+fn song_menu(store: Store, shown: Memo<Option<Row>>) -> impl IntoElement {
+    let keeps = computed(move || {
+        shown.with(|row| match row.as_ref()?.cell {
+            Cell::Keep(track) | Cell::Failed(track, _) => Some(track),
+            _ => None,
+        })
+    });
+    let gets = computed(move || shown.with(|row| row.as_ref().filter(|row| row.gets).map(|row| row.key)));
+    let any = computed(move || keeps.get().is_some() || gets.get().is_some());
+    when(any, move || {
+        let trigger = button()
+            .w(px(MENU_CELL_WIDTH))
+            .h_full()
+            .items_center()
+            .justify_center()
+            .border_l_1()
+            .border_color(move || theme().border)
+            .transition_colors()
+            .hover(|s| s.bg(move || theme().background))
+            .active(|s| s.bg(move || theme().border))
+            .accessibility_label("Song actions")
+            .child(
+                Icon::SortDescending
+                    .view(REQUEST_ICON_SIZE)
+                    .text_color(move || theme().muted_foreground),
+            );
+        let menu = ui::bar_menu(trigger)
+            .child(when(move || keeps.get().is_some(), move || {
+                ui::menu_row("Keep", move || {
+                    if let Some(track) = keeps.get_untracked() {
+                        store.dispatch(Message::Room(RoomMessage::KeepPressed(track)));
+                    }
+                })
+            }))
+            .child(when(move || gets.get().is_some(), move || {
+                ui::menu_row("Get from Mornye", move || {
+                    if let Some(row) = gets.get_untracked() {
+                        let get = RoomMessage::Get(GetMessage::Pressed(row));
+                        store.dispatch(Message::Room(get));
+                    }
+                })
+            }));
+        view().h_full().flex_shrink_0().child(menu)
+    })
+}
+
 /// What this player asked its host to queue: its name over who it is by,
 /// or what it holds, and at the end of its row what became of it. One
 /// that failed is tinted, and says why under its name. A row goes a
@@ -934,10 +1055,12 @@ fn own_row(own: Own) -> View {
 }
 
 /// A track's tags under its name: who it is by, its album and its year,
-/// those it has.
-fn byline(song: &Song) -> String {
+/// those it has; and the guest who asked for it, ahead of what a narrow
+/// row leaves out first.
+fn byline(song: &Song, by: Option<&str>) -> String {
     let year = song.year.map(|year| year.to_string());
-    let tags = [Some(&song.artist), Some(&song.album), year.as_ref()];
+    let by = by.map(|by| format!("added by {by}"));
+    let tags = [Some(&song.artist), by.as_ref(), Some(&song.album), year.as_ref()];
     let told: Vec<&str> = tags
         .into_iter()
         .flatten()
@@ -949,8 +1072,8 @@ fn byline(song: &Song) -> String {
 
 /// What played, as it is copied: a line a track, the last first, its name
 /// and then the tags it has.
-fn written(played: &[Song]) -> String {
-    let line = |song: &Song| {
+fn written(played: &[Row]) -> String {
+    let line = |Row { song, .. }: &Row| {
         let mut line = song.title.clone();
         for tag in [&song.artist, &song.album] {
             if !tag.is_empty() {
@@ -999,13 +1122,26 @@ fn nothing(said: &'static str) -> View {
 mod tests {
     use super::*;
 
-    fn song(title: &str, artist: &str, album: &str, year: Option<u32>) -> Song {
-        Song {
+    fn song(title: &str, artist: &str, album: &str, year: Option<u32>) -> Row {
+        let song = Song {
             title: title.to_owned(),
             artist: artist.to_owned(),
             album: album.to_owned(),
             year,
+        };
+        Row {
+            key: 1,
+            song,
+            by: None,
+            playing: false,
+            cell: Cell::None,
+            got: None,
+            gets: false,
         }
+    }
+
+    fn byline(row: &Row) -> String {
+        super::byline(&row.song, row.by.as_deref())
     }
 
     #[test]
@@ -1022,5 +1158,42 @@ mod tests {
             "One \u{2014} Someone \u{2014} Songs (1997)\nTwo\nThree \u{2014} Songs (2001)"
         );
         assert_eq!(written(&[]), "");
+
+        // Who asked for it is shown, and is no part of the copied list.
+        let added = |played: Row| Row {
+            by: Some("Ada".to_owned()),
+            ..played
+        };
+        let whole = added(song("One", "Someone", "Songs", Some(1997)));
+        assert_eq!(byline(&whole), "Someone \u{b7} added by Ada \u{b7} Songs \u{b7} 1997");
+        assert_eq!(byline(&added(song("Two", "", "", None))), "added by Ada");
+        assert_eq!(written(&[whole]), "One \u{2014} Someone \u{2014} Songs (1997)");
+    }
+
+    #[test]
+    fn a_row_says_what_became_of_its_track_and_why_when_it_went_wrong() {
+        let says = |cell: Cell, got: Option<Got>| {
+            let row = Row {
+                cell,
+                got,
+                ..song("One", "Someone", "", None)
+            };
+            standing(&row)
+        };
+        let said = |said: &str| (said.to_owned(), None);
+        assert_eq!(says(Cell::None, None), []);
+        assert_eq!(says(Cell::Keep(1), None), []);
+        assert_eq!(says(Cell::Receiving, None), [said("Receiving")]);
+        // What was asked for says how far it is, and what was kept stays
+        // said.
+        let coming = || Some(Got::Coming("Getting 42%".to_owned()));
+        assert_eq!(says(Cell::Receiving, coming()), [said("Getting 42%")]);
+        assert_eq!(says(Cell::Kept, coming()), [said("Kept"), said("Getting 42%")]);
+        let failed = says(
+            Cell::Failed(1, "disk full".to_owned()),
+            Some(Got::Failed("no provider".to_owned())),
+        );
+        let why = |said: &str, why: &str| (said.to_owned(), Some(why.to_owned()));
+        assert_eq!(failed, [why("Not kept", "disk full"), why("Not fetched", "no provider")]);
     }
 }

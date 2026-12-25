@@ -138,11 +138,13 @@ pub(super) enum List {
     Albums,
     /// The songs of the artist open over the window.
     Artists,
+    /// The songs of the genre open over the window.
+    Genres,
 }
 
 impl List {
     /// Every list, in the order Settings offers them.
-    pub(super) const ALL: [Self; 7] = [
+    pub(super) const ALL: [Self; 8] = [
         Self::Library,
         Self::RecentlyAdded,
         Self::MostPlayed,
@@ -150,6 +152,7 @@ impl List {
         Self::Queue,
         Self::Albums,
         Self::Artists,
+        Self::Genres,
     ];
     const COUNT: usize = Self::ALL.len();
 
@@ -167,6 +170,7 @@ impl List {
             Listing::Playlist => Self::Playlists,
             Listing::Album => Self::Albums,
             Listing::Artist => Self::Artists,
+            Listing::Genre => Self::Genres,
             // A mix is a playlist nobody wrote.
             Listing::Mix => Self::Playlists,
             // Picked from as the library is listed.
@@ -183,6 +187,7 @@ impl List {
             Self::Queue => "Queue",
             Self::Albums => "Albums",
             Self::Artists => "Artists",
+            Self::Genres => "Genres",
         }
     }
 
@@ -195,6 +200,7 @@ impl List {
             Self::Queue => "queue",
             Self::Albums => "albums",
             Self::Artists => "artists",
+            Self::Genres => "genres",
         }
     }
 
@@ -213,6 +219,7 @@ impl List {
             Self::Queue => &[Title, Artist, Album, Time],
             Self::Albums => &[Track, Title, Artist, Time],
             Self::Artists => &[Title, Album, Artist, Time],
+            Self::Genres => &[Title, Artist, Album, Time],
         }
     }
 }

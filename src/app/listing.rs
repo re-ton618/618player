@@ -25,10 +25,13 @@ pub(super) enum Listing {
     Request,
     /// The mix open over the window, in the order it was made in.
     Mix,
+    /// Every song of the genre open over the window, in the order the
+    /// user chose for an artist's.
+    Genre,
 }
 
 impl Listing {
-    pub(super) const ALL: [Self; 8] = [
+    pub(super) const ALL: [Self; 9] = [
         Self::Library,
         Self::RecentlyAdded,
         Self::MostPlayed,
@@ -37,6 +40,7 @@ impl Listing {
         Self::Artist,
         Self::Request,
         Self::Mix,
+        Self::Genre,
     ];
     pub(super) const COUNT: usize = Self::ALL.len();
 

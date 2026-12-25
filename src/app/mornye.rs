@@ -61,6 +61,8 @@ pub(super) struct State {
     found: Vec<Found>,
     /// Mornye's downloads since the tab first looked, the newest first.
     downloads: Vec<Shown>,
+    /// Mornye's queue as it was last told, the newest last.
+    told: Vec<Download>,
     /// The downloads that had ended before the tab first looked, which it
     /// does not show; none until it has looked.
     before: Option<HashSet<String>>,
@@ -70,6 +72,18 @@ pub(super) struct State {
     /// Something was just queued: Mornye is asked for its downloads at
     /// once, not when the asking under way has waited its time.
     nudged: bool,
+    /// How many times Mornye was asked for its downloads and answered, or
+    /// did not.
+    looks: u64,
+    /// How many times in a row Mornye did not answer that.
+    missed: u64,
+    /// What the tab's field is to say, asked for elsewhere, and which such
+    /// asking it is.
+    filled: Option<(u64, String)>,
+    fills: u64,
+    /// What the field was last filled with: another player's word, which is
+    /// searched for and never Mornye's to queue, whatever it looks like.
+    foreign: Option<String>,
     /// Why Mornye did not tell its downloads when last asked.
     silent: Option<String>,
     /// A download that ended has no track yet, and the library or the
@@ -191,9 +205,51 @@ impl State {
     /// Another Mornye's downloads are not this one's.
     fn forget_downloads(&mut self) {
         self.downloads.clear();
+        self.told.clear();
         self.before = None;
         self.silent = None;
         self.unmatched = false;
+    }
+
+    /// What the tab's field is to say, until something is entered in it.
+    pub(super) fn filled(&self) -> Option<&(u64, String)> {
+        self.filled.as_ref()
+    }
+
+    /// The tab is to have `query` in its field, which another player's song
+    /// is called by, over what a search for that `found`. Not while the tab
+    /// waits for an answer of its own ([`Self::busy`]).
+    pub(super) fn look_for(&mut self, query: String, found: Vec<Found>) {
+        self.fills += 1;
+        self.filled = Some((self.fills, query.clone()));
+        self.foreign = Some(query.clone());
+        self.searched(query, Ok(found));
+    }
+
+    /// Every download Mornye is known to have or have had, the newest
+    /// first: those that had ended before the tab first looked too, which
+    /// it does not show.
+    pub(super) fn known(&self) -> impl Iterator<Item = &Download> {
+        let shown = self.downloads.iter().map(|shown| &shown.download);
+        let gone = |download: &&Download| self.told.iter().all(|told| told.id != download.id);
+        self.told.iter().rev().chain(shown.filter(gone))
+    }
+
+    /// How many times Mornye was asked for its downloads until now.
+    pub(super) fn looks(&self) -> u64 {
+        self.looks
+    }
+
+    /// How many of the last of them, in a row, it did not answer.
+    pub(super) fn missed(&self) -> u64 {
+        self.missed
+    }
+
+    /// Mornye took something, and so answers: it is asked for its downloads
+    /// at once.
+    pub(super) fn nudge(&mut self) {
+        self.nudged = true;
+        self.missed = 0;
     }
 
     /// The user entered `typed` in the Mornye tab: a link is Mornye's to
@@ -203,7 +259,9 @@ impl State {
         if self.paired.is_none() || typed.is_empty() {
             return None;
         }
-        if is_link(typed) {
+        self.filled = None;
+        let foreign = self.foreign.as_ref().is_some_and(|query| query.trim() == typed);
+        if !foreign && is_link(typed) {
             self.ask(Waiting::Queuing, Effect::QueueInMornye(typed.to_owned()))
         } else {
             self.ask(
@@ -257,7 +315,8 @@ impl State {
         self.answered(result.err().map(Said::Failed));
     }
 
-    /// Asks Mornye for its downloads while the tab shows and one is paired
+    /// Asks Mornye for its downloads while they are looked at (`shown`: the
+    /// tab shows, or a room's row says how far one is) and one is paired
     /// with: at once the first time and when something was just queued,
     /// then sooner while something is under way than while nothing is.
     /// One asking waits at a time, beside the one a queuing brings.
@@ -298,14 +357,17 @@ impl State {
     /// download keeps the track it was matched to.
     pub(super) fn watched(&mut self, result: Result<Vec<Download>, String>) {
         self.watching = self.watching.saturating_sub(1);
+        self.looks += 1;
         let told = match result {
             Ok(told) => told,
             Err(why) => {
                 self.silent = Some(why);
+                self.missed += 1;
                 return;
             }
         };
         self.silent = None;
+        self.missed = 0;
         let before = self.before.get_or_insert_with(|| {
             told.iter()
                 .filter(|download| download.stage.ended())
@@ -348,6 +410,7 @@ impl State {
             }
         }
         shown.truncate(MOST_SHOWN);
+        self.told = told;
         if shown != self.downloads {
             self.downloads = shown;
             self.library_changed();
@@ -414,6 +477,8 @@ fn in_library(tracks: &[Track], download: &Download) -> Option<i64> {
                 || by.contains(&artist)
                 || artist.contains(&by)
                 || by.contains(first)
+                // "A feat. B", which the file has as A and B.
+                || track.artists().any(|one| artist.contains(&lower(one)))
         })
         .map(|track| track.id)
 }
@@ -747,6 +812,15 @@ mod tests {
             download("d", "Veridis Quo", Stage::Finalizing, 100),
         ]));
         assert_eq!(state.fetched(), [2]);
+
+        // A credit, whose artists the file has one by one.
+        let mut credited = download("e", "Get Lucky", Stage::Completed, 100);
+        credited.artist = "Daft Punk feat. Pharrell Williams".to_owned();
+        let library = [
+            track(5, "Get Lucky", Some("Somebody; Else")),
+            track(6, "Get Lucky", Some("Pharrell Williams; Daft Punk")),
+        ];
+        assert_eq!(in_library(&library, &credited), Some(6));
 
         // Another Mornye's downloads are not this one's.
         state.pairing_ended(Ok(studio()));

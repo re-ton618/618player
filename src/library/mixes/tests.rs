@@ -317,7 +317,7 @@ fn keys_that_go_together_sit_together() {
         .enumerate()
         .map(|(at, features)| Placed {
             id: at as i64,
-            artist: "",
+            artists: "",
             album: "",
             features: Some(features),
         })
@@ -485,6 +485,43 @@ fn a_genre_a_scan_brings_in_during_the_day_leaves_the_days_genre_mixes() {
     assert_eq!(of_genres(&anew)[0].rule, Rule::Genre("Blues".to_owned()));
     let after = build(&tracks, &HashMap::new(), &HashMap::new(), day(), &before.mixes);
     assert_eq!(of_genres(&after), kept);
+}
+
+#[test]
+fn a_song_of_two_genres_counts_for_each_and_one_of_two_artists_for_both() {
+    let tagged = |id: i64, artist: String, genre: &str| {
+        track_at(
+            id,
+            &format!("{id}/{id}.flac"),
+            Metadata {
+                title: format!("Song {id}"),
+                artist: Some(artist),
+                genre: Some(genre.to_owned()),
+                ..Metadata::default()
+            },
+        )
+    };
+    // Blues is only ever the second genre of a song.
+    let tracks: Vec<Track> = (1..=80)
+        .map(|id| tagged(id, format!("Band {id}"), "Rock; Blues"))
+        .collect();
+    let mixes = made(&tracks, &[], &HashMap::new());
+    for genre in ["Rock", "Blues"] {
+        let rule = Rule::Genre(genre.to_owned());
+        assert!(mixes.mixes.iter().any(|mix| mix.rule == rule), "{genre}");
+    }
+
+    // One guest on every song: no more of theirs than of any artist.
+    let tracks: Vec<Track> = (1..=80)
+        .map(|id| {
+            let artist = if id <= 40 { format!("Band {id}; Guest") } else { format!("Band {id}") };
+            tagged(id, artist, "Rock")
+        })
+        .collect();
+    let mixes = made(&tracks, &[], &HashMap::new());
+    let rock = mixes.mixes.iter().find(|mix| mix.rule == Rule::Genre("Rock".into())).unwrap();
+    let guested = rock.tracks.iter().filter(|&&id| id <= 40).count();
+    assert!(guested <= MOST_OF_AN_ARTIST, "{guested}");
 }
 
 #[test]

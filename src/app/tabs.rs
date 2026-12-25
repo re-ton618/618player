@@ -22,6 +22,8 @@ pub(super) enum Kind {
     Albums,
     /// Everyone the library credits, as a grid of covers.
     Artists,
+    /// The genres the library is of, as a grid of covers.
+    Genres,
     RecentlyAdded,
     MostPlayed,
     NowPlaying,
@@ -49,10 +51,11 @@ pub(super) enum Kind {
 
 impl Kind {
     /// Every tab, in the order the + menu offers them.
-    pub(super) const ALL: [Self; 18] = [
+    pub(super) const ALL: [Self; 19] = [
         Self::Library,
         Self::Albums,
         Self::Artists,
+        Self::Genres,
         Self::RecentlyAdded,
         Self::MostPlayed,
         Self::Playlists,
@@ -75,6 +78,7 @@ impl Kind {
             Self::Library => "Library",
             Self::Albums => "Albums",
             Self::Artists => "Artists",
+            Self::Genres => "Genres",
             Self::RecentlyAdded => "Recently Added",
             Self::MostPlayed => "Most Played",
             Self::NowPlaying => "Now Playing",
@@ -98,6 +102,7 @@ impl Kind {
             Self::Library => "library",
             Self::Albums => "albums",
             Self::Artists => "artists",
+            Self::Genres => "genres",
             Self::RecentlyAdded => "recently-added",
             Self::MostPlayed => "most-played",
             Self::NowPlaying => "now-playing",
@@ -767,6 +772,7 @@ mod tests {
                 L
                 | Kind::Albums
                 | Kind::Artists
+                | Kind::Genres
                 | Kind::RecentlyAdded
                 | Kind::MostPlayed
                 | Kind::Playlists

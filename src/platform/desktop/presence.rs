@@ -22,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 
 use super::media::NowPlaying;
+use crate::library::values;
 use crate::settings::YesOrNo;
 
 /// The Discord application the activity is of: its name heads it
@@ -376,7 +377,8 @@ impl Worker {
             Some(album) => ("album", "collectionName", album),
             None => ("song", "trackName", &now.title),
         };
-        let artist = now.artist.as_deref();
+        // A shop has an album under one name, not under everyone's on it.
+        let artist = now.artist.as_deref().and_then(|artist| values::split(artist).next());
         let key = format!("{}\0{entity}\0{wanted}", artist.unwrap_or_default()).to_lowercase();
         self.covers
             .entry(key)
@@ -622,6 +624,7 @@ mod tests {
                 duration_ms: Some(200_000),
                 position_ms: 0,
                 playing: matches!(clock, Clock::Started(_)),
+                waiting: false,
             },
             clock,
         })
@@ -675,6 +678,20 @@ mod tests {
         assert_eq!(paused.left(130_000), Some(Duration::ZERO));
         assert_eq!(paused.left(500_000), Some(Duration::ZERO));
         assert_eq!(wanted(Clock::Started(100_000)).unwrap().left(500_000), None);
+    }
+
+    #[test]
+    fn a_cover_is_looked_up_by_the_first_of_several_artists_and_all_are_shown() {
+        let mut worker = Worker::new();
+        worker
+            .covers
+            .insert("artist\0album\0album".into(), Some("https://cover".into()));
+        let mut wanted = wanted(Clock::Started(1_000)).unwrap();
+        wanted.now.artist = Some("Artist; Guest".into());
+        let activity = worker.activity(&wanted);
+        assert_eq!(activity["assets"]["large_image"], "https://cover");
+        assert_eq!(activity["state"], "Artist; Guest");
+        assert_eq!(worker.covers.len(), 1);
     }
 
     #[test]

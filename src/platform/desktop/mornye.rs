@@ -7,11 +7,13 @@
 //!
 //! The desktop Mornye serves "Mornye Link" for its phone app: HTTPS on a port
 //! of its own, behind a certificate it signed itself, which a device pins as
-//! it pairs. Pairing proves the six digits Mornye shows together with the
-//! certificate seen ([`proof`]) and is answered with the key every later
-//! request carries. Read from Mornye's `rust_backend/crates/link`; its
-//! contract is not published, so what Mornye answers is checked, never
-//! trusted.
+//! it pairs. The two agree on a key over the six digits Mornye shows and the
+//! certificate seen ([`pake`]), and once each proved to have it, Mornye gives
+//! the key every later request carries. This is how Mornye pairs since 5.6.0;
+//! the way before let one in the middle find the digits, so an older one is
+//! asked to be updated, never paired the old way. Read from Mornye's
+//! `rust_backend/crates/link`; its contract is not published, so what Mornye
+//! answers is checked, never trusted.
 
 mod catalog;
 
@@ -36,6 +38,7 @@ use sha2::{Digest, Sha256};
 
 use crate::hex;
 use crate::platform::mornye::{Download, Found, Paired, Stage};
+use crate::platform::pake::{self, Exchange, Parties};
 
 type StoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -46,18 +49,33 @@ const HEADER: &str = "618player-mornye-v1";
 const DEFAULT_PORT: u16 = 47710;
 /// Who the certificate is for; the fingerprint is what is checked.
 const SERVER_NAME: &str = "mornye.local";
-/// What a proof is of, before the fingerprint and the device.
-const PROOF_CONTEXT: &str = "mornye-link-pair-v1:";
+/// The Mornye Link this app speaks, as its `info` tells it.
+const PROTOCOL: u64 = 1;
+/// What a Mornye that pairs over [`pake`] says it can, and the name that
+/// exchange goes by.
+const PAIRS: &str = "pair.pake";
+const PAIRING: &str = "mornye-link-pair-v2";
 /// The digits of the PIN Mornye shows.
 const PIN_LENGTH: usize = 6;
 /// The hex digits of the fingerprint Mornye shows as its security code.
 const CODE_LENGTH: usize = 8;
 
 const CONNECT: Duration = Duration::from_secs(5);
-/// Mornye resolves a link before it answers: a long playlist takes a while.
+/// How long one connection may take, from the first knock to the end of the
+/// answer. Mornye resolves a link before it answers: a long playlist takes a
+/// while.
 const ANSWER: Duration = Duration::from_secs(90);
+/// How long a whole pairing may take. Mornye looks nothing up for it, and
+/// forgets one that takes 30 seconds.
+const PAIRING_TIME: Duration = Duration::from_secs(20);
 /// The most of an answer that is read.
 const MOST_BYTES: u64 = 1024 * 1024;
+/// The most characters shown or kept of a text Mornye tells.
+const MOST_TEXT: usize = 300;
+/// The most bytes of what Mornye calls itself or a download, and of the key
+/// it gives. These say nothing once cut, so a longer one is not taken.
+const MOST_ID: usize = 200;
+const MOST_KEY: usize = 512;
 /// How long a Mornye that is running takes to say so.
 const KNOCK: Duration = Duration::from_secs(1);
 /// How long Mornye has to open and to share, and how often it is asked.
@@ -65,6 +83,12 @@ const OPENING: Duration = Duration::from_secs(45);
 const OPENING_STEP: Duration = Duration::from_millis(500);
 /// What opens Mornye: its own scheme, which it reads nothing from.
 const OPENER: &str = "mornye://618player";
+
+/// Said of a Mornye from before [`PAIRS`].
+const TOO_OLD: &str =
+    "This Mornye is too old to pair with. Update Mornye to 5.6.0 or newer, then pair again.";
+const ANOTHER_CERTIFICATE: &str = "What answers here is behind another certificate than \
+     Mornye's own. Nothing was paired.";
 
 /// The Mornye paired with, as its file keeps it.
 #[derive(Clone, PartialEq, Eq)]
@@ -123,16 +147,21 @@ pub(crate) fn saved() -> Option<Paired> {
 /// phone, and keeps it for the next launch. Waits for Mornye: off the UI
 /// thread.
 pub(crate) fn pair(address: &str, pin: &str) -> Result<Paired, String> {
+    pair_in(&host_path(), address, pin, PAIRING_TIME)
+}
+
+/// Pairs within `patience`, and keeps it at `path`: what was there stays as
+/// it is unless Mornye paired.
+fn pair_in(path: &Path, address: &str, pin: &str, patience: Duration) -> Result<Paired, String> {
     let address = authority(address)?;
     let pin = digits(pin)?;
-    let path = host_path();
     // The same device to Mornye as before: pairing again replaces its key.
-    let device = load_from(&path)
+    let device = load_from(path)
         .ok()
         .flatten()
         .map_or_else(new_device, |host| host.device);
-    let host = pair_with(&address, &pin, &device)?;
-    save_to(&path, &host).map_err(|error| format!("The pairing could not be kept: {error}"))?;
+    let host = pair_with(&address, &pin, &device, Instant::now() + patience)?;
+    save_to(path, &host).map_err(|error| format!("The pairing could not be kept: {error}"))?;
     Ok(host.shown())
 }
 
@@ -156,10 +185,24 @@ fn digits(typed: &str) -> Result<String, String> {
 /// Forgets the Mornye paired with. Mornye keeps the device until it is
 /// removed there.
 pub(crate) fn forget() {
-    match fs::remove_file(host_path()) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => eprintln!("Mornye pairing removal failed: {error}"),
+    forget_in(&host_path());
+}
+
+/// Removes the pairing at `path`, and what a save that was cut off left
+/// beside it: both hold a key.
+fn forget_in(path: &Path) {
+    for path in [path, &scratch_of(path)] {
+        if let Err(error) = remove(path) {
+            eprintln!("Mornye pairing removal failed: {error}");
+        }
+    }
+}
+
+/// Removes the file at `path`, if there is one.
+fn remove(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
     }
 }
 
@@ -322,7 +365,14 @@ fn parse(contents: &str) -> StoreResult<Host> {
     })
 }
 
-/// Writes the pairing where only the user reads it: it holds the key.
+/// Where the pairing of `path` is written before it takes its place.
+fn scratch_of(path: &Path) -> PathBuf {
+    path.with_extension("tmp")
+}
+
+/// Writes the pairing where only the user reads it: it holds the key. The
+/// whole file is on disk beside the old one before it takes its place, so
+/// what fails halfway leaves the pairing there was.
 fn save_to(path: &Path, host: &Host) -> StoreResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -338,14 +388,26 @@ fn save_to(path: &Path, host: &Host) -> StoreResult<()> {
         "{HEADER}\naddress={address}\nname={name}\nfingerprint={fingerprint}\ndevice={device}\nkey={key}\n"
     );
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    // Made anew each time: one that is there keeps the permissions it has.
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(path)?.write_all(contents.as_bytes())?;
-    Ok(())
+    let scratch = scratch_of(path);
+    let written = remove(&scratch)
+        .and_then(|()| options.open(&scratch))
+        .and_then(|mut file| {
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&scratch, path));
+    if written.is_err() {
+        // No key is left lying about.
+        let _ = remove(&scratch);
+    }
+    Ok(written?)
 }
 
 /// `host:port` of what the user typed: Mornye shows `https://host:port`,
@@ -380,54 +442,166 @@ fn new_device() -> String {
     format!("618player-{}", &hex(&Sha256::digest(seed))[..16])
 }
 
-fn pair_with(address: &str, pin: &str, device: &str) -> Result<Host, String> {
-    // Whatever answers is listened to: the proof ties its certificate to
-    // the PIN, so another's certificate is turned away by Mornye.
-    let (mut stream, fingerprint) = open_stream(address, None)?;
-    let body = json!({
-        "deviceId": device,
-        "name": crate::TITLE,
-        "platform": std::env::consts::OS,
-        "proof": proof(pin, &fingerprint, device),
-    });
-    let answer = exchange(
-        &mut stream,
-        address,
-        "POST",
-        "/mornye/v1/pair",
-        None,
-        Some(&body),
-    )?;
-    let text = |name: &str| {
-        answer
-            .body
-            .get(name)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-    };
-    match (answer.status, text("error")) {
-        (200, _) => {}
-        (403, Some("pairing_closed")) => {
-            return Err(
-                "Mornye is not pairing. There, open Settings, Mornye on your phone, Pair a phone."
-                    .to_owned(),
-            );
+fn pair_with(address: &str, pin: &str, device: &str, until: Instant) -> Result<Host, String> {
+    // Whatever answers is listened to: its certificate goes into the
+    // exchange, so one in the middle proves nothing.
+    let (mut stream, fingerprint) = open_stream(address, &resolved(address)?, None, until)?;
+    // Mornye takes both halves of a pairing from one address only, and a
+    // name may lead to several: all of it goes where the first came through.
+    let at = stream.sock.socket.peer_addr().map_err(|error| error.to_string())?;
+    let info = exchange(&mut stream, address, "GET", "/mornye/v1/info", None, None)?;
+    let server = server_of(&info, address, &fingerprint)?;
+
+    let ask = |path: &str, body: &Value| {
+        let (mut stream, shown) = open_stream(address, &[at], None, until)?;
+        if shown != fingerprint {
+            return Err(ANOTHER_CERTIFICATE.to_owned());
         }
-        (403, Some("bad_proof")) => return Err("That is not the code Mornye shows.".to_owned()),
-        (429, _) => return Err("Mornye asks for a moment before another try.".to_owned()),
-        _ => return Err(answer.refusal()),
+        let answer = exchange(&mut stream, address, "POST", path, None, Some(body))?;
+        match pairing_refusal(&answer) {
+            Some(why) => Err(why),
+            None => Ok(answer),
+        }
+    };
+    let parties = Parties {
+        protocol: PAIRING,
+        device,
+        computer: server,
+        fingerprint: &fingerprint,
+    };
+    let (exchange, message) = Exchange::start(parties, pin);
+    let started = ask(
+        "/mornye/v1/pair/start",
+        &json!({ "deviceId": device, "method": pake::METHOD, "message": message }),
+    )?;
+    let (session, confirmations) = started
+        .text("session")
+        .zip(started.text("message"))
+        .and_then(|(session, message)| Some((session, exchange.finish(message)?)))
+        .ok_or("Mornye's answer to the pairing makes no sense. Nothing was paired.")?;
+    let finished = ask(
+        "/mornye/v1/pair/finish",
+        &json!({
+            "session": session,
+            "name": crate::TITLE,
+            "platform": std::env::consts::OS,
+            "confirm": confirmations.device(),
+        }),
+    )?;
+    // Nothing else it says counts before this: anyone can answer 200.
+    if !finished
+        .text("confirm")
+        .is_some_and(|said| confirmations.proves(said))
+    {
+        return Err(
+            "What answers did not prove that it is the Mornye showing the code. \
+             Nothing was paired."
+                .to_owned(),
+        );
     }
-    if text("fingerprint").is_some_and(|told| told != fingerprint) {
-        return Err("Mornye answered behind another certificate than its own.".to_owned());
+    let told = finished.text("fingerprint");
+    if !told.is_some_and(|told| told.eq_ignore_ascii_case(&fingerprint)) {
+        return Err(ANOTHER_CERTIFICATE.to_owned());
     }
-    let key = text("apiKey").ok_or("Mornye paired without giving a key.")?;
+    if finished.text("serverId") != Some(server) {
+        return Err("Another Mornye answered halfway. Nothing was paired.".to_owned());
+    }
+    // Kept as it is or not at all: a key cut or cleaned opens nothing.
+    let key = finished
+        .text("apiKey")
+        .ok_or("Mornye paired without giving a key.")?;
+    if key.len() > MOST_KEY || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err("Mornye gave a key this app cannot use. Nothing was paired.".to_owned());
+    }
+    let named = |answer: &Answer| answer.text("name").map(line).filter(|name| !name.is_empty());
     Ok(Host {
         address: address.to_owned(),
-        name: line(text("name").unwrap_or("Mornye")),
-        fingerprint,
+        name: named(&finished)
+            .or_else(|| named(&info))
+            .unwrap_or_else(|| "Mornye".to_owned()),
+        key: key.to_owned(),
         device: device.to_owned(),
-        key: line(key),
+        fingerprint,
+    })
+}
+
+/// Who the Mornye that told `info` is, once it is one this app pairs with
+/// and behind the certificate it says is its own.
+fn server_of<'a>(info: &'a Answer, address: &str, fingerprint: &str) -> Result<&'a str, String> {
+    let protocol = info.body.get("protocol").and_then(Value::as_u64);
+    let (Some(server), Some(own), Some(protocol), 200, None) = (
+        info.text("serverId").filter(|id| id.len() <= MOST_ID),
+        info.text("fingerprint"),
+        protocol,
+        info.status,
+        info.error(),
+    ) else {
+        return Err(format!("What answers at {address} is not Mornye Link."));
+    };
+    if !own.eq_ignore_ascii_case(fingerprint) {
+        return Err(ANOTHER_CERTIFICATE.to_owned());
+    }
+    if protocol != PROTOCOL {
+        return Err("This Mornye speaks another version of Mornye Link. Update 618 Player and \
+                    Mornye, then pair again."
+            .to_owned());
+    }
+    let pairs = info
+        .body
+        .get("features")
+        .and_then(Value::as_array)
+        .is_some_and(|features| features.iter().any(|feature| feature == PAIRS));
+    if pairs {
+        Ok(server)
+    } else {
+        Err(TOO_OLD.to_owned())
+    }
+}
+
+/// Why Mornye did not go along with a step of the pairing; none when it
+/// did. An answer that names an error is no pairing, whatever its status:
+/// Mornye tells apps that pair the old way so with a 200, and a key that is
+/// none.
+fn pairing_refusal(answer: &Answer) -> Option<String> {
+    let error = answer.error();
+    if answer.status == 200 && error.is_none() {
+        return None;
+    }
+    let because = || {
+        answer
+            .text("message")
+            .map_or_else(String::new, |said| format!(" ({})", line(said)))
+    };
+    Some(match (answer.status, error.and_then(Value::as_str)) {
+        (_, Some("pairing_closed")) => {
+            "Mornye is not pairing. There, open Settings, Mornye on your phone, Pair a phone."
+                .to_owned()
+        }
+        (_, Some("bad_proof")) => "That is not the code Mornye shows, or another computer \
+                                   stands between the two. After five wrong codes Mornye stops \
+                                   pairing: Pair a phone there shows a new one."
+            .to_owned(),
+        (_, Some("session_expired")) => {
+            "The pairing took too long, or was begun again. Press Pair once more.".to_owned()
+        }
+        (_, Some("update_required")) => "This Mornye pairs another way than this app does. Update \
+                                         618 Player and Mornye, then pair again."
+            .to_owned(),
+        (_, Some("invalid")) => format!(
+            "Mornye did not understand the pairing{}. Update 618 Player and Mornye, then pair \
+             again.",
+            because()
+        ),
+        (_, Some("internal")) => format!("Mornye could not keep the pairing{}.", because()),
+        (429, _) | (_, Some("rate_limited")) => {
+            "Mornye asks for a moment before another try.".to_owned()
+        }
+        (413, _) | (_, Some("too_large")) => {
+            "Mornye turned the pairing away as too large.".to_owned()
+        }
+        // Where it has no such step, one from before it asks for a key.
+        (401 | 404, _) => TOO_OLD.to_owned(),
+        _ => answer.refusal(),
     })
 }
 
@@ -455,7 +629,13 @@ fn downloads_in(host: &Host) -> Result<Vec<Download>, String> {
 /// Asks the Mornye paired with of its downloads, behind the certificate it
 /// paired with and with the key it gave.
 fn ask(host: &Host, method: &str, body: Option<&Value>) -> Result<Answer, String> {
-    let (mut stream, _) = open_stream(&host.address, Some(&host.fingerprint))?;
+    let to = resolved(&host.address)?;
+    let (mut stream, _) = open_stream(
+        &host.address,
+        &to,
+        Some(&host.fingerprint),
+        Instant::now() + ANSWER,
+    )?;
     let answer = exchange(
         &mut stream,
         &host.address,
@@ -466,6 +646,14 @@ fn ask(host: &Host, method: &str, body: Option<&Value>) -> Result<Answer, String
     )?;
     if answer.status == 401 {
         return Err("Mornye no longer knows this app: pair again.".to_owned());
+    }
+    // The key is right; its owner turned off what a download needs.
+    if answer.status == 403 && answer.text("error") == Some("forbidden") {
+        return Err(
+            "Mornye does not let 618 Player download. There, open Settings, Mornye on your \
+             phone, 618 Player, and turn on Copy songs."
+                .to_owned(),
+        );
     }
     Ok(answer)
 }
@@ -504,9 +692,14 @@ fn downloads_of(told: &Value) -> Vec<Download> {
                 Some("skipped") => Stage::Skipped,
                 _ => Stage::Queued,
             };
+            // Two that are cut could be taken for one.
+            let id = text(item, "id").filter(|_| {
+                let id = item.get("id").and_then(Value::as_str);
+                id.is_some_and(|id| id.len() <= MOST_ID)
+            })?;
             let progress = item.get("progress").and_then(Value::as_f64).unwrap_or(0.0);
             Some(Download {
-                id: text(item, "id")?,
+                id,
                 title: text(item, "title")?,
                 artist: text(item, "artist").unwrap_or_default(),
                 stage,
@@ -516,44 +709,17 @@ fn downloads_of(told: &Value) -> Vec<Download> {
         .collect()
 }
 
-/// What a device sends to pair: the PIN keys a MAC of the certificate it
-/// saw and of who it is, so the PIN never crosses and a relay behind
-/// another certificate proves nothing.
-fn proof(pin: &str, fingerprint: &str, device: &str) -> String {
-    let message = format!("{PROOF_CONTEXT}{fingerprint}:{device}");
-    hex(&hmac_sha256(pin.as_bytes(), message.as_bytes()))
-}
-
-/// HMAC-SHA256 (RFC 2104), which sha2 alone does not make.
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    const BLOCK: usize = 64;
-    let mut block = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        block[..32].copy_from_slice(&Sha256::digest(key));
-    } else {
-        block[..key.len()].copy_from_slice(key);
-    }
-    let inner = Sha256::new()
-        .chain_update(block.map(|byte| byte ^ 0x36))
-        .chain_update(message)
-        .finalize();
-    let outer = Sha256::new()
-        .chain_update(block.map(|byte| byte ^ 0x5c))
-        .chain_update(inner)
-        .finalize();
-    let mut mac = [0u8; 32];
-    mac.copy_from_slice(&outer);
-    mac
-}
-
 /// Lowercase hex SHA-256 of a DER certificate, as Mornye tells its own.
 fn fingerprint(certificate: &[u8]) -> String {
     hex(&Sha256::digest(certificate))
 }
 
-/// One line of a file: what Mornye told, without what would end it.
+/// One line of a file or a strip: the start of what Mornye told, without
+/// what would end the line.
 fn line(told: &str) -> String {
-    told.chars()
+    told.trim()
+        .chars()
+        .take(MOST_TEXT)
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
         .trim()
@@ -561,7 +727,7 @@ fn line(told: &str) -> String {
 }
 
 /// Takes the certificate whose fingerprint is `wanted`, or any when none is
-/// wanted yet (pairing, where the proof stands for it). Who signed it and
+/// wanted yet (pairing, where the exchange stands for it). Who signed it and
 /// who it names say nothing: Mornye signs its own.
 #[derive(Debug)]
 struct Pinned {
@@ -621,12 +787,15 @@ impl ServerCertVerifier for Pinned {
     }
 }
 
-/// Connects to the Mornye at `address` and shakes hands: the stream, and
-/// the fingerprint of the certificate it showed (`pinned`, when one is).
+/// Connects to the Mornye at `address`, which is one of `to` ([`resolved`]),
+/// and shakes hands: the stream, and the fingerprint of the certificate it
+/// showed (`pinned`, when one is). The stream is good `until` then.
 fn open_stream(
     address: &str,
+    to: &[SocketAddr],
     pinned: Option<&str>,
-) -> Result<(StreamOwned<ClientConnection, TcpStream>, String), String> {
+    until: Instant,
+) -> Result<(StreamOwned<ClientConnection, Timed>, String), String> {
     // ring, which nsh already builds. rustls 0.23.48 deprecates it for its
     // lack of post-quantum key exchange, which a certificate pinned on the
     // local network does without; aws-lc-rs would add a C build.
@@ -647,7 +816,7 @@ fn open_stream(
     let mut connection =
         ClientConnection::new(Arc::new(config), name).map_err(|error| error.to_string())?;
 
-    let mut socket = connect(address)?;
+    let mut socket = connect(address, to, until)?;
     while connection.is_handshaking() {
         connection
             .complete_io(&mut socket)
@@ -661,23 +830,62 @@ fn open_stream(
     Ok((StreamOwned::new(connection, socket), shown))
 }
 
-fn connect(address: &str) -> Result<TcpStream, String> {
-    let unreachable = || format!("Nothing answers at {address}. Is Mornye open, and sharing?");
-    let mut last = None;
-    for resolved in address.to_socket_addrs().map_err(|_| unreachable())? {
-        match TcpStream::connect_timeout(&resolved, CONNECT) {
-            Ok(socket) => {
-                socket
-                    .set_read_timeout(Some(ANSWER))
-                    .and_then(|()| socket.set_write_timeout(Some(ANSWER)))
-                    .map_err(|error| error.to_string())?;
-                return Ok(socket);
-            }
-            Err(error) => last = Some(error),
-        }
+fn unreachable(address: &str) -> String {
+    format!("Nothing answers at {address}. Is Mornye open, and sharing?")
+}
+
+/// Where `address` leads.
+fn resolved(address: &str) -> Result<Vec<SocketAddr>, String> {
+    address
+        .to_socket_addrs()
+        .map(Iterator::collect)
+        .map_err(|_| unreachable(address))
+}
+
+/// Connects to the first of `to` that answers.
+fn connect(address: &str, to: &[SocketAddr], until: Instant) -> Result<Timed, String> {
+    to.iter()
+        .find_map(|to| {
+            let patience = left(until).ok()?.min(CONNECT);
+            TcpStream::connect_timeout(to, patience).ok()
+        })
+        .map(|socket| Timed { socket, until })
+        .ok_or_else(|| unreachable(address))
+}
+
+/// A socket that is good until a moment, however little comes at a time: a
+/// timeout of the socket's own starts anew with every byte.
+struct Timed {
+    socket: TcpStream,
+    until: Instant,
+}
+
+/// The time there is until then, or that there is none.
+fn left(until: Instant) -> io::Result<Duration> {
+    let left = until.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err(io::ErrorKind::TimedOut.into())
+    } else {
+        Ok(left)
     }
-    drop(last);
-    Err(unreachable())
+}
+
+impl Read for Timed {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.socket.set_read_timeout(Some(left(self.until)?))?;
+        self.socket.read(buffer)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.socket.set_write_timeout(Some(left(self.until)?))?;
+        self.socket.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
 }
 
 /// Why a handshake or a request came to nothing, as the user is told.
@@ -705,13 +913,36 @@ fn unanswered(address: &str, error: &io::Error) -> String {
 
 /// What Mornye answered: its status, and the JSON it said (null when it
 /// said none).
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 struct Answer {
     status: u16,
     body: Value,
 }
 
+/// What it says stays out of what is printed: a pairing's session and key
+/// are in it.
+impl std::fmt::Debug for Answer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Answer")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Answer {
+    /// What it says under `name`, as it says it; none when that is nothing.
+    fn text(&self, name: &str) -> Option<&str> {
+        self.body
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|said| !said.is_empty())
+    }
+
+    /// The error it names, whatever it is.
+    fn error(&self) -> Option<&Value> {
+        self.body.get("error").filter(|error| !error.is_null())
+    }
+
     /// What Mornye said was wrong, or the status alone.
     fn refusal(&self) -> String {
         let said = ["message", "error"]
@@ -833,6 +1064,10 @@ mod tests {
     /// signed by itself) and its key, made for these tests alone.
     const CERTIFICATE: &[u8] = include_bytes!("mornye/test-host.crt");
     const KEY: &[u8] = include_bytes!("mornye/test-host.p8");
+    /// Another, for what is not that Mornye.
+    const OTHER_CERTIFICATE: &[u8] = include_bytes!("mornye/other-host.crt");
+    const OTHER_KEY: &[u8] = include_bytes!("mornye/other-host.p8");
+    const SERVER: &str = "server-of-the-test";
     const PIN: &str = "428113";
     const API_KEY: &str = "key-of-the-test";
 
@@ -846,33 +1081,188 @@ mod tests {
         }
     }
 
+    /// The computer's side of a pairing, as Mornye 5.6.0 has it
+    /// (`pairing.rs`, `pake.rs`) and written apart from this app's side.
+    struct Computer {
+        /// Whether Pair a phone was pressed there.
+        open: bool,
+        /// From before `pair.pake`: it tells of no features, and asks for a
+        /// key where it has no such step.
+        old: bool,
+        /// Someone just began a pairing.
+        busy: bool,
+        /// How long a pairing may take from its start.
+        patience: Duration,
+        begun: Option<Begun>,
+    }
+
+    struct Begun {
+        at: Instant,
+        /// What the device is to prove itself with, and what proves this
+        /// computer to it.
+        device: String,
+        own: String,
+    }
+
+    impl Computer {
+        fn pairing() -> Self {
+            Self {
+                open: true,
+                old: false,
+                busy: false,
+                patience: Duration::from_secs(30),
+                begun: None,
+            }
+        }
+
+        fn answer(&mut self, head: &str, body: &Value) -> (u16, Value) {
+            let refused = |status, error: &str| (status, json!({ "error": error }));
+            match head.split(' ').nth(1).unwrap() {
+                "/mornye/v1/info" => {
+                    let mut info = json!({
+                        "serverId": SERVER,
+                        "name": "Studio",
+                        "protocol": 1,
+                        "appVersion": "5.6.0",
+                        "fingerprint": fingerprint(CERTIFICATE),
+                        "pairing": self.open,
+                        "features": ["downloads", "permissions", "pair.pake"],
+                    });
+                    if self.old {
+                        info["features"] = json!(["downloads", "open"]);
+                    }
+                    (200, info)
+                }
+                "/mornye/v1/pair/start" if self.old => refused(401, "unauthorized"),
+                "/mornye/v1/pair/start" if self.busy => refused(429, "rate_limited"),
+                "/mornye/v1/pair/start" | "/mornye/v1/pair/finish" if !self.open => {
+                    refused(403, "pairing_closed")
+                }
+                "/mornye/v1/pair/start" => {
+                    assert_eq!(body["method"], "pin");
+                    let device = body["deviceId"].as_str().unwrap();
+                    let (said, begun) = begin(device, body["message"].as_str().unwrap());
+                    self.begun = Some(begun);
+                    (200, json!({ "session": "session-1", "message": said }))
+                }
+                "/mornye/v1/pair/finish" => {
+                    assert_eq!(body["session"], "session-1");
+                    assert_eq!(body["name"], crate::TITLE);
+                    assert_eq!(body["platform"], std::env::consts::OS);
+                    let begun = self.begun.take();
+                    let Some(begun) = begun.filter(|begun| begun.at.elapsed() < self.patience)
+                    else {
+                        return refused(403, "session_expired");
+                    };
+                    if body["confirm"] != begun.device {
+                        return refused(403, "bad_proof");
+                    }
+                    self.open = false;
+                    let paired = json!({
+                        "confirm": begun.own,
+                        "apiKey": API_KEY,
+                        "serverId": SERVER,
+                        "name": "Studio\n",
+                        "fingerprint": fingerprint(CERTIFICATE),
+                    });
+                    (200, paired)
+                }
+                _ => answered(head, body),
+            }
+        }
+    }
+
+    /// Answers `message` as a computer that shows [`PIN`]: its own message,
+    /// and what the two are to prove themselves with.
+    fn begin(device: &str, message: &str) -> (String, Begun) {
+        use data_encoding::BASE64URL_NOPAD;
+        use spake2::{Ed25519Group, Identity, Password, Spake2};
+
+        let shown = fingerprint(CERTIFICATE);
+        let message = BASE64URL_NOPAD.decode(message.as_bytes()).unwrap();
+        let (exchange, own) = Spake2::<Ed25519Group>::start_b(
+            &Password::new(format!("pin:{PIN}")),
+            &Identity::new(format!("mornye-link-pair-v2:phone:{device}").as_bytes()),
+            &Identity::new(format!("mornye-link-pair-v2:computer:{SERVER}:{shown}").as_bytes()),
+        );
+        let key = exchange.finish(&message).unwrap();
+        let mut said = Vec::new();
+        for field in [
+            &b"mornye-link-pair-v2"[..],
+            b"pin",
+            device.as_bytes(),
+            SERVER.as_bytes(),
+            shown.as_bytes(),
+            &message,
+            &own,
+        ] {
+            said.extend((field.len() as u64).to_be_bytes());
+            said.extend(field);
+        }
+        let transcript = Sha256::digest(&said);
+        let extracted = pake::hmac_sha256(&transcript, &key);
+        let proof = |info: &[u8]| {
+            let key = pake::hmac_sha256(&extracted, info);
+            BASE64URL_NOPAD.encode(&pake::hmac_sha256(&key, &transcript))
+        };
+        let begun = Begun {
+            at: Instant::now(),
+            device: proof(b"mornye-link-pair-v2 phone confirms\x01"),
+            own: proof(b"mornye-link-pair-v2 computer confirms\x01"),
+        };
+        (BASE64URL_NOPAD.encode(&own), begun)
+    }
+
     /// A Mornye Link that answers `requests` requests as Mornye does: it
-    /// pairs who proves the PIN, and queues three tracks for who holds
-    /// the key.
-    fn mornye(requests: usize) -> (String, thread::JoinHandle<()>) {
+    /// pairs who types the PIN, and queues three tracks for who holds the
+    /// key.
+    fn mornye(requests: usize) -> (String, thread::JoinHandle<Vec<String>>) {
+        let mut computer = Computer::pairing();
+        serve(requests, usize::MAX, move |head, body| {
+            computer.answer(head, body)
+        })
+    }
+
+    /// How a server behind `certificate` shakes hands.
+    fn behind(certificate: &[u8], key: &[u8]) -> Arc<ServerConfig> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(
-                vec![CertificateDer::from(CERTIFICATE.to_vec())],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(KEY.to_vec())),
+                vec![CertificateDer::from(certificate.to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
             )
             .unwrap();
-        let config = Arc::new(config);
+        Arc::new(config)
+    }
+
+    /// Takes `connections` connections and has `answer` answer what each
+    /// asks, those from the `other`th on behind [`OTHER_CERTIFICATE`]. Tells
+    /// what was asked.
+    fn serve(
+        connections: usize,
+        other: usize,
+        mut answer: impl FnMut(&str, &Value) -> (u16, Value) + Send + 'static,
+    ) -> (String, thread::JoinHandle<Vec<String>>) {
+        let own = behind(CERTIFICATE, KEY);
+        let others = behind(OTHER_CERTIFICATE, OTHER_KEY);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let served = thread::spawn(move || {
-            for _ in 0..requests {
+            let mut paths = Vec::new();
+            for number in 0..connections {
                 let (socket, _) = listener.accept().unwrap();
-                let connection = ServerConnection::new(Arc::clone(&config)).unwrap();
+                let config = if number < other { &own } else { &others };
+                let connection = ServerConnection::new(Arc::clone(config)).unwrap();
                 let mut stream = StreamOwned::new(connection, socket);
                 // One the client turns away never asks.
                 let Some((head, body)) = asked(&mut stream) else {
                     continue;
                 };
-                let (status, said) = answered(&head, &body);
+                paths.push(head.split(' ').nth(1).unwrap().to_owned());
+                let (status, said) = answer(&head, &body);
                 let said = said.to_string();
                 let answer = format!(
                     "HTTP/1.1 {status} OK\r\ncontent-type: application/json\r\n\
@@ -883,6 +1273,7 @@ mod tests {
                 stream.conn.send_close_notify();
                 let _ = stream.flush();
             }
+            paths
         });
         (address, served)
     }
@@ -909,21 +1300,6 @@ mod tests {
     }
 
     fn answered(head: &str, body: &Value) -> (u16, Value) {
-        let shown = fingerprint(CERTIFICATE);
-        if head.starts_with("POST /mornye/v1/pair ") {
-            let device = body["deviceId"].as_str().unwrap();
-            return if body["proof"] == proof(PIN, &shown, device) {
-                let paired = json!({
-                    "apiKey": API_KEY,
-                    "serverId": "server",
-                    "name": "Studio\n",
-                    "fingerprint": shown,
-                });
-                (200, paired)
-            } else {
-                (403, json!({ "error": "bad_proof" }))
-            };
-        }
         if !head.contains(&format!("Authorization: Bearer {API_KEY}\r\n")) {
             return (401, json!({ "error": "unauthorized" }));
         }
@@ -964,32 +1340,6 @@ mod tests {
             };
         }
         (404, json!({ "error": "not_found" }))
-    }
-
-    #[test]
-    fn a_proof_is_the_pins_mac_of_the_certificate_and_the_device() {
-        // RFC 4231's second case.
-        assert_eq!(
-            hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
-        // A key longer than a block is hashed first (its sixth case).
-        assert_eq!(
-            hex(&hmac_sha256(
-                &[0xaa; 131],
-                b"Test Using Larger Than Block-Size Key - Hash Key First"
-            )),
-            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
-        );
-        // As `openssl dgst -sha256 -hmac 123456` makes it.
-        assert_eq!(
-            proof("123456", "abc", "618player-1"),
-            "01a8c4f5f99ba16913b733c5be59a61d35010b4f347dc3eb2980780433db6c08"
-        );
-        assert_eq!(
-            fingerprint(CERTIFICATE),
-            "f7a31a564407b82fe2e8a52857a502f9d4b78a2f6f6a52d03fe1f8fb168ca1ee"
-        );
     }
 
     #[test]
@@ -1044,6 +1394,18 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
 
+        // One that cannot be written leaves the one there is.
+        let scratch = path.with_extension("tmp");
+        assert!(!scratch.exists());
+        fs::create_dir(&scratch).unwrap();
+        let next = Host {
+            key: "another".to_owned(),
+            ..host.clone()
+        };
+        assert!(save_to(&path, &next).is_err());
+        assert_eq!(load_from(&path).unwrap(), Some(host.clone()));
+        fs::remove_dir(&scratch).unwrap();
+
         assert!(!format!("{host:?}").contains(API_KEY));
         assert_eq!(
             host.shown(),
@@ -1081,21 +1443,479 @@ mod tests {
     }
 
     #[test]
-    fn pairing_proves_the_pin_and_pins_the_certificate_mornye_showed() {
-        let (address, served) = mornye(2);
+    fn pairing_agrees_on_the_pin_and_pins_the_certificate_mornye_showed() {
+        let (address, served) = mornye(3);
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("mornye.txt");
+        let before = host("192.168.1.20:47710");
+        save_to(&path, &before).unwrap();
 
+        let paired = pair_in(&path, &address, "428 113", PAIRING_TIME).unwrap();
         assert_eq!(
-            pair_with(&address, "000000", "618player-1"),
-            Err("That is not the code Mornye shows.".to_owned())
+            served.join().unwrap(),
+            [
+                "/mornye/v1/info",
+                "/mornye/v1/pair/start",
+                "/mornye/v1/pair/finish"
+            ]
         );
-        let paired = pair_with(&address, PIN, "618player-1").unwrap();
-        served.join().unwrap();
 
-        assert_eq!(paired.fingerprint, fingerprint(CERTIFICATE));
-        assert_eq!(paired.key, API_KEY);
         // What Mornye calls itself is kept to a line.
         assert_eq!(paired.name, "Studio");
-        assert_eq!(paired.address, address);
+        assert_eq!(paired.code, "f7a3 1a56");
+        // It takes the place of the one before, as the same device.
+        let kept = load_from(&path).unwrap().unwrap();
+        assert_eq!(
+            kept,
+            Host {
+                address,
+                fingerprint: fingerprint(CERTIFICATE),
+                ..before
+            }
+        );
+    }
+
+    #[test]
+    fn a_pairing_that_comes_to_nothing_says_why_and_leaves_the_one_there_was() {
+        /// Changes what the computer answers at a path.
+        type Meddler = fn(&str, &mut (u16, Value));
+        const INFO: &str = "/mornye/v1/info";
+        const START: &str = "/mornye/v1/pair/start";
+        const FINISH: &str = "/mornye/v1/pair/finish";
+        /// As Mornye 5.6.0 answers an app that pairs the old way.
+        fn outdated() -> (u16, Value) {
+            let fake = json!({
+                "error": "update_required",
+                "message": "Pairing needs the current version of Mornye",
+                "apiKey": "update_required",
+                "serverId": "update_required",
+            });
+            (200, fake)
+        }
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("mornye.txt");
+        save_to(&path, &host("192.168.1.20:47710")).unwrap();
+        let before = fs::read(&path).unwrap();
+        // `asked` is how many of the three steps are asked, `other` the
+        // connection from which another certificate shows.
+        let fails_behind = |computer: Computer,
+                            pin: &str,
+                            asked: usize,
+                            other: usize,
+                            meddler: Meddler,
+                            why: &str| {
+            let mut computer = computer;
+            let connections = asked + usize::from(other != usize::MAX && other >= asked);
+            let (address, served) = serve(connections, other, move |head, body| {
+                let mut answer = computer.answer(head, body);
+                meddler(head.split(' ').nth(1).unwrap(), &mut answer);
+                answer
+            });
+            let said = pair_in(&path, &address, pin, PAIRING_TIME).unwrap_err();
+            assert!(said.contains(why), "{why:?}: {said}");
+            assert_eq!(served.join().unwrap(), [INFO, START, FINISH][..asked], "{why}");
+            assert_eq!(fs::read(&path).unwrap(), before, "{why}");
+            assert!(!path.with_extension("tmp").exists(), "{why}");
+        };
+        let fails = |computer, pin: &str, asked, why: &str| {
+            fails_behind(computer, pin, asked, usize::MAX, |_, _| {}, why);
+        };
+        let meddled = |asked, meddler, why: &str| {
+            fails_behind(Computer::pairing(), PIN, asked, usize::MAX, meddler, why);
+        };
+
+        fails(Computer::pairing(), "000000", 3, "not the code Mornye shows");
+        let closed = Computer {
+            open: false,
+            ..Computer::pairing()
+        };
+        fails(closed, PIN, 2, "Mornye is not pairing.");
+        let hasty = Computer {
+            patience: Duration::ZERO,
+            ..Computer::pairing()
+        };
+        fails(hasty, PIN, 3, "took too long");
+        let busy = Computer {
+            busy: true,
+            ..Computer::pairing()
+        };
+        fails(busy, PIN, 2, "asks for a moment");
+        // An old one is not even told a message.
+        let old = Computer {
+            old: true,
+            ..Computer::pairing()
+        };
+        fails(old, PIN, 1, "Update Mornye to 5.6.0");
+
+        // The certificate changes after the first connection, and between
+        // the two halves: what is behind the other is told nothing.
+        for other in [1, 2] {
+            fails_behind(
+                Computer::pairing(),
+                PIN,
+                other,
+                other,
+                |_, _| {},
+                "another certificate",
+            );
+        }
+        // One in the middle: it passes on what Mornye says of itself, and
+        // cannot say the certificate it shows is Mornye's.
+        fails_behind(
+            Computer::pairing(),
+            PIN,
+            1,
+            0,
+            |_, _| {},
+            "another certificate",
+        );
+        // Or it says so of its own, and the two sides then disagree.
+        fails_behind(
+            Computer::pairing(),
+            PIN,
+            3,
+            0,
+            |path, (_, said)| {
+                if path == INFO {
+                    said["fingerprint"] = json!(fingerprint(OTHER_CERTIFICATE));
+                }
+            },
+            "stands between the two",
+        );
+
+        // A 200 that names an error, and the key that is none, at each step.
+        meddled(
+            1,
+            |_, answer| *answer = outdated(),
+            "is not Mornye Link",
+        );
+        meddled(
+            2,
+            |path, answer| {
+                if path == START {
+                    *answer = outdated();
+                }
+            },
+            "pairs another way",
+        );
+        meddled(
+            3,
+            |path, answer| {
+                if path == FINISH {
+                    *answer = outdated();
+                }
+            },
+            "pairs another way",
+        );
+        // An error counts even beside the right proof, and whatever it is.
+        meddled(
+            3,
+            |path, (_, said)| {
+                if path == FINISH {
+                    said["error"] = json!({ "code": 7 });
+                }
+            },
+            "Mornye answered 200.",
+        );
+
+        // Who answers has to prove itself before what it says counts.
+        meddled(
+            3,
+            |path, (_, said)| {
+                if path == FINISH {
+                    said["confirm"] = json!("AAAA");
+                }
+            },
+            "did not prove",
+        );
+        meddled(
+            3,
+            |path, (_, said)| {
+                if path == FINISH {
+                    said.as_object_mut().unwrap().remove("confirm");
+                }
+            },
+            "did not prove",
+        );
+        meddled(
+            3,
+            |path, (_, said)| {
+                if path == FINISH {
+                    said["fingerprint"] = json!("00");
+                }
+            },
+            "another certificate",
+        );
+        meddled(
+            3,
+            |path, (_, said)| {
+                if path == FINISH {
+                    said["serverId"] = json!("another");
+                }
+            },
+            "Another Mornye answered",
+        );
+        meddled(
+            3,
+            |path, (_, said)| {
+                if path == FINISH {
+                    said["apiKey"] = json!("");
+                }
+            },
+            "without giving a key",
+        );
+        // A key is taken as it is or not at all.
+        for meddler in [
+            (|path, (_, said)| {
+                if path == FINISH {
+                    said["apiKey"] = json!("k".repeat(MOST_KEY + 1));
+                }
+            }) as Meddler,
+            |path, (_, said)| {
+                if path == FINISH {
+                    said["apiKey"] = json!("key\nof-the-test");
+                }
+            },
+            |path, (_, said)| {
+                if path == FINISH {
+                    said["apiKey"] = json!("key-of-the-test ");
+                }
+            },
+        ] {
+            meddled(3, meddler, "a key this app cannot use");
+        }
+        // Who it is goes into the exchange whole, so it is not cut either.
+        meddled(
+            1,
+            |_, (_, said)| said["serverId"] = json!("s".repeat(MOST_ID + 1)),
+            "is not Mornye Link",
+        );
+        meddled(
+            2,
+            |path, (_, said)| {
+                if path == START {
+                    said["message"] = json!("AAAA");
+                }
+            },
+            "makes no sense",
+        );
+        meddled(
+            1,
+            |_, (_, said)| said["protocol"] = json!(2),
+            "another version of Mornye Link",
+        );
+    }
+
+    #[test]
+    fn each_way_mornye_refuses_a_pairing_has_words_of_its_own() {
+        let said = |status, body| pairing_refusal(&Answer { status, body });
+        assert_eq!(said(200, json!({ "session": "s", "error": null })), None);
+        for (status, body, why) in [
+            (403, json!({ "error": "pairing_closed" }), "Pair a phone"),
+            (403, json!({ "error": "bad_proof" }), "not the code"),
+            (403, json!({ "error": "session_expired" }), "too long"),
+            (429, json!({ "error": "rate_limited" }), "a moment"),
+            (
+                400,
+                json!({ "error": "invalid", "message": "Unknown method" }),
+                "did not understand the pairing (Unknown method)",
+            ),
+            (413, json!({ "error": "too_large" }), "too large"),
+            (
+                500,
+                json!({ "error": "internal", "message": "disk\nfull" }),
+                "could not keep the pairing (disk full)",
+            ),
+            (401, json!({ "error": "unauthorized" }), "too old"),
+            (404, json!({ "error": "not_found" }), "too old"),
+            (502, Value::Null, "Mornye answered 502."),
+        ] {
+            let said = said(status, body).unwrap();
+            assert!(said.contains(why), "{why:?}: {said}");
+        }
+    }
+
+    #[test]
+    fn what_mornye_tells_is_shown_and_kept_only_up_to_a_length() {
+        let long = "\u{e9}".repeat(MOST_BYTES as usize / 4);
+        let cut = "\u{e9}".repeat(MOST_TEXT);
+        assert_eq!(line(&format!(" \n {long}")), cut);
+        for error in ["invalid", "internal", "unheard_of"] {
+            let answer = Answer {
+                status: 400,
+                body: json!({ "error": error, "message": long }),
+            };
+            let said = pairing_refusal(&answer).unwrap();
+            assert!(said.contains(&cut), "{error}");
+            assert!(said.chars().count() < MOST_TEXT + 150, "{error}");
+        }
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("mornye.txt");
+        let mut computer = Computer::pairing();
+        let name = long.clone();
+        let (address, served) = serve(3, usize::MAX, move |head, body| {
+            let (status, mut said) = computer.answer(head, body);
+            said["name"] = json!(name);
+            (status, said)
+        });
+        assert_eq!(
+            pair_in(&path, &address, PIN, PAIRING_TIME).unwrap().name,
+            cut
+        );
+        served.join().unwrap();
+        assert_eq!(load_from(&path).unwrap().unwrap().name, cut);
+
+        // Of two ids that begin alike neither may pass for the other: one
+        // that is too long is no download's.
+        let told = json!({ "items": [
+            { "id": "a-1", "title": long, "artist": long },
+            { "id": "i".repeat(MOST_ID + 1), "title": "Second" },
+        ] });
+        let downloads = downloads_of(&told);
+        assert_eq!(downloads.len(), 1);
+        assert_eq!(downloads[0].id, "a-1");
+        assert_eq!(downloads[0].title, cut);
+        assert_eq!(downloads[0].artist, cut);
+    }
+
+    #[test]
+    fn a_host_that_drips_its_bytes_is_given_up_on_when_the_time_is_over() {
+        /// Sends `bytes` one at a time, each long before a read would time
+        /// out, for as long as someone listens.
+        fn drip(stream: &mut impl Write, bytes: &[u8]) {
+            for byte in bytes {
+                if stream.write_all(&[*byte]).and_then(|()| stream.flush()).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        const PATIENCE: Duration = Duration::from_millis(400);
+        // Dripping takes several times that, and then the host hangs up.
+        const DRIPS: usize = 200;
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("mornye.txt");
+
+        // In the handshake: a record that is never whole.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let served = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut record = vec![0u8; DRIPS];
+            record[..5].copy_from_slice(&[0x16, 3, 3, 0x40, 0]);
+            drip(&mut socket, &record);
+        });
+        let slow = |address: &str| format!("Mornye at {address} took too long to answer.");
+        assert_eq!(
+            pair_in(&path, &address, PIN, PATIENCE),
+            Err(slow(&address))
+        );
+        served.join().unwrap();
+
+        // In the answer, once the hands are shaken.
+        let config = behind(CERTIFICATE, KEY);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let served = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let connection = ServerConnection::new(config).unwrap();
+            let mut stream = StreamOwned::new(connection, socket);
+            if asked(&mut stream).is_some() {
+                let mut answer = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+                answer.resize(DRIPS, b' ');
+                drip(&mut stream, &answer);
+            }
+        });
+        assert_eq!(
+            pair_in(&path, &address, PIN, PATIENCE),
+            Err(slow(&address))
+        );
+        served.join().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn what_a_save_that_was_cut_off_left_is_neither_written_into_nor_kept() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("mornye.txt");
+        let scratch = scratch_of(&path);
+        // One anyone may read, and longer than what is written.
+        fs::write(&scratch, "key=left over\n".repeat(100)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&scratch, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let host = host("192.168.1.20:47710");
+        save_to(&path, &host).unwrap();
+        assert_eq!(load_from(&path).unwrap(), Some(host));
+        assert!(!scratch.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        fs::write(&scratch, "key=left over\n").unwrap();
+        forget_in(&path);
+        assert!(!path.exists());
+        assert!(!scratch.exists());
+        // Also when it is all there is.
+        fs::write(&scratch, "key=left over\n").unwrap();
+        forget_in(&path);
+        assert!(!scratch.exists());
+    }
+
+    #[test]
+    fn an_answer_keeps_what_it_says_out_of_what_is_printed() {
+        let answer = Answer {
+            status: 200,
+            body: json!({ "session": "session-1", "apiKey": API_KEY }),
+        };
+        let printed = format!("{answer:?}");
+        assert!(printed.contains("200"), "{printed}");
+        assert!(!printed.contains("session-1"), "{printed}");
+        assert!(!printed.contains(API_KEY), "{printed}");
+    }
+
+    #[test]
+    fn a_connection_goes_where_the_name_led_once_and_asks_for_it_no_more() {
+        let (address, served) = mornye(1);
+        let at = address.parse().unwrap();
+        // A name that leads nowhere: only `at` can be what is connected to.
+        let (mut stream, shown) = open_stream(
+            "mornye.invalid:47710",
+            &[at],
+            None,
+            Instant::now() + PAIRING_TIME,
+        )
+        .unwrap();
+        assert_eq!(shown, fingerprint(CERTIFICATE));
+        stream.conn.send_close_notify();
+        let _ = stream.flush();
+        drop(stream);
+        assert!(served.join().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_mornye_that_does_not_let_the_app_download_says_where_to_allow_it() {
+        let (address, served) = serve(2, usize::MAX, |_, _| {
+            let refused = json!({
+                "error": "forbidden",
+                "permission": "transfers",
+                "message": "This device is not allowed transfers here",
+            });
+            (403, refused)
+        });
+        let paired = host(&address);
+        let queued = queue_in(&paired, "https://music.example/album/1").unwrap_err();
+        assert!(queued.contains("turn on Copy songs"), "{queued}");
+        assert_eq!(downloads_in(&paired), Err(queued));
+        served.join().unwrap();
     }
 
     #[test]

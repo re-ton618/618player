@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use nsh_core::prelude::SharedString;
 
 use super::thumbnails::Source;
-use crate::library::{Album, Catalog, Track, VARIOUS_ARTISTS};
+use crate::library::{Album, Catalog, Search, Track, VARIOUS_ARTISTS, values};
 
 type StoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -215,18 +215,14 @@ impl State {
             added: i64,
         }
 
-        let query = query.trim().to_lowercase();
+        let search = Search::of(query);
         let mut found: Vec<Found> = Vec::new();
         for album in catalog.albums() {
             let tracks = tracks_of(album, &track);
             let Some(first) = tracks.first() else {
                 continue;
             };
-            let matches = query.is_empty()
-                || tracks
-                    .iter()
-                    .any(|track| track.search_key().contains(&query));
-            if !matches {
+            if !tracks.iter().any(|track| search.finds(track)) {
                 continue;
             }
             found.push(Found {
@@ -314,10 +310,10 @@ fn artists(album: &Album, tracks: &[&Track]) -> String {
     let mut seen: HashSet<String> = HashSet::new();
     let mut names: Vec<&str> = Vec::new();
     let filed = Some(album.artist.as_str()).filter(|&artist| artist != VARIOUS_ARTISTS);
-    let credited = tracks.iter().filter_map(|track| track.artist.as_deref());
-    for name in filed.into_iter().chain(credited) {
-        let name = name.trim();
-        if names.len() < MAX_ARTISTS && !name.is_empty() && seen.insert(name.to_lowercase()) {
+    let filed = filed.into_iter().flat_map(values::split);
+    let credited = tracks.iter().flat_map(|track| track.artists());
+    for name in filed.chain(credited) {
+        if names.len() < MAX_ARTISTS && seen.insert(name.to_lowercase()) {
             names.push(name);
         }
     }
@@ -507,6 +503,29 @@ mod tests {
     }
 
     #[test]
+    fn an_album_is_found_without_its_accents_and_punctuation_and_one_of_only_those_too() {
+        let tracks = [
+            track(1, "Ágætis byrjun", "Sigur Rós", 1999, 5),
+            track(2, "Svefn-g-englar", "Sigur Rós", 1999, 4),
+            track(3, "Powerage", "AC/DC", 1978, 3),
+            track(4, "!!!", "Chk Chk Chk", 2001, 2),
+            track(5, "!!!", "Chk Chk Chk", 2001, 2),
+            track(6, "???", "Nobody", 2001, 1),
+        ];
+        let mut state = State::default();
+        let mut found = |query: &str| listed(&mut state, &tracks, query);
+        assert_eq!(found("sigur ros"), ["Ágætis byrjun", "Svefn-g-englar"]);
+        assert_eq!(found("Sigur Rós"), ["Ágætis byrjun", "Svefn-g-englar"]);
+        assert_eq!(found("agaetis"), ["Ágætis byrjun"]);
+        assert_eq!(found("svefn g englar"), ["Svefn-g-englar"]);
+        assert_eq!(found("acdc"), ["Powerage"]);
+        assert_eq!(found("ac dc"), ["Powerage"]);
+        // One album of two songs, and not the other of only punctuation.
+        assert_eq!(found("!!!"), ["!!!"]);
+        assert_eq!(found("").len(), 5);
+    }
+
+    #[test]
     fn a_tile_names_who_is_on_its_album_each_once() {
         let tracks = library();
         let mut state = State::default();
@@ -520,6 +539,17 @@ mod tests {
         };
         assert_eq!(artists("Blue").as_deref(), Some("Ann"));
         assert_eq!(artists("Cyan").as_deref(), Some("Cy, Di"));
+    }
+
+    #[test]
+    fn a_tile_names_each_artist_of_a_song_of_several() {
+        let tracks = [
+            track(1, "Blue", "Ann; Bo", 1990, 1),
+            track(2, "Blue", "Ann; Cy", 1990, 1),
+        ];
+        let mut state = State::default();
+        listed(&mut state, &tracks, "");
+        assert_eq!(state.tiles()[0].artists, "Ann, Bo, Cy");
     }
 
     #[test]
