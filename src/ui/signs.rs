@@ -41,23 +41,26 @@ impl Edge {
 
 /// Makes `$element` a square cell of a row, with its line at `$edge`. In
 /// something that is no row (what a menu hangs from) it has to be told its
-/// height, and no more. A macro, as views and components take styles through different traits.
+/// height, and no more. A macro, as views and components take styles through
+/// different traits.
 macro_rules! squared {
     ($element:expr, $edge:expr) => {{
         let edge: Edge = $edge;
         let (left, right) = edge.lines();
-        // What it is measured to be, where that is not the square it is laid
-        // out as.
+        // As wide as it was measured to be tall, from its first layout on.
         let wide = signal(None::<f32>);
         $element
-            .h_full()
+            // Not all of the row's height, which a row that has only a least
+            // height does not know.
+            .h(Length::Auto)
+            .self_stretch()
             .style_with(move |s| match wide.get() {
                 Some(wide) => s.w(px(wide)),
                 None => s.aspect_square(),
             })
             .on_layout(move |frame: &Bounds<Points>| {
                 let square = edge.wide(frame.size.height.0);
-                if (frame.size.width.0 - square).abs() > 0.1 {
+                if wide.get_untracked().is_none_or(|wide| (wide - square).abs() > 0.1) {
                     wide.set(Some(square));
                 }
             })

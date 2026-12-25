@@ -127,7 +127,7 @@ impl Names {
     fn column(self) -> (f32, bool) {
         let share = match Layout::current() {
             Layout::Desktop => 0.5,
-            Layout::Mobile => 0.46,
+            Layout::Mobile => 0.45,
         };
         let (widest, most) = (self.widest.get(), (self.page.get() * share).round());
         (widest.min(most), most < widest)

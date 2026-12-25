@@ -315,7 +315,7 @@ fn rule_row(store: Store, key: u64, narrow: Memo<bool>) -> View {
     };
     let values_cell = move || {
         bar_menu(
-            sign_glyph(Icon::SortDescending, SMALL_ICON, "Values", Tone::Quiet, Edge::None),
+            sign_glyph(Icon::SortDescending, SMALL_ICON, "Values", Tone::Quiet, Edge::Left),
         )
         .child(dynamic(move || {
             let values = untracked(|| {

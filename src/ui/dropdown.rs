@@ -6,7 +6,6 @@ use nsh_core::prelude::*;
 use super::{sign_cell, Edge, Icon};
 use super::menus::{open_changed, open_state};
 use crate::app::Layout;
-use crate::theme::text_faint;
 
 const CELL_PADDING: f32 = 10.0;
 /// What says that the cell opens, in a square at its end.
@@ -56,7 +55,7 @@ pub(crate) fn dropdown(
         )
         .child(
             sign_cell(Edge::Left)
-                .child(Icon::SortDescending.view(CHEVRON_SIZE).text_color(text_faint)),
+                .child(Icon::SortDescending.view(CHEVRON_SIZE).text_color(move || theme().muted_foreground)),
         );
     let list = select()
         .items(items)
