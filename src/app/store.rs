@@ -109,7 +109,7 @@ impl Store {
             keyed: stored(None),
             search: element_ref(),
             player: stored(player),
-            library: stored(Library::spawn(move |event| {
+            library: stored(Library::spawn(false, move |event| {
                 library_events.send(event).is_ok()
             })),
             session: stored(session::Writer::spawn()),

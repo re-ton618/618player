@@ -888,6 +888,7 @@ impl Model {
                     // The open mix may be another than it was, or gone.
                     self.mark_stale(Listing::Mix);
                 }
+                LibraryEvent::Loudness { .. } | LibraryEvent::Scan(_) => {}
                 LibraryEvent::Exported(done) => {
                     if let Err(error) = &done {
                         eprintln!("Listening history export failed: {error}");

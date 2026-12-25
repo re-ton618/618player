@@ -19,6 +19,8 @@ mod convert;
 mod decoder;
 mod engine;
 pub(crate) mod equalizer;
+/// How loud a whole file is, for playing songs as loud as each other.
+pub(crate) mod loudness;
 mod output;
 pub(crate) mod tap;
 pub(crate) mod waveform;
@@ -250,6 +252,9 @@ struct Format {
     rate: u32,
     channels: usize,
 }
+
+#[cfg(test)]
+pub(crate) use engine::tests::played as test_played;
 
 /// A sample of a test's WAV file: a 16-bit integer or a 32-bit float.
 #[cfg(test)]
