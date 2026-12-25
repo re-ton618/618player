@@ -13,6 +13,7 @@ use super::artists::{self, Credited, Summary, Tile, commonest, sort_songs, tiles
 use super::listing::Listing;
 use super::{Effect, Model, tabs};
 use crate::library::Track;
+use crate::library::rules::Field;
 
 /// What names the songs of no genre: what no genre is called.
 const UNTAGGED: &str = "";
@@ -92,7 +93,7 @@ impl State {
     /// Makes the tiles of the genres of the present tracks among `tracks`
     /// that `query` finds, by any of their songs, in `order`.
     fn list(&mut self, tracks: &[Track], query: &str, order: artists::Order) {
-        self.tiles = tiles(&grouped(tracks), tracks, query, order);
+        self.tiles = tiles(Field::Genre, &grouped(tracks), tracks, query, order);
         // No genre is none to be in the order of the others.
         if let Some(at) = self.tiles.iter().position(|tile| tile.key == UNTAGGED) {
             self.tiles[at..].rotate_left(1);
@@ -315,6 +316,10 @@ mod tests {
         assert_eq!(found("ambient"), ["Ambient", "Rock"]);
         assert_eq!(found("song 4"), ["No genre"]);
         assert_eq!(found("no genre"), ["No genre"]);
+        // A filter on the genre is of the tiles, one on a song of its songs.
+        assert_eq!(found("genre:ambient"), ["Ambient"]);
+        assert_eq!(found("artist:cy"), ["Électro"]);
+        assert_eq!(found("-genre:rock"), ["Électro", "No genre"]);
         assert!(found("nothing").is_empty());
         assert_eq!(found("").len(), 4);
     }

@@ -322,6 +322,13 @@ impl Store {
         self.dispatch(Message::ViewPicked { kind, area });
     }
 
+    /// The offer of the search at this place was taken.
+    pub(super) fn take_offer(&self, at: usize) {
+        self.keyed.replace(Some(Instant::now()));
+        let area = self.area.get();
+        self.dispatch(Message::Bar(super::bar::Message::Taken { at, area }));
+    }
+
     /// The tab whose pane has a bright line.
     pub(super) fn pane_lit(&self) -> Option<Kind> {
         self.pane_lit.get()
