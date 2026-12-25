@@ -198,7 +198,8 @@ pub(crate) fn bar_menu(trigger: impl IntoElement) -> MenuElement {
 }
 
 thread_local! {
-    /// Whether each menu that opened on a phone still is. nsh has the
+    /// Whether each menu or list to choose from that opened on a phone still
+    /// is. nsh has the
     /// system's back button close the panel over the window that a menu was
     /// opened in, and the menu with it: the panel asks here first
     /// ([`close_menu`]).
@@ -206,14 +207,14 @@ thread_local! {
 }
 
 /// Whether the menu that is made is open.
-fn open_state() -> Signal<bool> {
+pub(super) fn open_state() -> Signal<bool> {
     let open = signal(false);
     // One that goes while it is open is not there to be closed.
     cleanup(move || OPENED.with_borrow_mut(|menus| menus.retain(|menu| *menu != open)));
     open
 }
 
-fn open_changed(open: Signal<bool>, next: bool) {
+pub(super) fn open_changed(open: Signal<bool>, next: bool) {
     OPENED.with_borrow_mut(|menus| {
         menus.retain(|menu| *menu != open);
         if next {

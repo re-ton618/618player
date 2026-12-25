@@ -53,6 +53,30 @@ const PROGRESS_STEP_MS: f64 = 1_000.0;
 /// takes presses, when the user has it drawn as one.
 const WAVEFORM_MIN_HEIGHT: f32 = 24.0;
 const TIME_TEXT_SIZE: f32 = 10.0;
+/// A cell that does nothing for now.
+const UNREADY_OPACITY: f32 = 0.35;
+
+/// A cell of a playback bar that goes to another track; the caller gives it
+/// its width and its lines. What plays in a room is its host's word: for a
+/// guest that listens it is dim and does nothing.
+pub(in crate::app) fn skip_cell(
+    store: Store,
+    icon: Icon,
+    icon_size: f32,
+    label: &'static str,
+    message: Message,
+) -> View {
+    let hosted = store.select(|model| model.room.tuned());
+    let cell = chrome_button(icon, icon_size, label, Tone::Quiet, move || {
+        store.dispatch(message.clone())
+    });
+    // The lines around it are the bar's: they are not dimmed with it.
+    view().h_full().child(
+        cell.w_full()
+            .disabled(hosted)
+            .style_when(hosted, |s| s.opacity(UNREADY_OPACITY)),
+    )
+}
 
 /// The bar under the workspace: artwork, the track's name and artist and
 /// the transport on the left, the
@@ -94,6 +118,12 @@ pub(super) fn playback_bar() -> impl IntoElement {
             model.quality.shown && model.room.in_a_room(),
         )
     });
+    let skip = move |icon, label, message| {
+        skip_cell(store, icon, BAR_ICON_SIZE, label, message)
+            .w(px(BAR_CELL_WIDTH))
+            .border_r_1()
+            .border_color(border)
+    };
     let left = view()
         .w(move || px(side.get().0))
         .min_w(move || px(side.get().1))
@@ -102,12 +132,7 @@ pub(super) fn playback_bar() -> impl IntoElement {
         .flex_row()
         .child(artwork_cell())
         .child(track_info())
-        .child(transport(
-            Icon::Previous,
-            "Previous",
-            Tone::Quiet,
-            Message::PreviousPressed,
-        ))
+        .child(skip(Icon::Previous, "Previous", Message::PreviousPressed))
         .child(
             when(playing, move || {
                 transport(
@@ -121,12 +146,7 @@ pub(super) fn playback_bar() -> impl IntoElement {
                 transport(Icon::Play, "Play", Tone::Accent, Message::PlayPausePressed)
             }),
         )
-        .child(transport(
-            Icon::Next,
-            "Next",
-            Tone::Quiet,
-            Message::NextPressed,
-        ));
+        .child(skip(Icon::Next, "Next", Message::NextPressed));
 
     let right = view()
         .w(move || px(side.get().0))
