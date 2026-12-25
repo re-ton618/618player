@@ -1,9 +1,10 @@
 //! The phone's Now Playing sheet, under the tab group: no header, no
 //! tabs. Shut, a bar of the artwork, the track's name and who made it (and,
-//! in a room, which guest asked for it), its
-//! format's badges and the cell that puts it in a playlist; open, the artwork as large as its
-//! room lets it be over the name. A tap on the artwork blurs it under the
-//! lyrics; a double tap on them takes them away.
+//! in a room, which guest asked for it), its format's badges and the cell of
+//! its menu, which puts it in a playlist, makes it a favourite or rates it;
+//! open, the artwork as large as its room lets it be over the name. A tap on
+//! the artwork blurs it under the lyrics; a double tap on them takes them
+//! away.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,7 +18,7 @@ use super::ROW_HEIGHT;
 use crate::app::lyrics::{current_line, current_lyrics, Shown};
 use crate::app::room;
 use crate::app::store::{store, Store};
-use crate::app::view::{current_artwork, current_details, Details};
+use crate::app::view::{current_artwork, current_details, favourite, rating, Details};
 use crate::app::Message;
 use crate::library::Lyrics;
 use crate::theme as tokens;
@@ -213,7 +214,7 @@ pub(super) fn bar(drag: impl Fn(View) -> View, open: impl Fn() + 'static) -> imp
         .child(opener)
         .child(when(
             move || track.get().is_some(),
-            move || add_to_playlist(store, track),
+            move || track_menu(store, track),
         ))
 }
 
@@ -259,8 +260,8 @@ fn badge(parts: impl Iterator<Item = SharedString>) -> Option<View> {
 }
 
 /// The cell with its left edge, and its menu that puts the current track
-/// in a new playlist or one there is.
-fn add_to_playlist(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
+/// in a new playlist or one there is, makes it a favourite and rates it.
+fn track_menu(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
     let playlists = store.select(|model| {
         model
             .playlists
@@ -277,7 +278,7 @@ fn add_to_playlist(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
     };
 
     bar_menu(
-        chrome_glyph(Icon::Add, ADD_ICON_SIZE, "Add to playlist", Tone::Quiet)
+        chrome_glyph(Icon::Add, ADD_ICON_SIZE, "Add to playlist or rate", Tone::Quiet)
             .w(px(ADD_WIDTH))
             .h_full()
             .border_l_1()
@@ -304,6 +305,18 @@ fn add_to_playlist(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
             .h(px(MENU_ROW_HEIGHT))
         },
     ))
+    // About the track that played when the menu opened: the next one may
+    // start before a row is chosen, and is not to get its stars.
+    .child(dynamic(move || {
+        let rows = untracked(|| track.get()).map(|id| {
+            [
+                menu_divider().into_element(),
+                favourite(store, id, MENU_ROW_HEIGHT).into_element(),
+                rating(store, id, MENU_ROW_HEIGHT).into_element(),
+            ]
+        });
+        rows.into_iter().flatten().collect::<Vec<_>>()
+    }))
 }
 
 /// The open sheet, fitted to its room: tall, the artwork across it over

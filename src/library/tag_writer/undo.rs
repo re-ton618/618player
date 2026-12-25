@@ -113,20 +113,28 @@ impl Undo {
         edit: &Edit,
     ) -> Result<Outcome, WriteError> {
         let shelf = self.complete.then_some(&mut self.shelf);
-        let (outcome, kept) = write(path, edit, shelf, &Hooks::default())?;
+        let done = write(path, edit, shelf, &Hooks::default());
+        // It may have been cleared for this file, whatever became of the
+        // write then: the files before it have their pictures no more.
+        if self.shelf.cleared {
+            self.give_up();
+        }
+        let (outcome, kept) = done?;
         match kept {
             Some(kept) => self.files.push((track, kept)),
             None if outcome == Outcome::Unchanged => {}
-            // It could not be kept, for want of room on the disk. Half of
-            // a batch is not taken back as if it were all of it: nothing
-            // of it is kept any more, and the room is left to the files.
-            None => {
-                self.complete = false;
-                self.shelf.clear();
-                self.files = Vec::new();
-            }
+            None => self.give_up(),
         }
         Ok(outcome)
+    }
+
+    /// Something could not be kept, for want of room on the disk. Half of
+    /// a batch is not taken back as if it were all of it: nothing of it is
+    /// kept any more, and the room is left to the files.
+    fn give_up(&mut self) {
+        self.complete = false;
+        self.shelf.clear();
+        self.files = Vec::new();
     }
 
     /// Whether there is anything to take back, and all of it can be.
@@ -200,6 +208,9 @@ pub(super) struct Shelf {
     file: Option<File>,
     end: u64,
     known: HashMap<Whole, Shelved>,
+    /// What was kept was let go of: nothing that was told where it is
+    /// finds it.
+    cleared: bool,
 }
 
 impl Shelf {
@@ -209,6 +220,7 @@ impl Shelf {
             file: None,
             end: 0,
             known: HashMap::new(),
+            cleared: false,
         }
     }
 
@@ -217,6 +229,7 @@ impl Shelf {
         self.file = None;
         self.end = 0;
         self.known.clear();
+        self.cleared = true;
     }
 
     pub(super) fn keep(&mut self, bytes: &[u8]) -> io::Result<Shelved> {
@@ -333,6 +346,47 @@ mod tests {
         for path in &paths {
             let shown = crate::library::artwork::load_embedded_picture(path).unwrap();
             assert_eq!(shown.as_deref(), Some(new.data()));
+        }
+    }
+
+    #[test]
+    fn nothing_is_offered_once_the_covers_are_gone_whatever_the_write_after_them_did() {
+        use crate::library::tag_writer::{Change, Cover};
+
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/library/tag_writer/fixtures");
+        let cover = |name: &str| Edit {
+            cover: Change::Set(Cover::read(&fixtures.join(name)).unwrap()),
+            ..Edit::default()
+        };
+        for fails in [true, false] {
+            let folder = tempfile::tempdir().unwrap();
+            let [first, second] = ["1.flac", "2.flac"].map(|name| {
+                let path = folder.path().join(name);
+                std::fs::copy(fixtures.join("tagged.flac"), &path).unwrap();
+                Undo::new(folder.path().to_owned()).write(0, &path, &cover("cover.jpg")).unwrap();
+                path
+            });
+            let mut undo = Undo::new(folder.path().to_owned());
+            assert_eq!(undo.write(1, &first, &cover("cover.png")), Ok(Outcome::Written));
+            assert!(undo.is_offered());
+
+            // The next cover finds no room, and its file is not written:
+            // it cannot be, or it has that cover already.
+            undo.shelf.known.clear();
+            undo.shelf.file = Some(File::open(&first).unwrap());
+            if fails {
+                let mut permissions = std::fs::metadata(&second).unwrap().permissions();
+                permissions.set_readonly(true);
+                std::fs::set_permissions(&second, permissions).unwrap();
+                let done = undo.write(2, &second, &cover("cover.png"));
+                assert!(matches!(done, Err(WriteError::Unwritable(_))), "{done:?}");
+            } else {
+                let done = undo.write(2, &second, &cover("cover.jpg"));
+                assert_eq!(done, Ok(Outcome::Unchanged));
+            }
+            assert!(!undo.is_offered(), "fails: {fails}");
+            assert!(undo.files.is_empty() && undo.shelf.file.is_none(), "fails: {fails}");
         }
     }
 }
