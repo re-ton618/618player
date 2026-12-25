@@ -1,8 +1,11 @@
 //! Asking MusicBrainz and the Cover Art Archive, at the pace MusicBrainz
 //! asks for: at most one question a second for the whole app, and fewer
-//! while it says it is busy.
+//! while it says it is busy. It is that often, for everyone and most of all
+//! for searches, so a question is asked again for as long as two minutes
+//! while somebody looks on. What was answered is kept while the app runs.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -22,14 +25,18 @@ const USER_AGENT: &str = concat!(
 /// The least time from one question, and from its answer, to the next: a
 /// second, and a little for the clocks and the way there.
 const SPACING: Duration = Duration::from_millis(1_100);
-/// How often a question is asked that MusicBrainz is too busy for. It says
-/// so of every other question at times, and to come back in a second.
-const MOST_TRIES: u32 = 8;
-/// The longest a turn is waited for while the user looks on: beyond that it
-/// is said that MusicBrainz is too busy.
-const LONGEST_REST: Duration = Duration::from_secs(60);
+/// How long a question is asked again that MusicBrainz is too busy for.
+const PATIENCE: Duration = Duration::from_secs(120);
+/// The longest it is left alone: a day, whatever it says.
+const MOST_REST: Duration = Duration::from_secs(24 * 60 * 60);
+/// The answers that are kept, some ten kilobytes each, and the covers, some
+/// hundred.
+const MOST_ANSWERS: usize = 500;
+const MOST_COVERS: usize = 20;
 
-const TOO_BUSY: &str = "it is too busy just now";
+/// Said as it is, where MusicBrainz was too busy all along.
+pub(super) const OVERLOADED: &str = "MusicBrainz did not answer in two minutes. That is on its \
+                                     side: try again later.";
 
 /// When the next question may be asked.
 #[derive(Debug, Clone, Copy, Default)]
@@ -70,60 +77,117 @@ fn pace<T>(with: impl FnOnce(&mut Pace) -> T) -> T {
     done
 }
 
-/// How long to wait after the `tries`th time MusicBrainz was too busy: as
-/// long as it says, and a second longer each time.
-fn patience(tries: u32, said: Option<Duration>) -> Duration {
-    /// No longer than a day, whatever it says.
-    const MOST: Duration = Duration::from_secs(24 * 60 * 60);
+thread_local! {
+    /// What was answered, by where it was asked, until there are
+    /// too many. Not that nothing was found, which somebody may add there meanwhile.
+    static ANSWERS: RefCell<HashMap<String, Vec<Release>>> = RefCell::default();
+    /// The pictures of the archive's covers, by the release; none of one
+    /// that has none.
+    static COVERS: RefCell<VecDeque<(String, Option<Vec<u8>>)>> = RefCell::default();
+}
 
-    let ours = Duration::from_secs(u64::from(tries) + 1);
-    said.map_or(ours, |said| said.clamp(ours, MOST))
+fn keep(url: String, releases: &[Release]) {
+    if releases.is_empty() {
+        return;
+    }
+    ANSWERS.with_borrow_mut(|answers| {
+        if answers.len() >= MOST_ANSWERS {
+            answers.clear();
+        }
+        answers.insert(url, releases.to_vec());
+    });
+}
+
+/// Whether a question that ended so is one MusicBrainz is too busy for: it
+/// says so, or what stands before it does, or it leaves it unanswered.
+fn too_busy(ended: Result<u16, &str>) -> bool {
+    matches!(ended, Ok(429 | 502..=504) | Err(web::NO_ANSWER))
+}
+
+/// How long to wait after the `tries`th time MusicBrainz was too busy, when
+/// it `said` how long, and was asked for `waited` by now; or why it is not
+/// asked again. The first times as soon as it allows: it is free again
+/// from one moment to the next.
+fn patience(tries: u32, said: Option<Duration>, waited: Duration) -> Result<Duration, String> {
+    const AT_ONCE: u32 = 4;
+
+    let ours = match tries {
+        ..=AT_ONCE => SPACING,
+        // Three to five seconds, so that not everyone who waits comes back
+        // together.
+        tries => Duration::from_secs(3 + u64::from(tries % 3)),
+    };
+    let after = said.unwrap_or(ours).clamp(ours, MOST_REST);
+    outlasts(after, waited).map(|()| after)
+}
+
+/// Whether it is worth to wait for `after` more, having `waited`; or why not.
+fn outlasts(after: Duration, waited: Duration) -> Result<(), String> {
+    if after > PATIENCE {
+        let minutes = after.as_secs().div_ceil(60);
+        return Err(format!("it asks to be left alone for {minutes} minutes"));
+    }
+    if waited + after > PATIENCE {
+        return Err(OVERLOADED.to_owned());
+    }
+    Ok(())
 }
 
 /// Asks MusicBrainz, once it is this question's turn: the releases it
 /// answers with, or why it did not. `busy` is told when it has to be asked
-/// again. None once nobody `wants` the answer any more: what was not asked
-/// by then is not.
+/// again, and for how long it was by then. None once nobody `wants` the
+/// answer any more: what was not asked by then is not.
 pub(super) async fn ask(
     question: Question,
     wanted: impl Fn() -> bool,
-    busy: impl Fn(),
+    busy: impl Fn(Duration),
 ) -> Option<Result<Vec<Release>, String>> {
+    let url = question.url();
+    if let Some(known) = ANSWERS.with_borrow(|answers| answers.get(&url).cloned()) {
+        return Some(Ok(known));
+    }
+    let started = Instant::now();
     let mut tries = 0;
     loop {
         while let Err(left) = pace(|pace| pace.take(Instant::now())) {
-            if left > LONGEST_REST {
-                return Some(Err(TOO_BUSY.to_owned()));
+            if let Err(why) = outlasts(left, started.elapsed()) {
+                return Some(Err(why));
             }
             timer(left).await;
             if !wanted() {
                 return None;
             }
         }
-        let response = web::get(question.url(), USER_AGENT, false).await;
+        let response = web::get(url.clone(), USER_AGENT, false).await;
         pace(|pace| pace.rest(Instant::now(), SPACING));
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => return Some(Err(error)),
-        };
-        if !matches!(response.status(), 429 | 503) {
+        let status = response.as_ref().map(HttpResponse::status);
+        if !too_busy(status.map_err(String::as_str)) {
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => return Some(Err(error)),
+            };
             let read = move || question.answer(response.status(), &response.body);
             let answer = blocking(read).await;
-            return Some(answer.unwrap_or_else(|error| Err(error.to_string())));
+            let answer = answer.unwrap_or_else(|error| Err(error.to_string()));
+            if let Ok(releases) = &answer {
+                keep(url, releases);
+            }
+            return Some(answer);
         }
         tries += 1;
-        let said = response.header("Retry-After");
+        let said = response.as_ref().ok().and_then(|response| response.header("Retry-After"));
         let said = said.and_then(|said| retry_after(said, chrono::Utc::now()));
-        let after = patience(tries, said);
+        let after = patience(tries, said, started.elapsed());
         // What it asks for holds for every question, this one's or not.
-        pace(|pace| pace.rest(Instant::now(), after));
-        if tries == MOST_TRIES || after > LONGEST_REST {
-            return Some(Err(TOO_BUSY.to_owned()));
+        let rest = after.as_ref().copied().unwrap_or(said.unwrap_or(SPACING));
+        pace(|pace| pace.rest(Instant::now(), rest.min(MOST_REST)));
+        if let Err(why) = after {
+            return Some(Err(why));
         }
         if !wanted() {
             return None;
         }
-        busy();
+        busy(started.elapsed());
     }
 }
 
@@ -135,30 +199,47 @@ pub(super) async fn find_cover(
     paths: Vec<PathBuf>,
     wanted: impl Fn() -> bool,
 ) -> Option<Result<Option<Found>, String>> {
-    let get = |side| {
+    let known = COVERS.with_borrow(|covers| {
+        covers.iter().find(|(of, _)| *of == release).map(|(_, picture)| picture.clone())
+    });
+    let get = async |side| {
+        if let Some(picture) = &known {
+            return Ok(Answered::kept(picture.clone()));
+        }
         // The archive keeps its pictures at another address (archive.org).
-        web::get(cover::url(&release, side), USER_AGENT, true)
+        web::get(cover::url(&release, side), USER_AGENT, true).await.map(Answered::from)
     };
-    find_cover_with(get, paths, wanted).await
+    let picture = |picture: Option<&[u8]>| {
+        if known.is_none() {
+            COVERS.with_borrow_mut(|covers| {
+                covers.truncate(MOST_COVERS - 1);
+                covers.push_front((release.clone(), picture.map(<[u8]>::to_vec)));
+            });
+        }
+    };
+    find_cover_with(get, paths, wanted, picture).await
 }
 
-/// [`find_cover`], with the asking for one of a size given.
-async fn find_cover_with<A: Future<Output = Result<impl Into<Answered>, String>>>(
-    get: impl Fn(u32) -> A,
+/// [`find_cover`], with the asking for one of a size given, and who is told
+/// the picture there is, or that there is none.
+async fn find_cover_with(
+    get: impl AsyncFn(u32) -> Result<Answered, String>,
     paths: Vec<PathBuf>,
     wanted: impl Fn() -> bool,
+    picture: impl Fn(Option<&[u8]>),
 ) -> Option<Result<Option<Found>, String>> {
     for side in cover::SIDES {
         if !wanted() {
             return None;
         }
         let Answered { status, body } = match get(side).await {
-            Ok(answer) => answer.into(),
+            Ok(answer) => answer,
             Err(error) => return Some(Err(error)),
         };
         match status {
             200 if !wanted() => return None,
             200 => {
+                picture(Some(&body));
                 let found = blocking(move || cover::compare(body, &paths)).await;
                 let found = found.unwrap_or_else(|error| Err(error.to_string()));
                 return Some(found.map(Some));
@@ -167,6 +248,7 @@ async fn find_cover_with<A: Future<Output = Result<impl Into<Answered>, String>>
             status => return Some(Err(format!("HTTP {status}"))),
         }
     }
+    picture(None);
     Some(Ok(None))
 }
 
@@ -174,6 +256,15 @@ async fn find_cover_with<A: Future<Output = Result<impl Into<Answered>, String>>
 struct Answered {
     status: u16,
     body: Vec<u8>,
+}
+
+impl Answered {
+    fn kept(picture: Option<Vec<u8>>) -> Self {
+        Self {
+            status: if picture.is_some() { 200 } else { 404 },
+            body: picture.unwrap_or_default(),
+        }
+    }
 }
 
 impl From<HttpResponse> for Answered {
@@ -209,52 +300,90 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_server_is_left_alone_as_long_as_it_says_and_longer_each_time() {
+    fn a_busy_server_is_asked_again_as_soon_as_it_says_then_slower_and_for_two_minutes() {
         let seconds = Duration::from_secs;
-        assert_eq!(patience(1, Some(seconds(1))), seconds(2));
-        assert_eq!(patience(1, Some(seconds(9))), seconds(9));
-        let waits: Vec<_> = (1..MOST_TRIES).map(|tries| patience(tries, None)).collect();
-        assert_eq!(waits, [2, 3, 4, 5, 6, 7, 8].map(seconds));
-        assert_eq!(patience(1, Some(seconds(3_600))), seconds(3_600));
+        assert_eq!(patience(1, Some(seconds(1)), seconds(0)), Ok(SPACING));
+        assert_eq!(patience(1, Some(seconds(9)), seconds(0)), Ok(seconds(9)));
+        assert_eq!(patience(9, Some(seconds(30)), seconds(0)), Ok(seconds(30)));
+        // As it is most of the time: "in a second", and still too busy.
+        let (mut waited, mut waits) = (Duration::ZERO, Vec::new());
+        let ends = loop {
+            match patience(waits.len() as u32 + 1, Some(seconds(1)), waited) {
+                Ok(after) => {
+                    waited += after;
+                    waits.push(after);
+                }
+                Err(why) => break why,
+            }
+        };
+        assert_eq!(ends, OVERLOADED);
+        assert!(waited > seconds(110) && waited <= PATIENCE, "{waited:?}");
+        assert!(waits[..4].iter().all(|wait| *wait == SPACING));
+        assert!(waits[4..].iter().all(|wait| (seconds(3)..=seconds(5)).contains(wait)));
         // No clock goes as far as this.
-        let forever = patience(1, Some(seconds(u64::MAX)));
-        assert_eq!(forever, seconds(86_400));
+        let forever = patience(1, Some(seconds(u64::MAX)), seconds(0));
+        assert_eq!(forever, Err("it asks to be left alone for 1440 minutes".to_owned()));
         let mut pace = Pace::default();
-        pace.rest(Instant::now(), forever);
+        pace.rest(Instant::now(), MOST_REST);
         assert!(pace.take(Instant::now()).is_err());
+    }
+
+    #[test]
+    fn a_server_that_does_not_answer_is_as_busy_as_one_that_says_so() {
+        for ended in [Ok(503), Ok(502), Ok(504), Ok(429), Err(web::NO_ANSWER)] {
+            assert!(too_busy(ended), "{ended:?}");
+        }
+        for ended in [Ok(200), Ok(301), Ok(404), Ok(500), Err("offline")] {
+            assert!(!too_busy(ended), "{ended:?}");
+        }
     }
 
     #[test]
     fn a_question_that_would_wait_too_long_is_said_to_at_once() {
         pace(|pace| pace.rest(Instant::now(), Duration::from_secs(3_600)));
         let question = Question::Release(String::new());
-        let asked = ask(question, || true, || panic!("it is not asked again"));
-        assert_eq!(now(asked), Some(Err(TOO_BUSY.to_owned())));
+        let asked = ask(question, || true, |_| panic!("it is not asked again"));
+        let said = now(asked).unwrap().unwrap_err();
+        assert_eq!(said, "it asks to be left alone for 60 minutes");
+    }
+
+    #[test]
+    fn what_was_answered_is_not_asked_for_again() {
+        use crate::library::musicbrainz::answers::{DISCOVERY_CD, whole};
+
+        let question = |id: &str| Question::Release(id.to_owned());
+        // Nothing can be asked: whatever is answered was kept.
+        pace(|pace| pace.rest(Instant::now(), Duration::from_secs(3_600)));
+        let ask = |id| now(ask(question(id), || true, |_| {})).unwrap();
+        keep(question("a").url(), &[whole(DISCOVERY_CD)]);
+        assert_eq!(ask("a"), Ok(vec![whole(DISCOVERY_CD)]));
+        // That there is nothing may be otherwise the next time.
+        keep(question("b").url(), &[]);
+        assert!(ask("b").is_err());
+
+        // A release that has no cover has none the next time.
+        COVERS.with_borrow_mut(|covers| covers.push_front(("a".to_owned(), None)));
+        assert_eq!(now(find_cover("a".to_owned(), Vec::new(), || true)), Some(Ok(None)));
     }
 
     #[test]
     fn a_cover_nobody_waits_for_is_not_asked_for_in_another_size() {
         let sides = Cell::new(0);
-        let none = |_| {
+        let none = async |_| {
             sides.set(sides.get() + 1);
-            std::future::ready(Ok(Answered {
-                status: 404,
-                body: Vec::new(),
-            }))
+            Ok(Answered::kept(None))
         };
-        assert_eq!(now(find_cover_with(none, Vec::new(), || true)), Some(Ok(None)));
+        let picture = |_: Option<&[u8]>| {};
+        assert_eq!(now(find_cover_with(none, Vec::new(), || true, picture)), Some(Ok(None)));
         assert_eq!(sides.take(), 2);
         // Closed while the first is on its way, and one that comes late.
-        assert_eq!(now(find_cover_with(none, Vec::new(), || sides.get() == 0)), None);
+        assert_eq!(now(find_cover_with(none, Vec::new(), || sides.get() == 0, picture)), None);
         assert_eq!(sides.take(), 1);
-        let late = |_| {
+        let late = async |_| {
             sides.set(1);
-            std::future::ready(Ok(Answered {
-                status: 200,
-                body: Vec::new(),
-            }))
+            Ok(Answered::kept(Some(Vec::new())))
         };
-        assert_eq!(now(find_cover_with(late, Vec::new(), || sides.get() == 0)), None);
+        assert_eq!(now(find_cover_with(late, Vec::new(), || sides.get() == 0, picture)), None);
     }
 
     /// What `future` comes to, which waits for nothing.

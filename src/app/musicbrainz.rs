@@ -6,8 +6,8 @@
 //!
 //! Choosing it from a menu is what asks: nothing is looked up by itself,
 //! and closing it asks nothing more. The ids in the files are asked about
-//! first, then a search for what the tags say, then a looser one, and no
-//! further than it takes to be sure. A release that is surely or probably
+//! first, then a search for what the tags say, and no further than it takes
+//! to be sure. A release that is surely or probably
 //! the one is compared at once; of any other the user has to say that it
 //! is. Nothing that is found is kept once it is closed.
 //!
@@ -48,6 +48,9 @@ const MOST_READ: u8 = 3;
 /// How long a save waits for a cover that is still looked for, which mostly
 /// comes a few seconds after the rest.
 const COVER_PATIENCE: Duration = Duration::from_secs(10);
+/// How long MusicBrainz is too busy before it is said: it often is for a
+/// second, and answers the next time.
+const WORTH_SAYING: Duration = Duration::from_secs(3);
 /// The releases that are offered, the best of those found.
 const MOST_OFFERED: usize = 30;
 
@@ -62,8 +65,9 @@ pub(crate) enum Message {
         look: u64,
         files: Vec<Result<Inspected, String>>,
     },
-    /// MusicBrainz was too busy for this question, and is asked again.
-    Busy(u64),
+    /// MusicBrainz was too busy for this question, for as long as this, and
+    /// is asked again.
+    Busy(u64, Duration),
     /// It answered this question, or did not: why.
     Answered {
         question: u64,
@@ -211,11 +215,14 @@ pub(crate) struct Look {
     files: Option<Vec<Result<Inspected, String>>>,
     /// The questions that are left to ask while nothing fits.
     plan: VecDeque<Question>,
+    /// The release group whose editions were asked for.
+    group_listed: Option<String>,
     /// How many more releases are read whole before the next of the plan.
     reads: u8,
     /// The question that is out, and its number.
     asked: Option<(u64, Question)>,
-    busy: bool,
+    /// How long MusicBrainz was too busy for it by now.
+    busy: Option<Duration>,
     /// The question there was no answer to, and why.
     failed: Option<(Question, String)>,
     /// It looks no further by itself: something fits, there is nothing
@@ -357,9 +364,10 @@ fn open(model: &mut Model, heading: String, tracks: Vec<i64>, album: bool) -> Ve
         whole_album,
         files: None,
         plan,
+        group_listed: None,
         reads: MOST_READ,
         asked: None,
-        busy: false,
+        busy: None,
         failed: None,
         settled: false,
         candidates: Vec::new(),
@@ -678,22 +686,22 @@ fn plan(subject: &Subject) -> VecDeque<Question> {
     let album = subject.title.as_deref();
     let recording = subject.songs.iter().find_map(|song| song.recording.clone());
     let release = subject.release.clone().map(Question::Release);
-    let by_name = |loosely| {
+    let by_name = || {
         if subject.album {
-            musicbrainz::search_releases(album?, artist, subject.expected(), loosely)
+            musicbrainz::search_releases(album?, artist, subject.expected())
         } else {
-            musicbrainz::search_recordings(&subject.songs[0].title, artist, album, loosely)
+            musicbrainz::search_recordings(&subject.songs[0].title, artist, album)
         }
     };
     let by_recording = recording.map(|id| {
         if subject.album {
             Question::WithRecording(id)
         } else {
-            musicbrainz::search_recording(&id)
+            Question::Recording(id)
         }
     });
     let mut plan: VecDeque<Question> = VecDeque::new();
-    for question in [release, by_recording, by_name(false), by_name(true)].into_iter().flatten() {
+    for question in [release, by_recording, by_name()].into_iter().flatten() {
         if !plan.contains(&question) {
             plan.push_back(question);
         }
@@ -723,12 +731,13 @@ impl Look {
                     return self.compare(numbered);
                 }
             }
-            Message::Busy(number) => {
-                self.busy = self.asked.as_ref().is_some_and(|(asked, _)| *asked == number);
+            Message::Busy(number, waited) => {
+                let ours = self.asked.as_ref().is_some_and(|(asked, _)| *asked == number);
+                self.busy = Some(waited).filter(|waited| ours && *waited >= WORTH_SAYING);
             }
             Message::Answered { question, answer } => {
                 let (_, asked) = self.asked.take_if(|(number, _)| *number == question)?;
-                self.busy = false;
+                self.busy = None;
                 match answer {
                     Ok(releases) => return self.found(&asked, releases, numbered),
                     Err(why) => return self.unanswered(asked, why, numbered),
@@ -766,7 +775,15 @@ impl Look {
             Message::MorePressed => {
                 if self.offers_more() {
                     self.others_shown = true;
-                    let next = self.plan.pop_front()?;
+                    // The other editions by their album's id, which is
+                    // answered when a search is not.
+                    let next = match self.unlisted_group() {
+                        Some(group) => {
+                            self.group_listed = Some(group.clone());
+                            Question::OfGroup(group)
+                        }
+                        None => self.plan.pop_front()?,
+                    };
                     return Some(self.ask(next, numbered));
                 }
             }
@@ -855,7 +872,7 @@ impl Look {
     fn ask(&mut self, question: Question, numbered: &mut impl FnMut() -> u64) -> Work {
         let number = numbered();
         self.failed = None;
-        self.busy = false;
+        self.busy = None;
         self.asked = Some((number, question.clone()));
         Work::Ask { number, question }
     }
@@ -1120,7 +1137,18 @@ impl Look {
 
     /// Whether more releases can be looked for.
     pub(crate) fn offers_more(&self) -> bool {
-        self.settled && self.asked.is_none() && !self.plan.is_empty()
+        self.settled
+            && self.asked.is_none()
+            && (!self.plan.is_empty() || self.unlisted_group().is_some())
+    }
+
+    /// The release group of the album that is compared, or of the best that
+    /// was found, while its editions were not asked for.
+    fn unlisted_group(&self) -> Option<String> {
+        let picked = self.candidates.iter().find(|found| self.is_picked(found));
+        let group = &picked.or(self.candidates.first())?.release.group;
+        let group = musicbrainz::id(group).filter(|_| self.subject.album)?;
+        (self.group_listed.as_ref() != Some(&group)).then_some(group)
     }
 
     pub(crate) fn comparison(&self) -> Option<&Comparison> {
@@ -1224,16 +1252,29 @@ impl Look {
             return says(note.clone(), true);
         }
         if let Some((_, why)) = &self.failed {
+            let said = match why.as_str() {
+                client::OVERLOADED => why.clone(),
+                why => format!("MusicBrainz did not answer: {why}"),
+            };
             return Status {
-                said: format!("MusicBrainz did not answer: {why}"),
+                said,
                 warning: true,
                 failed: true,
             };
         }
+        if let Some(waited) = self.busy {
+            return says(
+                format!(
+                    "MusicBrainz is overloaded right now. Still trying, this can take a \
+                     minute\u{2026} ({} s)",
+                    waited.as_secs()
+                ),
+                false,
+            );
+        }
         if let Some((_, question)) = &self.asked {
             return says(
                 match question {
-                    _ if self.busy => "MusicBrainz is busy. Asking again\u{2026}",
                     Question::Release(_) => "Reading a release\u{2026}",
                     _ => "Searching MusicBrainz\u{2026}",
                 }
@@ -1376,7 +1417,7 @@ pub(super) fn carry_out(store: Store, work: Work) {
         Work::Ask { number, question } => {
             spawn(async move {
                 let wanted = || store.peek(|model| model.musicbrainz.waits_for(number));
-                let busy = || tell(Message::Busy(number));
+                let busy = |waited| tell(Message::Busy(number, waited));
                 if let Some(answer) = client::ask(question, wanted, busy).await {
                     tell(Message::Answered {
                         question: number,
@@ -1713,8 +1754,14 @@ mod tests {
         let mut app = app(DISCOVERY_CD, |_| {});
         let work = open_album(&mut app);
         let (number, question) = asked(&work);
-        assert!(send(&mut app, Message::Busy(number)).is_empty());
-        assert_eq!(look(&app).status().said, "MusicBrainz is busy. Asking again\u{2026}");
+        let _ = send(&mut app, Message::Busy(number, Duration::from_millis(1_300)));
+        assert_eq!(look(&app).status().said, "Searching MusicBrainz\u{2026}");
+        let busy = Message::Busy(number, Duration::from_millis(12_400));
+        assert!(send(&mut app, busy).is_empty());
+        assert_eq!(
+            look(&app).status().said,
+            "MusicBrainz is overloaded right now. Still trying, this can take a minute\u{2026} (12 s)"
+        );
         let failed = Message::Answered {
             question: number,
             answer: Err("offline".to_owned()),
@@ -1725,15 +1772,22 @@ mod tests {
         let work = send(&mut app, Message::RetryPressed);
         assert_eq!(asked(&work).1, question);
         assert!(!look(&app).status().failed);
+        // Two minutes on end are said for what they are.
+        let overloaded = Message::Answered {
+            question: asked(&work).0,
+            answer: Err(client::OVERLOADED.to_owned()),
+        };
+        let _ = send(&mut app, overloaded);
+        let status = look(&app).status();
+        assert!(status.failed && status.said == client::OVERLOADED, "{status:?}");
+        let work = send(&mut app, Message::RetryPressed);
         assert!(!answer(&mut app, &work, found(DISCOVERY_SEARCH)).is_empty());
     }
 
     #[test]
-    fn what_musicbrainz_has_not_is_searched_loosely_and_then_said() {
+    fn what_musicbrainz_has_not_is_searched_for_once_and_then_said() {
         let mut app = app(DISCOVERY_CD, |_| {});
         let work = open_album(&mut app);
-        let work = answer(&mut app, &work, Vec::new());
-        assert!(matches!(asked(&work).1, Question::Releases(query) if query.contains("discovery")));
         assert!(answer(&mut app, &work, Vec::new()).is_empty());
         let status = look(&app).status();
         assert_eq!(status.said, "MusicBrainz knows no album like this.");
@@ -1743,6 +1797,28 @@ mod tests {
         // A song with no artist has too little to be asked by.
         let work = send(&mut app, Message::TrackPressed(99));
         assert!(matches!(work[..], [Work::Read { .. }]));
+    }
+
+    #[test]
+    fn a_song_with_an_id_is_asked_for_by_it_and_more_editions_by_that_of_the_album() {
+        let mut app = app(DISCOVERY_CD, |track| {
+            track.recording_id = Some(ONE_MORE_TIME_ID.to_owned());
+        });
+        let work = send(&mut app, Message::TrackPressed(1));
+        assert_eq!(asked(&work).1, Question::Recording(ONE_MORE_TIME_ID.to_owned()));
+        let _ = send(&mut app, Message::Closed);
+
+        let mut app = self::app(DISCOVERY_CD, |_| {});
+        let work = open_album(&mut app);
+        let work = answer(&mut app, &work, found(DISCOVERY_SEARCH));
+        let _ = answer_release(&mut app, &work, DISCOVERY_CD);
+        assert!(look(&app).offers_more());
+        let work = send(&mut app, Message::MorePressed);
+        let group = whole(DISCOVERY_CD).group;
+        assert_eq!(asked(&work).1, Question::OfGroup(group));
+        // What is compared stays, and it is asked once.
+        let _ = answer(&mut app, &work, found(DISCOVERY_SEARCH));
+        assert!(look(&app).comparison().is_some() && !look(&app).offers_more());
     }
 
     #[test]

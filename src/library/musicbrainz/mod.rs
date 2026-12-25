@@ -40,7 +40,12 @@ pub(crate) enum Question {
     Release(String),
     /// The releases that have the recording of this id.
     WithRecording(String),
-    /// The releases a search finds, without their tracks.
+    /// The editions of the release group of this id, without their tracks.
+    OfGroup(String),
+    /// The recording of this id, with releases it is on.
+    Recording(String),
+    /// The releases a search finds, without their tracks. MusicBrainz is
+    /// often too busy for a search when it still answers for an id.
     Releases(String),
     /// The recordings a search finds, with the releases each is on.
     Recordings(String),
@@ -59,6 +64,10 @@ impl Question {
         match self {
             Self::Release(id) => format!("{API}/release/{id}?{WHOLE}"),
             Self::WithRecording(id) => format!("{API}/release?recording={id}&{LISTED}"),
+            Self::OfGroup(id) => format!("{API}/release?release-group={id}&{LISTED}"),
+            Self::Recording(id) => format!(
+                "{API}/recording/{id}?inc=releases+artist-credits+release-groups+media&fmt=json"
+            ),
             Self::Releases(query) => search("release", query),
             Self::Recordings(query) => search("recording", query),
         }
@@ -67,9 +76,9 @@ impl Question {
     /// The releases a response comes to: none when MusicBrainz has none,
     /// and why when it is no answer.
     pub(crate) fn answer(&self, status: u16, body: &[u8]) -> Result<Vec<Release>, String> {
-        // A release that was merged into another is answered with that one,
-        // beside the address it is at now.
-        let moved = status == 301 && matches!(self, Self::Release(_));
+        // A release or a recording that was merged into another is answered
+        // with that one, beside the address it is at now.
+        let moved = status == 301 && matches!(self, Self::Release(_) | Self::Recording(_));
         match if moved { 200 } else { status } {
             200 if body.len() > MOST_ANSWER => Err("the answer is over 8 MiB".to_owned()),
             200 => {
@@ -85,11 +94,14 @@ impl Question {
     fn read(&self, said: &Value) -> Vec<Release> {
         match self {
             Self::Release(_) => Release::read(said, true).into_iter().collect(),
-            Self::WithRecording(_) | Self::Releases(_) => list(&said["releases"])
+            Self::WithRecording(_) | Self::OfGroup(_) | Self::Releases(_) => list(&said["releases"])
                 .take(MOST_RELEASES)
                 .filter_map(|release| Release::read(release, false))
                 .collect(),
-            Self::Recordings(_) => recordings(said),
+            Self::Recording(_) => recordings(std::slice::from_ref(said)),
+            Self::Recordings(_) => {
+                recordings(said["recordings"].as_array().map_or(&[], Vec::as_slice))
+            }
         }
     }
 }
@@ -101,17 +113,15 @@ pub(crate) fn id(text: &str) -> Option<String> {
 }
 
 /// The search for the releases called `album`, by `artist` where one is
-/// known, those of `tracks` tracks first. Loosely, it is the words of its
-/// name that are looked for, without what it says in brackets.
+/// known, those of `tracks` tracks first.
 pub(crate) fn search_releases(
     album: &str,
     artist: Option<&str>,
     tracks: usize,
-    loosely: bool,
 ) -> Option<Question> {
     let query = [
-        Some(term("release", album, loosely)?),
-        artist.and_then(|artist| term("artist", first_of(artist), loosely)),
+        Some(term("release", album)?),
+        artist.and_then(|artist| term("artist", first_of(artist))),
         Some(format!("tracks:{tracks}")),
     ];
     let query: Vec<String> = query.into_iter().flatten().collect();
@@ -123,23 +133,16 @@ pub(crate) fn search_recordings(
     title: &str,
     artist: Option<&str>,
     album: Option<&str>,
-    loosely: bool,
 ) -> Option<Question> {
-    let mut query = term("recording", title, loosely)?;
+    let mut query = term("recording", title)?;
     // A title alone is any song's.
     query.push(' ');
-    query.push_str(&term("artist", first_of(artist?), loosely)?);
-    if let Some(album) = album.and_then(|album| term("release", album, false)) {
+    query.push_str(&term("artist", first_of(artist?))?);
+    if let Some(album) = album.and_then(phrase) {
         // Those on the album first, not only them.
-        query.push(' ');
-        query.push_str(album.trim_start_matches('+'));
+        query.push_str(&format!(" release:{album}"));
     }
     Some(Question::Recordings(query))
-}
-
-/// The search for the recording of this id, with every release it is on.
-pub(crate) fn search_recording(id: &str) -> Question {
-    Question::Recordings(format!("rid:{id}"))
 }
 
 /// Who all of `artists` are by, when their first is one and the same: "A"
@@ -155,23 +158,27 @@ fn first_of(artist: &str) -> &str {
     artist.split(';').next().unwrap_or(artist)
 }
 
-/// That `field` is to say `text`, for a search: as it is written, or
-/// loosely with each word of its name. None when it says nothing.
-fn term(field: &str, text: &str, loosely: bool) -> Option<String> {
-    let quoted = |text: &str| {
-        let text = text.replace(['\\', '"'], " ");
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        (!text.is_empty()).then(|| format!("+{field}:\"{text}\""))
-    };
-    if !loosely {
-        return quoted(text);
-    }
+/// `text` as a search takes it to be written so; none when it says nothing.
+fn phrase(text: &str) -> Option<String> {
+    let text = text.replace(['\\', '"'], " ");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!text.is_empty()).then(|| format!("\"{text}\""))
+}
+
+/// That `field` is to say `text`, for a search: as it is written, which
+/// comes first, or each word of its name without what it says in brackets.
+/// Both are one search, as each may be one MusicBrainz is too busy for.
+/// None when it says nothing.
+fn term(field: &str, text: &str) -> Option<String> {
+    let written = phrase(text)?;
     let name = identity::fold_text(&identity::decomposed(&outside_brackets(text)));
-    let words: Vec<String> = name.split(' ').filter_map(quoted).collect();
-    if words.is_empty() {
-        return quoted(text);
+    let words: Vec<String> = name.split(' ').filter_map(phrase).collect();
+    if words.is_empty() || words.join(" ") == written.to_lowercase() {
+        return Some(format!("+{field}:{written}"));
     }
-    Some(words.join(" "))
+    let words: Vec<String> = words.iter().map(|word| format!("{field}:{word}")).collect();
+    let words = words.join(" AND ");
+    Some(format!("+({field}:{written} OR ({words}))"))
 }
 
 /// `text` without its brackets and what is in them: "Discovery [FLAC]",
@@ -361,10 +368,10 @@ impl Track {
 
 /// The releases of the recordings a search found, each with the track of
 /// it that is the recording.
-fn recordings(said: &Value) -> Vec<Release> {
+fn recordings(said: &[Value]) -> Vec<Release> {
     let mut releases: Vec<Release> = Vec::new();
     // A video is no file of the library.
-    let found = list(&said["recordings"]).filter(|found| found["video"].as_bool() != Some(true));
+    let found = said.iter().filter(|found| found["video"].as_bool() != Some(true));
     for recording in found.take(MOST_RELEASES) {
         let Some(recording_id) = recording["id"].as_str().and_then(id) else {
             continue;
@@ -593,6 +600,25 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_that_is_asked_for_by_its_id_is_read_as_one_that_is_found() {
+        let body = format!(
+            r#"{{"id":"{ONE_MORE_TIME_ID}","title":"One More Time","length":320000,"video":false,
+                "artist-credit":[{{"name":"Daft Punk"}}],
+                "releases":[{{"id":"{DISCOVERY_CD_ID}","title":"Discovery","media":[
+                    {{"position":1,"track-count":14,"tracks":[
+                        {{"position":1,"number":"1","title":"One More Time"}}]}}]}}]}}"#
+        );
+        let question = Question::Recording(ONE_MORE_TIME_ID.to_owned());
+        for status in [200, 301] {
+            let releases = question.answer(status, body.as_bytes()).unwrap();
+            let (_, track) = releases[0].tracks().next().unwrap();
+            assert_eq!((releases.len(), releases[0].track_count), (1, 14));
+            assert_eq!((track.recording.as_str(), track.length_ms), (ONE_MORE_TIME_ID, Some(320_000)));
+            assert_eq!(track.artist, "Daft Punk");
+        }
+    }
+
+    #[test]
     fn a_box_of_more_discs_than_a_hundred_is_read_whole() {
         let disc = r#"{"track-count":1,"tracks":[{"title":"A"}]}"#;
         let discs = vec![disc; 170].join(",");
@@ -638,34 +664,34 @@ mod tests {
     fn questions_hold_only_what_they_ask_by() {
         let url = |question: Option<Question>| question.unwrap().url();
         assert_eq!(
-            url(search_releases("Discovery (Deluxe)", Some("Daft Punk; X"), 14, false)),
+            url(search_releases("Homogenic", Some("Radiohead; X"), 10)),
             "https://musicbrainz.org/ws/2/release?fmt=json&limit=25&query=\
-             %2Brelease%3A%22Discovery%20%28Deluxe%29%22%20%2Bartist%3A%22Daft%20Punk%22%20tracks%3A14"
+             %2Brelease%3A%22Homogenic%22%20%2Bartist%3A%22Radiohead%22%20tracks%3A10"
         );
-        // Loosely, by the words of the name; quotes end no phrase.
+        assert!(Question::OfGroup("g".to_owned()).url().contains("release?release-group=g&"));
+        assert!(Question::Recording("r".to_owned()).url().contains("/recording/r?"));
+        // As it is written or by the words of the name, in one search;
+        // quotes end no phrase.
         let query = |question: Option<Question>| match question {
             Some(Question::Releases(query) | Question::Recordings(query)) => query,
             other => panic!("{other:?}"),
         };
         assert_eq!(
-            query(search_releases("Homogénic (Deluxe Edition)", Some("Bj\u{f6}rk"), 10, true)),
-            r#"+release:"homogenic" +artist:"bjork" tracks:10"#
+            query(search_releases("Homogénic (Deluxe)", Some("Bj\u{f6}rk"), 10)),
+            "+(release:\"Homogénic (Deluxe)\" OR (release:\"homogenic\")) \
+             +(artist:\"Bj\u{f6}rk\" OR (artist:\"bjork\")) tracks:10"
         );
         assert_eq!(
-            query(search_releases("Discovery [FLAC] {2001}", None, 14, true)),
-            r#"+release:"discovery" tracks:14"#
+            query(search_releases("(What's the Story)", None, 12)),
+            "+(release:\"(What's the Story)\" OR \
+             (release:\"whats\" AND release:\"the\" AND release:\"story\")) tracks:12"
         );
-        assert_eq!(
-            query(search_releases("(What's the Story)", None, 12, true)),
-            r#"+release:"whats" +release:"the" +release:"story" tracks:12"#
-        );
-        assert_eq!(
-            query(search_recordings(r#"A "B\" OR *"#, Some("C"), Some("D"), false)),
-            r#"+recording:"A B OR *" +artist:"C" release:"D""#
-        );
+        let song = query(search_recordings(r#"A "B\" OR *"#, Some("C"), Some("D")));
+        assert!(song.starts_with(r#"+(recording:"A B OR *" OR ("#), "{song}");
+        assert!(song.ends_with(r#" +artist:"C" release:"D""#), "{song}");
         // A title alone, or nothing, is not asked.
-        assert_eq!(search_recordings("Intro", None, None, false), None);
-        assert_eq!(search_releases(" ", Some("A"), 1, false), None);
+        assert_eq!(search_recordings("Intro", None, None), None);
+        assert_eq!(search_releases(" ", Some("A"), 1), None);
         assert_eq!(id("60FA767A-d85d-4991-82bc-4294e0b11ae7"), Some(ONE_MORE_TIME_ID.to_owned()));
         assert_eq!(id("../release"), None);
     }

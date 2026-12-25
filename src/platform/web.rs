@@ -8,6 +8,8 @@ use nsh_core::prelude::*;
 
 /// How long an answer is waited for, all of it.
 const PATIENCE: Duration = Duration::from_secs(30);
+/// Why there was none when it took longer.
+pub(crate) const NO_ANSWER: &str = "no answer in time";
 
 /// Asks for what is at `url` as `agent`, whatever the answer's status; or
 /// why there was none. It is fresh, and kept nowhere. Only with `elsewhere`
@@ -20,6 +22,6 @@ pub(crate) async fn get(url: String, agent: &str, elsewhere: bool) -> Result<Htt
     tokio::select! {
         biased;
         response = fetch(request) => response,
-        () = timer(PATIENCE) => Err("no answer in time".to_owned()),
+        () = timer(PATIENCE) => Err(NO_ANSWER.to_owned()),
     }
 }
