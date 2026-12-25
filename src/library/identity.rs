@@ -333,7 +333,11 @@ impl IdentityIndex {
     /// first, and those of one level by id. Asked with the identity of one
     /// of its own tracks, that track is among them.
     pub(crate) fn matches(&self, identity: &TrackIdentity) -> Vec<TrackMatch> {
-        let folded = identity.folded();
+        self.matches_of(&identity.folded())
+    }
+
+    /// [`Self::matches`], of a song that is folded already.
+    pub(super) fn matches_of(&self, folded: &Folded) -> Vec<TrackMatch> {
         let bucket = |map: &HashMap<String, Vec<i64>>, key: &Option<String>| {
             key.as_ref()
                 .and_then(|key| map.get(key))
@@ -456,22 +460,26 @@ impl IdentityIndex {
     }
 
     fn insert(&mut self, track: &Track) {
-        if !track.present {
-            return;
+        if track.present {
+            self.note(track.id, Folded::of(track));
         }
-        let folded = Folded::of(track);
+    }
+
+    /// Takes a song by the number it is to be known by, which no other has.
+    /// One with nothing to match it by is left out.
+    pub(super) fn note(&mut self, id: i64, folded: Folded) {
         if folded.isrc.is_none() && folded.recording_id.is_none() && folded.key.is_none() {
             return;
         }
         let note = |map: &mut HashMap<String, Vec<i64>>, key: &Option<String>| {
             if let Some(key) = key {
-                map.entry(key.clone()).or_default().push(track.id);
+                map.entry(key.clone()).or_default().push(id);
             }
         };
         note(&mut self.by_isrc, &folded.isrc);
         note(&mut self.by_recording, &folded.recording_id);
         note(&mut self.by_key, &folded.key);
-        self.tracks.insert(track.id, folded);
+        self.tracks.insert(id, folded);
     }
 }
 
@@ -596,6 +604,19 @@ impl Folded {
             album: album.and_then(album_key),
             duration_ms: known_ms(duration_ms),
         }
+    }
+
+    /// Whether the two say that they are of different albums.
+    pub(super) fn is_of_another_album(&self, other: &Self) -> bool {
+        matches!((&self.album, &other.album), (Some(left), Some(right)) if left != right)
+    }
+
+    /// Whether the two may be one recording but for the album they are on:
+    /// as long as each other, and no recording ids that say otherwise.
+    pub(super) fn is_as_long(&self, other: &Self) -> bool {
+        let apart = self.duration_ms.zip(other.duration_ms).map(|(left, right)| left.abs_diff(right));
+        let ids = self.recording_id.as_ref().zip(other.recording_id.as_ref());
+        apart.is_some_and(|apart| apart <= DURATION_SUPPORT_MS) && ids.is_none_or(|(left, right)| left == right)
     }
 
     /// How surely this and `other` are the same song; nothing when they

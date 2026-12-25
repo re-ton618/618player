@@ -10,6 +10,8 @@ mod analyser;
 mod artwork;
 mod cache;
 mod catalog;
+#[allow(dead_code, reason = "the screens that sync are yet to come")]
+pub(crate) mod compare;
 mod duplicates;
 mod features;
 mod filter;
