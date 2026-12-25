@@ -1939,7 +1939,8 @@ impl State {
     }
 
     pub(super) fn duration_ms(&self) -> Option<u64> {
-        self.timed().and_then(|hearing| hearing.duration_ms)
+        // The engine says nothing of a track it has paused from its start.
+        self.timed().and_then(|hearing| hearing.duration_ms.or_else(|| hearing.playing()?.length()))
     }
 
     fn timed(&self) -> Option<&Hearing> {
@@ -3979,8 +3980,7 @@ impl Hearing {
     /// How long the track a row shows as `song` is, in milliseconds.
     fn length(&self, song: &Song) -> Option<u64> {
         let copy = self.copies.iter().rev().find(|copy| copy.is(song))?;
-        let read = copy.about.as_ref().and_then(|about| about.duration_ms);
-        crate::library::known_ms(read.or(copy.long))
+        copy.length()
     }
 }
 
@@ -3989,6 +3989,12 @@ impl Copy {
     /// that played, as a file that only waits to follow has no row.
     fn is(&self, song: &Song) -> bool {
         self.told.is_some() && (self.told.as_ref() == Some(song) || self.song() == Some(song))
+    }
+
+    /// How long the track is, in milliseconds, once that is known.
+    fn length(&self) -> Option<u64> {
+        let read = self.about.as_ref().and_then(|about| about.duration_ms);
+        crate::library::known_ms(read.or(self.long))
     }
 
     /// What the track is called, when that is not simply what the host told
