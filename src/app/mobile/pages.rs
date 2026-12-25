@@ -138,12 +138,14 @@ pub(super) fn bar(
 /// A row of an index, with its bottom line: `name` over `detail`, muted,
 /// both whole however long, and the chevron that says a press opens its
 /// page.
-pub(super) fn index_row(
+pub(super) fn index_row<M>(
     name: SharedString,
     detail: SharedString,
-    on_press: impl Fn() + 'static,
-) -> ButtonElement {
-    button()
+    on_press: impl IntoListener<PressEvent, M>,
+) -> View {
+    // A view rather than a button, whose press does not tell its clicks.
+    view()
+        .role(AccessibilityRole::Button)
         .w_full()
         .min_h(px(ROW_MIN_HEIGHT))
         .flex_shrink_0()
@@ -158,7 +160,7 @@ pub(super) fn index_row(
         .hover(|s| s.bg(move || theme().card))
         .active(|s| s.bg(move || theme().border))
         .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
-        .accessibility_label(format!("{name}, {detail}"))
+        .label(format!("{name}, {detail}"))
         .on_press(on_press)
         .child(
             view()

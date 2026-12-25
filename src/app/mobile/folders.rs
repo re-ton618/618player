@@ -10,9 +10,9 @@ use super::pages::{bar, index_row, Pages, BAR_HEIGHT};
 use crate::app::folders::{self, songs_said, Message as FoldersMessage, Row, Step};
 use crate::app::lists::Density;
 use crate::app::store::{store, Store};
-use crate::app::view::{folder_list, folder_menu, folder_notice};
+use crate::app::view::{folder_list, folder_menu, folder_notice, with_folder_menu};
 use crate::app::Message;
-use crate::ui::{bar_menu, chrome_glyph, subject_menu, Icon, Tone};
+use crate::ui::{bar_menu, chrome_glyph, Icon, Tone, SHOW_IN_FOLDER};
 
 const ICON_SIZE: f32 = 18.0;
 const MENU_ROW_HEIGHT: f32 = 44.0;
@@ -44,7 +44,12 @@ pub(super) fn folders(pages: Pages) -> impl IntoElement {
 /// it is in, with its ⋯ menu at the end, and its header.
 fn top(store: Store, pages: Pages, mut trail: Vec<Step>) -> Option<AnyElement> {
     let border = move || theme().border;
-    let Step { path, name, songs } = trail.pop()?;
+    let Step {
+        path,
+        name,
+        songs,
+        missing,
+    } = trail.pop()?;
     let above = trail
         .last()
         .map_or_else(|| "Folders".into(), |step| step.name.clone());
@@ -59,19 +64,22 @@ fn top(store: Store, pages: Pages, mut trail: Vec<Step>) -> Option<AnyElement> {
             .text_color(move || theme().muted_foreground)
     };
 
-    let menu = bar_menu(
-        chrome_glyph(Icon::More, ICON_SIZE, "Folder menu", Tone::Quiet)
-            .w(px(BAR_HEIGHT))
-            .h(px(BAR_HEIGHT))
-            .border_l_1()
-            .border_color(border),
-    )
-    .children(folder_menu(store, &path, songs, Some(MENU_ROW_HEIGHT)));
+    let entries = folders::menu(songs, missing, SHOW_IN_FOLDER);
+    let menu = (!entries.is_empty()).then(|| {
+        bar_menu(
+            chrome_glyph(Icon::More, ICON_SIZE, "Folder menu", Tone::Quiet)
+                .w(px(BAR_HEIGHT))
+                .h(px(BAR_HEIGHT))
+                .border_l_1()
+                .border_color(border),
+        )
+        .children(folder_menu(store, &path, &entries, Some(MENU_ROW_HEIGHT)))
+    });
     let bar = bar(pages, above, move || {
         store.dispatch(Message::Folders(FoldersMessage::UpPressed));
         true
     })
-    .child(menu);
+    .when_some(menu, |bar, menu| bar.child(menu));
     let header = view()
         .w_full()
         .flex_shrink_0()
@@ -121,15 +129,12 @@ fn row(store: Store, row: Row, _: Density) -> AnyElement {
         None => held,
     };
     let opened = path.clone();
-    let open = index_row(name, detail.into(), move || {
-        store.dispatch(Message::Folders(FoldersMessage::Opened(Some(
-            opened.clone(),
-        ))));
+    let open = index_row(name, detail.into(), move |event: &PressEvent| {
+        store.dispatch(Message::Folders(FoldersMessage::FolderPressed {
+            folder: opened.clone(),
+            clicks: event.clicks,
+        }));
     });
-    subject_menu(open, move |menu| {
-        folder_menu(store, &path, songs, Some(MENU_ROW_HEIGHT))
-            .into_iter()
-            .fold(menu, |menu, row| menu.child(row))
-    })
-    .into_element()
+    let entries = folders::menu(songs, missing, SHOW_IN_FOLDER);
+    with_folder_menu(open, store, path, entries, Some(MENU_ROW_HEIGHT))
 }

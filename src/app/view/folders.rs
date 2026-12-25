@@ -1,12 +1,15 @@
 //! The Folders tab: the bar that says which folder shows and leads back
 //! up, over the folders in it and its songs, listed as the library's are.
 
+use std::path::Path;
+use std::sync::Arc;
+
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
 use super::track_list::folder_list;
 use super::track_rows::{cover_room, row_height};
-use crate::app::folders::{self, songs_said, Message as FoldersMessage, Row, Step};
+use crate::app::folders::{self, songs_said, Entry, Message as FoldersMessage, Row, Step};
 use crate::app::lists::Density;
 use crate::app::store::{store, Store};
 use crate::app::Message;
@@ -98,7 +101,12 @@ fn bar(store: Store) -> View {
                 let early = steps.len().saturating_sub(STEPS - 1);
                 let late = steps.split_off(early);
                 let mut cells = Vec::new();
-                let Some(Step { path, name, songs }) = here else {
+                let Some(Step {
+                    path,
+                    name,
+                    songs,
+                    missing,
+                }) = here else {
                     cells.push(current("Library folders".into()).into_element());
                     return cells;
                 };
@@ -138,6 +146,10 @@ fn bar(store: Store) -> View {
                 );
                 let whole = path.to_string_lossy().into_owned();
                 cells.push(current(name).tooltip(hint(whole)).into_element());
+                let entries = folders::menu(songs, missing, SHOW_IN_FOLDER);
+                if entries.is_empty() {
+                    return cells;
+                }
                 let menu = chrome_glyph(Icon::More, BAR_ICON_SIZE, "Folder menu", Tone::Quiet)
                     .w(px(BAR_HEIGHT))
                     .h(px(BAR_HEIGHT))
@@ -145,7 +157,7 @@ fn bar(store: Store) -> View {
                     .border_color(border);
                 cells.push(
                     bar_menu(menu)
-                        .children(folder_menu(store, &path, songs, None))
+                        .children(folder_menu(store, &path, &entries, None))
                         .into_element(),
                 );
                 cells
@@ -170,41 +182,58 @@ fn said(name: SharedString) -> Text {
         .number_of_lines(1)
 }
 
-/// The rows of the menu of the folder at `path`, which holds `songs`, each
-/// `tall` where that is not a menu's own: what plays it or queues it, with
-/// all that is under it, and what shows it in the file manager.
+/// The rows of the menu of the folder at `path`, one for each of `entries`
+/// ([`folders::menu`]), each `tall` where that is not a menu's own.
 pub(in crate::app) fn folder_menu(
     store: Store,
-    path: &std::sync::Arc<std::path::Path>,
-    songs: usize,
+    path: &Arc<Path>,
+    entries: &[Entry],
     tall: Option<f32>,
 ) -> Vec<AnyElement> {
-    let row = |label, message: FoldersMessage| {
-        let row = menu_row(label, move || {
-            store.dispatch(Message::Folders(message.clone()));
-        });
-        match tall {
-            Some(height) => row.h(px(height)).into_element(),
-            None => row.into_element(),
-        }
-    };
     let queue = |next| FoldersMessage::QueuePressed {
         folder: path.clone(),
         next,
     };
     let mut rows = Vec::new();
-    if songs > 0 {
-        rows.push(row("Play", FoldersMessage::PlayPressed(path.clone())));
-        rows.push(row("Play Next", queue(true)));
-        rows.push(row("Add to Queue", queue(false)));
-    }
-    if let Some(label) = SHOW_IN_FOLDER {
-        if !rows.is_empty() {
+    for &entry in entries {
+        let (label, message) = match entry {
+            Entry::Play => ("Play", FoldersMessage::PlayPressed(path.clone())),
+            Entry::PlayNext => ("Play Next", queue(true)),
+            Entry::AddToQueue => ("Add to Queue", queue(false)),
+            Entry::Show(label) => (label, FoldersMessage::ShowPressed(path.clone())),
+        };
+        if matches!(entry, Entry::Show(_)) && !rows.is_empty() {
             rows.push(menu_divider().into_element());
         }
-        rows.push(row(label, FoldersMessage::ShowPressed(path.clone())));
+        let row = menu_row(label, move || {
+            store.dispatch(Message::Folders(message.clone()));
+        });
+        rows.push(match tall {
+            Some(height) => row.h(px(height)).into_element(),
+            None => row.into_element(),
+        });
     }
     rows
+}
+
+/// `line`, the row of the folder at `path`, with its menu
+/// ([`folder_menu`]); as it is when that would have nothing in it.
+pub(in crate::app) fn with_folder_menu(
+    line: View,
+    store: Store,
+    path: Arc<Path>,
+    entries: Vec<Entry>,
+    tall: Option<f32>,
+) -> AnyElement {
+    if entries.is_empty() {
+        return line.into_element();
+    }
+    subject_menu(line, move |menu| {
+        folder_menu(store, &path, &entries, tall)
+            .into_iter()
+            .fold(menu, |menu, row| menu.child(row))
+    })
+    .into_element()
 }
 
 /// A folder of the list, as tall as a song's row: its glyph where a song
@@ -251,7 +280,9 @@ fn row(store: Store, row: Row, density: Density) -> AnyElement {
         songs_said(songs)
     };
 
-    let line = button()
+    // A view rather than a button, whose press does not tell its clicks.
+    let line = view()
+        .role(AccessibilityRole::Button)
         .w_full()
         .h(px(row_height(density)))
         .flex_row()
@@ -261,11 +292,12 @@ fn row(store: Store, row: Row, density: Density) -> AnyElement {
         .hover(|s| s.bg(move || theme().card))
         .active(|s| s.bg(move || theme().border))
         .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
-        .accessibility_label(format!("{name}, {held}"))
-        .on_press(move || {
-            store.dispatch(Message::Folders(FoldersMessage::Opened(Some(
-                opened.clone(),
-            ))));
+        .label(format!("{name}, {held}"))
+        .on_press(move |event: &PressEvent| {
+            store.dispatch(Message::Folders(FoldersMessage::FolderPressed {
+                folder: opened.clone(),
+                clicks: event.clicks,
+            }));
         })
         .when_some(before, |line, before| line.child(before))
         .child(
@@ -304,10 +336,6 @@ fn row(store: Store, row: Row, density: Density) -> AnyElement {
                 ),
         );
 
-    subject_menu(line, move |menu| {
-        folder_menu(store, &path, songs, None)
-            .into_iter()
-            .fold(menu, |menu, row| menu.child(row))
-    })
-    .into_element()
+    let entries = folders::menu(songs, missing, SHOW_IN_FOLDER);
+    with_folder_menu(line, store, path, entries, None)
 }

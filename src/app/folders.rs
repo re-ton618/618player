@@ -8,7 +8,7 @@
 //! and the folders that hold one, however deep. What a folder's menu
 //! plays or queues is the whole folder, as an album's is.
 
-use std::cmp::Ordering;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -23,6 +23,14 @@ use crate::library::{matching_in_order, Folder as LibraryFolder, Search, Track};
 pub(super) enum Message {
     /// The folder is to show; with none, those the library is made of.
     Opened(Option<Arc<Path>>),
+    /// The row of the folder was pressed, for the `clicks`th time in a row
+    /// at that place: it shows. The second click of a double one, the way
+    /// folders are opened elsewhere, lands on what the first brought up
+    /// under the pointer, and presses nothing.
+    FolderPressed { folder: Arc<Path>, clicks: u32 },
+    /// The row of a song was pressed, for the `clicks`th time as a
+    /// folder's: it plays, with the songs of the open folder as the queue.
+    SongPressed { track: i64, clicks: u32 },
     /// The folder the open one is in is to show.
     UpPressed,
     /// The folder is to play from its first song, as the queue, with all
@@ -93,22 +101,22 @@ impl Tree {
         }
 
         for place in (0..tree.folders.len()).rev() {
-            let mut folders = std::mem::take(&mut tree.folders[place].folders);
-            folders.sort_unstable_by(|&left, &right| tree.compare(left, right));
+            let folders = tree.in_order(&tree.folders[place].folders);
             let folder = &mut tree.folders[place];
             folder.folders = folders;
-            folder
-                .songs
-                .sort_unstable_by(|&left, &right| compare_files(&tracks[left], &tracks[right]));
+            // By name, and only then by extension, so that "Song" is
+            // before "Song 2".
+            folder.songs = in_order(&folder.songs, |song| {
+                let path = &tracks[song].path;
+                (path.file_stem().unwrap_or_default().to_string_lossy(), path)
+            });
             folder.held += folder.songs.len();
             let (held, parent) = (folder.held, folder.parent);
             if let Some(parent) = parent {
                 tree.folders[parent].held += held;
             }
         }
-        let mut top = std::mem::take(&mut tree.top);
-        top.sort_unstable_by(|&left, &right| tree.compare(left, right));
-        tree.top = top;
+        tree.top = tree.in_order(&tree.top);
         tree
     }
 
@@ -147,10 +155,12 @@ impl Tree {
         )
     }
 
-    /// By name; the paths tell two of one name apart.
-    fn compare(&self, left: usize, right: usize) -> Ordering {
-        let (left, right) = (&self.folders[left].path, &self.folders[right].path);
-        natural(&name(left), &name(right)).then_with(|| left.cmp(right))
+    /// The folders at `places` by name.
+    fn in_order(&self, places: &[usize]) -> Vec<usize> {
+        in_order(places, |folder| {
+            let path = &*self.folders[folder].path;
+            (name(path), path)
+        })
     }
 
     /// What tells the library folder at `path` from the others of its name:
@@ -226,56 +236,55 @@ impl Tree {
 
 /// What the folder at `path` is called: a drive, which has no name, as it
 /// is written.
-fn name(path: &Path) -> std::borrow::Cow<'_, str> {
+fn name(path: &Path) -> Cow<'_, str> {
     path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()
 }
 
-/// The order of two files of one folder: by name, and only then by
-/// extension, so that "Song" is before "Song 2".
-fn compare_files(left: &Track, right: &Track) -> Ordering {
-    fn stem(track: &Track) -> std::borrow::Cow<'_, str> {
-        track.path.file_stem().unwrap_or_default().to_string_lossy()
-    }
-    natural(&stem(left), &stem(right))
-    .then_with(|| left.path.cmp(&right.path))
+/// `places` in the order of what `called` says is there: by its name
+/// ([`order_key`]), then its path, which tells two of one name apart. The
+/// name is worked out once, however many it is compared with.
+fn in_order<'a>(
+    places: &[usize],
+    mut called: impl FnMut(usize) -> (Cow<'a, str>, &'a Path),
+) -> Vec<usize> {
+    let mut keyed: Vec<_> = places
+        .iter()
+        .map(|&place| {
+            let (name, path) = called(place);
+            (order_key(&name), path, place)
+        })
+        .collect();
+    keyed.sort_unstable();
+    keyed.into_iter().map(|(.., place)| place).collect()
 }
 
-/// The order a person puts names in: whatever their case, and the numbers
-/// in them by how much they are, so that 2 is before 10.
-fn natural(left: &str, right: &str) -> Ordering {
-    /// The number `text` starts with, less the zeros before it, and what
-    /// is after it.
-    fn number(text: &str) -> (&str, &str) {
-        let end = text
-            .find(|letter: char| !letter.is_ascii_digit())
-            .unwrap_or(text.len());
-        let (digits, rest) = text.split_at(end);
-        (digits.trim_start_matches('0'), rest)
-    }
-
-    let (mut left_rest, mut right_rest) = (left, right);
-    loop {
-        let (mut left_letters, mut right_letters) = (left_rest.chars(), right_rest.chars());
-        let order = match (left_letters.next(), right_letters.next()) {
-            // The same but for case, or the zeros before a number.
-            (None, None) => return left.cmp(right),
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(one), Some(other)) if one.is_ascii_digit() && other.is_ascii_digit() => {
-                let (one, other);
-                (one, left_rest) = number(left_rest);
-                (other, right_rest) = number(right_rest);
-                one.len().cmp(&other.len()).then_with(|| one.cmp(other))
+/// What puts names in the order a person does when it is compared:
+/// whatever their case, and the numbers in them by how much they are, so
+/// that 2 is before 10. A number is written as a digit, which holds its
+/// place among the letters, how many digits it has, and those, less the
+/// zeros before it: of two, the longer is the greater.
+fn order_key(name: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(name.len() + 2 * size_of::<u32>());
+    let mut rest = name;
+    while let Some(letter) = rest.chars().next() {
+        let end = if letter.is_ascii_digit() {
+            let end = rest
+                .find(|letter: char| !letter.is_ascii_digit())
+                .unwrap_or(rest.len());
+            let number = rest[..end].trim_start_matches('0');
+            key.push(b'0');
+            key.extend((number.len() as u32).to_be_bytes());
+            key.extend(number.as_bytes());
+            end
+        } else {
+            for lowered in letter.to_lowercase() {
+                key.extend(lowered.encode_utf8(&mut [0; 4]).as_bytes());
             }
-            (Some(one), Some(other)) => {
-                (left_rest, right_rest) = (left_letters.as_str(), right_letters.as_str());
-                one.to_lowercase().cmp(other.to_lowercase())
-            }
+            letter.len_utf8()
         };
-        if order.is_ne() {
-            return order;
-        }
+        rest = &rest[end..];
     }
+    key
 }
 
 #[derive(Debug, Clone, Default)]
@@ -342,6 +351,28 @@ fn library_folder<'a>(model: &'a Model, path: &Path) -> Option<&'a LibraryFolder
     model.folders.iter().find(|folder| folder.path == path)
 }
 
+/// What the menu of a folder offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Entry {
+    Play,
+    PlayNext,
+    AddToQueue,
+    /// To show it in the system's file manager, which is said so.
+    Show(&'static str),
+}
+
+/// The menu of a folder that holds `songs`: nothing to play of one without
+/// any, and no showing one that is `missing`, nor any where the system has
+/// no file manager to `show` it in. One that offers nothing is no menu.
+pub(super) fn menu(songs: usize, missing: bool, show: Option<&'static str>) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    if songs > 0 {
+        entries.extend([Entry::Play, Entry::PlayNext, Entry::AddToQueue]);
+    }
+    entries.extend(show.filter(|_| !missing).map(Entry::Show));
+    entries
+}
+
 /// "12 songs".
 pub(super) fn songs_said(songs: usize) -> String {
     match songs {
@@ -356,6 +387,8 @@ pub(super) struct Step {
     pub(super) path: Arc<Path>,
     pub(super) name: SharedString,
     pub(super) songs: usize,
+    /// As a [`Row`]'s.
+    pub(super) missing: bool,
 }
 
 /// The folders from the library's to the open one, which is the last; none
@@ -385,6 +418,7 @@ pub(super) fn trail(model: &Model) -> Vec<Step> {
             path: path.clone(),
             name: name.into(),
             songs: *held,
+            missing: library_folder(model, path).is_some_and(|folder| !folder.available),
         });
         folder = parent.map(|parent| &tree.folders[parent]);
     }
@@ -496,6 +530,13 @@ fn open(model: &mut Model, folder: Option<Arc<Path>>) -> Vec<Effect> {
 pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     match message {
         Message::Opened(folder) => return open(model, folder),
+        Message::FolderPressed { clicks, .. } | Message::SongPressed { clicks, .. }
+            if clicks > 1 => {}
+        Message::FolderPressed { folder, .. } => return open(model, Some(folder)),
+        Message::SongPressed { track, .. } => {
+            let listed = model.listed_tracks(Listing::Folder);
+            return model.play_listed(listed, track);
+        }
         Message::UpPressed => {
             // The one before the last on the way.
             let trail = trail(model);
@@ -611,15 +652,21 @@ mod tests {
             "", "01", "1", "2 b", "10 a", "010 b", "a", "a 2", "a 10", "A 10 b", "b1", "b1c2",
             "b1c10", "b02", "Z", "\u{e9}",
         ];
-        for (at, left) in ordered.iter().enumerate() {
-            for (other, right) in ordered.iter().enumerate() {
-                assert_eq!(natural(left, right), at.cmp(&other), "{left:?} {right:?}");
-            }
+        // From any order they are given in.
+        for turned in 0..ordered.len() {
+            let mut names = ordered;
+            names.rotate_left(turned);
+            names[turned / 2..].reverse();
+            let places: Vec<usize> = (0..names.len()).collect();
+            let sorted = in_order(&places, |at| (names[at].into(), Path::new(names[at])));
+            let sorted: Vec<&str> = sorted.into_iter().map(|at| names[at]).collect();
+            assert_eq!(sorted, ordered);
         }
         // Longer than any number a computer counts in.
         let (less, more) = ("9".repeat(60), format!("1{}", "0".repeat(60)));
-        assert_eq!(natural(&less, &more), Ordering::Less);
-        assert_eq!(natural("A", "a"), "A".cmp("a"));
+        assert!(order_key(&less) < order_key(&more));
+        // Case alone, and the zeros before a number, tell nothing apart.
+        assert_eq!(order_key("\u{c9}A 07"), order_key("\u{e9}a 7"));
     }
 
     #[test]
@@ -889,6 +936,70 @@ mod tests {
         assert_eq!(queued(&app), [1]);
     }
 
+    #[test]
+    fn a_double_click_opens_one_folder_and_presses_nothing_it_brings_up() {
+        let mut app = app(&["/music"], &NESTED);
+        let folder = |path: &str, clicks| Message::FolderPressed {
+            folder: Path::new(path).into(),
+            clicks,
+        };
+        let song = |track, clicks| Message::SongPressed { track, clicks };
+
+        // On a folder, whose own folder comes up under the pointer.
+        let _ = press(&mut app, folder("/music", 1));
+        assert!(press(&mut app, folder("/music/Set", 2)).is_empty());
+        assert_eq!(at(&app), ["music"]);
+        // On one whose song does.
+        let _ = press(&mut app, folder("/music/Other", 1));
+        assert!(press(&mut app, song(6, 2)).is_empty());
+        assert_eq!(queued(&app), [0; 0]);
+
+        // On a song: it plays once, and is not started again.
+        let _ = press(&mut app, folder("/music/Set/Disc 2", 1));
+        assert!(!press(&mut app, song(3, 1)).is_empty());
+        assert!(press(&mut app, song(3, 2)).is_empty());
+        assert_eq!(queued(&app), [5, 3, 2]);
+        assert_eq!(app.current_track().unwrap().id, 3);
+
+        // The keyboard's press is of no click.
+        let _ = press(&mut app, folder("/music", 0));
+        assert_eq!(at(&app), ["music"]);
+    }
+
+    #[test]
+    fn a_menu_offers_what_can_be_done_with_its_folder_and_may_offer_nothing() {
+        use Entry::{AddToQueue, Play, PlayNext, Show};
+        let show = Some("Show");
+        assert_eq!(menu(2, false, show), [Play, PlayNext, AddToQueue, Show("Show")]);
+        assert_eq!(menu(2, false, None), [Play, PlayNext, AddToQueue]);
+        assert_eq!(menu(0, false, show), [Show("Show")]);
+        // Not there to be shown; and a phone shows none.
+        assert_eq!(menu(0, true, show), []);
+        assert_eq!(menu(0, false, None), []);
+
+        // The open folder is known to be missing, as its row is.
+        let mut app = app(&["/music"], &[]);
+        let _ = go(&mut app, "/music");
+        assert!(!trail(&app)[0].missing);
+        let mut unplugged = folder(1, "/music");
+        unplugged.available = false;
+        told(&mut app, LibraryEvent::Folders(vec![unplugged]));
+        assert!(trail(&app)[0].missing);
+    }
+
+    #[test]
+    fn a_name_is_worked_out_once_however_many_it_is_sorted_among() {
+        let paths: Vec<PathBuf> = (0..500).map(|at| format!("{}", at * 7 % 500).into()).collect();
+        let places: Vec<usize> = (0..500).collect();
+        let mut worked_out = 0;
+        let ordered = in_order(&places, |place| {
+            worked_out += 1;
+            (name(&paths[place]), &paths[place])
+        });
+        assert_eq!(worked_out, 500);
+        assert!(ordered.iter().enumerate().all(|(at, &place)| place * 7 % 500 == at));
+    }
+
     /// How long the tab takes over a library of 50,000 tracks in deep
     /// folders: `cargo test --lib scale -- --ignored --nocapture`.
     #[test]
@@ -920,5 +1031,23 @@ mod tests {
         let play = Message::PlayPressed(Path::new("/music").into());
         timed("all of it plays", &mut app, AppMessage::Folders(play));
         assert_eq!(app.queue.entries().len(), 50_000);
+    }
+
+    /// And over as many in one folder, which the library has in no order.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn scale_of_one_folder_of_50_000_songs() {
+        let mut tracks = test_library(50_000);
+        for (at, track) in tracks.iter_mut().enumerate() {
+            let number = at * 7_919 % 50_000;
+            track.path = PathBuf::from(format!("/music/Artist - Song {number}.flac"));
+        }
+        let library = [folder(1, "/music")];
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            let tree = Tree::of(&tracks, &library);
+            println!("folders: one of 50,000 songs: {:?}", started.elapsed());
+            assert_eq!(tree.folders[0].held, 50_000);
+        }
     }
 }

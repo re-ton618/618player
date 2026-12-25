@@ -10,7 +10,7 @@ use nsh_core::prelude::*;
 use super::columns;
 use super::track_rows::{cover, cover_room, has_covers, row_height, Layout};
 use crate::app::dates;
-use crate::app::folders;
+use crate::app::folders::{self, Message as FoldersMessage};
 use crate::app::listing::Listing;
 use crate::app::lists::{Column, Density, List};
 use crate::app::store::{store, Store};
@@ -258,7 +258,9 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
     let cover = cover(store, density, move |model| {
         model.listed_track(listing, at.index()).map(Source::of)
     });
-    let line = button()
+    // A view rather than a button, whose press does not tell its clicks.
+    let line = view()
+        .role(AccessibilityRole::Button)
         .h(px(row_height(density)))
         .flex_row()
         .border_b_1()
@@ -267,7 +269,16 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
         .style_when(current, |s| s.bg(move || theme().card))
         .hover(|s| s.bg(move || theme().card))
         .active(|s| s.bg(move || theme().border))
-        .on_press(move || ask(&|id| Message::TrackPressed(listing, id)))
+        .on_press(move |event: &PressEvent| {
+            let clicks = event.clicks;
+            ask(&|id| match listing {
+                // It may have come up under a folder's double click.
+                Listing::Folder => {
+                    Message::Folders(FoldersMessage::SongPressed { track: id, clicks })
+                }
+                _ => Message::TrackPressed(listing, id),
+            });
+        })
         .when_some(cover, |line, cover| line.child(cover))
         .child(
             view()
