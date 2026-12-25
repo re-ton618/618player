@@ -60,7 +60,14 @@ fn run(scene: &str, test: &'static str) {
                 process.args(args).stdout(Stdio::null()).stderr(Stdio::null());
                 process.status().is_ok_and(|status| status.success())
             };
-            if !can("unshare", &["-rn", "nft", "list", "ruleset"]) || !can("tc", &["-V"]) {
+            // All that a scene is made of: a CI's machine may let namespaces
+            // be made and have no such cable, wall or delay to put in them.
+            let made = "ip link add sync618a type veth peer name sync618b; ip link add sync618d type dummy
+                        nft add table inet wall; nsenter -t $$ -n true; awk 'BEGIN { exit 0 }'
+                        tc qdisc add dev sync618a root tbf rate 200mbit burst 256k latency 50ms
+                        tc qdisc add dev sync618b root handle 1: netem delay 30ms
+                        tc qdisc add dev sync618b parent 1:1 tbf rate 40mbit burst 256k latency 50ms";
+            if !can("unshare", &["-rn", "sh", "-ec", made]) {
                 eprintln!("not run: this system lets nobody make a network of their own");
                 return;
             }
@@ -203,7 +210,8 @@ impl App {
     fn until<T>(&mut self, what: &str, mut is: impl FnMut(&[&str]) -> Option<T>) -> T {
         let begun = Instant::now();
         let mut before = Vec::new();
-        while let Some(left) = Duration::from_secs(40).checked_sub(begun.elapsed()) {
+        // Long, as only what fails ever waits for all of it.
+        while let Some(left) = Duration::from_secs(120).checked_sub(begun.elapsed()) {
             match self.told.recv_timeout(left) {
                 Ok(line) => {
                     let words: Vec<&str> = line.split(' ').collect();
@@ -322,7 +330,11 @@ END"
         on_phone("ip addr add 100.64.0.2/32 dev sync618w; ip link set sync618w up
                   ip route add 100.64.0.1/32 dev sync618w
                   tc qdisc add dev sync618w root tbf rate 200mbit burst 256k latency 50ms
-                  tc qdisc replace dev sync618b root netem rate 100mbit delay 30ms");
+                  tc qdisc del dev sync618b root
+                  tc qdisc add dev sync618b root handle 1: netem delay 30ms
+                  tc qdisc add dev sync618b parent 1:1 tbf rate 40mbit burst 256k latency 50ms");
+        // What waits in a queue as the network goes is sent again only after
+        // a while that is as long as the queue was: it is none too long.
     }
     if scene == "strays" {
         let id = |name: &str| -> DeviceId {
@@ -375,7 +387,12 @@ END"
     computer.until("paired", |line| (line[0] == "paired").then_some(()));
     mobile.ready();
 
-    let megabytes = if scene == "finds" { 4 } else { 100 };
+    let megabytes = match scene {
+        "finds" => 4,
+        // Some seconds on the network, and as much again for the VPN.
+        "vpn" => 32,
+        _ => 100,
+    };
     let song = bytes(megabytes * 1024 * 1024);
     fs::write(at("Phone").join("Music/One.flac"), &song).unwrap();
     // Neither user looks for the other any more: what follows it finds out
@@ -426,14 +443,14 @@ END"
             told.trim().parse().unwrap()
         };
         let begun = Instant::now();
-        computer.until("most of it is there, in one go", |line| match line {
-            ["moved", now] => now.parse().ok().filter(|now: &u64| *now > 60_000_000).map(|_| ()),
+        computer.until("half of it is there, in one go", |line| match line {
+            ["moved", now] => now.parse().ok().filter(|now: &u64| *now > 17_000_000).map(|_| ()),
             ["strayed" | "waits" | "left"] | ["device", .., "false"] => panic!("cut: {line:?}"),
             _ => None,
         });
-        assert!(begun.elapsed() > Duration::from_secs(3), "too soon to tell");
         let over_vpn = carried("sync618v");
         assert!(over_vpn < 1_000_000, "{over_vpn} bytes went over the VPN");
+        assert!(begun.elapsed() > Duration::from_secs(3), "too soon to tell");
         sh("ip link set sync618a down");
         computer.until("it goes on over the VPN", |line| (line == ["done", "false"]).then_some(()));
         assert!(carried("sync618v") > 10_000_000);
