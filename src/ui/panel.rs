@@ -3,7 +3,10 @@
 //! press outside it.
 
 use nsh_base::{button, dialog, theme};
+use nsh_core::element::Dialog;
 use nsh_core::prelude::*;
+
+use super::tracked_dialog;
 
 /// How far a panel stays from the window's edges; less in a window as
 /// narrow as a phone's.
@@ -27,7 +30,7 @@ pub(crate) struct PanelFit {
     pub(crate) narrow: Memo<bool>,
 }
 
-/// A panel in the window's middle, over a backdrop. `content` makes it,
+/// A dialog in the window's middle, over a backdrop. `content` makes it,
 /// told the room it has: `most` (across, then down) or, once the window is
 /// laid out, what that has room for where it is less. Escape and a press
 /// outside it `close` it; `labels` name the dialog and what closes it.
@@ -37,12 +40,24 @@ pub(crate) fn window_panel(
     most: (f32, f32),
     content: impl FnOnce(PanelFit) -> View,
 ) -> impl IntoElement {
-    window_panel_leaving(labels, close, close, most, content)
+    panel_in(tracked_dialog(), labels, close, close, most, content)
 }
 
-/// A [`window_panel`] that Escape, and a phone's Back, `leave` rather than
-/// close: there may be something in it to leave first.
-pub(crate) fn window_panel_leaving(
+/// A list that opens as a [`window_panel`] does, but is browsed and no
+/// dialog: the app's keys go on working. Escape, and a phone's Back, `leave` rather than
+/// close it: there may be something in it to leave first.
+pub(crate) fn window_view(
+    labels: (&'static str, &'static str),
+    leave: impl Fn() + Copy + 'static,
+    close: impl Fn() + Copy + 'static,
+    most: (f32, f32),
+    content: impl FnOnce(PanelFit) -> View,
+) -> impl IntoElement {
+    panel_in(dialog(), labels, leave, close, most, content)
+}
+
+fn panel_in(
+    dialog: Dialog,
     labels: (&'static str, &'static str),
     leave: impl Fn() + Copy + 'static,
     close: impl Fn() + Copy + 'static,
@@ -75,7 +90,7 @@ pub(crate) fn window_panel_leaving(
         narrow,
     });
 
-    dialog()
+    dialog
         .animation(ModalAnimation::Fade)
         .label(label)
         .on_cancel(leave)
@@ -132,7 +147,42 @@ fn fit(room: f32, across: f32, most: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use nsh_core::element::{Runtime, create_root};
+
+    use super::super::{dialog_open, track_dialogs};
     use super::*;
+
+    #[test]
+    fn a_panel_is_a_dialog_until_it_is_gone_and_a_view_over_the_window_is_none() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let labels = ("Song", "Close");
+        let most = (720.0, 540.0);
+        let (root, open) = create_root(|| {
+            track_dialogs();
+            dialog_open()
+        });
+        let shown = |panel: fn((&'static str, &'static str), (f32, f32))| {
+            root.run(|| create_root(|| panel(labels, most)).0)
+        };
+        let browsed = shown(|labels, most| {
+            let _ = window_view(labels, || {}, || {}, most, |_| view());
+        });
+        assert!(!open());
+        let [editor, prompt] = [(); 2].map(|()| {
+            shown(|labels, most| {
+                let _ = window_panel(labels, || {}, most, |_| view());
+            })
+        });
+        assert!(open());
+        // The one under it is still there.
+        prompt.dispose();
+        assert!(open());
+        editor.dispose();
+        assert!(!open());
+        browsed.dispose();
+        root.dispose();
+    }
 
     #[test]
     fn a_panel_has_what_the_window_leaves_it_and_no_more_than_its_most() {

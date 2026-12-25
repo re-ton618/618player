@@ -17,6 +17,8 @@ use crate::theme::CHROME_BORDER_WIDTH;
 use crate::ui::{self, label_column_row, progress_fill, section_title};
 
 const VOLUME_TEXT_SIZE: f32 = 11.0;
+/// A − or + that does nothing for now.
+const UNREADY_OPACITY: f32 = 0.35;
 /// A − or + cell of the volume: square to its row.
 const STEPPER_WIDTH: f32 = ui::ROW_HEIGHT + CHROME_BORDER_WIDTH;
 /// How far a press of − or + moves the volume, in percent.
@@ -134,11 +136,14 @@ pub(super) fn page(store: Store) -> View {
     };
     let crossfade = store.select(|model| model.crossfade);
     let shown_crossfade = store.select(|model| SharedString::from(crossfade::said(model)));
+    let in_a_room = store.select(crossfade::off_in_a_room);
     let crossfade_step = move |label, change: fn(u8) -> u8| {
         ui::button(label, move || {
             let seconds = change(crossfade.get_untracked());
             store.dispatch(Message::CrossfadeChosen(seconds));
         })
+        .disabled(in_a_room)
+        .style_when(in_a_room, |s| s.opacity(UNREADY_OPACITY))
         .w(px(STEPPER_WIDTH))
         .justify_center()
         .border_l_1()
