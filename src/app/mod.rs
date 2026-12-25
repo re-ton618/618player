@@ -6,6 +6,7 @@ mod dates;
 mod deletion;
 mod duplicates;
 mod equalizer;
+mod folders;
 mod genres;
 mod input;
 mod interruption;
@@ -43,6 +44,7 @@ mod store;
 mod tab_store;
 mod tabs;
 mod tag_editor;
+mod tag_saves;
 mod thumbnails;
 mod view;
 mod visualizer;
@@ -180,6 +182,8 @@ pub(crate) struct Model {
     playlists: playlists::State,
     /// The tag editor, while it is open.
     tag_editor: tag_editor::State,
+    /// The last save of tags, while it can be undone.
+    tag_saves: tag_saves::State,
     /// What the Albums tab shows, and the album open over the window.
     albums: albums::State,
     /// What the Artists tab shows, and the artist open over the window.
@@ -202,6 +206,8 @@ pub(crate) struct Model {
     interruption: interruption::State,
     /// What the Mixes tab shows, and the mix open over the window.
     mixes: mixes_tab::State,
+    /// Where the Folders tab is among the library's folders.
+    folder_tab: folders::State,
     /// When each listen under way started, by its serial: what names it
     /// in the library.
     listens: HashMap<u64, Moment>,
@@ -261,6 +267,7 @@ impl Default for Model {
             saved: Saved::default(),
             playlists: playlists::State::default(),
             tag_editor: tag_editor::State::default(),
+            tag_saves: tag_saves::State::default(),
             albums: albums::State::default(),
             artists: artists::State::default(),
             genres: genres::State::default(),
@@ -271,6 +278,7 @@ impl Default for Model {
             sleep_timer: sleep_timer::State::default(),
             interruption: interruption::State::default(),
             mixes: mixes_tab::State::default(),
+            folder_tab: folders::State::default(),
             listens: HashMap::new(),
             clock: Moment::now,
         };
@@ -545,6 +553,8 @@ enum Message {
     ArtistClosed,
     /// The Mixes tab was used, or the mix open over the window.
     Mixes(mixes_tab::Message),
+    /// The Folders tab was used.
+    Folders(folders::Message),
     /// The Genres tab was used, or the genre open over the window.
     Genres(genres::Message),
     /// The artist's songs are to play from the first, as the queue.
@@ -623,6 +633,7 @@ enum Message {
     /// The tag editor was asked for or used, or what it asked for came
     /// back.
     TagEditor(tag_editor::Message),
+    TagSaves(tag_saves::Message),
     /// The window is about to close.
     Closing,
 }
@@ -641,6 +652,8 @@ enum Effect {
     /// What looking up lyrics asks for.
     LyricsLookup(lyrics_lookup::Work),
     ScrollToTop(Listing),
+    /// Scrolls the listing's list to have this row in its middle.
+    ScrollToRow(Listing, usize),
     Player(audio::Command),
     /// Plays a short sound that tells the user something happened.
     Chime(audio::Chime),
@@ -942,10 +955,15 @@ impl Model {
                     effects.extend(room::take_in(self));
                     return effects;
                 }
-                LibraryEvent::Folders(folders) => self.folders = folders,
+                LibraryEvent::Folders(folders) => {
+                    self.folders = folders;
+                    self.folder_tab.library_changed();
+                    self.mark_stale(Listing::Folder);
+                }
                 LibraryEvent::MetadataBatch(tracks) => {
                     let current = self.queue.current().map(|entry| entry.track_id);
                     let mut current_track_updated = false;
+                    let read: Vec<i64> = tracks.iter().map(|track| track.id).collect();
 
                     for track in tracks {
                         let id = track.id;
@@ -956,9 +974,11 @@ impl Model {
                         }
                     }
 
+                    let mut effects = tag_saves::read(self, read.into_iter());
                     if current_track_updated {
-                        return self.reconcile_current_track();
+                        effects.extend(self.reconcile_current_track());
                     }
+                    return effects;
                 }
                 LibraryEvent::Complete => {
                     // Tags that came in batches sorted nothing again: the
@@ -1010,11 +1030,21 @@ impl Model {
                     effects.extend(room::take_in(self));
                     return effects;
                 }
-                LibraryEvent::TagsWriting { done, total } => {
-                    tag_editor::writing(self, done, total);
+                LibraryEvent::TagsWriting {
+                    ticket,
+                    done,
+                    total,
+                } => {
+                    tag_editor::writing(self, ticket, done, total);
+                    tag_saves::writing(self, ticket, done, total);
                 }
-                LibraryEvent::TagsWritten(written) => {
-                    return tag_editor::written(self, written);
+                LibraryEvent::TagsWritten {
+                    ticket,
+                    written,
+                    undoable,
+                } => {
+                    tag_editor::written(self, ticket, &written);
+                    return tag_saves::written(self, ticket, &written, undoable);
                 }
                 LibraryEvent::LyricsLookup { track, lookup } => {
                     lyrics_lookup::told(self, track, lookup);
@@ -1587,6 +1617,7 @@ impl Model {
                 }
             }
             Message::Mixes(message) => return mixes_tab::update(self, message),
+            Message::Folders(message) => return folders::update(self, message),
             Message::Genres(message) => return genres::update(self, message),
             Message::ArtistPlayPressed(artist) => {
                 let listed = self.artist_tracks(&artist);
@@ -1692,6 +1723,7 @@ impl Model {
             Message::Duplicates(message) => return duplicates::update(self, message),
             Message::LyricsLookup(message) => return lyrics_lookup::update(self, message),
             Message::TagEditor(message) => return tag_editor::update(self, message),
+            Message::TagSaves(message) => return tag_saves::update(self, message),
             // The session is given out by `update`, which also waits for
             // the room to be left.
             Message::Closing => return self.room.close(),
@@ -1767,6 +1799,7 @@ impl Model {
         if self.tabs.zoomed() != zoomed {
             effects.push(Effect::ZoomPane(self.tabs.zoomed()));
         }
+        folders::tabs_changed(self);
         effects
     }
 
@@ -2396,10 +2429,19 @@ impl Model {
         &self.listed[listing.index()]
     }
 
-    /// The track shown in row `row` of `listing`.
+    /// How many rows the list of `listing` has over those of its tracks:
+    /// the folders in the one the Folders tab shows.
+    fn rows_above(&self, listing: Listing) -> usize {
+        match listing {
+            Listing::Folder => self.folder_tab.shown(),
+            _ => 0,
+        }
+    }
+
+    /// The track shown in row `row` of `listing`; none in a folder's row.
     fn listed_track(&self, listing: Listing, row: usize) -> Option<&Track> {
         self.rows(listing)
-            .get(row)
+            .get(row.checked_sub(self.rows_above(listing))?)
             .map(|&position| &self.tracks[position])
     }
 
@@ -2410,6 +2452,7 @@ impl Model {
             Listing::Library | Listing::Request => Some((self.sort_column, self.sort_direction)),
             Listing::RecentlyAdded => Some((SortColumn::Added, SortDirection::Descending)),
             Listing::MostPlayed => Some((SortColumn::Plays, SortDirection::Descending)),
+            Listing::Folder => None,
             Listing::Playlist
             | Listing::Album
             | Listing::Artist
@@ -2437,6 +2480,7 @@ impl Model {
         self.stale_catalog = true;
         self.albums.tracks_changed();
         self.artists.tracks_changed();
+        self.folder_tab.library_changed();
         self.genres.tracks_changed();
         self.retagged = false;
     }
@@ -2466,6 +2510,7 @@ impl Model {
             Listing::Album => self.albums.opened().is_some(),
             Listing::Artist => self.artists.opened().is_some(),
             Listing::Mix => self.mixes.opened().is_some(),
+            Listing::Folder => self.tabs.shows(tabs::Kind::Folders),
             Listing::Genre => self.genres.opened().is_some(),
             Listing::Request => self.room.picking() == Some(room::Picking::Song),
         }
@@ -2565,6 +2610,9 @@ impl Model {
     }
 
     fn rebuild_listing(&mut self, listing: Listing) {
+        if listing == Listing::Folder {
+            folders::refresh(self);
+        }
         self.listed[listing.index()] = self.listing_rows(listing);
         self.stale[listing.index()] = false;
     }
@@ -2585,6 +2633,9 @@ impl Model {
         }
         if listing == Listing::Mix {
             return mixes_tab::rows(self);
+        }
+        if listing == Listing::Folder {
+            return folders::rows(self);
         }
         if listing == Listing::Genre {
             return genres::rows(self);

@@ -148,6 +148,7 @@ impl Store {
         super::input::bind(store);
         super::media_session::bind(store, player_for_media);
         super::sleep_timer::bind(store);
+        super::tag_saves::bind(store);
         store.request_audio_access();
         store.follow_artwork(drawn_theme);
         // A newer version, at launch and then as often as the user chose;
@@ -488,6 +489,11 @@ impl Store {
                 Effect::LyricsLookup(work) => super::lyrics_lookup::carry_out(*self, work),
                 Effect::ScrollToTop(listing) => {
                     self.list(listing).scroll_to_offset(px(0.0), false);
+                }
+                Effect::ScrollToRow(listing, row) => {
+                    let middle = percentage(0.5);
+                    self.list(listing)
+                        .scroll_to_index(row as u32, middle, px(0.0), false);
                 }
                 Effect::Player(command) => self.player.with(|player| player.send(command)),
                 Effect::Chime(chime) => {
