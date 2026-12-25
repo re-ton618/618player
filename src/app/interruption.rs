@@ -5,15 +5,16 @@
 //! Gone for good, playback pauses and stays paused until the user plays
 //! it, and a room this player hosts pauses with it. Taken for a while, the
 //! sound comes back by itself, but only if the interruption is what paused
-//! it. A host is not paused for a while at all: its engine is silent
-//! ([`crate::audio::Hush`]), and what it plays goes on for its guests.
+//! it. A host with guests is not paused for a while at all: its engine is
+//! silent ([`crate::audio::Hush`]), and what it plays goes on for them. With
+//! nobody else in its room, it is paused as anyone is.
 //!
 //! What waits for an interruption to end has a pause button in the app, not
 //! a play button: it will play, and pressing it is how the user says that
 //! it is not to.
 
 use super::playback::Transport;
-use super::room::{self, Stage};
+use super::room;
 use super::{Effect, Model};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +84,7 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
         }
         Message::Interrupted => {
             model.interruption.away = true;
-            if hosts(model) {
+            if has_guests(model) {
                 Vec::new()
             } else {
                 hold(model)
@@ -99,17 +100,18 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     }
 }
 
-/// Whether this player hosts a room.
-pub(super) fn hosts(model: &Model) -> bool {
-    model.room.stage() == Stage::Hosting
+/// Whether this player hosts a room that somebody else is in: only asking
+/// to be let in is not yet hearing it.
+pub(super) fn has_guests(model: &Model) -> bool {
+    !model.room.guests().is_empty()
 }
 
 /// After any message: what an interruption paused is played on after it
 /// only while it is as it was left, not when the user played it, or
-/// something else, since, and not when the room it was is over. And a room
-/// that this player no longer hosts (it `hosted` before the message) does
-/// not play on in silence for nobody.
-pub(super) fn settle(model: &mut Model, hosted: bool) -> Vec<Effect> {
+/// something else, since, and not when the room it was is over. And a host
+/// whose last guest is gone (it `had_guests` before the message), or whose
+/// room is, does not play on in silence for nobody.
+pub(super) fn settle(model: &mut Model, had_guests: bool) -> Vec<Effect> {
     let as_left = match model.interruption.held {
         None => true,
         Some(Held::Own) => {
@@ -120,7 +122,7 @@ pub(super) fn settle(model: &mut Model, hosted: bool) -> Vec<Effect> {
     if !as_left {
         model.interruption.held = None;
     }
-    if model.interruption.away && hosted && !hosts(model) {
+    if model.interruption.away && had_guests && !has_guests(model) {
         return hold(model);
     }
     Vec::new()
@@ -185,6 +187,37 @@ mod tests {
     /// Whether `effects` ask the player for `command`.
     fn asks(effects: &[Effect], command: Command) -> bool {
         effects.contains(&Effect::Player(command))
+    }
+
+    /// The first guest of a room this player hosts, who is let in.
+    fn let_in(app: &mut Model) -> Vec<Effect> {
+        let asked = Heard::Asked {
+            peer: 1,
+            name: "Ada".to_owned(),
+            sound: true,
+        };
+        let _ = update_app(app, linked(asked));
+        assert!(!has_guests(app));
+        let effects = update_app(app, App::Room(room::Message::AcceptPressed(1)));
+        assert!(has_guests(app));
+        effects
+    }
+
+    /// A player whose first track plays in a room of its own, for a guest.
+    fn playing_for_a_guest() -> Model {
+        let mut app = playing();
+        app.room = room::tests::hosting();
+        let _ = let_in(&mut app);
+        app
+    }
+
+    /// The numbers the room's guests were told of what plays.
+    fn play_numbers(effects: &[Effect]) -> Vec<Option<u64>> {
+        let told = effects.iter().filter_map(|effect| match effect {
+            Effect::Room(crate::platform::room::Command::Tell(told)) => Some(told.play),
+            _ => None,
+        });
+        told.collect()
     }
 
     /// A guest let into a room whose host plays, which it listens to.
@@ -296,8 +329,7 @@ mod tests {
 
     #[test]
     fn a_hosts_room_plays_on_through_an_interruption_and_pauses_when_the_sound_is_lost() {
-        let mut app = playing();
-        app.room = room::tests::hosting();
+        let mut app = playing_for_a_guest();
 
         let effects = send(&mut app, Message::Interrupted);
         assert!(!asks(&effects, Command::Pause), "{effects:?}");
@@ -320,20 +352,83 @@ mod tests {
 
     #[test]
     fn a_room_closed_during_an_interruption_leaves_its_host_paused_until_the_end() {
-        let mut app = playing();
-        app.room = room::tests::hosting();
+        let mut app = playing_for_a_guest();
         let _ = send(&mut app, Message::Interrupted);
 
         let effects = update_app(&mut app, App::Room(room::Message::LeavePressed));
-        assert!(!hosts(&app));
+        assert!(!has_guests(&app));
         assert!(asks(&effects, Command::Pause), "{effects:?}");
         assert!(app.interruption.waiting());
         assert!(asks(&send(&mut app, Message::Restored), Command::Play));
 
         // Closed with nothing the matter, it plays on.
-        app.room = room::tests::hosting();
+        let mut app = playing_for_a_guest();
         let _ = update_app(&mut app, App::Room(room::Message::LeavePressed));
-        assert!(!hosts(&app) && room::sounding(&app));
+        assert!(!has_guests(&app) && room::sounding(&app));
+    }
+
+    #[test]
+    fn a_host_with_nobody_in_its_room_is_paused_by_an_interruption_and_played_on_after_it() {
+        let mut app = playing();
+        app.room = room::tests::hosting();
+        let effects = send(&mut app, Message::Interrupted);
+        assert!(asks(&effects, Command::Pause), "{effects:?}");
+        assert!(app.interruption.waiting());
+        assert!(asks(&send(&mut app, Message::Restored), Command::Play));
+        assert!(room::sounding(&app));
+    }
+
+    #[test]
+    fn the_last_guest_leaving_during_an_interruption_pauses_its_host_until_the_end() {
+        let mut app = playing_for_a_guest();
+        let _ = send(&mut app, Message::Interrupted);
+        assert!(room::sounding(&app));
+
+        let effects = update_app(&mut app, linked(Heard::Left(1)));
+        assert!(asks(&effects, Command::Pause), "{effects:?}");
+        assert!(app.interruption.waiting());
+        assert!(asks(&send(&mut app, Message::Restored), Command::Play));
+
+        // Leaving with nothing the matter, it pauses nobody.
+        let mut app = playing_for_a_guest();
+        let _ = update_app(&mut app, linked(Heard::Left(1)));
+        assert!(room::sounding(&app));
+    }
+
+    #[test]
+    fn a_guest_let_in_while_a_call_has_its_host_paused_starts_nothing() {
+        let mut app = playing();
+        app.room = room::tests::hosting();
+        let _ = send(&mut app, Message::Interrupted);
+
+        let effects = let_in(&mut app);
+        assert!(!asks(&effects, Command::Play), "{effects:?}");
+        assert!(!room::sounding(&app) && app.interruption.waiting());
+        // Told again of the same call, it is paused still.
+        let _ = send(&mut app, Message::Interrupted);
+        assert!(!room::sounding(&app));
+        // The call's end plays it on, for both.
+        assert!(asks(&send(&mut app, Message::Restored), Command::Play));
+    }
+
+    #[test]
+    fn an_interruption_is_the_same_play_of_the_song_to_a_rooms_guests() {
+        // Silent for its guest, and paused with nobody there: neither is
+        // the song playing another time.
+        let mut app = playing_for_a_guest();
+        for message in [Message::Interrupted, Message::Restored] {
+            assert_eq!(play_numbers(&send(&mut app, message)), []);
+        }
+
+        let mut app = playing();
+        app.room = room::tests::hosting();
+        let before = play_numbers(&let_in(&mut app));
+        assert!(matches!(before[..], [Some(_)]), "{before:?}");
+        let _ = update_app(&mut app, linked(Heard::Left(1)));
+        for message in [Message::Interrupted, Message::Restored] {
+            assert_eq!(play_numbers(&send(&mut app, message)), []);
+        }
+        assert_eq!(play_numbers(&let_in(&mut app)), before);
     }
 
     #[test]

@@ -808,10 +808,10 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
         model.duplicates.library_changed(event);
     }
     let (held, tuned) = (model.room.holds_engine(), model.room.tuned());
-    let hosted = interruption::hosts(model);
+    let had_guests = interruption::has_guests(model);
     let mut effects = model.handle(message);
     model.share_engine(held, tuned, &mut effects);
-    effects.extend(interruption::settle(model, hosted));
+    effects.extend(interruption::settle(model, had_guests));
     // A room left as the app goes: its link is told first, and waited for
     // last, once the rest of what closing waits for is done.
     let leave = Effect::Room(crate::platform::room::Command::Leave);
