@@ -107,7 +107,7 @@ artist:bjork year:1990-1999 genre:"post rock" rating:>=4 fav -live
 
 - `artist`, `albumartist`, `album`, `title`, `genre` and `format` ask for text, or for all of it with `=`: `genre:=rock`.
 - `year`, `rating`, `plays` and `length` take `5`, `>5`, `<=5` or `5-10`: `length:>5:00`.
-- `played` and `changed` (the file) take `7d`, `>1y`, `today`, `never` or a date: `played:2024-05`.
+- `played` and `changed` (the file) take `7d`, `>1y`, `today` or a date: `played:2024-05`. `played:never` finds what was never played.
 - `fav` finds favourites, and a minus leaves out what follows it.
 
 A `>` runs commands instead: `>stats`, `>theme nord`, or anything the keys do.

@@ -436,9 +436,7 @@ pub(super) fn tiles(
     let mut found: Vec<Found> = Vec::new();
     for one in credited {
         let songs: Vec<&Track> = one.positions.iter().map(|&at| &tracks[at]).collect();
-        let found_by_song =
-            || search.lets_name(field, &one.name) && songs.iter().any(|track| search.finds(track));
-        if !found_by_song() && !search.finds_in(&one.name) {
+        if !search.finds_for(field, &one.name, &songs) && !search.finds_in(&one.name) {
             continue;
         }
         found.push(Found {

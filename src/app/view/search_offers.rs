@@ -40,7 +40,7 @@ pub(in crate::app) fn search_offers(
     taken: impl Fn(Option<Kind>) + Copy + 'static,
 ) -> impl IntoElement {
     let store = store();
-    let open = store.select(|model| model.bar.commands() || !model.bar.offers().is_empty());
+    let open = store.select(|model| model.bar.shows());
     let take = move |at: usize| {
         let opens = store.peek(|model| model.bar.offers().get(at).map(Offer::opens));
         if let Some(opens) = opens {
@@ -51,10 +51,22 @@ pub(in crate::app) fn search_offers(
     let dismiss = move || store.dispatch(Message::Bar(BarMessage::Dismissed));
     bind_keys(store, move || open.get() && focused.get(), take, dismiss);
     // The keyboard went elsewhere: the offers with it, unless it is a press
-    // on one of them that takes it.
+    // on one of them that takes it. The pointer is over none once they are
+    // gone: nothing says that it left them.
     let over = signal(false);
     effect(move || {
-        if !focused.get() && is_desktop() && !over.get_untracked() && open.get_untracked() {
+        if !open.get() {
+            over.set(false);
+        } else if !focused.get() && !over.get_untracked() {
+            untracked(dismiss);
+        }
+    });
+    // A phone's may close while the field keeps the focus.
+    let typing = computed(|| keyboard_height().0 > 0.0);
+    let typed = std::cell::Cell::new(false);
+    effect(move || {
+        let typing = typing.get();
+        if typed.replace(typing) && !typing && open.get_untracked() {
             untracked(dismiss);
         }
     });
@@ -73,7 +85,7 @@ pub(in crate::app) fn search_offers(
                 rows.scroll_to_index(at as u32, Percentage(0.5), px(0.0), false);
             }
         });
-        let none = computed(move || offers.with(|offers| offers.is_empty()));
+        let says = store.select(|model| model.bar.says());
         overlay()
             .anchor(&cell)
             .placement(Placement::Bottom)
@@ -91,8 +103,8 @@ pub(in crate::app) fn search_offers(
                     .on_mouse_enter(move |_: &MouseEvent| over.set(true))
                     .on_mouse_leave(move |_: &MouseEvent| over.set(false))
                     .child(dynamic(move || {
-                        if none.get() {
-                            return strip("No command is called that.").into_element();
+                        if let Some(says) = says.get() {
+                            return strip(says).into_element();
                         }
                         view()
                             .w_full()

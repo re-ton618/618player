@@ -78,6 +78,20 @@ impl Words {
         })
     }
 
+    /// A key that names written one way or another share, for those that
+    /// are one to be told as one: "AC/DC" and "acdc". Two of different keys
+    /// may still be each other's ([`Self::is`]), as "AC/DC" and "AC DC" are.
+    pub(crate) fn key(name: &str) -> String {
+        match Self::of(name) {
+            Self::Everything => String::new(),
+            Self::Typed(typed) => typed,
+            Self::Folded(mut folded) => {
+                folded.retain(|letter| letter != JOINT);
+                folded
+            }
+        }
+    }
+
     /// Compares `name` as it is typed, or both folded.
     fn compare(
         &self,

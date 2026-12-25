@@ -68,7 +68,8 @@ pub(crate) use mixes::{Awaited, Mix, Mixes, Rule};
 pub(crate) use opinion::{Opinion, Rating};
 #[cfg(test)]
 pub(crate) use opinion::Said;
-pub(crate) use query::{FILTERS, Search, Typing, quoted, unfinished};
+pub(crate) use query::{FILTERS, Search, Typing, quoted, unfinished, unread};
+pub(crate) use search::Words;
 pub(crate) use service::Library;
 pub(crate) use stats::{Bar, Entry, Period, Report};
 pub(crate) use track::{MetadataState, ReplayGain, Track, TrackUpdate, VARIOUS_ARTISTS};

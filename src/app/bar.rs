@@ -19,7 +19,7 @@ use super::settings_tab::Category;
 use super::tabs::{Kind, Message as TabMessage};
 use super::{Effect, Layout, Message as AppMessage, Model};
 use crate::library::rules::Field;
-use crate::library::{FILTERS, Search, Track, Typing, quoted, unfinished};
+use crate::library::{FILTERS, Search, Track, Typing, Words, quoted, unfinished, unread};
 use crate::theme;
 
 /// What makes the text a command.
@@ -36,6 +36,9 @@ pub(super) enum Message {
     Taken { at: usize, area: Size<Points> },
     /// The offers are to go; a command that was being typed, too.
     Dismissed,
+    /// Enter, on no offer: the offers go, and the keyboard to what was
+    /// found.
+    Left,
 }
 
 /// Something the search offers.
@@ -93,6 +96,8 @@ pub(super) struct State {
     /// The command being typed, its `>` before it.
     command: Option<String>,
     offers: Arc<[Offer]>,
+    /// What is said in place of offers: of a filter that cannot be read.
+    says: Option<SharedString>,
     /// The offer Enter takes.
     at: Option<usize>,
 }
@@ -100,6 +105,17 @@ pub(super) struct State {
 impl State {
     pub(super) fn offers(&self) -> &Arc<[Offer]> {
         &self.offers
+    }
+
+    /// What is said where nothing is offered.
+    pub(super) fn says(&self) -> Option<SharedString> {
+        let none = || self.commands().then(|| "No command is called that.".into());
+        if self.offers.is_empty() { self.says.clone().or_else(none) } else { None }
+    }
+
+    /// Whether there is anything to show under the search.
+    pub(super) fn shows(&self) -> bool {
+        !self.offers.is_empty() || self.commands() || self.says.is_some()
     }
 
     pub(super) fn at(&self) -> Option<usize> {
@@ -129,6 +145,7 @@ pub(super) fn typed(model: &mut Model, text: String) -> Vec<Effect> {
         let offers = commands(model, command);
         // Enter runs the first, as nothing else is meant by it.
         model.bar.offer(offers, Some(0));
+        model.bar.says = None;
         model.bar.command = Some(text);
         return Vec::new();
     }
@@ -136,6 +153,7 @@ pub(super) fn typed(model: &mut Model, text: String) -> Vec<Effect> {
     // None is taken unasked: Enter goes to what the search found.
     let offers = completions(&model.tracks, &text);
     model.bar.offer(offers, None);
+    model.bar.says = unread(&text).map(Into::into);
     model.search(text)
 }
 
@@ -164,6 +182,10 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
         Message::Dismissed => {
             dismiss(model);
             Vec::new()
+        }
+        Message::Left => {
+            dismiss(model);
+            model.tabs.focus().map(Effect::FocusPane).into_iter().collect()
         }
     }
 }
@@ -274,7 +296,7 @@ fn completions(tracks: &[Track], typed: &str) -> Vec<Offer> {
             })
             .collect(),
         Typing::Value(filter, value) => {
-            // `text` is a filter's whole value: a space ends it.
+            // `text` is a filter's value: a space ends it.
             let offer = |label: String, says: String, text: &str| {
                 let text = format!("{before}{}:{text} ", filter.name);
                 Offer::types(label, says, text)
@@ -288,7 +310,9 @@ fn completions(tracks: &[Track], typed: &str) -> Vec<Offer> {
                             1 => "1 song".to_owned(),
                             songs => format!("{songs} songs"),
                         };
-                        offer(name.to_owned(), songs, &quoted(name))
+                        // Of these songs, not of all that have it in one.
+                        let whole = format!("={}", quoted(&name));
+                        offer(name, songs, &whole)
                     })
                     .collect();
             }
@@ -296,7 +320,9 @@ fn completions(tracks: &[Track], typed: &str) -> Vec<Offer> {
             known
                 .into_iter()
                 .filter(|(text, says)| {
-                    text.starts_with(&typed) || says.to_lowercase().starts_with(&typed)
+                    // What is typed already is not offered.
+                    *text != typed
+                        && (text.starts_with(&typed) || says.to_lowercase().starts_with(&typed))
                 })
                 .map(|(text, says)| offer(says, text.clone(), &text))
                 .collect()
@@ -357,40 +383,65 @@ fn known(field: Field, tracks: &[Track]) -> Vec<(String, String)> {
     }
 }
 
-/// The values the tags of `tracks` have of a field that `typed` finds, and
-/// how many songs each is of, the most first. A title is a song's own:
-/// none are offered.
-fn tagged<'t>(field: Field, tracks: &'t [Track], typed: &str) -> Vec<(&'t str, usize)> {
-    let mut songs: HashMap<&str, usize> = HashMap::new();
-    for track in tracks.iter().filter(|track| track.present) {
-        let mut add = |value: &'t str| *songs.entry(value).or_default() += 1;
-        match field {
-            Field::Artist => track.artists().for_each(&mut add),
-            Field::AlbumArtist => track.album_artists().for_each(&mut add),
-            Field::Genre => track.genres().for_each(&mut add),
-            Field::Album => track.album.as_deref().into_iter().for_each(&mut add),
-            Field::Format => track.codec.as_deref().into_iter().for_each(&mut add),
-            _ => {}
-        }
+/// The values `tracks` have of a field that `typed` finds, and how many
+/// songs a filter for just that value finds, the most first. A title is a
+/// song's own: none are offered.
+fn tagged(field: Field, tracks: &[Track], typed: &str) -> Vec<(String, usize)> {
+    if field == Field::Title {
+        return Vec::new();
+    }
+    let present = || tracks.iter().filter(|track| track.present);
+    let mut songs: HashMap<String, usize> = HashMap::new();
+    for track in present() {
+        field.values(track, |value| {
+            match songs.get_mut(value) {
+                Some(songs) => *songs += 1,
+                None => drop(songs.insert(value.to_owned(), 1)),
+            }
+            false
+        });
     }
     let search = Search::plain(typed);
-    // One value for each way it is spelled, called as most songs have it.
+    // One value for all the ways it is spelled, called as most songs have it.
     let mut found: HashMap<String, (&str, usize, usize)> = HashMap::new();
-    for (name, count) in songs {
+    for (name, &count) in &songs {
         if !search.finds_in(name) {
             continue;
         }
-        let (best, most, all) = found.entry(name.to_lowercase()).or_insert((name, 0, 0));
-        if (count, name) > (*most, *best) {
+        let (best, most, all) = found.entry(Words::key(name)).or_insert((name, 0, 0));
+        if (count, name.as_str()) > (*most, *best) {
             (*best, *most) = (name, count);
         }
         *all += count;
     }
     let mut found: Vec<(&str, usize)> =
         found.into_values().map(|(name, _, songs)| (name, songs)).collect();
-    found.sort_unstable_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0)));
+    let most_first = |left: &(&str, usize), right: &(&str, usize)| {
+        right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0))
+    };
+    found.sort_unstable_by(most_first);
     found.truncate(MOST_VALUES);
-    found
+
+    // A song may have a value twice, or be found by it as another is
+    // written: each is counted once, for what the filter finds.
+    let offered: Vec<Words> = found.iter().map(|(name, _)| Words::of(name)).collect();
+    let spelled: HashMap<&str, Vec<usize>> = songs
+        .keys()
+        .map(|name| (name.as_str(), (0..offered.len()).filter(|&at| offered[at].is(name)).collect()))
+        .collect();
+    found.iter_mut().for_each(|(_, songs)| *songs = 0);
+    for track in present() {
+        let mut of = [false; MOST_VALUES];
+        field.values(track, |value| {
+            spelled[value].iter().for_each(|&at| of[at] = true);
+            false
+        });
+        for ((_, songs), of) in found.iter_mut().zip(of) {
+            *songs += usize::from(of);
+        }
+    }
+    found.sort_unstable_by(most_first);
+    found.into_iter().map(|(name, songs)| (name.to_owned(), songs)).collect()
 }
 
 #[cfg(test)]
@@ -464,7 +515,7 @@ mod tests {
         assert_eq!(listed(&app), [1, 2, 3, 4]);
         assert_eq!(labels(&app), ["Art Pop", "Pop", "Post-Rock"]);
         let _ = take(&mut app, "Art Pop");
-        assert_eq!(text(&app), "genre:\"Art Pop\" ");
+        assert_eq!(text(&app), "genre:=\"Art Pop\" ");
         assert_eq!(listed(&app), [2, 3]);
         assert!(labels(&app).is_empty());
 
@@ -472,7 +523,7 @@ mod tests {
         let _ = type_in(&mut app, "song -artist:sig");
         assert_eq!(labels(&app), ["Sigur Rós"]);
         let _ = take(&mut app, "Sigur Rós");
-        assert_eq!(text(&app), "song -artist:\"Sigur Rós\" ");
+        assert_eq!(text(&app), "song -artist:=\"Sigur Rós\" ");
         assert_eq!(listed(&app), [2, 4]);
     }
 
@@ -494,6 +545,49 @@ mod tests {
         app.tracks[0].present = false;
         let _ = type_in(&mut app, "genre:post");
         assert!(labels(&app).is_empty());
+    }
+
+    #[test]
+    fn a_value_that_is_taken_finds_as_many_songs_as_it_said() {
+        let mut app = app();
+        app.tracks.extend([
+            song(5, "AC/DC", "Hip-Hop; Hip Hop", 1980),
+            song(6, "ACDC", "hiphop", 1981),
+            song(7, "AC DC", "Pop", 1982),
+            song(8, "!!!", "Pop; pop", 2000),
+            song(9, "Bjork", "\"Pop\"", 2000),
+        ]);
+        let tracks = std::mem::take(&mut app.tracks);
+        let _ = update_app(&mut app, AppMessage::LibraryEvent(LibraryEvent::Loaded(tracks)));
+        for filter in ["genre:", "artist:", "format:", "genre:=po", "artist:ac"] {
+            let _ = type_in(&mut app, filter);
+            let offers = Arc::clone(app.bar.offers());
+            assert!(!offers.is_empty());
+            for offer in offers.iter() {
+                let _ = type_in(&mut app, filter);
+                let _ = take(&mut app, &offer.label);
+                let songs = listed(&app).len();
+                let says = if songs == 1 { "1 song".into() } else { format!("{songs} songs") };
+                assert_eq!(offer.note, Note::Says(says.into()), "{}", offer.label);
+            }
+        }
+    }
+
+    #[test]
+    fn a_filter_that_cannot_be_read_says_so_where_nothing_is_offered() {
+        let mut app = app();
+        let _ = type_in(&mut app, "year:90s");
+        assert_eq!(app.bar.says().as_deref(), Some("year: takes a year, as 1990 or 1990-1999"));
+        assert!(app.bar.shows());
+        let _ = type_in(&mut app, "year:90s ge");
+        assert!(app.bar.says().is_none() && app.bar.shows());
+        let _ = type_in(&mut app, "year:1990-1999");
+        assert!(!app.bar.shows());
+        let _ = type_in(&mut app, ">no such thing");
+        assert_eq!(app.bar.says().as_deref(), Some("No command is called that."));
+        let _ = type_in(&mut app, "year:90s");
+        let _ = update_app(&mut app, AppMessage::Bar(Message::Dismissed));
+        assert!(!app.bar.shows());
     }
 
     #[test]
@@ -553,6 +647,17 @@ mod tests {
         assert_eq!(app.bar.offers()[0].label, "Theme: Nord");
         let _ = type_in(&mut app, ">no such thing");
         assert!(app.bar.commands() && app.bar.offers().is_empty());
+    }
+
+    #[test]
+    fn enter_goes_to_what_was_found_and_leaves_no_offers() {
+        let mut app = app();
+        let _ = type_in(&mut app, "al");
+        assert!(app.bar.shows());
+        let effects = update_app(&mut app, AppMessage::Bar(Message::Left));
+        assert!(!app.bar.shows() && text(&app) == "al");
+        let pane = app.tabs.focus().unwrap();
+        assert!(effects.contains(&Effect::FocusPane(pane)));
     }
 
     #[test]

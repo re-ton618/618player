@@ -74,7 +74,7 @@ pub(super) fn top_bar() -> impl IntoElement {
         .element_ref(&store.search())
         .value(query)
         .on_change(move |text: &str| store.dispatch(Message::SearchChanged(text.to_owned())))
-        .on_submit(move |_: &str| store.leave_search())
+        .on_submit(move |_: &str| store.dispatch(Message::Bar(bar::Message::Left)))
         .on_focus(move |_: &()| focused.set(true))
         .on_blur(move |_: &()| focused.set(false))
         .placeholder("Search, or > for commands")

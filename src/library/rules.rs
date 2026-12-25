@@ -108,8 +108,9 @@ impl Field {
         }
     }
 
-    /// The values of a text field of `track`.
-    fn values(self, track: &Track, mut any: impl FnMut(&str) -> bool) -> bool {
+    /// Whether `any` holds of one of the values `track` has of a text
+    /// field, as a condition on it asks of them.
+    pub(crate) fn values(self, track: &Track, mut any: impl FnMut(&str) -> bool) -> bool {
         match self {
             Self::Artist => track.artists().any(any),
             Self::AlbumArtist => track.album_artists().any(any),
@@ -377,19 +378,21 @@ impl Sieve {
         }
     }
 
-    /// Whether something called `name`, one value of `field`, is what the
-    /// conditions about that field ask for: those that are not to hold tell
-    /// of songs, not of names.
+    /// Whether something called `name`, one value of `field`, is what any
+    /// of the conditions about that field ask for, or there are none:
+    /// those that are not to hold tell of songs, not of names.
     pub(crate) fn lets_name(&self, field: Field, name: &str) -> bool {
         let mut about = self
             .conditions
             .iter()
-            .filter(|condition| condition.field == field && !condition.not);
-        about.all(|condition| match &condition.test {
-            ReadyTest::Has(words) => words.finds_in(name),
-            ReadyTest::Is(words) => words.is(name),
-            _ => true,
-        })
+            .filter(|condition| condition.field == field && !condition.not)
+            .peekable();
+        about.peek().is_none()
+            || about.any(|condition| match &condition.test {
+                ReadyTest::Has(words) => words.finds_in(name),
+                ReadyTest::Is(words) => words.is(name),
+                _ => true,
+            })
     }
 
     /// Whether what it lets through changes with any of `fields`.

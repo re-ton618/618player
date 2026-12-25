@@ -374,13 +374,6 @@ impl Store {
         }
     }
 
-    /// Enter in the search field: the focused pane has what it found.
-    pub(super) fn leave_search(&self) {
-        if let Some(kind) = self.peek(|model| model.tabs.focus()) {
-            self.owner.run(|| self.focus_pane(kind));
-        }
-    }
-
     /// Gives the pane that shows the tab of `kind` the keyboard, on the
     /// next frame: the pane may be made in this one, and the list it was
     /// picked from gives the keyboard back as it closes.
