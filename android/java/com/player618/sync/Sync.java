@@ -81,6 +81,9 @@ public final class Sync {
     /** Into Rust: the user stops the sync. Registered by Rust as it first calls in. */
     private static native void stop();
 
+    /** Into Rust: the app is closed, and the other device is to hear so before the process goes. */
+    private static native void leave();
+
     /** Rust's: a sync is under way, and how far it is. Any thread. */
     public static void update(Context context, String title, String text, int permille) {
         Context application = context.getApplicationContext();
@@ -221,6 +224,7 @@ public final class Sync {
     /** The app's UI is gone for good, and its engine with it: whatever it still says comes too late. */
     private static void close() {
         closed = true;
+        if (state != null) leave();
         end();
     }
 

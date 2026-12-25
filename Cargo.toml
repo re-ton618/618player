@@ -39,7 +39,7 @@ icu_normalizer = { version = "2.4", default-features = false, features = ["compi
 # friend's player by its key, straight through the routers between them
 # where that works and through n0's relays where it does not. Some 150
 # crates of its own.
-iroh = { version = "1.7", default-features = false, features = ["tls-ring", "portmapper"] }
+iroh = { version = "1.7", default-features = false, features = ["tls-ring", "portmapper", "unstable-custom-transports"] }
 lofty = "0.22"
 # Finds the user's other devices on the same network, and lets this one be
 # found, by multicast DNS (`src/platform/sync/find.rs`): on every network

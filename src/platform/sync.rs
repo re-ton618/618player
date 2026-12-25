@@ -299,6 +299,12 @@ pub(crate) enum Event {
     },
     /// Every file either way was stopped, here or, `by_it`, by the device.
     Stopped { device: DeviceId, by_it: bool },
+    /// A device closed its link, with its app or its tab: whatever it was at
+    /// is over there. One that is gone without a word only is not ready.
+    Left(DeviceId),
+    /// The line to a device was closed as it had only a way left over the
+    /// internet, which nothing goes.
+    Strayed(DeviceId),
     /// A paired device told something ([`Command::Tell`]).
     Told { from: DeviceId, letter: Letter },
     /// Something that is wrong here and nothing else tells: a sentence.
@@ -524,6 +530,29 @@ struct Setting {
     alone: bool,
 }
 
+/// The app's link, for [`leave`].
+#[cfg(target_os = "android")]
+static LINK: std::sync::Mutex<Option<UnboundedSender<Command>>> = std::sync::Mutex::new(None);
+
+/// Closes the app's link from whatever thread this is, and gives it a moment
+/// to say so to the other device: the system ends the app as soon as this
+/// returns, and what is told only by a silence comes late and says less.
+#[cfg(target_os = "android")]
+pub(crate) fn leave() {
+    use std::sync::atomic::Ordering;
+
+    const MOMENT: Duration = Duration::from_millis(500);
+    let link = LINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let Some(link) = link else {
+        return;
+    };
+    let _ = link.send(Command::Close);
+    let begun = std::time::Instant::now();
+    while link::RUNS.load(Ordering::Acquire) && begun.elapsed() < MOMENT {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// The handle of the link's thread, which ends when this is dropped.
 pub(crate) struct Link {
     commands: UnboundedSender<Command>,
@@ -536,7 +565,7 @@ impl Link {
     /// nor the disk, until it is opened.
     pub(crate) fn spawn(emit: impl FnMut(Event) -> bool + Send + 'static) -> Self {
         let home = super::data_local_dir().unwrap_or_else(std::env::temp_dir);
-        Self::spawn_with(
+        let link = Self::spawn_with(
             Setting {
                 home: home.join("618player"),
                 free: Arc::new(place::free),
@@ -544,7 +573,10 @@ impl Link {
                 alone: false,
             },
             emit,
-        )
+        );
+        #[cfg(target_os = "android")]
+        LINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(link.commands.clone());
+        link
     }
 
     fn spawn_with(setting: Setting, emit: impl FnMut(Event) -> bool + Send + 'static) -> Self {

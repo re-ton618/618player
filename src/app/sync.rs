@@ -20,7 +20,7 @@
 //! time.
 
 mod choice;
-mod folder;
+pub(super) mod folder;
 mod going;
 mod letters;
 #[cfg_attr(not(target_os = "android"), allow(dead_code, reason = "a computer shows no notification"))]
@@ -45,7 +45,7 @@ use crate::library::compare::playlists::Listed;
 use crate::library::compare::{Entry, Item, MOST_SONGS};
 use crate::library::smart::Kept;
 use crate::library::compare::opinions::{Change, Tally};
-use crate::library::{Folder, LibraryCommand, MetadataState, Opinion, Track};
+use crate::library::{Catalog, Folder, LibraryCommand, MetadataState, Opinion, Track};
 use crate::platform::sync::{
     parts, CodeOver, Command, Device, DeviceId, Event, Failure, Link, Outgoing, Step, Way,
 };
@@ -124,7 +124,6 @@ pub(super) enum Work {
     Index(Vec<PathBuf>),
     /// Tells of it after a while ([`Message::Waited`]).
     Wait { turn: u64, after: Duration },
-    SaveFolder(PathBuf),
     /// Closes the link and waits until the other device was told: the app
     /// is closing. The next word to the link makes another.
     Finish,
@@ -253,6 +252,9 @@ pub(super) struct State {
     rests: bool,
     /// The tab showed as this was last looked at.
     shown: bool,
+    /// The device that could be reached only where nothing of a sync goes, as
+    /// long as it is not there.
+    strayed: Option<DeviceId>,
     waits: Waits,
     turn: u64,
     lingers: bool,
@@ -327,6 +329,22 @@ impl State {
         self.devices.iter().find(|there| there.id == device)?.ready
     }
 
+    /// What there is to say while the device of the sync is not there. Its
+    /// app may be gone as well, which nothing tells from a network that is.
+    pub(super) fn says_away(&self) -> String {
+        let name = self.with();
+        if self.strayed.is_some() && self.strayed == self.run.as_ref().map(|run| run.device) {
+            return format!(
+                "{name} can only be reached over the internet now, where no sync goes. It goes on \
+                 by itself once both are on the same network."
+            );
+        }
+        format!(
+            "{name} is not there. If 618 Player is still open on it, the sync goes on by itself \
+             once it is back."
+        )
+    }
+
     pub(super) fn shows(&self) -> Shown {
         let Some(run) = &self.run else {
             return Shown::Devices;
@@ -335,7 +353,7 @@ impl State {
         let is_away = !self.is_ready();
         let busy = |says: String| {
             Shown::Busy(if is_away {
-                format!("{name} is not there. It goes on once both are on the same network again.")
+                self.says_away()
             } else {
                 says
             })
@@ -494,10 +512,23 @@ fn catalogue(model: &Model) -> Option<(Catalogue, Vec<i64>, Vec<i64>)> {
     let away: Vec<i64> =
         model.folders.iter().filter(|folder| !folder.available).map(|folder| folder.id).collect();
     let is_away = |folder: Option<i64>| folder.is_some_and(|folder| away.contains(&folder));
+    let catalog = Catalog::of(&model.tracks);
+    let albums: HashMap<i64, (usize, &str)> = (0..)
+        .zip(catalog.albums())
+        .flat_map(|(at, album)| album.tracks.iter().map(move |track| (*track, (at, album.artist.as_str()))))
+        .collect();
     let songs: Vec<Entry> = model
         .tracks
         .iter()
-        .filter_map(|track| Entry::of(track, !track.present && is_away(track.folder_id)))
+        .filter_map(|track| {
+            let mut entry = Entry::of(track, !track.present && is_away(track.folder_id))?;
+            // As the Albums tab has it, which only this side can tell: the
+            // other knows neither the folders nor all of the tags.
+            if let Some(&(at, artist)) = albums.get(&track.id) {
+                (entry.album, entry.album_artist) = (u32::try_from(at).ok(), Some(artist.to_owned()));
+            }
+            Some(entry)
+        })
         .map(letters::fit)
         .collect();
     if songs.len() > MOST_SONGS {
@@ -576,7 +607,7 @@ fn take(model: &mut Model, message: Message) -> Vec<Effect> {
         Message::ForgetPressed(device) => return vec![link(Command::Forget(device))],
         Message::FolderChosen(folder) => {
             state.into = Some(folder.clone());
-            return vec![Effect::Sync(Work::SaveFolder(folder))];
+            return vec![Effect::SaveSyncFolder(folder)];
         }
         Message::SyncPressed(device) => return ask(model, device),
         Message::Written { run, pages } => {
@@ -712,6 +743,16 @@ fn linked(model: &mut Model, event: Event) -> Vec<Effect> {
         Event::Devices(devices) => {
             let was_ready = state.is_ready();
             state.devices = devices;
+            if state.strayed.is_some_and(|device| state.ready(device).is_some()) {
+                state.strayed = None;
+            }
+            if was_ready
+                && !state.is_ready()
+                && let Some(Run { stage: Stage::Going(going), .. }) = &mut state.run
+            {
+                going.to.halt();
+                going.from.halt();
+            }
             if !was_ready && state.is_ready() {
                 return came_back(model);
             }
@@ -794,6 +835,14 @@ fn linked(model: &mut Model, event: Event) -> Vec<Effect> {
                 return leave(model, Ended::There);
             }
         }
+        Event::Left(device) => {
+            if let Some(run) = state.run.as_ref().filter(|run| run.device == device) {
+                // It knows nothing of the sync once it is back.
+                let id = run.id;
+                return heard(model, device, id, Word::Gone);
+            }
+        }
+        Event::Strayed(device) => state.strayed = Some(device),
         Event::Told { from, letter } => {
             // One that cannot be read is of a later version, or of nobody's.
             if let Some((run, word)) = letters::read(&letter) {
@@ -1513,10 +1562,6 @@ pub(super) fn work(work: Work) -> Option<Message> {
         }
         Work::Index(files) => {
             crate::platform::index(&files);
-            None
-        }
-        Work::SaveFolder(folder) => {
-            folder::save(&folder);
             None
         }
         Work::Link(_) | Work::Wait { .. } | Work::Finish => None,
