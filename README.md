@@ -37,8 +37,8 @@
 
 ## Why 618player
 
-- **It is small -** Uses Rust on [Native Shell](https://nsh.dev) (NSH), and the downloads of 0.1.17 are 26 MB for the Windows installer,
-  18 MB for the Linux archive and 17 MB for Android.
+- **It is small -** Uses Rust on [Native Shell](https://nsh.dev) (NSH), and the downloads of 0.2.0 are 28 MB for the Windows installer,
+  20 MB for the Linux archive and 20 MB for Android.
 - **It is local -** You choose the folders, and the library follows what
   changes in them as it happens. No accounts and no streaming.
   What it uses the internet for is [listed below](#what-goes-online).
@@ -103,7 +103,7 @@ There is no account and no server of ours. The app connects for these:
 | Lyrics | Off until you turn it on: a song's title, artist, album and length go to [LRCLIB](https://lrclib.net) when it has no lyrics |
 | Sync | Nothing goes online. Two devices you paired with a six-digit code talk to each other on your own network, through no server |
 | MusicBrainz | Only when you look a song or album up: its title, artist, album, MusicBrainz ids and number of tracks go to [MusicBrainz](https://musicbrainz.org). The cover comes from the [Cover Art Archive](https://coverartarchive.org) |
-| Discord status | Off until you turn it on: Discord gets what plays, and its cover is looked up on iTunes |
+| Discord status | On computers, while Discord runs, unless you turn it off in Settings > Playback: Discord gets what plays, and its cover is looked up on iTunes |
 | Mornye | Only once paired: your searches go to Deezer's catalog, and what you pick goes to your Mornye |
 
 ## Mornye
