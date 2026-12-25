@@ -5,7 +5,9 @@ use nsh_core::desktop::WindowControl;
 use nsh_core::element::desktop::title_bar;
 use nsh_core::prelude::*;
 
+use super::search_offers::{search_offers, Look};
 use super::{BAR_CELL_WIDTH, BAR_ICON_SIZE, TOP_BAR_HEIGHT};
+use crate::app::bar;
 use crate::app::store::store;
 use crate::app::tabs::{Kind, Message as TabMessage};
 use crate::app::Message;
@@ -25,6 +27,11 @@ const SEARCH_WIDTH: f32 = 300.0;
 const SEARCH_PADDING: f32 = 10.0;
 const SEARCH_ICON_GAP: f32 = 6.0;
 const SEARCH_TEXT_SIZE: f32 = 11.0;
+/// What the search offers, in rows as tall as a menu's.
+const OFFERS: Look = Look {
+    row_height: 30.0,
+    text_size: 11.0,
+};
 /// The cell beside the search that shows while this player is in a room.
 const ROOM_WIDTH: f32 = 56.0;
 
@@ -60,13 +67,18 @@ pub(super) fn top_bar() -> impl IntoElement {
     .border_l_1()
     .border_color(border);
 
-    let query = store.select(|model| model.search_query.clone());
+    let query = store.select(|model| bar::text(model).to_owned());
+    let focused = signal(false);
+    let cell = element_ref();
     let search = input()
         .element_ref(&store.search())
         .value(query)
         .on_change(move |text: &str| store.dispatch(Message::SearchChanged(text.to_owned())))
-        .on_submit(move |_: &str| store.leave_search())
-        .placeholder("Search tracks, artists, albums")
+        .on_submit(move |_: &str| store.dispatch(Message::Bar(bar::Message::Left)))
+        .on_focus(move |_: &()| focused.set(true))
+        .on_blur(move |_: &()| focused.set(false))
+        .placeholder("Search, or > for commands")
+        .label("Search")
         .placeholder_color(|| color(tokens::text_faint()))
         .caret_color(|| color(theme().primary))
         .selection_color(|| selection(theme().popover))
@@ -92,6 +104,7 @@ pub(super) fn top_bar() -> impl IntoElement {
         }))
         .child(
             view()
+                .element_ref(&cell)
                 .w(px(SEARCH_WIDTH))
                 .h_full()
                 .flex_row()
@@ -110,6 +123,7 @@ pub(super) fn top_bar() -> impl IntoElement {
                 )
                 .child(search),
         )
+        .child(search_offers(cell, || SEARCH_WIDTH, focused, OFFERS, |_| {}))
         .child(when(in_room, move || {
             view()
                 .w(px(ROOM_WIDTH))

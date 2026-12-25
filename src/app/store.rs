@@ -333,6 +333,13 @@ impl Store {
         self.dispatch(Message::ViewPicked { kind, area });
     }
 
+    /// The offer of the search at this place was taken.
+    pub(super) fn take_offer(&self, at: usize) {
+        self.keyed.replace(Some(Instant::now()));
+        let area = self.area.get();
+        self.dispatch(Message::Bar(super::bar::Message::Taken { at, area }));
+    }
+
     /// The tab whose pane has a bright line.
     pub(super) fn pane_lit(&self) -> Option<Kind> {
         self.pane_lit.get()
@@ -364,13 +371,6 @@ impl Store {
         }
         if self.peek(|model| model.tabs.focus()) != Some(kind) {
             self.dispatch(Message::Tabs(super::tabs::Message::Focus(kind)));
-        }
-    }
-
-    /// Enter in the search field: the focused pane has what it found.
-    pub(super) fn leave_search(&self) {
-        if let Some(kind) = self.peek(|model| model.tabs.focus()) {
-            self.owner.run(|| self.focus_pane(kind));
         }
     }
 

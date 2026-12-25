@@ -60,7 +60,7 @@ use super::{
     hex, unhex, unhex_all, Member, Programme, Reacted, Reactions, Recording, Reply, Requested, Song, Tally,
     HASH_LENGTH, MOST_COVER, MOST_LISTED, MOST_REACTED, SECRET_LENGTH,
 };
-use crate::library::TrackIdentity;
+use crate::library::{Gain, Gains, TrackIdentity};
 
 /// The bytes of a frame's JSON, at most: several times a programme of
 /// names as long as the app tells them, and more than a cover's, which is
@@ -147,6 +147,12 @@ pub(super) enum Frame {
         track: u32,
         size: u64,
         next: bool,
+    },
+    /// How loud a track is, by its host's word: said before its file is
+    /// offered when it is known by then, and again when more is.
+    Gains {
+        track: u32,
+        gains: Gains,
     },
     /// What song the file of a track is, which the host offers next: for
     /// a guest that may have it. No byte of that file is sent unasked.
@@ -294,6 +300,15 @@ impl Frame {
             Self::Offer { track, size, next } => {
                 json!({ "is": "offer", "track": track, "size": size, "next": next })
             }
+            Self::Gains { track, gains } => {
+                let told = |gain: Option<Gain>| gain.map(|Gain { gain, peak }| json!([gain, peak]));
+                json!({
+                    "is": "gains",
+                    "track": track,
+                    "song": told(gains.track),
+                    "album": told(gains.album),
+                })
+            }
             Self::Named { track, song } => json!({
                 "is": "named",
                 "track": track,
@@ -437,6 +452,13 @@ impl Frame {
                 size: number("size")?,
                 next: flag("next")?,
             }),
+            "gains" => Some(Self::Gains {
+                track: track()?,
+                gains: Gains {
+                    track: said.get("song").and_then(read_gain),
+                    album: said.get("album").and_then(read_gain),
+                },
+            }),
             "named" => Some(Self::Named {
                 track: track()?,
                 song: TrackIdentity {
@@ -556,6 +578,16 @@ impl Frame {
             _ => None,
         }
     }
+}
+
+/// How loud a host says a song or its album is: a gain and, when it is
+/// known, a peak.
+fn read_gain(said: &Value) -> Option<Gain> {
+    let number = |index| i32::try_from(said.get(index)?.as_i64()?).ok();
+    Some(Gain {
+        gain: number(0)?,
+        peak: number(1),
+    })
 }
 
 /// The votes a host tells of: none that make no sense.
@@ -914,6 +946,23 @@ mod tests {
                 size: 31_457_280,
                 next: true,
             },
+            Frame::Gains {
+                track: 7,
+                gains: Gains {
+                    track: Some(Gain {
+                        gain: -750,
+                        peak: Some(-11),
+                    }),
+                    album: Some(Gain {
+                        gain: i32::MIN,
+                        peak: None,
+                    }),
+                },
+            },
+            Frame::Gains {
+                track: 8,
+                gains: Gains::default(),
+            },
             Frame::Sum {
                 track: 7,
                 hash: [0x3c; HASH_LENGTH],
@@ -1065,6 +1114,8 @@ mod tests {
             r#"{"is":"own","track":-1}"#,
             r#"{"is":"react","play":1}"#,
             r#"{"is":"vote","play":1}"#,
+            r#"{"is":"gains","song":[1,2]}"#,
+            r#"{"is":"gains","track":-1,"song":[1,2]}"#,
             r#"{"is":"vote","skip":true}"#,
             r#"{"is":"vote","play":1,"skip":1}"#,
             r#"{"is":"react","reactions":[1]}"#,
@@ -1631,6 +1682,26 @@ mod tests {
             panic!("not reactions");
         };
         assert_eq!(by.len(), MOST_REACTED);
+    }
+
+    #[test]
+    fn a_gain_that_is_no_number_is_none_and_costs_the_other_nothing() {
+        let gains = |said: &str| {
+            let said = format!(r#"{{"is":"gains","track":1,{said}}}"#);
+            match Frame::read(said.as_bytes()) {
+                Some(Frame::Gains { track: 1, gains }) => gains,
+                other => panic!("not gains: {other:?}"),
+            }
+        };
+        let quiet = Some(Gain {
+            gain: -300,
+            peak: None,
+        });
+        for song in ["null", "[]", "3", "[1.5,0]", "[\"1\",0]", "[4294967296,0]"] {
+            let read = gains(&format!(r#""song":{song},"album":[-300,null]"#));
+            assert_eq!((read.track, read.album), (None, quiet), "{song}");
+        }
+        assert_eq!(gains(r#""song":[-300,"loud"]"#).track, quiet);
     }
 
     #[test]

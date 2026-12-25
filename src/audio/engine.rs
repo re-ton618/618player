@@ -1860,6 +1860,9 @@ impl Session {
                         let converter = self.converter.as_mut();
                         if let Some(converter) = converter.filter(|held| held.pending() > 0) {
                             converter.finish(&mut self.queued);
+                            if self.trimmed {
+                                bound(&mut self.queued);
+                            }
                             self.fed += (self.queued.len() / format.channels) as u64;
                             continue;
                         }
@@ -1907,6 +1910,10 @@ impl Session {
                     if level != 0 {
                         let factor = super::factor(level);
                         samples.iter_mut().for_each(|sample| *sample *= factor);
+                    }
+                    // And before what is no sound can get into it.
+                    if self.trimmed {
+                        bound(samples);
                     }
                     if let Some(converter) = &mut self.converter {
                         let before = self.queued.len();
@@ -1982,7 +1989,23 @@ impl Session {
                     self.hold_back(format);
                 }
             }
+            // What the converter made of it may be over again.
+            if self.trimmed {
+                bound(&mut self.queued);
+            }
             self.fed += (self.queued.len() / format.channels) as u64;
+        }
+    }
+}
+
+/// Holds what a room plays to full scale, and what is no number to
+/// silence. The volume is applied behind this: whatever a host says of how
+/// loud its files are, and whatever is in them, none is louder than the
+/// user has it. Anything else is left as it is, to the bit.
+fn bound(samples: &mut [f32]) {
+    for sample in samples {
+        if !(-1.0..=1.0).contains(sample) {
+            *sample = if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 };
         }
     }
 }
@@ -3138,6 +3161,90 @@ pub(super) mod tests {
         held.set_level(1, -600);
         assert!(!held.stale);
         assert_eq!(held.level, -600);
+    }
+
+    /// A file of 32-bit float samples, as they are.
+    fn float_wav(path: &Path, rate: u32, samples: &[f32]) {
+        let bytes = u32::try_from(samples.len() * 4).unwrap();
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&3_u16.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 4).to_le_bytes());
+        wav.extend_from_slice(&4_u16.to_le_bytes());
+        wav.extend_from_slice(&32_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&bytes.to_le_bytes());
+        for sample in samples {
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(path, wav).unwrap();
+    }
+
+    #[test]
+    fn whatever_a_room_plays_stays_within_full_scale_and_the_users_own_songs_are_as_they_are() {
+        let folder = tempfile::tempdir().unwrap();
+        // The file at `path` as a room's, in an output of `rate`: what is
+        // heard of it.
+        let in_a_room = |path: &Path, level: i32, rate: u32| {
+            let format = Format { rate, channels: 1 };
+            let (feed, mut source) = Feed::new(format);
+            let mut session = Session::new(1, Decoder::open(path).unwrap(), feed);
+            session.level = level;
+            session.hold(Duration::ZERO, format);
+            session.release(session.fed as f64, format);
+            let heard = play_out(&mut session, &mut source, format).0;
+            heard[frames_of(SILENCE, format) as usize..].to_vec()
+        };
+        let tone = |at: usize| (at as f32 * 0.05).sin();
+
+        // Far beyond full scale, square, and in places no sound at all.
+        let wild: Vec<f32> = (0..RATE as usize)
+            .map(|at| match at % 1_000 {
+                100 => f32::NAN,
+                200 => f32::INFINITY,
+                300 => f32::NEG_INFINITY,
+                400 => f32::MAX,
+                _ if tone(at) < 0.0 => -40.0,
+                _ => 40.0,
+            })
+            .collect();
+        let path = folder.path().join("wild.wav");
+        float_wav(&path, RATE, &wild);
+        for (level, rate) in [(0, RATE), (3_000, RATE), (-600, RATE), (0, 48_000), (3_000, 48_000)] {
+            let heard = in_a_room(&path, level, rate);
+            assert!(heard.len() > rate as usize * 9 / 10);
+            let over = heard.iter().find(|sample| !(-1.0..=1.0).contains(*sample));
+            assert_eq!(over, None, "at {level} in {rate}");
+        }
+        // A loud song a false peak has made louder yet, too.
+        let loud: Vec<f32> = (0..RATE as usize).map(|at| tone(at) * 0.99).collect();
+        let path = folder.path().join("loud.wav");
+        float_wav(&path, RATE, &loud);
+        assert!(in_a_room(&path, 3_000, RATE).iter().all(|sample| sample.abs() <= 1.0));
+
+        // What is within it is what the converter makes of the file, once it
+        // has faded in.
+        let tame: Vec<f32> = (0..RATE as usize).map(|at| tone(at) * 0.5).collect();
+        let path = folder.path().join("tame.wav");
+        float_wav(&path, RATE, &tame);
+        let format = Format { rate: RATE, channels: 1 };
+        let mut converter = Converter::trimmed(format, format).unwrap();
+        let mut expected = Vec::new();
+        converter.push(&tame, &mut expected);
+        converter.finish(&mut expected);
+        let fade = frames_of(FADE, format) as usize;
+        assert_equal(&in_a_room(&path, 0, RATE)[fade..], &expected[fade..]);
+
+        // And the user's own go as they are, whatever is in them.
+        let path = folder.path().join("own.wav");
+        let own: Vec<f32> = tame.iter().map(|sample| sample * 5.0).collect();
+        float_wav(&path, RATE, &own);
+        assert_equal(&played(&path, 0, RATE, 1), &own);
     }
 
     #[test]
