@@ -90,15 +90,17 @@ pub(super) fn read_tagged<R: Read + Seek>(
     Ok(tagged)
 }
 
-/// Every value `tag` has under `key`, as a track keeps them.
+/// The values `tag` has under `key`, as a track keeps them.
 pub(super) fn every(tag: &Tag, key: ItemKey) -> Option<String> {
-    values::joined(tag.get_strings(&key))
+    values::taken(tag.get_strings(&key))
 }
 
 /// Who `tag` says the track is by, as shown and, where that does not list
 /// them, one by one. Of a file that lists its artists beside a credit
 /// ("A feat. B" by A and B), the list tells them apart; several values of
-/// the credit itself are artists as well.
+/// the credit itself are artists as well. A list of one tells nothing
+/// apart: some programs write all of them as one text, with a `/` between
+/// them, which is no artist's name.
 pub(super) fn artists(tag: &Tag) -> (Option<String>, Option<String>) {
     let credit = every(tag, ItemKey::TrackArtist);
     let Some(listed) = every(tag, ItemKey::TrackArtists) else {
@@ -107,8 +109,12 @@ pub(super) fn artists(tag: &Tag) -> (Option<String>, Option<String>) {
     let Some(credit) = credit else {
         return (Some(listed), None);
     };
-    let several = (values::split(&credit).count() > 1).then_some(credit.as_str());
-    let all = values::joined([listed.as_str()].into_iter().chain(several));
+    let is_several = |text: &str| values::split(text).nth(1).is_some();
+    if !is_several(&listed) {
+        return (Some(credit), None);
+    }
+    let several = is_several(&credit).then_some(credit.as_str());
+    let all = values::taken([listed.as_str()].into_iter().chain(several));
     let all = all.filter(|all| *all != credit);
     (Some(credit), all)
 }
@@ -118,7 +124,7 @@ pub(super) fn artists(tag: &Tag) -> (Option<String>, Option<String>) {
 fn album_artists(tag: &Tag) -> (Option<String>, Option<String>) {
     let first = tag.get_string(&ItemKey::AlbumArtist).and_then(clean);
     let all = every(tag, ItemKey::AlbumArtist);
-    let told = values::joined(first.as_deref());
+    let told = values::taken(first.as_deref());
     (first, all.filter(|all| Some(all) != told.as_ref()))
 }
 
@@ -247,6 +253,26 @@ pub(super) mod tests {
         assert_eq!(decibels(" 0.988553 "), Some(0.988553));
         assert_eq!(decibels("loud"), None);
         assert_eq!(decibels("NaN"), None);
+    }
+
+    #[test]
+    fn a_list_of_artists_that_is_one_text_does_not_stand_for_the_credit() {
+        let of = |credit: &[&str], listed: &[&str]| {
+            let mut tag = Tag::new(TagType::VorbisComments);
+            let credit = credit.iter().map(|&artist| (ItemKey::TrackArtist, artist));
+            let listed = listed.iter().map(|&artist| (ItemKey::TrackArtists, artist));
+            for (key, artist) in credit.chain(listed) {
+                tag.push(TagItem::new(key, ItemValue::Text(artist.to_owned())));
+            }
+            artists(&tag)
+        };
+        let some = |text: &str| Some(text.to_owned());
+        let credit = "Daft Punk feat. Pharrell Williams";
+        assert_eq!(of(&[credit], &["Daft Punk/Pharrell Williams"]), (some(credit), None));
+        let both = some("Daft Punk; Pharrell Williams");
+        assert_eq!(of(&[credit], &["Daft Punk", "Pharrell Williams"]), (some(credit), both.clone()));
+        assert_eq!(of(&["Daft Punk", "Pharrell Williams"], &["Daft Punk"]), (both, None));
+        assert_eq!(of(&[], &["Daft Punk"]), (some("Daft Punk"), None));
     }
 
     #[test]

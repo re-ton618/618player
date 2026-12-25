@@ -597,8 +597,11 @@ fn genres<'a>(songs: &[Song<'a>], kept: &'a [Mix]) -> Vec<(&'a str, Vec<usize>)>
                 songs: Vec::new(),
                 plays: 0,
             });
-            genre.songs.push(place);
-            genre.plays += song.heard.plays;
+            // Named twice, the song is of it once.
+            if genre.songs.last() != Some(&place) {
+                genre.songs.push(place);
+                genre.plays += song.heard.plays;
+            }
         }
     }
     let mut chosen = Vec::with_capacity(GENRE_MIXES);
@@ -776,8 +779,10 @@ fn draw(
                 artists.get(artist).is_some_and(|&songs| songs >= MOST_OF_AN_ARTIST)
             }) || (!track.album_identity().is_empty() && *album >= MOST_OF_AN_ALBUM);
             if !full {
-                for artist in by() {
-                    *artists.entry(artist).or_default() += 1;
+                for (at, artist) in by().enumerate() {
+                    if !by().take(at).any(|before| before == artist) {
+                        *artists.entry(artist).or_default() += 1;
+                    }
                 }
                 *album += 1;
                 picked.push(place);

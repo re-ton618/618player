@@ -349,7 +349,10 @@ impl Tallies {
                     ..Tally::default()
                 });
             }
-            self.credits.push(index);
+            // Named twice, they are on the song once.
+            if !self.credits[credited..].contains(&index) {
+                self.credits.push(index);
+            }
         }
         let album = names.album.as_ref().map(|(album, by)| {
             let key = (
@@ -918,7 +921,8 @@ mod tests {
     fn a_song_of_two_artists_counts_whole_for_each_and_once_in_the_totals() {
         let mut tracks = library();
         let shared = tracks.get_mut(&4).unwrap();
-        shared.artist = Some("Cy; Ada".to_owned());
+        // As a row from before every value was read may repeat one.
+        shared.artist = Some("Cy; Ada; ada".to_owned());
         let listens = vec![
             // Ada was heard before the week, on a song of her own.
             listen(1, at(6, 5, 12, 0), 10, ListenEnd::Finished),
@@ -941,7 +945,7 @@ mod tests {
         assert_eq!(artists, [("Ada", 9, 2), ("Cy", 6, 1)]);
         assert_eq!(report.artists, 2);
         // The song itself is shown by both; its album is the first one's.
-        assert_eq!(report.top_tracks[0].detail.as_deref(), Some("Cy; Ada"));
+        assert_eq!(report.top_tracks[0].detail.as_deref(), Some("Cy; Ada; ada"));
         assert_eq!(report.top_albums[0].detail.as_deref(), Some("Cy"));
         assert_eq!(report.new_artists, 1);
     }

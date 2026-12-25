@@ -243,7 +243,7 @@ fn lyrics_lookups(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
-/// Every value of a tag that has several (`super::values`): the artists
+/// Step 9: every value of a tag that has several (`super::values`): the artists
 /// and album artists of a track where its `artist` and `album_artist` do
 /// not list them. The `artist` and the `genre` of a track list every
 /// value from here on. Tracks that were read before are read once more

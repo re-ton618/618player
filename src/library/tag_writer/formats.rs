@@ -4,14 +4,20 @@
 //! another kind, so what this names no field of comes back as it was read.
 //!
 //! The tag edited is the one the player reads (`metadata.rs`): the file's
-//! main one. An older tag beside it (ID3v1, a RIFF INFO list, AIFF text
-//! chunks) is not written; where it is all a file has, the ID3v2 tag this
-//! makes starts with what that one says, so that nothing the player
+//! main one. An older tag beside it (ID3v1, APE, a RIFF INFO list, AIFF
+//! text chunks) is not written; where it is all a file has, the ID3v2 tag
+//! this makes starts with what that one says, so that nothing the player
 //! showed is lost to it.
+//!
+//! The order of what is left alone is kept, and so is that of a field's
+//! values: the first album artist tells the album, and the first picture
+//! is the one shown. Lofty's own `remove`s swap what they pass over, so
+//! nothing is taken out with them.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, Seek};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use lofty::aac::AacFile;
@@ -31,7 +37,7 @@ use lofty::ogg::{OggPictureStorage, OpusFile, VorbisComments, VorbisFile};
 use lofty::picture::{MimeType, Picture, PictureInformation, PictureType};
 use lofty::probe::Probe;
 use lofty::tag::items::Timestamp;
-use lofty::tag::{Tag, TagExt};
+use lofty::tag::{ItemKey, Tag, TagExt};
 use lofty::TextEncoding;
 use sha2::{Digest, Sha256};
 
@@ -42,6 +48,12 @@ use crate::library::values::{self, BETWEEN};
 /// What lists the artists of a credit one by one, beside the credit: a
 /// comment, a user text frame or a free-form atom, in any case.
 const LISTED_ARTISTS: &str = "ARTISTS";
+/// Whose that free-form atom is: another program's own is not read.
+const ITUNES: &str = "com.apple.iTunes";
+/// What the genres' frame goes by while Lofty writes it into an ID3v2.3
+/// tag: under its own name they are put in another form, one that has no
+/// place for the nulls some programs part them by.
+const GENRE_STAND_IN: &str = "T618";
 /// The ID3v2.4 frames an ID3v2.3 tag is written without.
 const NOT_IN_V3: [&str; 14] = [
     "ASPI", "EQU2", "RVA2", "SEEK", "SIGN", "TDEN", "TDRL", "TDTG", "TMOO", "TPRO", "TSOA", "TSOP",
@@ -125,7 +137,12 @@ fn read(path: &Path, kind: Kind, mode: ParsingMode) -> Result<Loaded, LoftyError
         Kind::Mpeg => {
             let file = MpegFile::read_from(&mut reader, options)?;
             let beside = format!("{:?} {:?}", file.id3v1(), file.ape());
-            let seed = file.id3v1().cloned().map(Tag::from);
+            // The first the player would read, were there no ID3v2 tag.
+            let seed = file
+                .id3v1()
+                .cloned()
+                .map(Tag::from)
+                .or_else(|| file.ape().cloned().map(Tag::from));
             id3(file.id3v2().cloned(), seed, beside)
         }
         Kind::Aac => {
@@ -165,8 +182,47 @@ fn read(path: &Path, kind: Kind, mode: ParsingMode) -> Result<Loaded, LoftyError
 /// The ID3v2 tag of a file: the one it has, else a new one that starts
 /// with what its older tag says, which stays in the file as it is.
 fn id3(tag: Option<Id3v2Tag>, older: Option<Tag>, beside: String) -> Loaded {
-    let tag = tag.unwrap_or_else(|| older.map(Id3v2Tag::from).unwrap_or_default());
+    let tag = tag.unwrap_or_else(|| older.map(upgraded).unwrap_or_default());
     Loaded::Id3 { tag, beside }
+}
+
+/// An older tag as an ID3v2.4 one. Its year is that tag's date, which is
+/// where an edit looks for it.
+fn upgraded(mut older: Tag) -> Id3v2Tag {
+    let year = older.get_string(&ItemKey::Year).map(str::to_owned);
+    let mut tag = match year {
+        Some(year) if date_in(&year).is_some() => {
+            older.remove_key(&ItemKey::Year);
+            let mut tag = Id3v2Tag::from(older);
+            if tag.get(&frame_id("TDRC")).is_none() {
+                set_timestamp(&mut tag, date_in(&year));
+            }
+            tag
+        }
+        _ => Id3v2Tag::from(older),
+    };
+    // What a tag has none of the player reads as none, not as blank.
+    tag.retain(|frame| !matches!(frame, Frame::Text(text) if text.value.trim().is_empty()));
+    tag
+}
+
+/// The date `text` starts with, a year at least.
+fn date_in(text: &str) -> Option<Timestamp> {
+    let mut parts = text.trim().splitn(3, '-');
+    let year = parts.next().filter(|year| year.len() == 4)?;
+    let mut small = |most: u8| {
+        let number: u8 = parts.next()?.get(..2)?.parse().ok()?;
+        (1..=most).contains(&number).then_some(number)
+    };
+    let year = year.parse().ok().filter(|&year: &u16| year > 0)?;
+    let month = small(12);
+    let day = month.and_then(|_| small(31));
+    Some(Timestamp {
+        year,
+        month,
+        day,
+        ..Timestamp::default()
+    })
 }
 
 impl Loaded {
@@ -203,12 +259,21 @@ impl Loaded {
     }
 
     /// Everything the tags say, in a form two readings of the same tags
-    /// agree on whatever order and text encoding they are written in.
+    /// agree on whatever text encoding they are written in, and whatever
+    /// order what goes by different names comes in. What goes by one name
+    /// is told with its place among those.
     pub(super) fn snapshot(&self) -> Vec<String> {
+        let mut places = Places::default();
         let mut said = match self {
             Self::Id3 { tag, beside } => {
                 let mut said = vec![format!("flags {:?}", tag.flags()), format!("beside {beside}")];
-                said.extend(tag.into_iter().map(frame_said));
+                said.extend(tag.into_iter().map(|frame| {
+                    let place = places.next(match frame {
+                        Frame::UserText(text) => format!("TXXX {}", text.description),
+                        frame => frame.id_str().to_owned(),
+                    });
+                    format!("{place} {}", frame_said(frame))
+                }));
                 said
             }
             Self::Flac(file) => {
@@ -216,17 +281,22 @@ impl Loaded {
                 // A FLAC file is written no block of comments that hold
                 // nothing: the name of what made it, which is all such a
                 // block says, is no tag.
-                if let Some(comments) = file.vorbis_comments()
-                    && comments.items().next().is_some()
-                {
-                    said.extend(comments_said(comments));
-                } else if let Some(comments) = file.vorbis_comments() {
-                    said.extend(comments.pictures().iter().map(picture_said));
+                if let Some(comments) = file.vorbis_comments() {
+                    if comments.items().next().is_some() {
+                        said.extend(comments_said(comments, &mut places));
+                    }
+                    // In the order they are written in, those among the
+                    // comments first.
+                    said.extend(pictures_said(comments.pictures(), &mut places));
                 }
-                said.extend(file.pictures().iter().map(picture_said));
+                said.extend(pictures_said(file.pictures(), &mut places));
                 said
             }
-            Self::Ogg(comments) => comments_said(comments),
+            Self::Ogg(comments) => {
+                let mut said = comments_said(comments, &mut places);
+                said.extend(pictures_said(comments.pictures(), &mut places));
+                said
+            }
             Self::Mp4(ilst) => ilst
                 .into_iter()
                 .map(|atom| {
@@ -237,7 +307,8 @@ impl Loaded {
                             _ => None,
                         })
                         .collect();
-                    format!("{atom:?} {pictures:?}")
+                    let place = places.next(format!("{:?}", atom.ident()));
+                    format!("{place} {atom:?} {pictures:?}")
                 })
                 .collect(),
         };
@@ -397,31 +468,93 @@ impl Loaded {
             ),
             Self::Flac(file) => {
                 if let Some(comments) = file.vorbis_comments_mut() {
-                    comments.remove(LISTED_ARTISTS).for_each(drop);
+                    set_comment(comments, &[LISTED_ARTISTS], None);
                 }
             }
-            Self::Ogg(comments) => comments.remove(LISTED_ARTISTS).for_each(drop),
-            Self::Mp4(ilst) => ilst.retain(
-                |atom| !matches!(atom.ident(), AtomIdent::Freeform { name, .. } if listed(name)),
-            ),
+            Self::Ogg(comments) => set_comment(comments, &[LISTED_ARTISTS], None),
+            Self::Mp4(ilst) => ilst.retain(|atom| {
+                !matches!(
+                    atom.ident(),
+                    AtomIdent::Freeform { mean, name }
+                        if mean.eq_ignore_ascii_case(ITUNES) && listed(name)
+                )
+            }),
         }
     }
 
     /// Writes the tags into `file`, a copy of the file they were read
-    /// from.
-    pub(super) fn save(&self, file: &mut Rewrite<'_>) -> Result<(), LoftyError> {
+    /// from. They are not to be asked for anything after.
+    pub(super) fn save(&mut self, file: &mut Rewrite<'_>) -> Result<(), LoftyError> {
         file.rewind()?;
         let options = WriteOptions::default();
         match self {
-            Self::Id3 { tag, .. } => {
+            Self::Id3 { tag, .. } if tag.original_version() == Id3v2Version::V3 => {
                 let mut options = options;
-                let options = options.use_id3v23(tag.original_version() == Id3v2Version::V3);
-                tag.save_to(file, options)
+                let options = options.use_id3v23(true);
+                // A checksum in the tag is of what Lofty wrote: nothing is
+                // renamed under it.
+                let genre = match tag.get(&frame_id("TCON")) {
+                    Some(Frame::Text(genre)) if !tag.flags().crc => genre.clone(),
+                    _ => return tag.save_to(file, options),
+                };
+                set_text(tag, "TCON", None);
+                let mut stand_in = TextInformationFrame::new(
+                    frame_id(GENRE_STAND_IN),
+                    genre.encoding,
+                    genre.value.clone(),
+                );
+                stand_in.set_flags(genre.flags());
+                let length = stand_in.as_bytes(true).len();
+                tag.insert(Frame::Text(stand_in));
+                tag.save_to(file, options)?;
+                name_genre(file, length)?;
+                Ok(())
             }
+            Self::Id3 { tag, .. } => tag.save_to(file, options),
             Self::Flac(flac) => flac.save_to(file, options),
             Self::Ogg(comments) => comments.save_to(file, options),
             Self::Mp4(ilst) => ilst.save_to(file, options),
         }
+    }
+}
+
+/// Gives the genres' frame its own name back in `file`, where it was
+/// written under [`GENRE_STAND_IN`] with `length` bytes in it.
+fn name_genre(file: &mut Rewrite<'_>, length: usize) -> io::Result<()> {
+    let mut wanted = GENRE_STAND_IN.as_bytes().to_vec();
+    wanted.extend(u32::try_from(length).unwrap_or(u32::MAX).to_be_bytes());
+    let mut held: Vec<u8> = Vec::new();
+    // Where in the file what is held starts.
+    let mut start = 0_u64;
+    let mut buffer = vec![0; 64 * 1024];
+    file.rewind()?;
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            return Err(io::Error::other("the genre is not where it was written"));
+        }
+        held.extend(&buffer[..count]);
+        if let Some(at) = held.windows(wanted.len()).position(|bytes| bytes == wanted) {
+            file.seek(SeekFrom::Start(start + at as u64))?;
+            return file.write_all(b"TCON");
+        }
+        // It may have begun at the end of this.
+        let passed = held.len().saturating_sub(wanted.len() - 1);
+        held.drain(..passed);
+        start += passed as u64;
+    }
+}
+
+/// The places of what goes by one name, as they are come by.
+#[derive(Default)]
+struct Places(HashMap<String, usize>);
+
+impl Places {
+    /// The next place of `name`, as a snapshot says it.
+    fn next(&mut self, name: String) -> String {
+        let place = self.0.entry(name.clone()).or_default();
+        *place += 1;
+        format!("{name}#{place}")
     }
 }
 
@@ -472,8 +605,17 @@ fn picture_of(cover: &Cover, kind: PictureType) -> (Picture, PictureInformation)
     (picture, information)
 }
 
-fn picture_said((picture, information): &(Picture, PictureInformation)) -> String {
-    format!("{picture:?} {information:?} {}", hash(picture.data()))
+fn pictures_said(
+    pictures: &[(Picture, PictureInformation)],
+    places: &mut Places,
+) -> Vec<String> {
+    pictures
+        .iter()
+        .map(|(picture, information)| {
+            let place = places.next("picture".to_owned());
+            format!("{place} {picture:?} {information:?} {}", hash(picture.data()))
+        })
+        .collect()
 }
 
 // ID3v2.
@@ -550,7 +692,7 @@ fn encoding(tag: &Id3v2Tag) -> TextEncoding {
 
 fn set_text(tag: &mut Id3v2Tag, id: &'static str, value: Option<String>) {
     let encoding = encoding(tag);
-    tag.remove(&frame_id(id)).for_each(drop);
+    tag.retain(|frame| frame.id_str() != id);
     if let Some(value) = value {
         let frame = TextInformationFrame::new(frame_id(id), encoding, value);
         tag.insert(Frame::Text(frame));
@@ -573,9 +715,7 @@ fn frame_values(tag: &Id3v2Tag, text: &str) -> String {
 fn set_timestamp(tag: &mut Id3v2Tag, timestamp: Option<Timestamp>) {
     let encoding = encoding(tag);
     // What an ID3v2.3 tag has in its place, were it left unread.
-    for id in ["TDRC", "TYER", "TDAT", "TIME"] {
-        tag.remove(&frame_id(id)).for_each(drop);
-    }
+    tag.retain(|frame| !["TDRC", "TYER", "TDAT", "TIME"].contains(&frame.id_str()));
     if let Some(timestamp) = timestamp {
         let frame = TimestampFrame::new(frame_id("TDRC"), encoding, timestamp);
         tag.insert(Frame::Timestamp(frame));
@@ -601,16 +741,6 @@ fn apply_id3(tag: &mut Id3v2Tag, edit: &Edit) -> Result<(), String> {
             Change::Set(value) => set_text(tag, id, Some(value.clone())),
             Change::Clear => set_text(tag, id, None),
         }
-    }
-    // Genres with a null between them in an ID3v2.3 tag, as some write
-    // them, are not written back as such (Lofty puts all but the last in
-    // brackets): they are written as this writes them.
-    if tag.original_version() == Id3v2Version::V3
-        && let Some(Frame::Text(frame)) = tag.get(&frame_id("TCON"))
-        && frame.value.contains('\0')
-    {
-        let value = frame_values(tag, &frame.value);
-        set_text(tag, "TCON", Some(value));
     }
     match edit.date {
         Change::Keep => {}
@@ -681,10 +811,13 @@ fn apply_id3(tag: &mut Id3v2Tag, edit: &Edit) -> Result<(), String> {
 
 // Vorbis comments.
 
-fn comments_said(comments: &VorbisComments) -> Vec<String> {
+/// The comments but for the pictures among them, each with its place
+/// among those of its key, which is one in any case.
+fn comments_said(comments: &VorbisComments, places: &mut Places) -> Vec<String> {
     let mut said = vec![format!("vendor {}", comments.vendor())];
-    said.extend(comments.items().map(|(key, value)| format!("{key}={value}")));
-    said.extend(comments.pictures().iter().map(picture_said));
+    said.extend(comments.items().map(|(key, value)| {
+        format!("{} {key}={value}", places.next(key.to_ascii_uppercase()))
+    }));
     said
 }
 
@@ -738,24 +871,23 @@ fn comment_tags(comments: &VorbisComments) -> Tags {
 
 /// Has `comments` say `values`, a comment each, or nothing, under the one
 /// of `keys` they used first, else the first; no other of them is left to
-/// say otherwise.
+/// say otherwise. They come where the first of those was, else last, and
+/// every other comment stays where it is among the others.
 fn set_comment(
     comments: &mut VorbisComments,
     keys: &[&str],
     values: impl IntoIterator<Item = String>,
 ) {
+    let named = |used: &str| keys.iter().any(|key| key.eq_ignore_ascii_case(used));
+    let mut items: Vec<(String, String)> = comments.take_items().collect();
+    let first = items.iter().position(|(key, _)| named(key));
     // The key as the file spells it, which may be in small letters.
-    let used = comments
-        .items()
-        .map(|(key, _)| key)
-        .find(|used| keys.iter().any(|key| key.eq_ignore_ascii_case(used)))
-        .unwrap_or(keys[0])
-        .to_owned();
-    for key in keys {
-        comments.remove(key).for_each(drop);
-    }
-    for value in values {
-        comments.push(used.clone(), value);
+    let used = first.map_or(keys[0], |at| &items[at].0).to_owned();
+    items.retain(|(key, _)| !named(key));
+    let at = first.unwrap_or(items.len());
+    items.splice(at..at, values.into_iter().map(|value| (used.clone(), value)));
+    for (key, value) in items {
+        comments.push(key, value);
     }
 }
 
@@ -784,14 +916,8 @@ fn apply_comments(comments: &mut VorbisComments, edit: &Edit) {
         // A date is a DATE, whatever said the year before: spelled as
         // the file spells it.
         Change::Set(date) => {
-            let used = comments
-                .items()
-                .map(|(key, _)| key)
-                .find(|used| used.eq_ignore_ascii_case(DATES[0]))
-                .unwrap_or(DATES[0])
-                .to_owned();
-            set_comment(comments, &DATES, None);
-            comments.push(used, date.to_string());
+            set_comment(comments, &DATES[1..], None);
+            set_comment(comments, &DATES[..1], Some(date.to_string()));
         }
         Change::Clear => set_comment(comments, &DATES, None),
     }
@@ -828,6 +954,14 @@ fn atom_pair(ilst: &Ilst, ident: &[u8; 4]) -> (Option<u16>, Option<u16>) {
     (read(2), read(4))
 }
 
+/// Has `ilst` hold `atom` in the place of whatever it has of `ident`.
+fn set_atom(ilst: &mut Ilst, ident: &AtomIdent<'_>, atom: Option<Atom<'static>>) {
+    ilst.retain(|other| other.ident() != ident);
+    if let Some(atom) = atom {
+        ilst.insert(atom);
+    }
+}
+
 fn apply_mp4(ilst: &mut Ilst, edit: &Edit) -> Result<(), String> {
     let texts: [(&[u8; 4], Change<String>, bool); 7] = [
         (b"\xa9nam", edit.title.clone(), false),
@@ -853,12 +987,13 @@ fn apply_mp4(ilst: &mut Ilst, edit: &Edit) -> Result<(), String> {
             Change::Set(value) if several => {
                 let values = values::distinct([value.as_str()]);
                 let data = values.into_iter().map(|value| AtomData::UTF8(value.to_owned()));
-                if let Some(atom) = Atom::from_collection(ident, data.collect()) {
-                    ilst.replace_atom(atom);
-                }
+                set_atom(ilst, &ident, Atom::from_collection(ident.clone(), data.collect()));
             }
-            Change::Set(value) => ilst.replace_atom(Atom::new(ident, AtomData::UTF8(value))),
-            Change::Clear => ilst.remove(&ident).for_each(drop),
+            Change::Set(value) => {
+                let atom = Atom::new(ident.clone(), AtomData::UTF8(value));
+                set_atom(ilst, &ident, Some(atom));
+            }
+            Change::Clear => set_atom(ilst, &ident, None),
         }
     }
     let pairs: [AtomPair<'_>; 2] = [
@@ -884,8 +1019,8 @@ fn apply_mp4(ilst: &mut Ilst, edit: &Edit) -> Result<(), String> {
             Some(AtomData::Unknown { data, .. }) if data.len() >= 6 => data.clone(),
             _ => vec![0; length],
         };
-        ilst.remove(&ident).for_each(drop);
         if number == 0 && total == 0 {
+            set_atom(ilst, &ident, None);
             continue;
         }
         data[2..4].copy_from_slice(&number.to_be_bytes());
@@ -894,7 +1029,7 @@ fn apply_mp4(ilst: &mut Ilst, edit: &Edit) -> Result<(), String> {
             code: DataType::Reserved,
             data,
         };
-        ilst.replace_atom(Atom::new(ident, data));
+        set_atom(ilst, &ident, Some(Atom::new(ident.clone(), data)));
     }
     match &edit.cover {
         Change::Keep => {}

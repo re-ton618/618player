@@ -240,12 +240,19 @@ pub(super) struct Summary {
     pub(super) cover: Source,
 }
 
+/// The choices who a track credits is read by.
+type Read = (Credits, bool);
+
 #[derive(Clone, Default)]
 pub(super) struct State {
     pub(super) preferences: Preferences,
     /// The artists the tab shows: those the search finds, in the order the
     /// user chose. None while they are behind.
     tiles: Vec<Tile>,
+    /// Everyone the tracks credit, read as the tiles were last made, and
+    /// how: a search is of these, and does not read every credit again.
+    /// None once the tracks differ.
+    credited: Option<(Read, Vec<Credited>)>,
     /// The tiles are behind the tracks, the search or the choices: they are
     /// made when the tab shows ([`Self::list`]).
     stale: bool,
@@ -277,6 +284,7 @@ impl State {
     /// tiles and the summary were made of.
     pub(super) fn tracks_changed(&mut self) {
         self.mark_stale();
+        self.credited = None;
         self.stale_summary = self.opened.is_some();
     }
 
@@ -316,8 +324,14 @@ impl State {
     /// that `query` finds (by name, or by any of their songs), in the order
     /// the user chose.
     pub(super) fn list(&mut self, tracks: &[Track], query: &str) {
-        let credited = credited(tracks, &Crediting::of(&self.preferences));
-        self.tiles = tiles(credited, tracks, query, self.preferences.order);
+        let read = (self.preferences.credits, self.preferences.album_artists);
+        let (_, found) = match self.credited.take().filter(|(was, _)| *was == read) {
+            Some(credited) => self.credited.insert(credited),
+            None => self
+                .credited
+                .insert((read, credited(tracks, &Crediting::of(&self.preferences)))),
+        };
+        self.tiles = tiles(found, tracks, query, self.preferences.order);
         self.stale = false;
     }
 
@@ -400,10 +414,9 @@ impl Summary {
 }
 
 /// The tiles of those of `credited` that `query` finds, by any of their
-/// songs among `tracks`, in `order`. The name of each is in the tags of
-/// its songs, so what finds that finds them.
+/// songs among `tracks` or by their name, in `order`.
 pub(super) fn tiles(
-    credited: Vec<Credited<'_>>,
+    credited: &[Credited],
     tracks: &[Track],
     query: &str,
     order: Order,
@@ -420,14 +433,14 @@ pub(super) fn tiles(
     let mut found: Vec<Found> = Vec::new();
     for one in credited {
         let songs: Vec<&Track> = one.positions.iter().map(|&at| &tracks[at]).collect();
-        if !songs.iter().any(|track| search.finds(track)) {
+        if !songs.iter().any(|track| search.finds(track)) && !search.finds_in(&one.name) {
             continue;
         }
         found.push(Found {
             sorted_by: sort_name(&one.key),
             tile: Tile {
-                key: one.key.into(),
-                name: one.name.to_owned().into(),
+                key: one.key.clone().into(),
+                name: one.name.clone().into(),
                 detail: detail(songs.len(), album_count(&songs)).into(),
                 cover: cover(&songs),
             },
@@ -526,18 +539,19 @@ impl Crediting {
 }
 
 /// An artist, as the tracks credit them; or a genre, as they are of it.
-pub(super) struct Credited<'t> {
+#[derive(Debug, Clone)]
+pub(super) struct Credited {
     pub(super) key: String,
     /// How the first of their tracks names them.
-    pub(super) name: &'t str,
+    pub(super) name: String,
     /// Where their present tracks are in the tracks, in its order.
     pub(super) positions: Vec<usize>,
 }
 
 /// Everyone the present tracks among `tracks` credit, in the order they
 /// first come.
-fn credited<'t>(tracks: &'t [Track], crediting: &Crediting) -> Vec<Credited<'t>> {
-    let mut found: Vec<Credited<'t>> = Vec::new();
+fn credited(tracks: &[Track], crediting: &Crediting) -> Vec<Credited> {
+    let mut found: Vec<Credited> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for (position, track) in tracks.iter().enumerate() {
         if !track.present {
@@ -550,7 +564,7 @@ fn credited<'t>(tracks: &'t [Track], crediting: &Crediting) -> Vec<Credited<'t>>
                     index.insert(key.clone(), found.len());
                     found.push(Credited {
                         key,
-                        name,
+                        name: name.to_owned(),
                         positions: Vec::new(),
                     });
                     found.len() - 1

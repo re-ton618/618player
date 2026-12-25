@@ -414,6 +414,8 @@ fn in_library(tracks: &[Track], download: &Download) -> Option<i64> {
                 || by.contains(&artist)
                 || artist.contains(&by)
                 || by.contains(first)
+                // "A feat. B", which the file has as A and B.
+                || track.artists().any(|one| artist.contains(&lower(one)))
         })
         .map(|track| track.id)
 }
@@ -747,6 +749,15 @@ mod tests {
             download("d", "Veridis Quo", Stage::Finalizing, 100),
         ]));
         assert_eq!(state.fetched(), [2]);
+
+        // A credit, whose artists the file has one by one.
+        let mut credited = download("e", "Get Lucky", Stage::Completed, 100);
+        credited.artist = "Daft Punk feat. Pharrell Williams".to_owned();
+        let library = [
+            track(5, "Get Lucky", Some("Somebody; Else")),
+            track(6, "Get Lucky", Some("Pharrell Williams; Daft Punk")),
+        ];
+        assert_eq!(in_library(&library, &credited), Some(6));
 
         // Another Mornye's downloads are not this one's.
         state.pairing_ended(Ok(studio()));

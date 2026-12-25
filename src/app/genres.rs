@@ -92,7 +92,7 @@ impl State {
     /// Makes the tiles of the genres of the present tracks among `tracks`
     /// that `query` finds, by any of their songs, in `order`.
     fn list(&mut self, tracks: &[Track], query: &str, order: artists::Order) {
-        self.tiles = tiles(grouped(tracks), tracks, query, order);
+        self.tiles = tiles(&grouped(tracks), tracks, query, order);
         // No genre is none to be in the order of the others.
         if let Some(at) = self.tiles.iter().position(|tile| tile.key == UNTAGGED) {
             self.tiles[at..].rotate_left(1);
@@ -143,8 +143,8 @@ pub(super) fn is_of(track: &Track, key: &str) -> bool {
 
 /// Every genre of the present tracks among `tracks`, in the order they
 /// first come.
-fn grouped(tracks: &[Track]) -> Vec<Credited<'_>> {
-    let mut found: Vec<Credited<'_>> = Vec::new();
+fn grouped(tracks: &[Track]) -> Vec<Credited> {
+    let mut found: Vec<Credited> = Vec::new();
     // A genre is put in lower case once for each way it is spelled, not
     // once for each song.
     let mut spelled: HashMap<&str, usize> = HashMap::new();
@@ -159,14 +159,17 @@ fn grouped(tracks: &[Track]) -> Vec<Credited<'_>> {
                 let key = genre.to_lowercase();
                 *keys.entry(key.clone()).or_insert_with(|| {
                     found.push(Credited {
-                        name: if key == UNTAGGED { UNTAGGED_NAME } else { genre },
+                        name: if key == UNTAGGED { UNTAGGED_NAME } else { genre }.to_owned(),
                         key,
                         positions: Vec::new(),
                     });
                     found.len() - 1
                 })
             });
-            found[at].positions.push(position);
+            // Named twice, the song is of it once.
+            if found[at].positions.last() != Some(&position) {
+                found[at].positions.push(position);
+            }
         }
     }
     found
@@ -311,6 +314,7 @@ mod tests {
         assert_eq!(found("electro"), ["Électro"]);
         assert_eq!(found("ambient"), ["Ambient", "Rock"]);
         assert_eq!(found("song 4"), ["No genre"]);
+        assert_eq!(found("no genre"), ["No genre"]);
         assert!(found("nothing").is_empty());
         assert_eq!(found("").len(), 4);
     }
