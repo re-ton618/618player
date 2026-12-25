@@ -20,7 +20,7 @@ pub(crate) use menus::{
     bar_menu, menu_choice, menu_divider, menu_line, menu_row, menu_submenu, menu_submenu_showing,
     subject_menu, MenuRows, ROW_HEIGHT as MENU_ROW_HEIGHT, SHOW_IN_FOLDER,
 };
-pub(crate) use panel::{window_panel, PanelFit};
+pub(crate) use panel::{window_panel, window_panel_leaving, PanelFit};
 pub(crate) use progress::{progress_fill, progress_line};
 pub(crate) use rows::{
     accent_button, button, choice, field, label_column_row, section_title, Field,

@@ -17,6 +17,7 @@ use nsh_core::prelude::*;
 use super::ROW_HEIGHT;
 use crate::app::lyrics::{current_line, current_lyrics, Shown};
 use crate::app::room;
+use crate::app::selection::About;
 use crate::app::store::{store, Store};
 use crate::app::view::{current_artwork, current_details, favourite, rating, Details};
 use crate::app::Message;
@@ -300,7 +301,10 @@ fn track_menu(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
         move |entry, _| {
             let (playlist, name) = entry.get_untracked();
             menu_row(name, move || {
-                ask(&|track| Message::AddToPlaylistPressed { playlist, track })
+                ask(&|track| Message::AddToPlaylistPressed {
+                    playlist,
+                    tracks: vec![track],
+                })
             })
             .h(px(MENU_ROW_HEIGHT))
         },
@@ -309,10 +313,11 @@ fn track_menu(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
     // start before a row is chosen, and is not to get its stars.
     .child(dynamic(move || {
         let rows = untracked(|| track.get()).map(|id| {
+            let about = store.peek(|model| About::of_tracks(model, vec![id]));
             [
                 menu_divider().into_element(),
-                favourite(store, id, MENU_ROW_HEIGHT).into_element(),
-                rating(store, id, MENU_ROW_HEIGHT).into_element(),
+                favourite(store, &about, MENU_ROW_HEIGHT).into_element(),
+                rating(store, &about, MENU_ROW_HEIGHT).into_element(),
             ]
         });
         rows.into_iter().flatten().collect::<Vec<_>>()

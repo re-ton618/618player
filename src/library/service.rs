@@ -405,8 +405,8 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<'_, E> {
                 let done = self.cache.add_to_playlist(playlist, &tracks);
                 self.playlists_changed(done);
             }
-            LibraryCommand::RemoveFromPlaylist { playlist, track } => {
-                let done = self.cache.remove_from_playlist(playlist, track);
+            LibraryCommand::RemoveFromPlaylist { playlist, tracks } => {
+                let done = self.cache.remove_from_playlist(playlist, &tracks);
                 self.playlists_changed(done);
             }
             LibraryCommand::RecordListen(listen) => {
@@ -2364,7 +2364,7 @@ mod tests {
         library.until_playlists("added to", &[("Mix", vec![ids[2], ids[0]])]);
         library.send(LibraryCommand::RemoveFromPlaylist {
             playlist: id,
-            track: ids[2],
+            tracks: vec![ids[2]],
         });
         library.send(LibraryCommand::RenamePlaylist {
             playlist: id,

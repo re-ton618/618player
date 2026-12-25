@@ -8,14 +8,16 @@ use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
 use super::columns;
+use super::selected;
 use super::track_menu::track_menu;
 use super::track_rows::{cover, cover_room, has_covers, row_height, Layout};
 use crate::app::dates;
-use crate::app::folders::{self, Message as FoldersMessage};
+use crate::app::folders;
 use crate::app::listing::Listing;
 use crate::app::lists::{Column, Density, List};
 use crate::app::store::{store, Store};
 use crate::app::thumbnails::Source;
+use crate::app::selection::{Item, Message as SelectionMessage, Place, Press};
 use crate::app::Message;
 use crate::library::{Opinion, SortDirection, Track};
 use crate::ui::{caption, Icon};
@@ -28,6 +30,8 @@ const SORT_ICON_SIZE: f32 = 8.0;
 const CELL_TEXT_SIZE: f32 = 12.0;
 const CELL_GAP: f32 = 12.0;
 const HORIZONTAL_PADDING: f32 = 10.0;
+/// Between a column's title and how many rows are selected.
+pub(super) const COUNT_GAP: f32 = 8.0;
 
 /// What a row shows of its track: a cell a column.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -135,7 +139,9 @@ fn folder_or_track(store: Store, folder: FolderRow, layout: Layout, at: Position
 fn header(store: Store, listing: Listing, layout: &Layout) -> View {
     let sort = store.select(move |model| model.sort_of(listing));
     let dates = layout.dates;
-    let column = move |&column: &Column| {
+    let place = Place::Listing(listing);
+    let counted = selected::beside(&layout.columns, dates);
+    let column = move |(index, &column): (usize, &Column)| {
         let (title, by) = (columns::title(column), columns::sort(column));
         let width = columns::width(column, dates);
         let marker = move |direction, icon: Icon| {
@@ -173,7 +179,17 @@ fn header(store: Store, listing: Listing, layout: &Layout) -> View {
         } else {
             content.into_element()
         };
-        width.apply(view().h_full().justify_center().child(title))
+        // How many are selected is said beside it, and is no part of what
+        // sorts.
+        let titled = view().h_full().flex_row().items_center().gap(px(COUNT_GAP));
+        let titled = titled.child(title).when(index == counted, |titled| {
+            // Cut where the column ends, not written over the next.
+            titled
+                .w_full()
+                .overflow_hidden()
+                .children(selected::count(store, place))
+        });
+        width.apply(view().h_full().justify_center().child(titled))
     };
 
     view()
@@ -194,15 +210,17 @@ fn header(store: Store, listing: Listing, layout: &Layout) -> View {
                 .flex_row()
                 .gap(px(CELL_GAP))
                 .px(px(HORIZONTAL_PADDING))
-                .children(layout.columns.iter().map(column).collect::<Vec<_>>()),
+                .children(layout.columns.iter().enumerate().map(column).collect::<Vec<_>>()),
         )
+        .children(selected::done(store, place))
 }
 
 /// A cell of the list: it shows whichever row it is given. A line with
 /// its bottom edge, a detailed one behind its track's cover; the current
-/// track is `card` with accent text. A press plays it; the secondary
+/// track is `card` with accent text, a selected one tinted in the accent. A
+/// press plays it, or selects it ([`crate::app::selection`]); the secondary
 /// button opens its menu ([`track_menu`]). What a room's guest picks a
-/// track from has no menu: a press there picks.
+/// track from has no menu and no selection: a press there picks.
 fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> AnyElement {
     let Layout {
         density,
@@ -251,16 +269,19 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
         columns::width(column, dates).apply(view().h_full().justify_center().child(said))
     };
 
-    // The track the cell shows when it is asked about, not when it was made.
+    let item = move || id().map(|id| Item::Listed(listing, id));
+    let is_selected = selected::is_selected(store, item);
+    // The track the cell shows when it is pressed, not when it was made.
     let pressed = move |event: &PressEvent| {
-        if let Some(id) = row.with_untracked(|row| row.as_ref().map(|row| row.id)) {
-            store.dispatch(match listing {
-                // It may have come up under a folder's double click.
-                Listing::Folder => Message::Folders(FoldersMessage::SongPressed {
-                    track: id,
-                    clicks: event.clicks,
-                }),
-                _ => Message::TrackPressed(listing, id),
+        if let Some(item) = untracked(item) {
+            store.dispatch(match item {
+                Item::Listed(Listing::Request, track) => {
+                    Message::TrackPressed(Listing::Request, track)
+                }
+                _ => Message::Selection(SelectionMessage::Pressed(
+                    item,
+                    Press::with(event),
+                )),
             });
         }
     };
@@ -268,7 +289,8 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
     let cover = cover(store, density, move |model| {
         model.listed_track(listing, at.index()).map(Source::of)
     });
-    // A view rather than a button, whose press does not tell its clicks.
+    // A view rather than a button, whose press tells neither its clicks nor
+    // what is held with it.
     let line = view()
         .role(AccessibilityRole::Button)
         .h(px(row_height(density)))
@@ -277,7 +299,20 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
         .border_color(move || theme().border)
         .transition_colors()
         .style_when(current, |s| s.bg(move || theme().card))
-        .hover(|s| s.bg(move || theme().card))
+        .style_when(move || is_selected.get(), |s| s.bg(move || selected::ground(false)))
+        .hover(move |s| {
+            s.bg(move || {
+                if is_selected.get() {
+                    selected::ground(true)
+                } else {
+                    theme().card
+                }
+            })
+        })
+        .accessibility_state(move || AccessibilityState {
+            selected: is_selected.get(),
+            ..AccessibilityState::default()
+        })
         .active(|s| s.bg(move || theme().border))
         .on_press(pressed)
         .when_some(cover, |line, cover| line.child(cover))
@@ -302,6 +337,5 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
         return line.into_element();
     }
 
-    let in_playlist = listing == Listing::Playlist;
-    track_menu(line, store, in_playlist, id).into_element()
+    track_menu(line, store, item).into_element()
 }

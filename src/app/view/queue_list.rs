@@ -1,12 +1,15 @@
-use nsh_base::{button, theme};
+use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::columns::{self, Width};
+use super::selected;
+use super::track_list::COUNT_GAP;
 use super::track_menu::track_menu;
 use super::track_rows::{cover, cover_room, row_height, Layout};
 use crate::app::dates;
 use crate::app::lists::{Column, List};
 use crate::app::queue::Entry;
+use crate::app::selection::{Item, Message as SelectionMessage, Place, Press};
 use crate::app::store::{store, Store};
 use crate::app::thumbnails::Source;
 use crate::app::Message;
@@ -23,6 +26,8 @@ const CELL_TEXT_SIZE: f32 = 12.0;
 const NUMBER_WIDTH: f32 = 32.0;
 const CELL_GAP: f32 = 12.0;
 const HORIZONTAL_PADDING: f32 = 10.0;
+/// Between a column's title and how many are queued.
+const TITLE_GAP: f32 = 6.0;
 /// The cells that move and remove a row: square to it (a library row,
 /// [`row_height`]), with small glyphs.
 const ACTION_ICON_SIZE: f32 = 10.0;
@@ -42,10 +47,11 @@ struct Row {
     /// The guest of this player's room who asked for it; empty for the
     /// user's own.
     added_by: SharedString,
-    track: i64,
     opinion: Opinion,
     /// The entry that plays, or would.
     current: bool,
+    /// The library knows its track.
+    known: bool,
     /// Its file is there: it will be played rather than stepped over.
     present: bool,
 }
@@ -72,9 +78,9 @@ impl Row {
             number: (index + 1).to_string().into(),
             cells: columns.iter().map(|&column| cell(column).into()).collect(),
             added_by: added_by.unwrap_or_default().to_owned().into(),
-            track: entry.track_id,
             opinion: track.map(|track| track.opinion).unwrap_or_default(),
             current,
+            known: track.is_some(),
             present: track.is_some_and(|track| track.present),
         }
     }
@@ -111,12 +117,14 @@ fn queue(store: Store, layout: Layout) -> View {
             .letter_spacing(AbsoluteLength::from(px(HEADER_LETTER_SPACING)))
             .text_color(move || theme().muted_foreground)
     };
-    // A column's title; the first has how many are queued beside it.
+    // A column's title; the first has how many are queued beside it, and
+    // how many of them are selected goes where there is room.
+    let counted = selected::beside(&layout.columns, layout.dates);
     let column = |(index, &column): (usize, &Column)| {
         let named = view()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(TITLE_GAP))
             .child(title(columns::title(column)))
             .when(index == 0, |named| {
                 named.child(
@@ -127,6 +135,13 @@ fn queue(store: Store, layout: Layout) -> View {
                     .tabular_nums()
                     .text_color(tokens::text_faint),
                 )
+            })
+            .when(index == counted, |named| {
+                let selected = selected::count(store, Place::Queue);
+                named
+                    .w_full()
+                    .overflow_hidden()
+                    .children(selected.map(|count| view().pl(px(COUNT_GAP - TITLE_GAP)).child(count)))
             });
         columns::width(column, layout.dates).apply(view().h_full().justify_center().child(named))
     };
@@ -183,7 +198,8 @@ fn queue(store: Store, layout: Layout) -> View {
             added_by_cell().child(title("ADDED BY"))
         }))
         .child(order)
-        .child(clear);
+        .child(clear)
+        .children(selected::done(store, Place::Queue));
 
     let list = list(
         move || count.get(),
@@ -246,6 +262,14 @@ fn queue_row(
     let current = move || row.with(|row| row.as_ref().is_some_and(|row| row.current));
     let present = move || row.with(|row| row.as_ref().is_none_or(|row| row.present));
     let place = move || row.with_untracked(|row| row.as_ref().map(|row| (row.key, row.index)));
+    // One of a track the library does not know cannot be acted on.
+    let item = move || {
+        row.with(|row| {
+            let known = row.as_ref().filter(|row| row.known);
+            known.map(|row| Item::Queued(row.key))
+        })
+    };
+    let is_selected = selected::is_selected(store, item);
     let border = move || theme().border;
     let by = move || {
         let by = row.with(|row| row.as_ref().map(|row| row.added_by.clone()));
@@ -298,17 +322,35 @@ fn queue_row(
         let (_, track, _) = model.queued_track(at.index())?;
         track.map(Source::of)
     });
-    let entry = button()
+    // A view rather than a button, whose press does not tell what is held
+    // with it.
+    let entry = view()
+        .role(AccessibilityRole::Button)
         .flex_1()
         .min_w(px(0.0))
         .h_full()
         .flex_row()
         .transition_colors()
-        .hover(|s| s.bg(move || theme().card))
+        .hover(move |s| {
+            s.bg(move || {
+                if is_selected.get() {
+                    selected::ground(false)
+                } else {
+                    theme().card
+                }
+            })
+        })
         .active(|s| s.bg(move || theme().border))
-        .on_press(move || {
+        .accessibility_state(move || AccessibilityState {
+            selected: is_selected.get(),
+            ..AccessibilityState::default()
+        })
+        .on_press(move |event: &PressEvent| {
             if let Some((key, _)) = place() {
-                store.dispatch(Message::QueueEntryPressed(key));
+                store.dispatch(Message::Selection(SelectionMessage::Pressed(
+                    Item::Queued(key),
+                    Press::with(event),
+                )));
             }
         })
         .when_some(cover, |entry, cover| entry.child(cover))
@@ -349,6 +391,7 @@ fn queue_row(
         .border_b_1()
         .border_color(border)
         .style_when(current, |s| s.bg(move || theme().card))
+        .style_when(move || is_selected.get(), |s| s.bg(move || selected::ground(false)))
         .child(entry)
         .child(when(added, move || {
             added_by_cell().tooltip(hint(by)).child(
@@ -385,7 +428,5 @@ fn queue_row(
             Tone::Danger,
             |key, _| Message::QueueRemovePressed(key),
         ));
-    track_menu(line, store, false, move || {
-        row.with(|row| row.as_ref().map(|row| row.track))
-    })
+    track_menu(line, store, item)
 }

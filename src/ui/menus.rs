@@ -15,6 +15,8 @@ use super::Icon;
 pub(crate) const ROW_HEIGHT: f32 = 30.0;
 const ROW_PADDING: f32 = 10.0;
 const ROW_TEXT_SIZE: f32 = 11.0;
+/// What ends a row that is chosen.
+const MARK_SIZE: f32 = 10.0;
 const MENU_PADDING: f32 = 4.0;
 const MENU_WIDTH: f32 = 180.0;
 /// Clears the line under a bar's trigger.
@@ -81,22 +83,30 @@ pub(crate) fn menu_line(says: impl Into<SharedString>, of_it: &'static str) -> V
         )
 }
 
-/// A row of a menu that is chosen or not: it ends with `mark` while
-/// `chosen` holds. Choosing it closes the menu and runs `on_select`.
+/// A row of a menu that is chosen or not: it ends with `mark` where it is,
+/// and with a line where it is for some of what the menu is about and not
+/// for the rest (`None`). Choosing it closes the menu and runs `on_select`.
 pub(crate) fn menu_choice(
     label: &'static str,
     mark: Icon,
-    mark_size: f32,
-    chosen: impl Fn() -> bool + Copy + 'static,
+    chosen: Option<bool>,
     on_select: impl Fn() + 'static,
 ) -> MenuItemElement {
+    let shown = match chosen {
+        Some(true) => Some((mark, theme().primary)),
+        Some(false) => None,
+        None => Some((Icon::Mixed, theme().muted_foreground)),
+    };
     menu_row(label, on_select)
-        .checked(move || Some(chosen()))
+        .checked(Some(chosen == Some(true)))
+        .when(chosen.is_none(), |row| {
+            row.accessibility_description("Of some of them")
+        })
         .justify_between()
         .gap(px(ROW_PADDING))
-        .child(when(chosen, move || {
-            mark.view(mark_size).text_color(move || theme().primary)
-        }))
+        .when_some(shown, |row, (mark, color)| {
+            row.child(mark.view(MARK_SIZE).text_color(color))
+        })
 }
 
 /// A row of a menu that opens the menu beside it, which the caller gives

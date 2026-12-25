@@ -25,6 +25,9 @@ use crate::library::{self, Library, m3u, tag_writer};
 use crate::platform::mornye;
 use crate::platform::room::Link;
 
+/// How many deleted files are told at a time.
+const DELETED_AT_ONCE: usize = 64;
+
 /// How long closing the app waits for the library to write what the user
 /// did last, at most. It is done at once but behind a batch of tags that is
 /// being read, which a slow drive takes its time for.
@@ -151,6 +154,7 @@ impl Store {
             .name("room-files".to_owned())
             .spawn(super::room::sweep_files);
         super::input::bind(store);
+        super::selection::bind(store);
         super::media_session::bind(store, player_for_media);
         super::sleep_timer::bind(store);
         super::tag_saves::bind(store);
@@ -717,12 +721,7 @@ impl Store {
                         }
                     });
                 }
-                Effect::DeleteFile {
-                    track,
-                    path,
-                    title,
-                    mode,
-                } => self.delete_file(track, path, title, mode),
+                Effect::DeleteFiles { files, mode } => self.delete_files(files, mode),
                 Effect::ConfirmDuplicates {
                     merges,
                     copies,
@@ -748,25 +747,21 @@ impl Store {
         }
     }
 
-    /// Deletes the file of the track titled `title` as `mode` says: to the
-    /// trash at once, or for good, off the UI thread, once the user is sure
-    /// in the system's alert. Once it is gone the track goes; what kept it
-    /// is told the user in another alert.
-    fn delete_file(
-        &self,
-        track: i64,
-        path: std::path::PathBuf,
-        title: String,
-        mode: deletion::Mode,
-    ) {
+    /// Deletes `files` as `mode` says, one after another and off the UI
+    /// thread: one goes to the trash at once; one that goes for good, and
+    /// several wherever they go, once the user is sure in the system's
+    /// alert, which is asked once for them all. The tracks of those that
+    /// are gone go as they do; what kept the others is told the user in
+    /// another alert at the end.
+    fn delete_files(&self, files: Vec<deletion::File>, mode: deletion::Mode) {
         let store = *self;
         spawn(async move {
-            if matches!(mode, deletion::Mode::Permanent) {
+            if let Some((title, description)) = deletion::question(&files, mode) {
                 let answer = alert_dialog()
-                    .title(format!("Delete \u{201c}{title}\u{201d} from disk?"))
-                    .description("The file is deleted for good; it cannot be taken back.")
+                    .title(title)
+                    .description(description)
                     .cancel("cancel", "Cancel")
-                    .destructive("delete", "Delete")
+                    .destructive("delete", mode.verb())
                     .show();
                 let sure = answer
                     .await
@@ -775,18 +770,39 @@ impl Store {
                     return;
                 }
             }
-            match remove_file(path, mode).await {
-                Ok(()) => store.dispatch(Message::FileDeleted(track)),
-                Err(error) => {
-                    eprintln!("Deleting {title} failed: {error}");
-                    let _ = alert_dialog()
-                        .title(format!("\u{201c}{title}\u{201d} could not be deleted"))
-                        .description(error)
-                        .action("ok", "OK")
-                        .close_on_escape(true)
-                        .show()
-                        .await;
+            let asked = files.len();
+            let mut gone = Vec::new();
+            let mut left: Vec<(String, String)> = Vec::new();
+            for deletion::File { track, path, title } in files {
+                match remove_file(path, mode).await {
+                    Ok(()) => gone.push(track),
+                    Err(error) => {
+                        eprintln!("Deleting {title} failed: {error}");
+                        left.push((title, error));
+                    }
                 }
+                // The lists are made again for each that is told: not for
+                // every one of thousands.
+                if gone.len() == DELETED_AT_ONCE {
+                    store.dispatch(Message::FilesDeleted(std::mem::take(&mut gone)));
+                }
+            }
+            if !gone.is_empty() {
+                store.dispatch(Message::FilesDeleted(gone));
+            }
+            if let Some((title, error)) = left.first() {
+                let title = if asked == 1 {
+                    format!("\u{201c}{title}\u{201d} could not be deleted")
+                } else {
+                    format!("{} of {asked} files could not be deleted", left.len())
+                };
+                let _ = alert_dialog()
+                    .title(title)
+                    .description(error.clone())
+                    .action("ok", "OK")
+                    .close_on_escape(true)
+                    .show()
+                    .await;
             }
         });
     }
