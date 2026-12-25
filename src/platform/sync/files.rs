@@ -292,7 +292,8 @@ pub(super) struct Shelf {
     free: Free,
     /// The files that are being written, and the bytes that are yet to be
     /// written for each: one is held by one at a time, and what one was let
-    /// have no other is.
+    /// have no other is. Those that are written are no longer free, and are
+    /// not counted here as well.
     held: Mutex<HashMap<PathBuf, u64>>,
 }
 
@@ -300,6 +301,15 @@ pub(super) struct Shelf {
 struct Holding<'a> {
     shelf: &'a Shelf,
     path: PathBuf,
+}
+
+impl Holding<'_> {
+    /// So many more bytes of it are written.
+    fn wrote(&self, bytes: u64) {
+        if let Some(left) = self.shelf.held().get_mut(&self.path) {
+            *left = left.saturating_sub(bytes);
+        }
+    }
 }
 
 impl Drop for Holding<'_> {
@@ -551,7 +561,13 @@ async fn take_held(
             Brought::Gone(why) => return Err(Trouble::Ended(why)),
             _ => return Err(Failure::Unfit.into()),
         };
-        match receive(path, offer.size, from, stream, brought, &mut moved, unwritten).await? {
+        let mut counted = from;
+        let mut written = |at: u64| {
+            holding.wrote(at - counted);
+            counted = at;
+            moved(at);
+        };
+        match receive(path, offer.size, from, stream, brought, &mut written, unwritten).await? {
             Received::Whole => break,
             Received::Mixed => {
                 let _ = fs::remove_file(path);
@@ -686,5 +702,31 @@ mod tests {
                 assert_eq!(one.await.unwrap(), 0, "two hold one file");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn the_room_a_file_takes_is_counted_once() {
+        use std::sync::atomic::AtomicU64;
+
+        let folder = tempfile::tempdir().unwrap();
+        let free = Arc::new(AtomicU64::new(KEEP_FREE + 100));
+        let told = Arc::clone(&free);
+        let told: Free = Arc::new(move |_| Ok(told.load(Ordering::SeqCst)));
+        let shelf = Shelf::new(folder.path().to_path_buf(), None, told);
+        let spot = Spot::of(folder.path(), &["One.mp3".to_owned()]).unwrap();
+        let one = shelf.hold(folder.path().join("one")).await;
+        let other = shelf.hold(folder.path().join("other")).await;
+        let has_room = |holding: &Holding<'_>, left| {
+            shelf.has_room(holding, &spot, folder.path(), left, left).unwrap()
+        };
+        assert!(has_room(&one, 80));
+        // What the first is yet to write is its own.
+        assert!(!has_room(&other, 30) && has_room(&other, 20));
+        // What it wrote is gone from the disk, and from what is kept for it.
+        one.wrote(60);
+        free.fetch_sub(60, Ordering::SeqCst);
+        assert!(has_room(&other, 20) && !has_room(&other, 21));
+        drop(one);
+        assert!(has_room(&other, 40));
     }
 }
