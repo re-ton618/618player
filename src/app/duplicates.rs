@@ -551,9 +551,23 @@ pub(super) fn merged(model: &mut Model, merged: Merged) -> Vec<Effect> {
         plays,
         failed,
     } = merged;
+    for removal in &removals {
+        let at = |track: i64| model.track_positions.get(&track).copied();
+        if let (Some(gone), Some(kept)) = (at(removal.track), at(removal.into)) {
+            let last = model.tracks[gone].last_played_ms;
+            if last > model.tracks[kept].last_played_ms {
+                model.tracks[kept].last_played_ms = last;
+            }
+        }
+    }
     for (track, count) in plays {
         if let Some(&position) = model.track_positions.get(&track) {
-            model.tracks[position].play_count = count;
+            let track = &mut model.tracks[position];
+            track.play_count = count;
+            // Its listens are the other copy's.
+            if count == 0 {
+                track.last_played_ms = None;
+            }
         }
     }
     let current = model.queue.current().map(|entry| entry.track_id);
@@ -573,7 +587,7 @@ pub(super) fn merged(model: &mut Model, merged: Merged) -> Vec<Effect> {
         effects.extend(files_removed(model, Vec::new(), Vec::new(), failed));
         return effects;
     }
-    model.mark_stale(super::Listing::MostPlayed);
+    model.plays_changed();
     effects.push(Effect::RemoveDuplicateFiles {
         removals,
         mode: model.deletion,
@@ -938,6 +952,7 @@ mod tests {
         assert!(press(&mut app, Message::Confirmed(merges)).is_empty());
 
         // The library let one copy go and held one back.
+        app.tracks[1].last_played_ms = Some(500);
         let merged = Merged {
             removals: vec![removal(&app, 2, 1)],
             refused: vec![(3, Refusal::Changed)],
@@ -952,6 +967,8 @@ mod tests {
         }));
         assert_eq!(app.tracks[0].play_count, 7);
         assert_eq!(app.tracks[1].play_count, 0);
+        assert_eq!(app.tracks[0].last_played_ms, Some(500));
+        assert_eq!(app.tracks[1].last_played_ms, None);
         assert!(app.tracks[1].present);
 
         let done = Message::FilesRemoved {
