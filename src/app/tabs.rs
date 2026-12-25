@@ -137,6 +137,35 @@ impl Kind {
         !(cfg!(target_os = "android") && matches!(self, Self::Mornye | Self::Duplicates))
     }
 
+    /// Whether it lists songs, or the albums, artists or genres of songs:
+    /// Enter in the search leaves the user at it, and shows the Library
+    /// from any other.
+    pub(super) const fn lists_songs(self) -> bool {
+        match self {
+            Self::Library
+            | Self::Albums
+            | Self::Artists
+            | Self::Genres
+            | Self::RecentlyAdded
+            | Self::MostPlayed
+            | Self::Folders
+            | Self::Playlists
+            | Self::Queue
+            | Self::Duplicates => true,
+            Self::Mixes
+            | Self::Stats
+            | Self::Mornye
+            | Self::Room
+            | Self::NowPlaying
+            | Self::SongInformation
+            | Self::Visualizer
+            | Self::Equalizer
+            | Self::Sync
+            | Self::SleepTimer
+            | Self::Settings => false,
+        }
+    }
+
     pub(super) fn from_slug(slug: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.slug() == slug)
     }
@@ -381,6 +410,16 @@ impl State {
 
     pub(super) fn focus(&self) -> Option<Kind> {
         self.focus
+    }
+
+    /// The tab the user is at: the one with the focus, and on a phone the
+    /// one that shows over Now Playing, which is no tab there.
+    pub(super) fn in_front(&self) -> Option<Kind> {
+        if self.stacked {
+            self.groups().first().and_then(Group::shown)
+        } else {
+            self.focus
+        }
     }
 
     /// The dock area's id of the group that fills the workspace, while one

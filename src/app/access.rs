@@ -92,6 +92,15 @@ pub(super) fn is_copy(folder: &Path) -> bool {
         && crate::platform::cache_dir().is_some_and(|cache| copy_under(&cache, folder).is_some())
 }
 
+/// What a copy is called in place of its path, which is the app's own and
+/// says nothing to the user; none for any other folder.
+pub(super) fn copy_name(folder: &Path) -> Option<String> {
+    is_copy(folder).then(|| {
+        let name = folder.file_name().unwrap_or_default().to_string_lossy();
+        format!("{name} (a copy in the app)")
+    })
+}
+
 /// The library is to be without this folder of it: of a copy, the user is
 /// asked what is to become of the files.
 pub(super) fn folder_removed(model: &Model, id: i64) -> Option<Effect> {
@@ -246,6 +255,8 @@ mod tests {
     fn new_songs_go_in_no_copy_and_in_the_music_folder_where_there_is_nothing_else() {
         let (copy, own, more) = (copy(1), folder(2, "/music"), folder(3, "/more"));
         assert!(is_copy(&copy.path) && !is_copy(Path::new("/music/nsh-picked-1")));
+        assert_eq!(copy_name(&copy.path).as_deref(), Some("Tapes (a copy in the app)"));
+        assert_eq!(copy_name(&own.path), None);
         let found = |folders: &[&Folder], chosen: Option<&Folder>| {
             let folders = || folders.iter().copied();
             let home = home(folders(), chosen.map(|folder| folder.path.as_path())).map(Cow::into_owned);

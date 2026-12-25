@@ -104,6 +104,7 @@ fn bar(store: Store) -> View {
                 let Some(Step {
                     path,
                     name,
+                    whole,
                     songs,
                     missing,
                 }) = here else {
@@ -144,7 +145,6 @@ fn bar(store: Store) -> View {
                     late.into_iter()
                         .map(|step| back(step.name, Some(step.path)).into_element()),
                 );
-                let whole = path.to_string_lossy().into_owned();
                 cells.push(current(name).tooltip(hint(whole)).into_element());
                 let entries = folders::menu(songs, missing, SHOW_IN_FOLDER);
                 if entries.is_empty() {
