@@ -134,14 +134,14 @@ impl Spot {
 /// name first, and `from` then the place of that one ([`take_name`]).
 fn name_anew(from: &Path, to: &Path, note: &Path) -> io::Result<()> {
     match fs::hard_link(from, to) {
-        Ok(()) => return fs::remove_file(from),
+        Ok(()) => fs::remove_file(from),
         Err(error)
             if matches!(
                 error.kind(),
                 io::ErrorKind::AlreadyExists | io::ErrorKind::CrossesDevices
             ) =>
         {
-            return Err(error);
+            Err(error)
         }
         Err(_) => take_name(from, to, note),
     }
