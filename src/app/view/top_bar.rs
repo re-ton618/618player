@@ -290,7 +290,7 @@ fn question(store: Store, asked: Question) -> View {
 /// ([`crate::settings`] places them), with its own right edge. In full
 /// screen, where the title bar is the system's, it closes up.
 #[cfg(target_os = "macos")]
-fn traffic_lights_room() -> View {
+pub(super) fn traffic_lights_room() -> View {
     let shown = move || title_bar().left.0 > 0.0;
     view()
         .h_full()
@@ -312,7 +312,7 @@ fn traffic_lights_room() -> View {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn traffic_lights_room() -> View {
+pub(super) fn traffic_lights_room() -> View {
     view()
 }
 
@@ -327,39 +327,49 @@ fn window_controls() -> View {
 /// requests), so the other two would do nothing.
 #[cfg(not(target_os = "macos"))]
 fn window_controls() -> View {
-    let border = move || theme().border;
-    let window_button = |icon, label, tone, control| {
-        chrome_glyph(icon, BAR_ICON_SIZE, label, tone)
-            .w(px(BAR_CELL_WIDTH))
-            .border_l_1()
-            .border_color(border)
-            // Linux reads the bar's drag before the button: a press here
-            // would wait to drag the window and never press the button.
-            .window_drag(false)
-            .window_control(control)
-    };
     let mut controls = view().flex_row().h_full();
     if !tiling_window_manager() {
         controls = controls
             .child(window_button(
                 Icon::Minimize,
+                BAR_ICON_SIZE,
                 "Minimize",
                 Tone::Warning,
                 WindowControl::Minimize,
-            ))
+            ).w(px(BAR_CELL_WIDTH)))
             .child(window_button(
                 Icon::Maximize,
+                BAR_ICON_SIZE,
                 "Maximize",
                 Tone::Success,
                 WindowControl::Maximize,
-            ));
+            ).w(px(BAR_CELL_WIDTH)));
     }
-    controls.child(window_button(
-        Icon::Close,
-        "Close",
-        Tone::Danger,
-        WindowControl::Close,
-    ))
+    controls.child(close_cell(BAR_ICON_SIZE).w(px(BAR_CELL_WIDTH)))
+}
+
+/// The cell that closes the window it is in, with its left edge; the
+/// caller sets its width.
+#[cfg(not(target_os = "macos"))]
+pub(super) fn close_cell(icon_size: f32) -> View {
+    window_button(Icon::Close, icon_size, "Close", Tone::Danger, WindowControl::Close)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn window_button(
+    icon: Icon,
+    icon_size: f32,
+    label: &'static str,
+    tone: Tone,
+    control: WindowControl,
+) -> View {
+    chrome_glyph(icon, icon_size, label, tone)
+        .border_l_1()
+        .border_color(move || theme().border)
+        // Linux reads the bar's drag before the button: a press here
+        // would wait to drag the window and never press the button.
+        .window_drag(false)
+        .window_control(control)
 }
 
 /// Whether the session's window manager tiles: named by

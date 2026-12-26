@@ -366,7 +366,7 @@ fn radial() -> impl IntoElement {
 /// moves the volume a step a notch, up for louder; it brings the slider up
 /// to show it, which goes again a moment after the last scroll unless the
 /// pointer is on it or the cell was pressed.
-fn minimal(cell_width: f32) -> impl IntoElement {
+pub(super) fn minimal(cell_width: f32) -> impl IntoElement {
     let store = store();
     let volume = store.select(|model| model.playback.volume());
     let owner = Owner::current();
