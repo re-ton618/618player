@@ -555,7 +555,7 @@ impl Store {
     pub(crate) fn bind_window(&self) {
         let store = *self;
         // The window that is open comes to the front by itself
-        // ([`super::root`]).
+        // ([`super::watch_window`]).
         desktop::on_reopen(move || {
             store.dispatch(Message::Leaving(leaving::Message::Launched));
             store.window_open.set(true);
@@ -901,6 +901,7 @@ impl Store {
                 Effect::SaveDates(format) => super::dates::save(format),
                 Effect::SaveDeletion(mode) => super::deletion::save(mode),
                 Effect::SaveVolumeStyle(style) => super::volume_style::save(style),
+                Effect::SaveMiniPreferences(preferences) => super::mini::save(&preferences),
                 Effect::ListOutputDevices => self.list_output_devices(),
                 Effect::SaveOutputDevice(device) => super::output_device::save(device.as_ref()),
                 Effect::SaveLeveling(leveling) => super::leveling::save(leveling),

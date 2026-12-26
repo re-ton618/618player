@@ -10,7 +10,7 @@ use nsh_core::prelude::*;
 use super::keybinds::{Action, APPLE, Section};
 use super::store::Store;
 use super::tabs::{Direction, Message as TabMessage, Tile};
-use super::{Effect, Message, Model, mini};
+use super::{Effect, Layout, Message, Model, mini};
 use crate::ui::dialog_open;
 
 /// How far a seeking key goes.
@@ -28,10 +28,11 @@ pub(super) enum Spot {
 }
 
 /// Binds the user's keys for as long as the calling owner lives, again when
-/// they change, and while they are heard ([`bound`]). In the mini player
-/// only those of the playback are: what the others work is out of sight.
+/// they change, and while they are heard ([`bound`]), those that do
+/// something there ([`works`]).
 pub(super) fn bind(store: Store) {
     let dialog = dialog_open();
+    let phone = Layout::current() == Layout::Mobile;
     let keys = store.select(move |model| {
         (bound(model, dialog()), model.mini.shows(), model.keybinds.clone())
     });
@@ -41,7 +42,7 @@ pub(super) fn bind(store: Store) {
             return;
         }
         for &action in Action::ALL {
-            if mini && action.section() != Section::Playback {
+            if !works(action, mini, phone) {
                 continue;
             }
             let Some(keystroke) = keybinds.keystroke(action) else {
@@ -58,6 +59,16 @@ pub(super) fn bind(store: Store) {
             on_key_with(&keystroke.to_string(), options, move |_| store.press(action));
         }
     });
+}
+
+/// Whether a key of `action` does anything: a phone has no mini player, and
+/// in the mini player what the keys but the playback's work is out of sight.
+fn works(action: Action, mini: bool, phone: bool) -> bool {
+    if phone {
+        action != Action::MiniPlayer
+    } else {
+        !mini || action.section() == Section::Playback
+    }
 }
 
 /// Whether the user's keys do what they are for: not while the next
@@ -316,6 +327,18 @@ mod tests {
         assert!(bound(&model, false));
         // A dialog over that, as its songs' tag editor is.
         assert!(!bound(&model, true));
+    }
+
+    #[test]
+    fn the_mini_player_has_the_playbacks_keys_and_the_way_back_and_a_phone_has_none_to_it() {
+        for action in [Action::MiniPlayer, Action::PlayPause] {
+            assert!(works(action, true, false) && works(action, false, false), "{action:?}");
+        }
+        for action in [Action::Search, Action::CloseTab] {
+            assert!(!works(action, true, false) && works(action, false, false), "{action:?}");
+            assert!(works(action, false, true), "{action:?}");
+        }
+        assert!(!works(Action::MiniPlayer, false, true));
     }
 
     fn pressed(model: &mut Model, action: Action) -> Vec<Effect> {

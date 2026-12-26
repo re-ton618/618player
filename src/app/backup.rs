@@ -22,7 +22,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::{
-    albums, artists, crossfade, dates, deletion, equalizer, keybinds, leveling, lists, tabs, volume_style,
+    albums, artists, crossfade, dates, deletion, equalizer, keybinds, leveling, lists, mini, tabs,
+    volume_style,
 };
 use crate::library::smart::Kept;
 use crate::library::{Leveling, Moment, m3u};
@@ -82,7 +83,7 @@ struct File {
 /// nothing taken up here turns it on. Nor is what was chosen of trusted
 /// friends, for the same reason: it says whom this player's room is shown
 /// to and let into, and the friends themselves are this device's alone.
-const FILES: [File; 23] = [
+const FILES: [File; 24] = [
     File {
         name: "theme-v1.txt",
         shared: true,
@@ -109,6 +110,10 @@ const FILES: [File; 23] = [
     },
     File {
         name: "visualizer-v1.txt",
+        shared: true,
+    },
+    File {
+        name: "mini-v1.txt",
         shared: true,
     },
     File {
@@ -258,6 +263,7 @@ pub(super) struct Restored {
     pub(super) dates: dates::Format,
     pub(super) deletion: deletion::Mode,
     pub(super) volume_style: volume_style::Style,
+    pub(super) mini: mini::Preferences,
     pub(super) waveform: bool,
     pub(super) quality_box: bool,
     pub(super) equalizer: equalizer::State,
@@ -429,6 +435,7 @@ pub(super) fn take_up(bundle: &Bundle) -> Result<Restored, String> {
         dates: dates::saved(),
         deletion: deletion::saved(),
         volume_style: volume_style::saved(),
+        mini: mini::saved(),
         waveform: super::waveform::saved(),
         quality_box: super::quality::saved(),
         equalizer: equalizer::saved(),

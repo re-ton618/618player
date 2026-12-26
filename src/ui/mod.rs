@@ -51,7 +51,7 @@ pub(crate) use progress::{progress_fill, progress_line};
 pub(crate) use question::{ask, asked_height, asking, question_box, questions, tell, tells_height, Question};
 pub(crate) use rows::{
     accent_button, asked_row, button, choice, choices_row, field, label_column_row, section_title,
-    select_once_open, select_text, wrap, Field,
+    select_once_open, select_text, wrap, wrapped_row, Field,
     LABEL_COLUMN_WIDTH, named_page, ROW_HEIGHT,
 };
 pub(crate) use scrollbar::use_app_scrollbars;
