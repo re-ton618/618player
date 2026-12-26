@@ -139,6 +139,20 @@ jobs:
           compression-level: 1
           retention-days: 1
 
+      - uses: ./.github/actions/update-part
+        with:
+          archive: dist/618player-${{ needs.version.outputs.version }}-windows-x86_64.zip
+          previous: "*-windows-x86_64.zip"
+          base-url: https://github.com/${{ github.repository }}/releases/download/${{ needs.version.outputs.tag }}/
+          token: ${{ github.token }}
+          out: part
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-windows
+          path: part
+          compression-level: 0
+
       - uses: ./.github/actions/rust-save
         with:
           key: ${{ steps.rust.outputs.key }}
@@ -204,17 +218,40 @@ jobs:
           [ -n "$rpm" ] || { echo "nsh package wrote no .rpm"; exit 1; }
           mkdir -p dist
           cp "$archive" dist/
-          # The same archive over a quarter smaller, for the install script;
-          # the app updates itself from the .tar.gz, all nsh's updater reads.
-          gzip -dc "$archive" | xz -9 > "dist/618player-$version-linux-x86_64.tar.xz"
+          # The same archive over a quarter smaller, for the install script; the
+          # app updates itself from the .tar.gz, all nsh's updater reads. Made
+          # beside the patch below; "Wait for" ends it.
+          nohup bash -c 'gzip -dc "$0" | xz -9 > "$1"; echo "${PIPESTATUS[*]}" > "$RUNNER_TEMP/xz.done"' \
+            "$archive" "dist/618player-$version-linux-x86_64.tar.xz" > /dev/null 2> "$RUNNER_TEMP/xz.log" &
           cp "$deb" "dist/618player-$version-linux-amd64.deb"
           cp "$rpm" "dist/618player-$version-linux-x86_64.rpm"
           ls -l dist
+
+      - uses: ./.github/actions/update-part
+        with:
+          archive: dist/618player-${{ needs.version.outputs.version }}-linux-x86_64.tar.gz
+          previous: "*-linux-x86_64.tar.gz"
+          base-url: https://github.com/${{ github.repository }}/releases/download/${{ needs.version.outputs.tag }}/
+          link: android=https://github.com/${{ github.repository }}/releases/download/${{ needs.version.outputs.tag }}/618player-${{ needs.version.outputs.version }}-android.apk
+          token: ${{ github.token }}
+          out: part
+
+      - name: Wait for the .tar.xz
+        run: |
+          until [ -f "$RUNNER_TEMP/xz.done" ]; do sleep 1; done
+          [ "$(cat "$RUNNER_TEMP/xz.done")" = "0 0" ] || { cat "$RUNNER_TEMP/xz.log"; exit 1; }
+          xz --test dist/*.tar.xz
 
       - uses: actions/upload-artifact@v4
         with:
           name: linux
           path: dist
+          compression-level: 0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-linux
+          path: part
           compression-level: 0
 
       - uses: ./.github/actions/rust-save
@@ -306,61 +343,8 @@ jobs:
           key: ${{ steps.rust.outputs.key }}
           hit: ${{ steps.rust.outputs.hit }}
 
-  # latest.json, and a patch from the last release's archives for the apps
-  # running it. The patches take longest of all that follows the builds, and
-  # need neither the installer nor the APK: made beside those.
-  manifest:
-    needs: [version, windows, linux]
-    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install nsh
-        run: |
-          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="$NSH_VERSION" sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-      - uses: actions/download-artifact@v4
-        with:
-          path: built
-          pattern: "{windows,linux}"
-          merge-multiple: true
-
-      - name: Write the update manifest
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NSH_UPDATE_KEY: ${{ secrets.NSH_UPDATE_KEY }}
-        run: |
-          version="${{ needs.version.outputs.version }}"
-          base="https://github.com/$GITHUB_REPOSITORY/releases/download/${{ needs.version.outputs.tag }}/"
-          mkdir -p dist previous
-          for pattern in '*-windows-x86_64.zip' '*-linux-x86_64.tar.gz'; do
-            gh release download --repo "$GITHUB_REPOSITORY" --pattern "$pattern" --dir previous ||
-              echo "No earlier $pattern: no patch for it this time."
-          done
-          previous=()
-          for file in previous/*; do
-            if [ -f "$file" ]; then previous+=(--previous "$file"); fi
-          done
-          [ -n "$NSH_UPDATE_KEY" ] || { echo "The NSH_UPDATE_KEY secret is not set"; exit 1; }
-          key="$RUNNER_TEMP/update.secret"
-          trap 'rm -f "$key"' EXIT
-          (umask 077; printf '%s' "$NSH_UPDATE_KEY" | tr -d '[:space:]' > "$key")
-          nsh update-manifest "built/618player-$version-windows-x86_64.zip" \
-            "built/618player-$version-linux-x86_64.tar.gz" --key "$key" --notes RELEASE_NOTES.txt \
-            --base-url "$base" --link "android=${base}618player-$version-android.apk" \
-            "${previous[@]}" -o dist
-          ls -l dist
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: manifest
-          path: dist
-          compression-level: 0
-
   publish:
-    needs: [version, windows, installer, linux, android, manifest]
+    needs: [version, windows, installer, linux, android]
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
@@ -374,20 +358,28 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: "{windows,installer,linux,android,manifest}"
+          pattern: "{windows,installer,linux,android}"
           merge-multiple: true
 
-      # The APK's SHA-256 and size under the signature: the app downloads and
-      # checks it itself.
-      - name: Sign the manifest with the APK in it
+      - uses: actions/download-artifact@v4
+        with:
+          path: parts
+          pattern: "part-*"
+
+      # The platforms' parts in one, and the APK's SHA-256 and size under the
+      # signature: the app downloads and checks it itself.
+      - name: Put the update manifest together and sign it
         env:
           NSH_UPDATE_KEY: ${{ secrets.NSH_UPDATE_KEY }}
         run: |
           version="${{ needs.version.outputs.version }}"
+          jq -s '.[0] * .[1]' parts/part-windows/latest.json parts/part-linux/latest.json > dist/latest.json
+          jq -e '.platforms | has("windows-x86_64") and has("linux-x86_64") and has("android")' dist/latest.json
+          find parts -name '*.patch' -exec cp {} dist/ \;
           for file in "618player-$version-windows-x86_64.zip" "618player-$version-linux-x86_64.tar.gz" \
             "618player-$version-linux-x86_64.tar.xz" "618player-$version-linux-amd64.deb" \
             "618player-$version-linux-x86_64.rpm" "618player-$version-android.apk" \
-            618player-setup.exe latest.json latest.json.sig; do
+            618player-setup.exe latest.json; do
             [ -f "dist/$file" ] || { echo "No $file"; ls dist; exit 1; }
           done
           key="$RUNNER_TEMP/update.secret"
