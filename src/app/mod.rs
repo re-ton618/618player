@@ -1111,7 +1111,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     }
     let (held, tuned) = (model.room.holds_engine(), model.room.tuned());
     let had_guests = interruption::has_guests(model);
-    let had_panel = mini::has_panel(model);
+    let (had_panel, in_mini) = (mini::has_panel(model), model.mini.shows());
     let mut effects = model.handle(message);
     // What the guests of a room voted away is skipped as its host skips.
     if !closing && room::voted_out(model) {
@@ -1137,7 +1137,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
         // A move of the equalizer that never ended.
         effects.extend(model.save_equalizer());
     }
-    mini::sync(model, had_panel);
+    mini::sync(model, had_panel, in_mini);
     model.sync_catalog();
     model.sync_albums();
     model.sync_artists();
@@ -2902,6 +2902,13 @@ impl Model {
             .collect()
     }
 
+    /// What the list of `listing` is searched for: nothing in the mini
+    /// player, whose list is the whole library, as the search is out of its
+    /// user's sight.
+    fn searched(&self, listing: Listing) -> &str {
+        if listing == Listing::Library && self.mini.shows() { "" } else { &self.search_query }
+    }
+
     /// Everything the search goes through is behind.
     fn mark_searched_stale(&mut self) {
         self.mark_all_stale();
@@ -3122,7 +3129,7 @@ impl Model {
         };
         let mut rows = crate::library::matching_track_indices(
             &self.tracks,
-            &self.search_query,
+            self.searched(listing),
             column,
             direction,
         );

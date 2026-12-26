@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use nsh_core::element::desktop::current_window;
 use nsh_core::prelude::*;
 
+use super::listing::Listing;
 use super::lists::Column;
 use super::store::Store;
 use super::{Effect, Model};
@@ -190,11 +191,16 @@ pub(super) fn has_panel(model: &Model) -> bool {
         || playlists.notice().is_some()
 }
 
-/// After any message: a panel that opened over the full window brings that
-/// back, but not one it had before.
-pub(super) fn sync(model: &mut Model, had_panel: bool) {
+/// After any message: what was opened over the full window since brings that
+/// back, unless something was open there already (`had_panel`). As the mini
+/// player comes or goes (`showed`), its list is another than the Library
+/// tab's while that is searched ([`Model::searched`]).
+pub(super) fn sync(model: &mut Model, had_panel: bool, showed: bool) {
     if !had_panel && has_panel(model) {
         model.mini.gives_way();
+    }
+    if model.mini.shows() != showed && !model.search_query.is_empty() {
+        model.mark_stale(Listing::Library);
     }
 }
 
@@ -339,6 +345,19 @@ mod tests {
         app.sync_listings();
         let _ = send(&mut app, Message::Toggled);
         app
+    }
+
+    #[test]
+    fn its_list_is_the_whole_library_whatever_the_full_window_is_searched_for() {
+        let mut app = Model::default();
+        let song = |id| test_track(id, PathBuf::from(format!("/music/{id}.flac")), None);
+        let _ = app.set_tracks((1..=3).map(song).collect());
+        let _ = update_app(&mut app, AppMessage::SearchChanged("002".to_owned()));
+        for (shows, songs) in [(true, 3), (false, 1)] {
+            let _ = send(&mut app, Message::Toggled);
+            assert_eq!((app.mini.shows(), app.rows(Listing::Library).len()), (shows, songs));
+            assert_eq!(app.search_query, "002");
+        }
     }
 
     #[test]

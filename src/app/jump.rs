@@ -298,20 +298,16 @@ mod tests {
         let _ = update(&mut app, Message::AlbumPressed(album.into()));
         let made = app.queue.made();
         let _ = update(&mut app, Message::Mini(mini::Message::Toggled));
-        for (typed, left) in [("", ""), ("title 172", "title 172"), ("no such song", "")] {
+        for typed in ["", "no such song"] {
             search(&mut app, typed);
-            // Where it opens is where the key goes, unless the search hides it.
-            let opens_at = playing_row(&app);
-            assert_eq!(opens_at.is_some(), typed == left, "{typed}");
+            // Where the list opens is where the key goes.
+            let row = playing_row(&app).unwrap();
             let effects = jump(&mut app);
+            assert_eq!(effects, [Effect::ScrollToRow(Listing::Library, row)], "{typed}");
             assert_eq!(landed(&app, &effects), Some((Listing::Library, PLAYING)), "{typed}");
-            assert_eq!(app.search_query, left);
-            if let Some(row) = opens_at {
-                assert_eq!(effects, [Effect::ScrollToRow(Listing::Library, row)]);
-            }
+            assert_eq!(app.search_query, typed);
         }
         // Without the list there is nothing to show it in.
-        search(&mut app, "no such song");
         let _ = update(&mut app, Message::Mini(mini::Message::ListChosen(false)));
         assert!(jump(&mut app).is_empty());
         assert_eq!(app.search_query, "no such song");
