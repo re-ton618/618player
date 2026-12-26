@@ -10,19 +10,29 @@
 //! In folded text a letter is without its accent, a space is one space,
 //! and punctuation with no space beside it is a [`JOINT`], which is there
 //! or not as the other side has it: "ac-dc" is found by "acdc", by "ac dc"
-//! and by "ac/dc". A space is only ever found by a space or punctuation,
+//! and by "ac/dc". An apostrophe is such a joint too, told apart only as
+//! no word ends at it. A space is only ever found by a space or punctuation,
 //! so "therapist" does not find "The Rapist".
 //!
 //! A search that is only punctuation, of which folding leaves nothing, is
 //! looked for as it is typed.
 
+use std::ops::Range;
+
 use icu_normalizer::ComposingNormalizerBorrowed;
 
-use super::identity::{decomposed, is_separator, is_unseen, plain_letters, takes_accents_off};
+use super::identity::{
+    decomposed, is_apostrophe, is_separator, is_unseen, plain_letters, takes_accents_off,
+};
 use super::track::Track;
 
-/// Punctuation within a word. No other punctuation is in folded text.
-const JOINT: char = '-';
+/// Punctuation with no space beside it. No other punctuation is in folded
+/// text but [`APOSTROPHE`].
+const JOINT: u8 = b'-';
+
+/// A joint that is an apostrophe and nothing more: "can" is no word of
+/// "can't", as it is of "can-do".
+const APOSTROPHE: u8 = b'\'';
 
 /// Text ready to be looked for in many tracks: what was typed of it into a
 /// search ([`super::Search`]), or what a rule asks of one tag
@@ -74,7 +84,7 @@ impl Words {
     pub(crate) fn is(&self, name: &str) -> bool {
         // Each goes on as the other does: neither has more.
         self.compare(name.trim(), |name, typed| name == typed, |name, wanted| {
-            goes_on(name, wanted) && goes_on(wanted, name)
+            goes_on(name, wanted).is_some() && goes_on(wanted, name).is_some()
         })
     }
 
@@ -86,7 +96,7 @@ impl Words {
             Self::Everything => String::new(),
             Self::Typed(typed) => typed,
             Self::Folded(mut folded) => {
-                folded.retain(|letter| letter != JOINT);
+                folded.retain(|letter| !u8::try_from(letter).is_ok_and(is_joint));
                 folded
             }
         }
@@ -99,15 +109,10 @@ impl Words {
         typed: impl Fn(&str, &str) -> bool,
         folded: impl Fn(&[u8], &[u8]) -> bool,
     ) -> bool {
-        let name = name.to_lowercase();
         match self {
             Self::Everything => true,
-            Self::Typed(wanted) => typed(&name, wanted),
-            Self::Folded(wanted) => {
-                let mut letters = String::with_capacity(name.len());
-                fold(&mut letters, &name, false);
-                folded(letters.as_bytes(), wanted.as_bytes())
-            }
+            Self::Typed(wanted) => typed(&name.to_lowercase(), wanted),
+            Self::Folded(wanted) => folded(fold_name(name).as_bytes(), wanted.as_bytes()),
         }
     }
 }
@@ -120,6 +125,13 @@ pub(super) fn text_of(tags: &str, path: &str) -> String {
     fold(&mut text, tags, false);
     fold(&mut text, path, true);
     text
+}
+
+/// `name` folded, or a line of a song's words.
+pub(super) fn fold_name(name: &str) -> String {
+    let mut folded = String::with_capacity(name.len());
+    fold(&mut folded, &name.to_lowercase(), false);
+    folded
 }
 
 /// Adds `text`, which is in lower case, to `folded`.
@@ -150,14 +162,18 @@ fn fold_letters(folded: &mut String, letters: impl Iterator<Item = char>, is_pat
             }
             '\u{0300}'..='\u{036f}' if bare => {}
             letter if is_unseen(letter) => {}
-            letter if is_separator(letter) || letter == '\u{2bc}' => {
+            letter if is_apostrophe(letter) => {
+                gap.get_or_insert(APOSTROPHE);
+                bare = true;
+            }
+            letter if is_separator(letter) => {
                 let parts = letter.is_whitespace()
                     || letter.is_control()
                     || (is_path && matches!(letter, '/' | '\\'));
                 if parts {
-                    gap = Some(' ');
-                } else {
-                    gap.get_or_insert(JOINT);
+                    gap = Some(b' ');
+                } else if gap != Some(b' ') {
+                    gap = Some(JOINT);
                 }
                 bare = true;
             }
@@ -166,7 +182,7 @@ fn fold_letters(folded: &mut String, letters: impl Iterator<Item = char>, is_pat
                     && !folded.is_empty()
                     && !folded.ends_with('\n')
                 {
-                    folded.push(gap);
+                    folded.push(gap.into());
                 }
                 match plain_letters(letter) {
                     Some(plain) => folded.push_str(plain),
@@ -180,32 +196,81 @@ fn fold_letters(folded: &mut String, letters: impl Iterator<Item = char>, is_pat
 
 /// Whether `text` has `wanted` anywhere in it, both folded.
 fn holds(text: &[u8], wanted: &[u8]) -> bool {
-    let Some((first, rest)) = wanted.split_first() else {
-        return true;
-    };
-    text.iter()
-        .enumerate()
-        .any(|(at, byte)| byte == first && goes_on(&text[at + 1..], rest))
+    places(text, wanted).next().is_some()
 }
 
-/// Whether `text` goes on as `wanted` does, both folded: letter for
-/// letter, with a [`JOINT`] of either matched by a space, a joint or
+/// Every place `text` has `wanted` in, both folded and `wanted` not empty.
+pub(super) fn places(text: &[u8], wanted: &[u8]) -> impl Iterator<Item = Range<usize>> {
+    starts(text, wanted[0], wanted.get(1).copied().unwrap_or(JOINT))
+        .filter_map(|at| Some(at..at + goes_on(&text[at..], wanted)?))
+}
+
+/// Where `text` has `first` and then `second` or a joint; every `first`
+/// when `second` is a joint. Most of a search is this, over all there is to
+/// look through, and a branch for each letter would be more than half of
+/// it: so 64 of them are compared at once, in a form that compiles to
+/// vectors.
+fn starts(text: &[u8], first: u8, second: u8) -> impl Iterator<Item = usize> {
+    const BLOCK: usize = 64;
+    let block = |from: usize| {
+        let mut block = [JOINT; BLOCK];
+        let there = &text[from..text.len().min(from + BLOCK)];
+        block[..there.len()].copy_from_slice(there);
+        block
+    };
+    let any = is_joint(second);
+    (0..text.len()).step_by(BLOCK).flat_map(move |from| {
+        let (here, next) = (block(from), block(from + 1));
+        let hits: [u8; BLOCK] = std::array::from_fn(|at| {
+            u8::from((here[at] == first) & (any | (next[at] == second) | is_joint(next[at])))
+        });
+        // The product has the eight lowest bits side by side in its top byte.
+        let mut bits = (hits.as_chunks().0.iter().rev()).fold(0_u64, |bits, eight| {
+            bits << 8 | u64::from_le_bytes(*eight).wrapping_mul(0x0102_0408_1020_4080) >> 56
+        });
+        std::iter::from_fn(move || {
+            let at = (bits != 0).then(|| from + bits.trailing_zeros() as usize)?;
+            bits &= bits - 1;
+            Some(at)
+        })
+    })
+}
+
+/// Whether what is at `place` in `text`, which is folded, begins where a
+/// word does and ends where one does.
+pub(super) fn is_whole(text: &[u8], place: &Range<usize>) -> bool {
+    let (before, after) = (&text[..place.start], &text[place.end..]);
+    before.last().is_none_or(|&last| parts(last))
+        && (after.first()).is_none_or(|&next| parts(next) && next != APOSTROPHE)
+}
+
+fn is_joint(byte: u8) -> bool {
+    byte == JOINT || byte == APOSTROPHE
+}
+
+/// Whether `byte`, of folded text, is no letter but what parts two.
+fn parts(byte: u8) -> bool {
+    byte == b' ' || is_joint(byte)
+}
+
+/// How much of `text` is `wanted` when it goes on so, both folded: letter
+/// for letter, with a joint of either matched by a space, a joint or
 /// nothing in the other.
-fn goes_on(mut text: &[u8], mut wanted: &[u8]) -> bool {
-    const JOINT: u8 = self::JOINT as u8;
+fn goes_on(text: &[u8], mut wanted: &[u8]) -> Option<usize> {
+    let mut rest = text;
     while let Some((&want, wanted_after)) = wanted.split_first() {
-        let Some((&have, text_after)) = text.split_first() else {
-            return false;
-        };
-        match (have, want) {
-            (JOINT, b' ') | (b' ', JOINT) => (text, wanted) = (text_after, wanted_after),
-            _ if have == want => (text, wanted) = (text_after, wanted_after),
-            (JOINT, _) => text = text_after,
-            (_, JOINT) => wanted = wanted_after,
-            _ => return false,
+        let (&have, rest_after) = rest.split_first()?;
+        if have == want || (parts(have) && parts(want)) {
+            (rest, wanted) = (rest_after, wanted_after);
+        } else if is_joint(have) {
+            rest = rest_after;
+        } else if is_joint(want) {
+            wanted = wanted_after;
+        } else {
+            return None;
         }
     }
-    true
+    Some(text.len() - rest.len())
 }
 
 #[cfg(test)]
@@ -245,6 +310,8 @@ mod tests {
             ("svefn-g englar", "Svefn-g-englar"),
             ("dont stop me now", "Don’t Stop-Me Now"),
             ("don't", "Dont"),
+            ("don t", "Don`t"),
+            ("don-t", "Don\u{2bc}t"),
             ("rem", "R.E.M."),
             ("one two", "One - Two"),
             ("one - two", "One (Two)"),
@@ -293,6 +360,14 @@ mod tests {
     }
 
     #[test]
+    fn a_word_is_found_wherever_it_is_in_a_long_text() {
+        for before in 0..200 {
+            let title = format!("{}q-r", "q".repeat(before));
+            assert!(finds("qr", &title) && finds("r", &title) && !finds("qs", &title), "{before}");
+        }
+    }
+
+    #[test]
     fn a_search_of_only_punctuation_finds_that_punctuation() {
         assert!(finds("!!!", "!!!"));
         assert!(finds(" ? ", "Who?"));
@@ -334,6 +409,7 @@ mod tests {
         for (typed, name) in [("Sigur", "Sigur Rós"), ("Sigur Rós", "Sigur"), ("!!!", "!!!!")] {
             assert!(!Words::of(typed).is(name), "{typed} is not {name}");
         }
+        assert_eq!(Words::key("Don’t Sink"), Words::key("dont sink"));
     }
 
     #[test]

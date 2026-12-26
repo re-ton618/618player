@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Statement};
 use serde_json::Value;
 
 use super::web::{encode, retry_after as rest};
@@ -205,23 +205,33 @@ pub(super) fn keep(connection: &Connection, track: i64, lookup: &Lookup) -> rusq
 
 /// The last answer about the track that was kept.
 pub(super) fn kept(connection: &Connection, track: i64) -> rusqlite::Result<Option<Lookup>> {
+    kept_of(&mut lookups(connection)?, track)
+}
+
+/// What [`kept_of`] asks, for one track after another.
+pub(super) fn lookups(connection: &Connection) -> rusqlite::Result<Statement<'_>> {
     connection
-        .query_row(
-            "SELECT asked_at, query, instrumental, words FROM lyrics_lookups WHERE track_id = ?1",
-            [track],
-            |row| {
-                let found = match row.get::<_, Option<String>>(3)? {
-                    Some(words) => Found::Words(words),
-                    None if row.get(2)? => Found::Instrumental,
-                    None => Found::Nothing,
-                };
-                Ok(Lookup {
-                    asked_at: row.get(0)?,
-                    query: row.get(1)?,
-                    found,
-                })
-            },
-        )
+        .prepare("SELECT asked_at, query, instrumental, words FROM lyrics_lookups WHERE track_id = ?1")
+}
+
+/// As [`kept`], by [`lookups`].
+pub(super) fn kept_of(
+    lookups: &mut Statement<'_>,
+    track: i64,
+) -> rusqlite::Result<Option<Lookup>> {
+    lookups
+        .query_row([track], |row| {
+            let found = match row.get::<_, Option<String>>(3)? {
+                Some(words) => Found::Words(words),
+                None if row.get(2)? => Found::Instrumental,
+                None => Found::Nothing,
+            };
+            Ok(Lookup {
+                asked_at: row.get(0)?,
+                query: row.get(1)?,
+                found,
+            })
+        })
         .optional()
 }
 

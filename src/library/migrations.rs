@@ -23,6 +23,7 @@ const MIGRATIONS: &[Migration] = &[
     track_loudness,
     opinions,
     smart_playlists,
+    track_lyrics,
 ];
 
 /// Brings `connection`'s schema up to this build's. A database a newer
@@ -299,6 +300,24 @@ fn opinions(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
 /// NULL of one filled by hand. Such a one has no rows in `playlist_tracks`.
 fn smart_playlists(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch("ALTER TABLE playlists ADD COLUMN smart TEXT;")
+}
+
+/// The words each track has of its own, for the Lyric Finder to search
+/// (`super::lyric_index`), in a table of its own: as they are written in the
+/// `.lrc` beside its file or in its tags, NULL when it has none. A row says
+/// which file it was read of (its size and when it was written) and when the
+/// `.lrc` was written, NULL without one; a track whose files are others by
+/// now is read again. A file that could not be read has no row.
+fn track_lyrics(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "CREATE TABLE track_lyrics (
+             track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+             size INTEGER NOT NULL,
+             modified_ns INTEGER NOT NULL,
+             lrc_modified_ns INTEGER,
+             words TEXT
+         );",
+    )
 }
 
 #[cfg(test)]

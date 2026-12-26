@@ -22,8 +22,9 @@ const FOLDER_TEXT_SIZE: f32 = 11.0;
 const REMOVE_ICON_SIZE: f32 = 10.0;
 /// What looking lyrics up does.
 const LOOKED_UP: &str = "When on, playing a song without lyrics sends its title, artist, album and length \
-    to lrclib.net. Lyrics that are found are saved as an .lrc file beside the song, or in the app where \
-    that cannot be done.";
+    to lrclib.net. Opening Lyric Finder sends them for every song without lyrics in the library. Lyrics \
+    that are found are saved as a small .lrc file beside the song, or in the app where that cannot be \
+    done. The first visit to Lyric Finder can add many of these files to your music folders.";
 /// What is to be known of a folder an older version copied into the app.
 const COPIED: &str = "An older version of 618 Player copied a folder into the app instead of reading the \
     real one: songs added to that since are not in it. You can add the real folder and remove the copy. \
@@ -88,8 +89,8 @@ pub(super) fn page(store: Store) -> View {
     page
 }
 
-/// Whether the lyrics of a song that has none are looked up on LRCLIB as
-/// it plays, and what that sends to whom.
+/// Whether the lyrics of songs that have none are looked up on LRCLIB, and
+/// what that sends to whom.
 fn lyrics(store: Store) -> View {
     use crate::app::lyrics_lookup::Message as LookupMessage;
 

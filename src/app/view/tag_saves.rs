@@ -8,6 +8,8 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::{BAR_ICON_SIZE, PLAYBACK_BAR_HEIGHT, REGION_GAP, WINDOW_PADDING};
+use crate::app::listing::Listing;
+use crate::app::selection::over_the_window;
 use crate::app::store::{Store, store};
 use crate::app::tag_saves::{self, Message as SavesMessage};
 use crate::app::{Layout, Message, Model, mobile};
@@ -37,12 +39,12 @@ pub(in crate::app) fn tag_saves() -> impl IntoElement {
     shown(|model| !tag_saves::under_panel(model))
 }
 
-/// Over the panel it is put in, which is in front of all else.
-pub(super) fn tag_saves_over_panel() -> impl IntoElement {
-    shown(|_| true)
+/// Over the panel of `listing`, which it is put in, while that is in front.
+pub(super) fn tag_saves_over_panel(listing: Listing) -> impl IntoElement {
+    shown(move |model| over_the_window(model) == Some(listing))
 }
 
-fn shown(here: fn(&Model) -> bool) -> impl IntoElement {
+fn shown(here: impl Fn(&Model) -> bool + 'static) -> impl IntoElement {
     let store = store();
     let open = store.select(move |model| here(model) && tag_saves::said(model).is_some());
     let over = match Layout::current() {

@@ -262,11 +262,15 @@ fn commands(model: &Model, typed: &str) -> Vec<Offer> {
     let actions = Action::ALL
         .iter()
         .copied()
-        // A phone has no panes to tile, and its own keys for the volume.
+        // A phone has no panes to tile, its own keys for the volume, and one
+        // window.
         .filter(|&action| {
             !phone
-                || (Action::of(Section::Playback).any(|one| one == action)
-                    && !matches!(action, Action::VolumeUp | Action::VolumeDown))
+                || (action.section() == Section::Playback
+                    && !matches!(
+                        action,
+                        Action::VolumeUp | Action::VolumeDown | Action::MiniPlayer
+                    ))
         })
         .map(|action| {
             let keys = if phone { None } else { model.keybinds.keystroke(action) };

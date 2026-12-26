@@ -55,32 +55,43 @@ pub(super) struct Cache {
     merged_into: HashMap<i64, i64>,
 }
 
+/// Where the database of the user's library is.
+pub(super) fn database_path() -> PathBuf {
+    crate::platform::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("618player/library.sqlite3")
+}
+
+/// A connection to the library's database at `path`: the library's own, the
+/// analysis' or the Lyric Finder's.
+///
+/// Every transaction writes. One begun as a reader fails outright
+/// ("database is locked") when another connection is writing as it turns to
+/// its first write: waiting could not help it, as what it read would be
+/// stale. Begun as a writer, it waits its turn.
+pub(super) fn connect(path: &Path) -> rusqlite::Result<Connection> {
+    let mut connection = Connection::open(path)?;
+    connection.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+    connection.set_transaction_behavior(TransactionBehavior::Immediate);
+    Ok(connection)
+}
+
 impl Cache {
     /// The user's library, with the system's Music folder in it on the
     /// first run.
     pub(super) fn open() -> CacheResult<Self> {
-        let directory = crate::platform::data_local_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("618player");
-        fs::create_dir_all(&directory)?;
-        let mut cache = Self::open_at(&directory.join("library.sqlite3"))?;
+        let database = database_path();
+        if let Some(directory) = database.parent() {
+            fs::create_dir_all(directory)?;
+        }
+        let mut cache = Self::open_at(&database)?;
         cache.seed(crate::platform::audio_dir())?;
         Ok(cache)
     }
 
     pub(super) fn open_at(path: &Path) -> CacheResult<Self> {
-        let mut connection = Connection::open(path)?;
-        connection.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;",
-        )?;
-        // Every transaction here writes, and the analysis writes too, on a
-        // connection of its own. One begun as a reader fails outright
-        // ("database is locked") when the other connection is writing as
-        // it turns to its first write: waiting could not help it, as what
-        // it read would be stale. Begun as a writer, it waits its turn.
-        connection.set_transaction_behavior(TransactionBehavior::Immediate);
+        let mut connection = connect(path)?;
+        connection.execute_batch("PRAGMA journal_mode = WAL;")?;
         migrations::migrate(&mut connection)?;
         let mut cache = Self {
             connection,
