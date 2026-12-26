@@ -128,6 +128,16 @@ impl State {
         };
     }
 
+    /// Words were found for the track, which had none: it counts as one that
+    /// has some, and is searched from here on.
+    pub(super) fn gets(&mut self, track: i64, words: String) -> Effect {
+        if let Some(Progress::Read { with, without }) = &mut self.progress {
+            *with += 1;
+            *without = without.saturating_sub(1);
+        }
+        Effect::LyricFinder(Work::Found { track, words })
+    }
+
     fn has_index(&self) -> bool {
         !matches!(self.index, Index::Awaited | Index::Closed)
     }
@@ -217,18 +227,6 @@ fn play(model: &mut Model, track: i64) -> Vec<Effect> {
     let mut effects = model.cue_current(from_ms);
     effects.extend(model.playback.toggle().map(Effect::Player));
     effects
-}
-
-/// Words were found for the track, which had none: they are searched from
-/// now on, while the index is there.
-#[allow(dead_code)]
-pub(super) fn found(model: &mut Model, track: i64, words: String) -> Option<Effect> {
-    let state = &mut model.lyric_finder;
-    if let Some(Progress::Read { with, without }) = &mut state.progress {
-        *with += 1;
-        *without = without.saturating_sub(1);
-    }
-    state.has_index().then_some(Effect::LyricFinder(Work::Found { track, words }))
 }
 
 /// Has the index be there while the tab is open, with the library as it is.
@@ -496,7 +494,7 @@ pub(super) mod tests {
         // Words that are found count at once, and go to the index.
         let words = "The paper boats go down the river".to_owned();
         let work = Work::Found { track: 6, words: words.clone() };
-        assert_eq!(super::found(&mut app, 6, words), Some(Effect::LyricFinder(work)));
+        assert_eq!(app.lyric_finder.gets(6, words), Effect::LyricFinder(work));
         assert_eq!(bar(&app), Some(Bar::Done { with: 6, without: Some(2) }));
 
         // Nothing left to ask about.

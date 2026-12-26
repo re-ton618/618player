@@ -28,7 +28,7 @@ use super::lyrics::Shown;
 use super::playback::Transport;
 use super::store::Store;
 use super::tabs::Kind;
-use super::{lyric_finder, room, Effect, Message as AppMessage, Model};
+use super::{room, Effect, Message as AppMessage, Model};
 use crate::library::lrclib::{Answer, Found, Lookup, Question};
 use crate::library::{parse_lyrics, LibraryCommand, LibraryEvent};
 use crate::platform::web;
@@ -135,7 +135,6 @@ pub(super) enum Rests {
 
 /// How far looking up the songs of the whole library is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(super) struct Going {
     /// The songs that were asked about since the tab was opened, and those
     /// and the ones that are left.
@@ -144,7 +143,6 @@ pub(super) struct Going {
     pub(super) rests: Option<Rests>,
 }
 
-#[allow(dead_code)]
 impl State {
     /// These songs without lyrics are to be asked about too, behind the one
     /// that plays, in place of those that were; none once the Lyric Finder
@@ -306,10 +304,7 @@ fn answered(model: &mut Model, answer: Answer) -> Vec<Effect> {
             visit.asked += 1;
             visit.answered.insert(track);
             if let Found::Words(words) = &lookup.found {
-                effects.push(Effect::LyricFinder(lyric_finder::Work::Found {
-                    track,
-                    words: words.clone(),
-                }));
+                effects.push(model.lyric_finder.gets(track, words.clone()));
             }
         }
         effects.push(Effect::Library(LibraryCommand::KeepLyricsLookup {
@@ -483,7 +478,7 @@ mod tests {
 
     use super::super::lyrics::{current_lyrics, Request};
     use super::super::tabs::Message as TabMessage;
-    use super::super::{update as app_update, Listing};
+    use super::super::{lyric_finder, update as app_update, Listing};
     use super::*;
     use crate::library::{test_track, Moment};
     use crate::platform::room::{test_invite, Entered, Event, Heard, Programme, Song};
