@@ -84,7 +84,6 @@ pub(crate) struct Store {
     sync: Stored<Option<crate::platform::sync::Link>>,
     sync_events: Stored<UnboundedSender<crate::platform::sync::Event>>,
     /// The lyrics the Lyric Finder searches, while its tab is open.
-    #[allow(dead_code)]
     lyric_index: Stored<Option<library::lyric_index::LyricIndex>>,
     /// The covers the lists show beside their tracks.
     thumbnails: Thumbnails,
@@ -1145,10 +1144,28 @@ impl Store {
         }
     }
 
-    /// Hands `_work` to the Lyric Finder's index, which starts with the
-    /// first of it.
-    fn work_on_lyrics(&self, _work: super::lyric_finder::Work) {
-        todo!()
+    /// Hands `work` to the Lyric Finder's index, which the first word of the
+    /// songs starts. What it tells comes back until it ends.
+    fn work_on_lyrics(&self, work: super::lyric_finder::Work) {
+        use super::lyric_finder::{Message as FinderMessage, Work};
+
+        let store = *self;
+        let start = || {
+            let (events, mut reports) = unbounded_channel();
+            spawn(async move {
+                while let Some(told) = reports.recv().await {
+                    store.dispatch(Message::LyricFinder(FinderMessage::Index(told)));
+                }
+            });
+            library::lyric_index::LyricIndex::spawn(move |told| events.send(told).is_ok())
+        };
+        self.lyric_index.with(|there| match (work, there) {
+            (Work::Songs(songs), there) => there.get_or_insert_with(start).songs(songs),
+            (Work::Search { search, typed }, Some(index)) => index.search(search, typed),
+            (Work::Found { track, words }, Some(index)) => index.found(track, words),
+            (Work::Close, there) => *there = None,
+            (Work::Search { .. } | Work::Found { .. }, None) => {}
+        });
     }
 
     /// Reads the artwork embedded in the file at `path` off the UI thread,

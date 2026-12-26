@@ -20,7 +20,6 @@ mod listens;
 mod loudness;
 /// The lyrics of a song that has none, as LRCLIB answers for them.
 pub(crate) mod lrclib;
-#[allow(dead_code)]
 pub(crate) mod lyric_index;
 #[allow(dead_code)]
 mod lyric_search;
@@ -58,7 +57,6 @@ pub(crate) use artwork::{data_uri_thumbnail, load_embedded_cover, load_embedded_
 pub(crate) use artwork::load_embedded_picture;
 pub(crate) use artwork::{jpeg_data_uri, load_embedded_jpeg};
 pub(crate) use catalog::{Album, Catalog};
-#[allow(unused_imports)]
 pub(crate) use lyric_search::Phrase;
 pub(crate) use lyrics::{Lyrics, MOST_LINE, MOST_LINES, load as load_lyrics, parse as parse_lyrics};
 pub(crate) use filter::{

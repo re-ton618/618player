@@ -9,9 +9,9 @@ use nsh_core::prelude::*;
 
 use super::columns;
 use crate::app::listing::Listing;
-use crate::app::selection::{self, About, Item, Of};
+use crate::app::selection::{self, over_the_window, About, Item, Of};
 use crate::app::store::Store;
-use crate::app::{musicbrainz, opinions, tag_editor, Layout, Message};
+use crate::app::{musicbrainz, opinions, tag_editor, Layout, Message, Model};
 use crate::library::Rating;
 use crate::ui::{
     menu_choice, menu_divider, menu_line, menu_row, menu_submenu, menu_submenu_showing,
@@ -23,9 +23,10 @@ const MIXED_TEXT_SIZE: f32 = 11.0;
 /// The menu about the song `subject` shows, or about every selected one
 /// where that is one of them: it queues them, puts them in a playlist or
 /// takes them out of the one listed, says what the user thinks of them,
-/// shows a file in its folder, edits tags or deletes files. It is about
-/// what was there when it opened, whichever the row shows by the time one
-/// of its rows is chosen. A row for which `item` has none has no menu.
+/// goes to the album and the artists of one, shows a file in its folder,
+/// edits tags or deletes files. It is about what was there when it opened,
+/// whichever the row shows by the time one of its rows is chosen. A row for
+/// which `item` has none has no menu.
 pub(super) fn track_menu(
     subject: impl IntoElement,
     store: Store,
@@ -80,6 +81,11 @@ fn rows(menu: MenuRows, store: Store, item: Option<Item>, about: &About) -> Menu
             && one.is_some()
             && !store.peek(|model| model.selection.picking(item.place()))
     });
+    let mut places = go_to(store, about);
+    places.extend(SHOW_IN_FOLDER.zip(one.filter(|_| present)).map(|(label, track)| {
+        menu_row(label, move || store.dispatch(Message::ShowTrackInFolderPressed(track)))
+            .into_element()
+    }));
 
     menu.when(one.is_none(), |menu| {
         menu.child(menu_line(format!("{} songs", about.rows), "Selected"))
@@ -105,14 +111,9 @@ fn rows(menu: MenuRows, store: Store, item: Option<Item>, about: &About) -> Menu
             store.dispatch(Message::Selection(selection::Message::SelectPressed(item)))
         }))
     })
-    .when_some(
-        SHOW_IN_FOLDER.zip(one.filter(|_| present)),
-        |menu, (label, track)| {
-            menu.child(menu_divider()).child(menu_row(label, move || {
-                store.dispatch(Message::ShowTrackInFolderPressed(track))
-            }))
-        },
-    )
+    .when(!places.is_empty(), |menu| {
+        places.into_iter().fold(menu.child(menu_divider()), MenuRows::child)
+    })
     // Not for a file that is gone or one a room put here, and not on a
     // phone, whose music this player cannot write.
     .when(!about.editable.is_empty(), |menu| {
@@ -130,6 +131,57 @@ fn rows(menu: MenuRows, store: Store, item: Option<Item>, about: &About) -> Menu
             })
     })
     .when(present, |menu| delete(menu, store, about))
+}
+
+/// The rows that open the album and the artists of the one song `about` is
+/// about over the window, those there are to go to. Of several artists the
+/// user chooses one in a menu beside theirs.
+pub(in crate::app) fn go_to(store: Store, about: &About) -> Vec<AnyElement> {
+    let (album, artists) = store.peek(|model| pages_of(model, about));
+    let to_artist = |label: SharedString, key: SharedString| {
+        menu_row(label, move || store.dispatch(Message::ArtistPressed(key.clone())))
+    };
+    let album = album.map(|album| {
+        menu_row("Go to Album", move || store.dispatch(Message::AlbumPressed(album.clone())))
+            .into_element()
+    });
+    let artist = match &artists[..] {
+        [] => None,
+        [(key, _)] => Some(to_artist("Go to Artist".into(), key.clone()).into_element()),
+        _ => {
+            let each = artists.into_iter().map(|(key, name)| to_artist(name, key));
+            Some(menu_submenu("Go to Artist").children(each).into_element())
+        }
+    };
+    album.into_iter().chain(artist).collect()
+}
+
+/// The album of the one song `about` is about, by its identity, and its
+/// artists, by key and name, as the Artists tab has them. Without the one
+/// whose page is in front; none of several songs, nor of one whose file is
+/// gone, which no page lists.
+fn pages_of(
+    model: &Model,
+    about: &About,
+) -> (Option<SharedString>, Vec<(SharedString, SharedString)>) {
+    let one = about.files.first().filter(|_| about.rows == 1);
+    let Some(track) = one.and_then(|&id| model.track(id)) else {
+        return (None, Vec::new());
+    };
+    let front = over_the_window(model);
+    let open_album = model.albums.opened().filter(|_| front == Some(Listing::Album));
+    let open_artist = model.artists.opened().filter(|_| front == Some(Listing::Artist));
+    let album = Some(track.album_identity())
+        .filter(|album| !album.is_empty() && open_album.is_none_or(|open| open != album))
+        .map(|album| album.to_owned().into());
+    let artists = model
+        .artists
+        .credited_by(track)
+        .into_iter()
+        .filter(|(key, _)| open_artist.is_none_or(|open| open != key.as_str()))
+        .map(|(key, name)| (key.into(), name.to_owned().into()))
+        .collect();
+    (album, artists)
 }
 
 /// Last and apart from all else, as it is the one that cannot be taken
@@ -237,4 +289,99 @@ pub(in crate::app) fn rating(store: Store, about: &About) -> impl IntoElement {
         .children(stars)
         .child(menu_divider())
         .child(choice("No Rating", None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::artists::Credits;
+    use crate::app::selection::Press;
+    use crate::app::update;
+    use crate::library::{test_track, test_update, LibraryEvent, Track};
+
+    /// A song of `album`, where it has one, by `artist`.
+    fn song(id: i64, album: Option<&str>, artist: Option<&str>) -> Track {
+        let mut track = test_track(id, format!("/music/{id}.flac").into(), album);
+        let mut tags = test_update(id, "Song");
+        tags.metadata.album = album.map(str::to_owned);
+        tags.metadata.artist = artist.map(str::to_owned);
+        track.apply(tags);
+        track
+    }
+
+    fn app(tracks: Vec<Track>) -> Model {
+        let mut app = Model::default();
+        let _ = update(&mut app, Message::LibraryEvent(LibraryEvent::Loaded(tracks)));
+        app
+    }
+
+    /// Whether the menu of the song goes to an album, and the keys of the
+    /// artists it goes to.
+    fn goes_to(app: &Model, id: i64) -> (bool, Vec<String>) {
+        let (album, artists) = pages_of(app, &About::of_tracks(app, vec![id]));
+        (album.is_some(), artists.iter().map(|(key, _)| key.to_string()).collect())
+    }
+
+    fn keys(names: &[&str]) -> Vec<String> {
+        names.iter().map(|&name| name.to_owned()).collect()
+    }
+
+    #[test]
+    fn a_song_goes_to_the_album_and_the_artist_its_tags_name_and_no_further() {
+        let mut gone = song(4, Some("Blue"), Some("Ann"));
+        gone.present = false;
+        let app = app(vec![
+            song(1, Some("Blue"), Some("Ann")),
+            song(2, None, Some("Ann")),
+            song(3, Some("Blue"), None),
+            gone,
+        ]);
+        assert_eq!(goes_to(&app, 1), (true, keys(&["ann"])));
+        assert_eq!(goes_to(&app, 2), (false, keys(&["ann"])));
+        assert_eq!(goes_to(&app, 3), (true, keys(&[])));
+        assert_eq!(goes_to(&app, 4), (false, keys(&[])));
+        // What a room's host plays, which the library does not have.
+        assert_eq!(goes_to(&app, 9), (false, keys(&[])));
+    }
+
+    #[test]
+    fn the_artists_of_a_song_are_those_the_artists_tab_reads_its_credit_as() {
+        let mut app = app(vec![
+            song(1, None, Some("Ann feat. Bo & Cy")),
+            song(2, None, Some("Ann; Bo & Cy")),
+        ]);
+        for (credits, first, second) in [
+            (Credits::Tagged, &["ann feat. bo & cy"][..], &["ann", "bo & cy"][..]),
+            (Credits::Featured, &["ann", "bo & cy"], &["ann", "bo & cy"]),
+            (Credits::Every, &["ann", "bo", "cy"], &["ann", "bo", "cy"]),
+        ] {
+            app.artists.preferences.credits = credits;
+            assert_eq!(goes_to(&app, 1).1, keys(first), "{credits:?}");
+            assert_eq!(goes_to(&app, 2).1, keys(second), "{credits:?}");
+        }
+    }
+
+    #[test]
+    fn the_page_in_front_is_not_gone_to_and_one_under_it_is() {
+        let mut app = app(vec![song(1, Some("Blue"), Some("Ann; Bo"))]);
+        let (album, _) = pages_of(&app, &About::of_tracks(&app, vec![1]));
+        let _ = update(&mut app, Message::AlbumPressed(album.unwrap()));
+        assert_eq!(goes_to(&app, 1), (false, keys(&["ann", "bo"])));
+        let _ = update(&mut app, Message::ArtistPressed("ann".into()));
+        assert_eq!(goes_to(&app, 1), (true, keys(&["bo"])));
+    }
+
+    #[test]
+    fn several_selected_songs_go_nowhere() {
+        let mut app = app(vec![
+            song(1, Some("Blue"), Some("Ann")),
+            song(2, Some("Blue"), Some("Ann")),
+        ]);
+        let item = |id| Item::Listed(Listing::Library, id);
+        for id in [1, 2] {
+            let press = selection::Message::Pressed(item(id), Press::Toggle);
+            let _ = update(&mut app, Message::Selection(press));
+        }
+        assert_eq!(pages_of(&app, &About::of(&app, item(1))), (None, Vec::new()));
+    }
 }
