@@ -130,6 +130,9 @@ pub(crate) struct Model {
     /// order. They are sorted when their tab shows or a press reads them
     /// ([`Self::sync_listings`]), not when they fall behind.
     stale: [bool; Listing::COUNT],
+    /// How high the page of each listing that opens over the window is: of
+    /// those that are open the highest is in front ([`Self::raise`]).
+    layers: [u32; Listing::COUNT],
     /// Tags came in since the tracks last changed: what the end of a scan
     /// sorts the listings again for.
     retagged: bool,
@@ -289,6 +292,7 @@ impl Default for Model {
             track_positions: HashMap::new(),
             listed: Default::default(),
             stale: [false; Listing::COUNT],
+            layers: [0; Listing::COUNT],
             retagged: false,
             folders: Vec::new(),
             reads_folders: true,
@@ -603,8 +607,8 @@ enum Message {
         request_id: u64,
         result: Result<Option<SharedString>, String>,
     },
-    /// A tile of the Albums tab was pressed: the album of this identity
-    /// opens over the window.
+    /// A tile of the Albums tab was pressed, or "Go to Album" in a song's
+    /// menu: the album of this identity opens over the window.
     AlbumPressed(SharedString),
     /// The open album is to close.
     AlbumClosed,
@@ -622,8 +626,8 @@ enum Message {
     AlbumOrderChosen(albums::Order),
     /// The open album is to show its cover, or not (the Settings tab).
     AlbumCoverChosen(bool),
-    /// A tile of the Artists tab was pressed: the artist of this key opens
-    /// over the window.
+    /// A tile of the Artists tab was pressed, or "Go to Artist" in a song's
+    /// menu: the artist of this key opens over the window.
     ArtistPressed(SharedString),
     /// The open artist is to close.
     ArtistClosed,
@@ -1774,6 +1778,7 @@ impl Model {
                 if self.albums.open(album) {
                     self.mark_stale(Listing::Album);
                 }
+                self.raise(Listing::Album);
             }
             Message::AlbumClosed => {
                 if self.albums.close() {
@@ -1815,6 +1820,7 @@ impl Model {
                 if self.artists.open(artist) {
                     self.mark_stale(Listing::Artist);
                 }
+                self.raise(Listing::Artist);
             }
             Message::ArtistClosed => {
                 if self.artists.close() {
@@ -2879,6 +2885,15 @@ impl Model {
     fn mark_stale(&mut self, listing: Listing) {
         self.stale[listing.index()] = true;
         self.listed[listing.index()] = Vec::new();
+    }
+
+    /// Has the open page of `listing` in front of the others over the
+    /// window. A mix and a genre are opened from their tabs alone, under
+    /// any other, and need no raising.
+    fn raise(&mut self, listing: Listing) {
+        if let Some(front) = selection::over_the_window(self).filter(|&front| front != listing) {
+            self.layers[listing.index()] = self.layers[front.index()] + 1;
+        }
     }
 
     /// Whether the list of `listing` is there to be read: the library's
@@ -8129,6 +8144,36 @@ mod tests {
         let _ = update(&mut app, gone);
         assert_eq!(app.albums.opened(), None);
         assert!(rows(&app).is_empty());
+    }
+
+    #[test]
+    fn the_page_gone_to_is_in_front_and_closing_it_shows_the_one_it_was_opened_from() {
+        let (mut app, album, other) = app_with_two_albums();
+        for track in &mut app.tracks {
+            let mut retagged = crate::library::test_update(track.id, &track.title.clone());
+            retagged.metadata.album = track.album.clone();
+            retagged.metadata.artist = Some("Ann".to_owned());
+            track.apply(retagged);
+        }
+        let front = selection::over_the_window;
+        let _ = update(&mut app, Message::AlbumPressed(album.clone()));
+        let _ = update(&mut app, Message::ArtistPressed("ann".into()));
+        assert_eq!(front(&app), Some(Listing::Artist));
+
+        // Another album takes the place of the first, and goes over the
+        // artist: its page is made anew, as it was under theirs.
+        let under = app.layers[Listing::Album.index()];
+        let _ = update(&mut app, Message::AlbumPressed(other.clone()));
+        assert_eq!(front(&app), Some(Listing::Album));
+        assert_ne!(app.layers[Listing::Album.index()], under);
+        // So does the artist that is open under it.
+        let _ = update(&mut app, Message::ArtistPressed("ann".into()));
+        assert_eq!(front(&app), Some(Listing::Artist));
+
+        let _ = update(&mut app, Message::ArtistClosed);
+        assert_eq!((front(&app), app.albums.opened()), (Some(Listing::Album), Some(&other)));
+        let _ = update(&mut app, Message::AlbumClosed);
+        assert_eq!(front(&app), None);
     }
 
     #[test]

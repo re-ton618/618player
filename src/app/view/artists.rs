@@ -10,7 +10,7 @@ use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
 use super::albums::{
-    corner, cover_square, least_side, overlay, stat, stats_row, tag,
+    corner, cover_square, least_side, overlay, page, stat, stats_row, tag,
     Grid, ARTISTS_TEXT_SIZE, ARTIST_TEXT_SIZE, HEADER_HEIGHT, HEADER_PADDING_X, HEADER_PADDING_Y, INFO_GAP,
     INFO_HEIGHT, INFO_PADDING, NAME_TEXT_SIZE, TILE_EXTRA, TITLE_TEXT_SIZE,
 };
@@ -31,7 +31,6 @@ struct Shelf {
     tiles: fn(&Model) -> &[Tile],
     /// Whether the track is of what the tile of this key is of.
     is_of: fn(&Model, &Track, &str) -> bool,
-    opened: fn(&Model) -> bool,
     summary: fn(&Model) -> Option<&Summary>,
     grid: fn(&Store) -> ElementRef,
     listing: Listing,
@@ -55,7 +54,6 @@ struct Shelf {
 const ARTISTS: Shelf = Shelf {
     tiles: |model| model.artists.tiles(),
     is_of: |model, track, key| model.artists.credits(track, key),
-    opened: |model| model.artists.opened().is_some(),
     summary: |model| model.artists.summary(),
     grid: Store::artist_grid,
     listing: Listing::Artist,
@@ -74,7 +72,6 @@ const ARTISTS: Shelf = Shelf {
 const GENRES: Shelf = Shelf {
     tiles: |model| model.genres.tiles(),
     is_of: |_, track, key| genres::is_of(track, key),
-    opened: |model| model.genres.opened().is_some(),
     summary: |model| model.genres.summary(),
     grid: Store::genre_grid,
     listing: Listing::Genre,
@@ -257,8 +254,7 @@ pub(in crate::app) fn genre_view() -> impl IntoElement {
 
 fn opened(shelf: Shelf) -> impl IntoElement {
     let store = store();
-    let open = store.select(move |model| (shelf.opened)(model));
-    when(open, move || {
+    page(store, shelf.listing, move || {
         let close = move || store.dispatch((shelf.close)());
         overlay(
             store,

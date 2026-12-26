@@ -1,10 +1,10 @@
 //! The phone's Now Playing sheet, under the tab group: no header, no
 //! tabs. Shut, a bar of the artwork, the track's name and who made it (and,
 //! in a room, which guest asked for it), its format's badges and the cell of
-//! its menu, which puts it in a playlist, makes it a favourite or rates it;
-//! open, the artwork as large as its room lets it be over the name. A tap on
-//! the artwork blurs it under the lyrics; a double tap on them takes them
-//! away.
+//! its menu, which puts it in a playlist, makes it a favourite, rates it or
+//! goes to its album and artists; open, the artwork as large as its room
+//! lets it be over the name. A tap on the artwork blurs it under the lyrics;
+//! a double tap on them takes them away.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,7 +19,9 @@ use crate::app::lyrics::{current_line, current_lyrics, Shown};
 use crate::app::room;
 use crate::app::selection::About;
 use crate::app::store::{store, Store};
-use crate::app::view::{current_artwork, current_details, favourite, rating, Details, LARGE_TEXT};
+use crate::app::view::{
+    current_artwork, current_details, favourite, go_to, rating, Details, LARGE_TEXT,
+};
 use crate::app::Message;
 use crate::library::Lyrics;
 use crate::theme as tokens;
@@ -268,7 +270,8 @@ fn badge(parts: impl Iterator<Item = SharedString>) -> Option<View> {
 }
 
 /// The cell with its left edge, and its menu that puts the current track
-/// in a new playlist or one there is, makes it a favourite and rates it.
+/// in a new playlist or one there is, makes it a favourite, rates it and
+/// goes to its album and artists.
 fn track_menu(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
     let playlists = store.select(|model| {
         model
@@ -312,15 +315,21 @@ fn track_menu(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
     // About the track that played when the menu opened: the next one may
     // start before a row is chosen, and is not to get its stars.
     .child(dynamic(move || {
-        let rows = untracked(|| track.get()).map(|id| {
-            let about = store.peek(|model| About::of_tracks(model, vec![id]));
-            [
-                menu_divider().into_element(),
-                favourite(store, &about).into_element(),
-                rating(store, &about).into_element(),
-            ]
-        });
-        rows.into_iter().flatten().collect::<Vec<_>>()
+        let Some(id) = track.get_untracked() else {
+            return Vec::new();
+        };
+        let about = store.peek(|model| About::of_tracks(model, vec![id]));
+        let mut rows = vec![
+            menu_divider().into_element(),
+            favourite(store, &about).into_element(),
+            rating(store, &about).into_element(),
+        ];
+        let places = go_to(store, &about);
+        if !places.is_empty() {
+            rows.push(menu_divider().into_element());
+            rows.extend(places);
+        }
+        rows
     }))
 }
 
