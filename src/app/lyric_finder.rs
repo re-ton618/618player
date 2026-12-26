@@ -244,7 +244,7 @@ pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
             played: state.played,
             ..State::default()
         };
-        model.lyrics_lookup.ask_about(Vec::new());
+        model.lyrics_lookup.closed();
         return vec![Effect::LyricFinder(Work::Close)];
     }
     let searches = match state.index {
@@ -279,7 +279,7 @@ pub(super) mod tests {
     use super::super::{lyrics_lookup, update as app_update, Listing, Message as AppMessage};
     use super::*;
     use crate::audio::{Command, Event};
-    use crate::library::{test_track, ListenEnd, LibraryCommand, Track};
+    use crate::library::{lrclib, test_track, ListenEnd, LibraryCommand, Track};
 
     fn song(id: i64) -> Track {
         let mut track = test_track(id, format!("/music/{id}.flac").into(), Some("album"));
@@ -488,13 +488,15 @@ pub(super) mod tests {
 
         let _ = choose_lookup(&mut app, true);
         assert_eq!(bar(&app), Some(Bar::Fetching { asked: 0, of: 2, rests: None }));
-        let _ = choose_lookup(&mut app, false);
-        assert_eq!(bar(&app), Some(Bar::Done { with: 5, without: Some(3) }));
 
         // Words that are found count at once, and go to the index.
         let words = "The paper boats go down the river".to_owned();
-        let work = Work::Found { track: 6, words: words.clone() };
-        assert_eq!(app.lyric_finder.gets(6, words), Effect::LyricFinder(work));
+        let answer = lrclib::Answer::Found(lrclib::Found::Words(words.clone()));
+        let answered = AppMessage::LyricsLookup(lyrics_lookup::Message::Answered(answer));
+        let effects = app_update(&mut app, answered);
+        assert_eq!(works(&effects), [&Work::Found { track: 6, words }]);
+        assert_eq!(bar(&app), Some(Bar::Fetching { asked: 1, of: 2, rests: None }));
+        let _ = choose_lookup(&mut app, false);
         assert_eq!(bar(&app), Some(Bar::Done { with: 6, without: Some(2) }));
 
         // Nothing left to ask about.
