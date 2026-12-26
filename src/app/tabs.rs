@@ -444,7 +444,13 @@ impl State {
 
     /// Whether the tab of `kind` is open, shown or not.
     pub(super) fn is_open(&self, kind: Kind) -> bool {
-        self.group_of(kind).is_some()
+        let mut open = false;
+        self.tree.root().walk(&mut |node| {
+            if let PaneRef::Tabs { panels, .. } = node.kind() {
+                open |= panels.iter().any(|panel| panel.as_str() == kind.slug());
+            }
+        });
+        open
     }
 
     /// Whether `kind` is the tab its group shows.
