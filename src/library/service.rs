@@ -637,9 +637,13 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<'_, E> {
                 self.settling.push((ticket, listens));
             }
             LibraryCommand::MergeListens(listens) => {
-                let written = self.keep_listens(&listens).into_iter();
-                let tracks = written.filter_map(|id| self.cache.track(id).cloned()).collect();
-                self.changed(tracks);
+                let played = self.keep_listens(&listens).into_iter();
+                let tracks: Vec<_> = played.filter_map(|id| self.cache.track(id).cloned()).collect();
+                // Nothing of their files is another: the library is as
+                // complete as it was.
+                if !tracks.is_empty() {
+                    self.emit(LibraryEvent::Changed(tracks));
+                }
             }
             LibraryCommand::FindDuplicates => self.find_duplicates(),
             LibraryCommand::DismissDuplicates(tracks) => {
@@ -753,7 +757,7 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<'_, E> {
             .map_or_else(std::env::temp_dir, Path::to_path_buf)
     }
 
-    /// Keeps `listens`, and gives the tracks of which any was written.
+    /// Keeps `listens`, and gives the tracks that have more plays now.
     fn keep_listens(&mut self, listens: &[Listen]) -> Vec<i64> {
         // A listen from before the day is the day's mixes' to count.
         self.heard.take_if(|kept| listens.iter().any(|listen| kept.counts(listen)));
@@ -779,7 +783,7 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<'_, E> {
     /// for one, else what the database has.
     fn lyrics_lookup(&self, track: i64) -> CacheResult<Option<Lookup>> {
         let beside = || {
-            let (written, _) = lyrics::beside(&self.cache.track(track)?.path)?;
+            let (written, _) = lyrics::beside(&self.cache.track(track)?.path).ok()??;
             Some(Lookup::beside(written))
         };
         Ok(beside().or(lrclib::kept(self.cache.connection(), track)?))
@@ -1869,7 +1873,7 @@ mod tests {
             _ => unreachable!(),
         });
         library.send(LibraryCommand::MergeListens(had.to_vec()));
-        library.until("the listens", |library| library.tracks[&third].play_count == 2);
+        library.until_told("the listens", |library| library.tracks[&third].play_count == 2);
         assert_eq!(repeated(&library), Some(3));
         library.stop();
     }

@@ -965,7 +965,7 @@ pub(super) fn fold_text(text: &str) -> String {
             '\u{0300}'..='\u{036f}' if bare || run == 0 => {}
             letter if is_unseen(letter) => {}
             // Apostrophes join: "Don't" is "dont".
-            '\'' | '`' | '\u{2bc}' | '\u{2018}' | '\u{2019}' | '\u{2032}' => {}
+            letter if is_apostrophe(letter) => {}
             // "R.E.M." is "rem"; "Mr. X" is "mr x".
             '.' if run == 1 && last.is_alphabetic() => run = 0,
             '&' => {
@@ -1028,6 +1028,11 @@ pub(super) fn is_unseen(letter: char) -> bool {
         letter,
         '\u{fe00}'..='\u{fe0f}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}' | '\u{ad}'
     )
+}
+
+/// An apostrophe, or what is typed for one.
+pub(super) fn is_apostrophe(letter: char) -> bool {
+    matches!(letter, '\'' | '`' | '\u{2bc}' | '\u{2018}' | '\u{2019}' | '\u{2032}')
 }
 
 /// Space and punctuation, of the scripts tags are written in: what parts

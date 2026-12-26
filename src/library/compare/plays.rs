@@ -7,7 +7,6 @@
 //! Where both know a play and one heard more of it, that is what both know
 //! from then on. Nothing is ever taken away.
 
-use super::opinions::{join, root, sets};
 use super::{Compared, Item};
 use crate::library::{ListenEnd, Moment};
 
@@ -52,7 +51,7 @@ pub(crate) type Gained = Vec<(Item, Play)>;
 /// once, before it is known which songs are sent.
 ///
 /// Of each two, the first is this device's and the second the other's.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct Plays {
     /// The set of copies each song is of, by its first.
     sets: [Vec<usize>; 2],
@@ -66,16 +65,8 @@ impl Plays {
     /// The places in `ours` and `theirs` are those of the songs that were
     /// `compared`.
     pub(crate) fn of(ours: &[(usize, Play)], theirs: &[(usize, Play)], compared: &Compared) -> Self {
-        let mut set = sets(compared);
-        // The copies on one side as well, though each may have one of its
-        // own form on the other: which of them stands for which is another
-        // matter once one more is sent, and a play must not be told again.
-        for (copies, start) in compared.copies.iter().zip([0, compared.ours.len()]) {
-            copies.iter().for_each(|(song, copy)| join(&mut set, start + song, start + copy));
-        }
-        let mut ours_in: Vec<usize> = (0..set.len()).map(|at| root(&mut set, at)).collect();
-        let theirs_in = ours_in.split_off(compared.ours.len());
-        let sets = [ours_in, theirs_in];
+        let (ours_in, theirs_in) = compared.set.split_at(compared.ours.len());
+        let sets = [ours_in.to_vec(), theirs_in.to_vec()];
         let first = [0, 1].map(|side| first_of_each(&sets, side, |_| true));
         let mut heard: Vec<(usize, usize, usize, Play)> = [ours, theirs]
             .into_iter()
@@ -162,7 +153,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::super::tests::{entry, flac, mp3};
-    use super::super::{songs, Entry};
+    use super::super::{songs, Entry, There};
     use super::*;
 
     const NONE: fn(usize) -> bool = |_| false;
@@ -241,11 +232,12 @@ mod tests {
         }
     }
 
-    /// The most that a side knows of every play, by the title of its song.
-    fn known((songs, heard): &(Vec<Entry>, Heard)) -> BTreeMap<(&str, i64), (u64, bool, Option<i64>)> {
+    /// The most that a side knows of every play of the songs that `count`,
+    /// by the set its song is of.
+    fn known(heard: &Heard, set: &[usize], counts: impl Fn(usize) -> bool) -> BTreeMap<(usize, i64), (u64, bool, Option<i64>)> {
         let mut known = BTreeMap::new();
-        for (song, play) in heard {
-            let most = known.entry((songs[*song].song.title.as_str(), play.started.utc_ms)).or_default();
+        for (song, play) in heard.iter().filter(|(song, _)| counts(set[*song])) {
+            let most = known.entry((set[*song], play.started.utc_ms)).or_default();
             *most = play.told().max(*most);
         }
         known
@@ -260,13 +252,15 @@ mod tests {
             seed ^= seed << 17;
             seed % below
         };
-        for _ in 0..300 {
+        for _ in 0..1_000 {
             let mut side = || {
                 let mut songs = Vec::new();
-                for title in ["One", "Two", "Three", "Four", "Five"] {
-                    for _ in 0..random(4) {
+                for title in ["One", "Two"] {
+                    for _ in 0..random(5) {
                         let format = [flac(), mp3(320), mp3(128)][random(3) as usize].clone();
                         let mut song = entry(songs.len() as i64, title, format);
+                        // Two may be too far apart to be one but by a third.
+                        song.song.duration_ms = Some(240_000 + 2_500 * random(4));
                         if random(3) == 0 {
                             song.song.album = Some("Hits".to_owned());
                         }
@@ -274,9 +268,9 @@ mod tests {
                     }
                 }
                 let mut heard = BTreeMap::new();
-                for _ in 0..if songs.is_empty() { 0 } else { random(40) } {
+                for _ in 0..if songs.is_empty() { 0 } else { random(16) } {
                     let play = Play {
-                        started: Moment { utc_ms: random(12) as i64, offset_min: 60 },
+                        started: Moment { utc_ms: random(6) as i64, offset_min: 60 },
                         heard_ms: random(3),
                         counted: random(2) == 0,
                         end: ListenEnd::from_code(random(4) as i64),
@@ -287,7 +281,7 @@ mod tests {
             };
             let (mut ours, mut theirs) = (side(), side());
             let compared = songs(&ours.0, &theirs.0);
-            let mut ticked = |there: &[super::super::There]| -> Vec<bool> {
+            let mut ticked = |there: &[There]| -> Vec<bool> {
                 there.iter().map(|there| there.may_go() && random(2) == 0).collect()
             };
             let (to, from) = (ticked(&compared.ours), ticked(&compared.theirs));
@@ -309,11 +303,28 @@ mod tests {
 
             let again = told((&ours.0, &ours.1), (&theirs.0, &theirs.1), (NONE, NONE));
             assert_eq!(again, (vec![], vec![]));
-            let has = |songs: &[Entry], title: &str| songs.iter().any(|song| song.song.title == title);
-            let (mut here, mut there) = (known(&ours), known(&theirs));
-            here.retain(|(title, _), _| has(&theirs.0, title));
-            there.retain(|(title, _), _| has(&ours.0, title));
-            assert_eq!(here, there);
+            let compared = songs(&ours.0, &theirs.0);
+            let (ours_in, theirs_in) = compared.set.split_at(ours.0.len());
+            let here = known(&ours.1, ours_in, |set| theirs_in.contains(&set));
+            assert_eq!(here, known(&theirs.1, theirs_in, |set| ours_in.contains(&set)));
+
+            // Other versions of songs that both have are sent, and are
+            // listed there before the others or behind them: nothing is new.
+            let own = ours.0.clone();
+            for (from, there, onto) in [(&theirs.0.clone(), &compared.theirs, &mut ours), (&own, &compared.ours, &mut theirs)] {
+                for (song, _) in from.iter().zip(there).filter(|(_, there)| there.same().is_some()) {
+                    match random(3) {
+                        0 => onto.0.push(song.clone()),
+                        1 => {
+                            onto.0.insert(0, song.clone());
+                            onto.1.iter_mut().for_each(|(place, _)| *place += 1);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let again = told((&ours.0, &ours.1), (&theirs.0, &theirs.1), (NONE, NONE));
+            assert_eq!(again, (vec![], vec![]));
         }
     }
 }

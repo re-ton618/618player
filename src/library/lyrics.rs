@@ -3,13 +3,16 @@
 //! line being sung can be followed; plain text is kept as its lines.
 
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{self, Write};
+use std::panic::catch_unwind;
 use std::path::Path;
 
 use lofty::config::ParseOptions;
 use lofty::file::TaggedFileExt;
 use lofty::probe::Probe;
 use lofty::tag::{ItemKey, Tag};
+
+use super::scanner::supports_embedded_metadata;
 
 /// The most lines of a track's lyrics that are read, and the most characters
 /// of one: a line that is longer goes on in the next. Lyrics come from
@@ -50,26 +53,32 @@ impl Lyrics {
 
 /// The lyrics of the file at `path`, or none when it has none.
 pub(crate) fn load(path: &Path) -> Result<Option<Lyrics>, String> {
-    if let Some(lyrics) = sidecar(path) {
+    if let Some((_, lyrics)) = beside(path).ok().flatten() {
         return Ok(Some(lyrics));
     }
-    let file = Probe::open(path)
-        .and_then(|probe| {
-            probe
-                .options(
-                    ParseOptions::new()
-                        .read_cover_art(false)
-                        .read_properties(false),
-                )
-                .read()
-        })
-        .map_err(|error| error.to_string())?;
-    Ok(tagged(file.tags(), usize::MAX))
+    Ok(in_tags(path)?.map(|(_, lyrics)| lyrics))
 }
 
-/// The lyrics `tags` hold: the first of them that reads as any, of those
-/// no longer than `most` bytes.
-pub(super) fn tagged(tags: &[Tag], most: usize) -> Option<Lyrics> {
+/// The lyrics in the tags of the file at `path`, as they are written and as
+/// they read; none of a file whose tags no reader here takes. One its reader
+/// gives up on (a panic) is a file that cannot be read.
+pub(super) fn in_tags(path: &Path) -> Result<Option<(String, Lyrics)>, String> {
+    if !supports_embedded_metadata(path) {
+        return Ok(None);
+    }
+    let options = ParseOptions::new()
+        .read_cover_art(false)
+        .read_properties(false);
+    let read = || Probe::open(path)?.options(options).read();
+    let file = catch_unwind(read)
+        .map_err(|_| "its tags cannot be read".to_owned())?
+        .map_err(|error| error.to_string())?;
+    Ok(tagged(file.tags(), usize::MAX).map(|(written, lyrics)| (written.to_owned(), lyrics)))
+}
+
+/// The lyrics `tags` hold, as they are written and as they read: the first
+/// of them that reads as any, of those no longer than `most` bytes.
+pub(super) fn tagged(tags: &[Tag], most: usize) -> Option<(&str, Lyrics)> {
     let keys = [
         ItemKey::Lyrics,
         ItemKey::Unknown("UNSYNCEDLYRICS".to_owned()),
@@ -78,30 +87,32 @@ pub(super) fn tagged(tags: &[Tag], most: usize) -> Option<Lyrics> {
     tags.iter()
         .flat_map(|tag| keys.iter().filter_map(|key| tag.get_string(key)))
         .filter(|written| written.len() <= most)
-        .find_map(parse)
-}
-
-/// An `.lrc` beside the file, its name the file's own.
-fn sidecar(path: &Path) -> Option<Lyrics> {
-    beside(path).map(|(_, lyrics)| lyrics)
+        .find_map(|written| Some((written, parse(written)?)))
 }
 
 /// What the `.lrc` beside the file at `path` says, as it is written and as
-/// it reads; none when there is none or it holds no lyrics.
-pub(super) fn beside(path: &Path) -> Option<(String, Lyrics)> {
-    ["lrc", "LRC"].into_iter().find_map(|extension| {
-        let bytes = std::fs::read(path.with_extension(extension)).ok()?;
+/// it reads. Its name is the file's own. None when there is none or it holds
+/// no lyrics.
+pub(super) fn beside(path: &Path) -> io::Result<Option<(String, Lyrics)>> {
+    for extension in ["lrc", "LRC"] {
+        let bytes = match std::fs::read(path.with_extension(extension)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
         let written = String::from_utf8_lossy(&bytes).into_owned();
-        let lyrics = parse(&written)?;
-        Some((written, lyrics))
-    })
+        if let Some(lyrics) = parse(&written) {
+            return Ok(Some((written, lyrics)));
+        }
+    }
+    Ok(None)
 }
 
 /// Writes `words` in an `.lrc` beside the song at `path`, and tells whether
 /// lyrics are there now: these, or ones that came meanwhile. No file that
 /// is there is written over, whatever it holds.
 pub(super) fn put_beside(path: &Path, words: &str) -> bool {
-    if beside(path).is_some() {
+    if beside(path).is_ok_and(|beside| beside.is_some()) {
         return true;
     }
     // A song that is gone has no file its words belong to.

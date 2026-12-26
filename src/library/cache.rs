@@ -55,32 +55,43 @@ pub(super) struct Cache {
     merged_into: HashMap<i64, i64>,
 }
 
+/// Where the database of the user's library is.
+pub(super) fn database_path() -> PathBuf {
+    crate::platform::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("618player/library.sqlite3")
+}
+
+/// A connection to the library's database at `path`: the library's own, the
+/// analysis' or the Lyric Finder's.
+///
+/// Every transaction writes. One begun as a reader fails outright
+/// ("database is locked") when another connection is writing as it turns to
+/// its first write: waiting could not help it, as what it read would be
+/// stale. Begun as a writer, it waits its turn.
+pub(super) fn connect(path: &Path) -> rusqlite::Result<Connection> {
+    let mut connection = Connection::open(path)?;
+    connection.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+    connection.set_transaction_behavior(TransactionBehavior::Immediate);
+    Ok(connection)
+}
+
 impl Cache {
     /// The user's library, with the system's Music folder in it on the
     /// first run.
     pub(super) fn open() -> CacheResult<Self> {
-        let directory = crate::platform::data_local_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("618player");
-        fs::create_dir_all(&directory)?;
-        let mut cache = Self::open_at(&directory.join("library.sqlite3"))?;
+        let database = database_path();
+        if let Some(directory) = database.parent() {
+            fs::create_dir_all(directory)?;
+        }
+        let mut cache = Self::open_at(&database)?;
         cache.seed(crate::platform::audio_dir())?;
         Ok(cache)
     }
 
     pub(super) fn open_at(path: &Path) -> CacheResult<Self> {
-        let mut connection = Connection::open(path)?;
-        connection.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;",
-        )?;
-        // Every transaction here writes, and the analysis writes too, on a
-        // connection of its own. One begun as a reader fails outright
-        // ("database is locked") when the other connection is writing as
-        // it turns to its first write: waiting could not help it, as what
-        // it read would be stale. Begun as a writer, it waits its turn.
-        connection.set_transaction_behavior(TransactionBehavior::Immediate);
+        let mut connection = connect(path)?;
+        connection.execute_batch("PRAGMA journal_mode = WAL;")?;
         migrations::migrate(&mut connection)?;
         let mut cache = Self {
             connection,
@@ -383,7 +394,7 @@ impl Cache {
     ///
     /// What is known of one stays unless more of it was heard, or as much
     /// and it counts or ended since: the order a sync goes by as well
-    /// (`compare::plays`). The tracks of which any was written are given
+    /// (`compare::plays`). The tracks that have more plays now are given
     /// back.
     pub(super) fn merge_listens(&mut self, listens: &[Listen]) -> CacheResult<Vec<i64>> {
         // Of each of those tracks the first listen on the wall clock, how
@@ -446,7 +457,8 @@ impl Cache {
                 *counted_before += counted;
             }
         }
-        Ok(written.into_keys().collect())
+        let counted = written.into_iter().filter(|(_, (_, counted, _))| *counted > 0);
+        Ok(counted.map(|(id, _)| id).collect())
     }
 
     /// Keeps what was said of these tracks where it is the later word. What
@@ -2709,13 +2721,14 @@ mod tests {
             Listen { started: Moment { utc_ms: 1_000, offset_min: 0 }, ..heard(keep, 1_000, 90, true, finished) },
         ];
         assert!(cache.merge_listens(&less)?.is_empty());
+        // One that is new and does not count makes no more plays.
+        assert!(cache.merge_listens(&[heard(other, 9_000, 3, false, Some(ListenEnd::Skipped))])?.is_empty());
 
         // Longer ones, new ones, one of a copy that went, and one twice.
         let more = [
             heard(other, 1_000, 80, true, None),
             heard(other, 5_000, 80, true, finished),
             heard(other, 5_000, 80, true, finished),
-            heard(other, 9_000, 3, false, Some(ListenEnd::Skipped)),
             heard(copy, 500, 90, true, finished),
         ];
         let mut changed = cache.merge_listens(&more)?;

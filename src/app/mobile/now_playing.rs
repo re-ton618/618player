@@ -1,10 +1,10 @@
 //! The phone's Now Playing sheet, under the tab group: no header, no
 //! tabs. Shut, a bar of the artwork, the track's name and who made it (and,
 //! in a room, which guest asked for it), its format's badges and the cell of
-//! its menu, which puts it in a playlist, makes it a favourite or rates it;
-//! open, the artwork as large as its room lets it be over the name. A tap on
-//! the artwork blurs it under the lyrics; a double tap on them takes them
-//! away.
+//! its menu, which puts it in a playlist, makes it a favourite, rates it or
+//! goes to its album and artists; open, the artwork as large as its room
+//! lets it be over the name. A tap on the artwork blurs it under the lyrics;
+//! a double tap on them takes them away.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,11 +15,15 @@ use nsh_core::geometry::Percentage;
 use nsh_core::prelude::*;
 
 use super::ROW_HEIGHT;
+use crate::app::keybinds::Action;
 use crate::app::lyrics::{current_line, current_lyrics, Shown};
 use crate::app::room;
 use crate::app::selection::About;
 use crate::app::store::{store, Store};
-use crate::app::view::{current_artwork, current_details, favourite, rating, Details, LARGE_TEXT};
+use crate::app::view::{
+    current_artwork, current_details, favourite, go_to, rating, Details, LARGE_TEXT,
+    SHOW_IN_LIBRARY,
+};
 use crate::app::Message;
 use crate::library::Lyrics;
 use crate::theme as tokens;
@@ -122,17 +126,12 @@ impl Fit {
 /// format's badges, and the add to playlist cell. A tap on the rest of it opens the sheet; `drag`
 /// makes it the handle that drags the sheet open. A guest whose playback
 /// bar is its room's is shown what plays there, under its cover and, once
-/// its file is here, with its format: a track that is not this player's to
-/// put in a playlist.
+/// its file is here, with its format. The cell is there only where that is
+/// a song of this player's library.
 pub(super) fn bar(drag: impl Fn(View) -> View, open: impl Fn() + 'static) -> impl IntoElement {
     let store = store();
     let details = store.select(current_details);
-    let track = store.select(|model| {
-        let own = model
-            .current_track()
-            .filter(|_| room::shows_own(model));
-        own.map(|track| track.id)
-    });
+    let track = store.select(room::library_track);
     let artwork = store.select(current_artwork);
     let has_artwork = computed(move || artwork.with(|uri| !uri.is_empty()));
     let border = move || theme().border;
@@ -268,7 +267,8 @@ fn badge(parts: impl Iterator<Item = SharedString>) -> Option<View> {
 }
 
 /// The cell with its left edge, and its menu that puts the current track
-/// in a new playlist or one there is, makes it a favourite and rates it.
+/// in a new playlist or one there is, makes it a favourite, rates it and
+/// shows it in the library, or its album or artists.
 fn track_menu(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
     let playlists = store.select(|model| {
         model
@@ -282,6 +282,11 @@ fn track_menu(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
         if let Some(id) = track.get_untracked() {
             store.dispatch(message(id));
         }
+    };
+    // The track that played when the menu opened: the next one may start
+    // before a row is chosen, and is not to get its stars.
+    let about = move || {
+        track.get_untracked().map(|id| store.peek(|model| About::of_tracks(model, vec![id])))
     };
 
     bar_menu(
@@ -309,11 +314,8 @@ fn track_menu(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
             })
         },
     ))
-    // About the track that played when the menu opened: the next one may
-    // start before a row is chosen, and is not to get its stars.
     .child(dynamic(move || {
-        let rows = untracked(|| track.get()).map(|id| {
-            let about = store.peek(|model| About::of_tracks(model, vec![id]));
+        let rows = about().map(|about| {
             [
                 menu_divider().into_element(),
                 favourite(store, &about).into_element(),
@@ -322,6 +324,9 @@ fn track_menu(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
         });
         rows.into_iter().flatten().collect::<Vec<_>>()
     }))
+    .child(menu_divider())
+    .child(menu_row(SHOW_IN_LIBRARY, move || store.press(Action::ShowPlaying)))
+    .child(dynamic(move || about().map_or_else(Vec::new, |about| go_to(store, &about))))
 }
 
 /// The open sheet, fitted to its room: tall, the artwork across it over

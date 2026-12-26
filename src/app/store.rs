@@ -70,7 +70,8 @@ pub(crate) struct Store {
     keyed: Stored<Option<Instant>>,
     /// The search field of the top bar.
     search: ElementRef,
-    /// The main window is open.
+    /// The app has its window: the full one or, in its place, the mini
+    /// player's.
     window_open: Signal<bool>,
     player: Stored<audio::Player>,
     library: Stored<Library>,
@@ -84,7 +85,6 @@ pub(crate) struct Store {
     sync: Stored<Option<crate::platform::sync::Link>>,
     sync_events: Stored<UnboundedSender<crate::platform::sync::Event>>,
     /// The lyrics the Lyric Finder searches, while its tab is open.
-    #[allow(dead_code)]
     lyric_index: Stored<Option<library::lyric_index::LyricIndex>>,
     /// The covers the lists show beside their tracks.
     thumbnails: Thumbnails,
@@ -530,6 +530,20 @@ impl Store {
         self.window_open
     }
 
+    /// Whether the mini player's window is open.
+    pub(crate) fn mini_open(&self) -> Memo<bool> {
+        let open = self.window_open;
+        let shows = self.select(|model| model.mini.shows());
+        computed(move || open.get() && shows.get())
+    }
+
+    /// The window that shows closed: the app has none, as the full one that
+    /// the mini player hides goes with it.
+    pub(crate) fn window_closed(&self) {
+        self.window_open.set(false);
+        self.dispatch(Message::Mini(super::mini::Message::WindowClosed));
+    }
+
     /// Hears the app be launched again, be quit and end, for as long as it
     /// runs, whether it has a window or not.
     pub(crate) fn bind_window(&self) {
@@ -583,7 +597,7 @@ impl Store {
         spawn(async move {
             store.window_closing(true);
             if store.peek(|model| model.leaving.is_away()) {
-                store.window_open.set(false);
+                store.window_closed();
             } else {
                 desktop::quit();
             }
@@ -627,9 +641,17 @@ impl Store {
                     self.list(listing).scroll_to_offset(px(0.0), false);
                 }
                 Effect::ScrollToRow(listing, row) => {
-                    let middle = percentage(0.5);
-                    self.list(listing)
-                        .scroll_to_index(row as u32, middle, px(0.0), false);
+                    let list = self.list(listing);
+                    let scroll = move || {
+                        list.scroll_to_index(row as u32, percentage(0.5), px(0.0), false);
+                    };
+                    // The list of a tab that opens with this is there on
+                    // the next frame.
+                    if list.node().is_some() {
+                        scroll();
+                    } else {
+                        request_animation_frame(move |_| scroll());
+                    }
                 }
                 Effect::Player(command) => self.player.with(|player| player.send(command)),
                 Effect::Chime(chime) => {
@@ -1145,10 +1167,28 @@ impl Store {
         }
     }
 
-    /// Hands `_work` to the Lyric Finder's index, which starts with the
-    /// first of it.
-    fn work_on_lyrics(&self, _work: super::lyric_finder::Work) {
-        todo!()
+    /// Hands `work` to the Lyric Finder's index, which the first word of the
+    /// songs starts. What it tells comes back until it ends.
+    fn work_on_lyrics(&self, work: super::lyric_finder::Work) {
+        use super::lyric_finder::{Message as FinderMessage, Work};
+
+        let store = *self;
+        let start = || {
+            let (events, mut reports) = unbounded_channel();
+            spawn(async move {
+                while let Some(told) = reports.recv().await {
+                    store.dispatch(Message::LyricFinder(FinderMessage::Index(told)));
+                }
+            });
+            library::lyric_index::LyricIndex::spawn(move |told| events.send(told).is_ok())
+        };
+        self.lyric_index.with(|there| match (work, there) {
+            (Work::Songs(songs), there) => there.get_or_insert_with(start).songs(songs),
+            (Work::Search { search, phrase }, Some(index)) => index.search(search, phrase),
+            (Work::Found { track, words }, Some(index)) => index.found(track, words),
+            (Work::Close, there) => *there = None,
+            (Work::Search { .. } | Work::Found { .. }, None) => {}
+        });
     }
 
     /// Reads the artwork embedded in the file at `path` off the UI thread,
