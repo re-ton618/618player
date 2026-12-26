@@ -473,7 +473,7 @@ fn choosing(store: Store) -> impl IntoElement {
                 Way::From => "This device can put songs nowhere, so it can only send them.".to_owned(),
             });
         }
-        choice.is_empty(way).then(|| match way {
+        choice.lines(way).is_empty().then(|| match way {
             Way::To => format!("{name} has everything there is on this device."),
             Way::From => format!("This device has everything there is on {name}."),
         })
@@ -623,11 +623,7 @@ impl Entry {
         let choice = model.sync.choice()?;
         let way = choice.shown();
         let line = *choice.lines(way).get(at)?;
-        let there = match way {
-            Way::To => format!("on {}", model.sync.with()),
-            Way::From => "here".to_owned(),
-        };
-        let row = choice.row(way, line, &there);
+        let row = choice.row(way, line, model.sync.with());
         Some(Self {
             way,
             line,
