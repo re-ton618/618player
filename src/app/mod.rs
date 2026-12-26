@@ -250,7 +250,6 @@ pub(crate) struct Model {
     /// tab turns it on).
     lyrics_lookup: lyrics_lookup::State,
     /// What the Lyric Finder tab shows.
-    #[allow(dead_code)]
     lyric_finder: lyric_finder::State,
     /// What the Stats tab shows.
     stats: stats_tab::State,
@@ -767,7 +766,6 @@ enum Effect {
     /// What looking up lyrics asks for.
     LyricsLookup(lyrics_lookup::Work),
     /// What the Lyric Finder asks of its index.
-    #[allow(dead_code)]
     LyricFinder(lyric_finder::Work),
     /// What looking a song or an album up asks for.
     MusicBrainz(musicbrainz::Work),
@@ -1065,6 +1063,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
         model.mornye.library_changed();
         model.lyrics_lookup.library_changed(event);
         model.duplicates.library_changed(event);
+        model.lyric_finder.library_changed(event);
     }
     let (held, tuned) = (model.room.holds_engine(), model.room.tuned());
     let had_guests = interruption::has_guests(model);
@@ -5136,6 +5135,52 @@ mod tests {
         }))));
         assert!(commands(&effects).iter().any(|command| matches!(command, audio::Command::Stream { .. })));
         app
+    }
+
+    #[test]
+    fn a_song_of_the_lyric_finder_plays_in_a_room_as_one_of_the_library_does() {
+        use crate::platform::room::{test_invite, Command, Heard};
+
+        let from_its_line = |effects: &[Effect]| {
+            matches!(commands(effects)[..2], [
+                audio::Command::Cue { path, position, .. },
+                audio::Command::Play,
+            ] if *path == track_path(2) && *position == Duration::from_secs(55))
+        };
+        let found = |app: &mut Model| {
+            let tracks = app.tracks.clone();
+            let _ = update(app, Message::LibraryEvent(LibraryEvent::Loaded(tracks)));
+            lyric_finder::tests::finds(app, &[(2, Some(60_000))]);
+        };
+
+        // A guest goes on to music of its own.
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = hears_a_room(folder.path());
+        found(&mut app);
+        assert!(app.room.tuned());
+        let effects = lyric_finder::tests::press(&mut app, 2);
+        assert!(from_its_line(&effects), "{effects:?}");
+        assert!(!app.room.tuned() && app.room.can_listen());
+        assert_eq!(app.playback.transport(), playback::Transport::Playing);
+
+        // A host has its room hear it.
+        let mut app = app_with_tracks(3);
+        let _ = update(&mut app, Message::TrackPressed(Listing::Library, 1));
+        let _ = update(&mut app, Message::Room(room::Message::CreatePressed));
+        let _ = update(&mut app, in_room(Heard::Opened(Ok(test_invite()))));
+        found(&mut app);
+        let effects = lyric_finder::tests::press(&mut app, 2);
+        assert!(from_its_line(&effects), "{effects:?}");
+        let room = room_commands(&effects);
+        let tells = |command: &Command| {
+            matches!(command, Command::Tell(told)
+                if told.playing.as_ref().is_some_and(|song| song.title == "Track 002"))
+        };
+        assert!(room.iter().any(tells), "{room:?}");
+        let carries = |command: &Command| {
+            matches!(command, Command::Carry { playing: Some(path), .. } if *path == track_path(2))
+        };
+        assert!(room.iter().any(carries), "{room:?}");
     }
 
     /// The ticket the room's track is played under, and the one of what is
