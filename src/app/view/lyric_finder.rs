@@ -9,7 +9,6 @@ use std::ops::RangeInclusive;
 
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
-use nsh_core::LineHeight;
 
 use super::format::count;
 use super::mornye::{
@@ -38,8 +37,6 @@ const WIDE_FROM: f32 = 480.0;
 const LINE_SHARE: f32 = 1.5;
 /// The two rows of text of a line under the names, and what is under them.
 const LINE_HEIGHT: f32 = 36.0;
-/// Between what is going on and its bar.
-const BAR_GAP: f32 = 6.0;
 const TYPED_LENGTH: u32 = 200;
 /// A line whose phrase ends further in than this, in bytes, may be cut
 /// before it where its room is the least: beside the names of an untimed
@@ -146,9 +143,9 @@ impl Going {
     }
 }
 
-/// The second piece: how far reading and looking up are over their bar, and
-/// once they are done how many songs have lyrics. It is as tall for either,
-/// so that the songs under it stay where they are.
+/// The second piece: how far reading and looking up are, which fills it
+/// behind the words, and once they are done how many songs have lyrics. It is
+/// as tall for either, so that the songs under it stay where they are.
 fn progress(
     store: Store,
     bar: Memo<Option<Bar>>,
@@ -167,35 +164,20 @@ fn progress(
     let told = move |of: fn(&Going) -> SharedString| {
         move || going.with(|going| going.as_ref().map(of).unwrap_or_default())
     };
-    let strip = move || {
-        view()
-            .w_full()
-            .role(AccessibilityRole::Progressbar)
-            .px(px(CELL_PADDING))
-            .py(px(BAR_GAP))
-            .gap(px(BAR_GAP))
-            .child(
-                when(counts, move || {
-                    ui::progress_line(
-                        told(|going| going.what.into()),
-                        told(|going| going.figures.clone().unwrap_or_default().into()),
-                        String::new,
-                    )
-                    .into_element()
-                })
-                // Why it rests is read whole, on the lines it needs.
-                .otherwise(move || {
-                    text(told(|going| going.what.into()))
-                        .text_size(px(TEXT_SIZE))
-                        .line_height(LineHeight::Multiple(1.5))
-                        .text_color(move || theme().foreground)
-                        .into_element()
-                }),
-            )
-            .child(
-                ui::share_bar(move || going.with(|going| going.as_ref().map_or(0.0, |going| going.share)))
-                    .w_full(),
-            )
+    let words = move || {
+        view().w_full().role(AccessibilityRole::Progressbar).child(
+            when(counts, move || {
+                ui::progress_line(
+                    told(|going| going.what.into()),
+                    told(|going| going.figures.clone().unwrap_or_default().into()),
+                    String::new,
+                )
+                .px(px(CELL_PADDING))
+                .into_element()
+            })
+            // Why it rests is read whole, on the lines it needs.
+            .otherwise(move || ui::strip(told(|going| going.what.into())).into_element()),
+        )
     };
     when(shown, move || {
         let opened = opened.clone();
@@ -203,7 +185,9 @@ fn progress(
             .max_w(px(PIECE_MAX_WIDTH))
             .min_h(px(TRACK_HEIGHT + 2.0 * CHROME_BORDER_WIDTH))
             .justify_center()
-            .child(when(goes, strip))
+            .relative()
+            .child(ui::progress_fill(move || going.with(|going| going.as_ref().map(|going| going.share))))
+            .child(when(goes, words))
             .child(dynamic(move || {
                 let (with, without) = done.get()?;
                 let line = view().w_full().flex_row().items_center().child(
@@ -433,7 +417,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_rest_is_told_in_place_of_the_figures_and_the_bar_stays_where_it_was() {
+    fn a_rest_is_told_in_place_of_the_figures_and_the_fill_stays_where_it_was() {
         let fetching = |rests| Going::of(&Bar::Fetching { asked: 578, of: 2_312, rests }).unwrap();
         assert_eq!(
             fetching(None),

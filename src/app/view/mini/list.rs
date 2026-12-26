@@ -28,7 +28,7 @@ pub(super) fn least_width(layout: &Layout, text: TextSize) -> f32 {
 pub(super) fn list() -> impl IntoElement {
     let store = store();
     // Chosen in the Settings of the full window, which this one hides.
-    let layout = store.peek(|model| Layout::mini(&model.mini.preferences, model.dates));
+    let layout = store.peek(Layout::mini);
     let density = layout.density;
     // As wide as it needs until it is laid out.
     let width = signal(f32::INFINITY);
@@ -83,34 +83,33 @@ fn show_playing(store: Store) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::dates;
+    use crate::app::lists::{Column, List};
     use crate::app::mini::Preferences;
+    use crate::app::Model;
 
-    /// Every mini player there can be with the first columns that are
-    /// offered, from none of them to all.
-    fn each_width() -> impl Iterator<Item = Vec<Preferences>> {
-        let looks = [TextSize::Small, TextSize::Normal]
+    /// Every mini player there can be, with the title and the artist as at
+    /// first, and then with one more column each until it has them all.
+    fn each_width() -> impl Iterator<Item = (TextSize, Vec<Layout>)> {
+        let looks = TextSize::ALL
             .into_iter()
             .flat_map(|text| [false, true].map(|covers| (text, covers)));
         looks.map(|(text, covers)| {
-            let shown = 0..=Preferences::OFFERED.len();
-            shown
-                .map(|shown| Preferences {
-                    text,
-                    covers,
-                    columns: Preferences::OFFERED[..shown].to_vec(),
-                    ..Preferences::default()
-                })
-                .collect()
+            let mut model = Model::default();
+            model.mini.preferences = Preferences { text, covers, ..Preferences::default() };
+            let mut layouts = vec![Layout::mini(&model)];
+            layouts.extend(Column::ALL[2..].iter().map(|&column| {
+                model.list_preferences.toggle(List::MiniPlayer, column);
+                Layout::mini(&model)
+            }));
+            (text, layouts)
         })
     }
 
     #[test]
     fn each_column_makes_the_least_width_larger_once_the_head_has_room() {
-        let dates = dates::Format::default();
-        for looks in each_width() {
-            let head = head_width(looks[0].text);
-            let widths: Vec<_> = looks.iter().map(|look| least_width(&Layout::mini(look, dates), look.text)).collect();
+        for (text, layouts) in each_width() {
+            let head = head_width(text);
+            let widths: Vec<_> = layouts.iter().map(|layout| least_width(layout, text)).collect();
             assert_eq!(widths[0], head);
             assert!(widths.is_sorted_by(|less, more| less < more || *more == head), "{widths:?}");
             assert!(widths.last() > Some(&head));
@@ -119,19 +118,29 @@ mod tests {
 
     #[test]
     fn a_window_narrower_than_the_columns_leaves_out_the_last_of_them() {
-        let dates = dates::Format::default();
-        for looks in each_width() {
-            let all = Layout::mini(looks.last().unwrap(), dates);
-            for look in &looks {
-                let fits = Layout::mini(look, dates);
+        for (_, layouts) in each_width() {
+            let all = layouts.last().unwrap();
+            for fits in &layouts {
                 // As wide as these columns need: these, and no more of all.
                 let within = |room: f32| all.clone().within(room, all.text).columns;
                 let least = fits.least_width().ceil();
                 assert_eq!(within(least), fits.columns);
                 assert_eq!(within(least - 1.0)[..], fits.columns[..fits.columns.len() - 1]);
             }
-            // The title stays in a window with no room for that.
-            assert_eq!(all.clone().within(1.0, all.text).columns.len(), 1);
         }
+    }
+
+    #[test]
+    fn a_window_with_no_room_keeps_the_title_wherever_it_is_and_without_one_the_first_column() {
+        let mut model = Model::default();
+        let kept = |model: &Model| Layout::mini(model).within(1.0, 1.0).columns;
+        assert!(model.list_preferences.shift(List::MiniPlayer, Column::Title, false));
+        assert_eq!(*Layout::mini(&model).columns, [Column::Artist, Column::Title]);
+        assert_eq!(*kept(&model), [Column::Title]);
+
+        for column in [Column::Title, Column::Time] {
+            assert!(model.list_preferences.toggle(List::MiniPlayer, column));
+        }
+        assert_eq!(*kept(&model), [Column::Artist]);
     }
 }

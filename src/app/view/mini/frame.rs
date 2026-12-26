@@ -16,10 +16,9 @@ use nsh_core::storage::Storage;
 
 use super::list::least_width;
 use super::top::{head_height, row};
-use crate::app::dates;
-use crate::app::mini::Preferences;
 use crate::app::store::Store;
 use crate::app::view::track_rows::{row_height, Layout};
+use crate::app::Model;
 use crate::settings;
 
 /// The rows of the list that show at least.
@@ -47,9 +46,10 @@ struct Frame {
 impl Frame {
     /// `asked` is how tall the window has to be for what the user is asked
     /// in it, 0 while that is nothing.
-    fn of(preferences: &Preferences, dates: dates::Format, asked: f32) -> Self {
+    fn of(model: &Model, asked: f32) -> Self {
+        let preferences = model.mini.preferences;
         let head = head_height(preferences.text);
-        let layout = Layout::mini(preferences, dates);
+        let layout = Layout::mini(model);
         let rows = LEAST_ROWS * row_height(layout.density);
         let shown = if preferences.list { head + rows } else { head };
         // Linux has no way for a window to ask for it.
@@ -133,7 +133,7 @@ fn same(one: Points, other: Points) -> bool {
 
 fn frame(store: Store) -> Memo<Frame> {
     let asks = crate::ui::asked_height();
-    store.select(move |model| Frame::of(&model.mini.preferences, model.dates, asks.get()))
+    store.select(move |model| Frame::of(model, asks.get()))
 }
 
 /// The window's attributes, as the user's choices change them.
@@ -248,12 +248,14 @@ fn least_size(least: Size<Points>) -> WindowAttributes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::mini::TextSize;
+    use crate::app::mini::{Preferences, TextSize};
 
     const WITH_LIST: Points = px(480.0);
 
     fn of(preferences: &Preferences, asked: f32) -> Frame {
-        Frame::of(preferences, dates::Format::default(), asked)
+        let mut model = Model::default();
+        model.mini.preferences = *preferences;
+        Frame::of(&model, asked)
     }
 
     fn without_list() -> Preferences {

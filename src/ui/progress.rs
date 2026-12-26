@@ -12,8 +12,6 @@ const TEXT_SIZE: f32 = 11.0;
 const FILL_TINT: f32 = 0.1;
 /// The share's column: "100%" stands still as it counts.
 const SHARE_WIDTH: f32 = 34.0;
-/// A share as a bar.
-const BAR_HEIGHT: f32 = 3.0;
 
 /// The fill of a progress strip, behind what the caller lays over it: as
 /// wide as `fraction` of its container (`relative`), none while unknown.
@@ -25,22 +23,6 @@ pub(crate) fn progress_fill(fraction: impl Fn() -> Option<f32> + 'static) -> Vie
         .left(px(0.0))
         .w(move || relative(fraction().unwrap_or(0.0).clamp(0.0, 1.0)))
         .bg(move || theme().primary.opacity(FILL_TINT))
-}
-
-/// A thin bar that is filled as far as `share`, of one, in the accent. The
-/// caller sets its width.
-pub(crate) fn share_bar(share: impl Fn() -> f32 + 'static) -> View {
-    view()
-        .h(px(BAR_HEIGHT))
-        .rounded_sm()
-        .bg(move || theme().border)
-        .child(
-            view()
-                .h_full()
-                .w(move || relative(share()))
-                .rounded_sm()
-                .bg(move || theme().primary),
-        )
 }
 
 /// A line of a progress strip, never wrapped: what is going on at its

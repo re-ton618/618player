@@ -51,6 +51,7 @@ const RANKED_HEIGHT: f32 = 41.0;
 const RANK_WIDTH: f32 = 28.0;
 const DETAIL_TEXT_SIZE: f32 = 10.0;
 const SHARE_WIDTH: f32 = 64.0;
+const SHARE_HEIGHT: f32 = 3.0;
 const TIME_WIDTH: f32 = 92.0;
 /// The recap's label column.
 const LABEL_WIDTH: f32 = 116.0;
@@ -634,7 +635,19 @@ fn ranked(
                     .text_color(move || theme().muted_foreground),
             )
         });
-    let bar = ui::share_bar(move || fraction).w(px(SHARE_WIDTH)).flex_shrink_0();
+    let bar = view()
+        .w(px(SHARE_WIDTH))
+        .h(px(SHARE_HEIGHT))
+        .flex_shrink_0()
+        .rounded_sm()
+        .bg(move || theme().border)
+        .child(
+            view()
+                .h_full()
+                .w(relative(fraction))
+                .rounded_sm()
+                .bg(move || theme().primary),
+        );
     let time = view()
         .w(px(TIME_WIDTH))
         .h_full()

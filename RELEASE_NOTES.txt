@@ -14,7 +14,7 @@ Find a song by a line of its lyrics, play music from a small window, and take yo
 
 - Mini player: a small window that takes the place of the full one, with the song, its controls, the progress, the volume and your library as a list. Open it with Ctrl+M, from the File menu or with >mini player
 - Ctrl+M or the cell beside the × goes back to the full window, with your tabs and panes as you left them. Closing the mini player closes the app
-- Settings > Mini player: choose the text size, hide the list, or have it show album, time, year, plays, favourite, rating and cover as well
+- Settings > Mini player: choose the text size, hide the list or give it covers, and choose its columns and their order, as in Settings > Lists
 - Questions, such as whether to let somebody into your room, can be answered in the mini player
 - Stay on top: on until you turn it off in Settings > Mini player (Windows). On Linux a rule of your window manager does this, and the README has one for Hyprland
 

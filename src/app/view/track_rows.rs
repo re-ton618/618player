@@ -45,20 +45,26 @@ impl Layout {
         }
     }
 
-    /// The mini player's list: the title and the artist, then what the user
-    /// has it tell beside them.
-    pub(super) fn mini(preferences: &mini::Preferences, dates: dates::Format) -> Self {
-        let text = preferences.text.scale();
-        let name = columns::least(Column::Title, dates) * text;
-        let told = preferences.columns.iter().copied();
+    /// The mini player's list, whose text and covers are a choice of their
+    /// own.
+    pub(super) fn mini(model: &Model) -> Self {
+        let mini::Preferences { text, covers, .. } = model.mini.preferences;
+        let text = text.scale();
+        let least = |column| columns::least(column, model.dates) * text;
+        let layout = Self::of(model, List::MiniPlayer);
+        let name = layout.known_by();
         Self {
-            density: if preferences.covers { Density::Detailed } else { Density::Compact },
-            columns: [Column::Title, Column::Artist].into_iter().chain(told).collect(),
-            dates,
+            density: if covers { Density::Detailed } else { Density::Compact },
             text,
-            name: Some((Column::Title, name)),
-            others: name,
+            name: Some((name, least(name))),
+            others: least(Column::Title),
+            ..layout
         }
+    }
+
+    /// The column that tells which song a row is: its title, else the first.
+    fn known_by(&self) -> Column {
+        if self.columns.contains(&Column::Title) { Column::Title } else { self.columns[0] }
     }
 
     /// As much of it as `room`, the width of a phone's list, has for text
@@ -69,12 +75,7 @@ impl Layout {
         if scale < LARGE_TEXT || room <= 0.0 {
             return self;
         }
-        let name = if self.columns.contains(&Column::Title) {
-            Column::Title
-        } else {
-            self.columns[0]
-        };
-        Self { name: Some((name, room / 2.0)), ..self }.within(room, scale)
+        Self { name: Some((self.known_by(), room / 2.0)), ..self }.within(room, scale)
     }
 
     /// As much of it as `room` has for text `scale` times the usual size:

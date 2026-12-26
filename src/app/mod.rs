@@ -7673,7 +7673,7 @@ mod tests {
             dates: dates::Format::default(),
             deletion: deletion::Mode::default(),
             volume_style: volume_style::Style::default(),
-            mini: mini.clone(),
+            mini,
             waveform: true,
             quality_box: false,
             equalizer: equalizer::State::default(),

@@ -87,7 +87,7 @@ enum Progress {
     Read { with: usize, without: usize },
 }
 
-/// What the bar under the search says.
+/// What the piece under the search says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Bar {
     /// The songs' own lyrics are read.

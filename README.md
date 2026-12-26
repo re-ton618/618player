@@ -151,7 +151,7 @@ and changes any single key. These are the Omarchy ones:
 On computers, a small window can take the place of the full one: what plays,
 its controls, and your library as a list. **Ctrl+M**, the File menu or
 `>mini player` opens it, and closing it closes the app. Settings > Mini player
-has its text size and what the list shows.
+has its text size, and the columns of its list in the order you want them.
 
 On Windows it stays on top unless you turn that off. Linux gives apps no way to
 ask for it, so on Hyprland and other tiling window managers a window rule is

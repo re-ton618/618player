@@ -234,22 +234,12 @@ fn explained_row(
 ) -> View {
     match Layout::current() {
         Layout::Desktop => named_row(name, help).children(cells.into_iter().collect::<Vec<_>>()),
-        Layout::Mobile => wrapped_row(name, help, cells),
+        // The first line's edge is the line of what is over the row.
+        Layout::Mobile => wrapped(name, help, cells)
+            .mt(px(-CHROME_BORDER_WIDTH))
+            .border_b_1()
+            .border_color(move || theme().border),
     }
-}
-
-/// A [`choices_row`] with more cells than a narrow pane has room for: they
-/// [`wrap`] in either layout.
-pub(crate) fn wrapped_row(
-    name: &'static str,
-    help: Option<&'static str>,
-    cells: impl IntoIterator<Item = ButtonElement>,
-) -> View {
-    // The first line's edge is the line of what is over the row.
-    wrapped(name, help, cells)
-        .mt(px(-CHROME_BORDER_WIDTH))
-        .border_b_1()
-        .border_color(move || theme().border)
 }
 
 /// A name and the `cells` that choose for it, on as many lines as they

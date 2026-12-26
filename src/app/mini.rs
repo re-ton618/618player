@@ -15,7 +15,6 @@ use nsh_core::element::desktop::current_window;
 use nsh_core::prelude::*;
 
 use super::listing::Listing;
-use super::lists::Column;
 use super::store::Store;
 use super::{Effect, Model};
 
@@ -59,38 +58,18 @@ impl TextSize {
     }
 }
 
-/// What of the mini player is the user's choice.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What of the mini player is the user's choice, but for the columns of its
+/// list, which are kept with those of the others
+/// ([`super::lists::List::MiniPlayer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Preferences {
     pub(super) text: TextSize,
     /// The list shows under the progress.
     pub(super) list: bool,
-    /// What a row of the list tells beside the title and the artist, of
-    /// [`Self::OFFERED`] and in its order.
-    pub(super) columns: Vec<Column>,
-    /// A row starts with its song's cover.
+    /// A row of the list starts with its song's cover.
     pub(super) covers: bool,
     /// It stays over the other windows, where a window may (Windows).
     pub(super) on_top: bool,
-}
-
-impl Preferences {
-    /// The columns that can be turned on, in the order they show in.
-    pub(super) const OFFERED: [Column; 6] = [
-        Column::Album,
-        Column::Time,
-        Column::Year,
-        Column::Plays,
-        Column::Favourite,
-        Column::Rating,
-    ];
-
-    fn toggle(&mut self, column: Column) {
-        self.columns = Self::OFFERED
-            .into_iter()
-            .filter(|offered| self.columns.contains(offered) != (*offered == column))
-            .collect();
-    }
 }
 
 impl Default for Preferences {
@@ -98,7 +77,6 @@ impl Default for Preferences {
         Self {
             text: TextSize::Small,
             list: true,
-            columns: Vec::new(),
             covers: false,
             on_top: true,
         }
@@ -144,9 +122,7 @@ pub(crate) enum Message {
     WindowClosed,
     TextChosen(TextSize),
     ListChosen(bool),
-    /// The column, of [`Preferences::OFFERED`], is to show or to go.
-    ColumnToggled(Column),
-    CoversToggled,
+    CoversChosen(bool),
     OnTopChosen(bool),
 }
 
@@ -163,18 +139,11 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
         }
         Message::TextChosen(text) => replace(&mut preferences.text, text) != text,
         Message::ListChosen(list) => replace(&mut preferences.list, list) != list,
-        Message::ColumnToggled(column) => {
-            preferences.toggle(column);
-            true
-        }
-        Message::CoversToggled => {
-            preferences.covers = !preferences.covers;
-            true
-        }
+        Message::CoversChosen(covers) => replace(&mut preferences.covers, covers) != covers,
         Message::OnTopChosen(on_top) => replace(&mut preferences.on_top, on_top) != on_top,
     };
     if changed {
-        vec![Effect::SaveMiniPreferences(preferences.clone())]
+        vec![Effect::SaveMiniPreferences(*preferences)]
     } else {
         Vec::new()
     }
@@ -265,14 +234,6 @@ fn parse(contents: &str) -> StoreResult<Preferences> {
                     .ok_or("unknown mini player text size")?;
             }
             Some(("list", value)) => preferences.list = is_on(value)?,
-            // A column this version does not offer is passed over, as a
-            // line is.
-            Some(("columns", value)) => {
-                preferences.columns = Preferences::OFFERED
-                    .into_iter()
-                    .filter(|column| value.split(',').any(|slug| slug == column.slug()))
-                    .collect();
-            }
             Some(("covers", value)) => preferences.covers = is_on(value)?,
             Some(("on-top", value)) => preferences.on_top = is_on(value)?,
             _ => {}
@@ -283,12 +244,10 @@ fn parse(contents: &str) -> StoreResult<Preferences> {
 
 fn format(preferences: &Preferences) -> String {
     let word = |on| if on { "on" } else { "off" };
-    let columns: Vec<_> = preferences.columns.iter().map(|column| column.slug()).collect();
     format!(
-        "{HEADER}\ntext={}\nlist={}\ncolumns={}\ncovers={}\non-top={}\n",
+        "{HEADER}\ntext={}\nlist={}\ncovers={}\non-top={}\n",
         preferences.text.slug(),
         word(preferences.list),
-        columns.join(","),
         word(preferences.covers),
         word(preferences.on_top),
     )
@@ -495,7 +454,6 @@ mod tests {
         let turned = Preferences {
             text: TextSize::Normal,
             list: false,
-            columns: Preferences::OFFERED.to_vec(),
             covers: true,
             on_top: false,
         };
@@ -506,15 +464,9 @@ mod tests {
     }
 
     #[test]
-    fn unknown_lines_and_columns_are_passed_over_and_unknown_choices_are_not() {
-        let read = parse(&format!("{HEADER}\nlater=thing\ncolumns=rating,mood,genre,album,album\n"));
-        assert_eq!(
-            read.unwrap(),
-            Preferences {
-                columns: vec![Column::Album, Column::Rating],
-                ..Preferences::default()
-            }
-        );
+    fn unknown_lines_are_passed_over_and_unknown_choices_are_not() {
+        let read = parse(&format!("{HEADER}\nlater=thing\ncovers=on\n"));
+        assert_eq!(read.unwrap(), Preferences { covers: true, ..Preferences::default() });
         for bad in ["text=huge", "list=maybe", "covers=", "on-top=1"] {
             assert!(parse(&format!("{HEADER}\n{bad}\n")).is_err(), "accepted {bad:?}");
         }
@@ -522,34 +474,21 @@ mod tests {
     }
 
     #[test]
-    fn a_choice_is_saved_once_and_columns_keep_their_order_however_they_are_turned_on() {
+    fn a_choice_is_saved_once() {
         let mut app = Model::default();
-        for column in [Column::Rating, Column::Album, Column::Year] {
-            let _ = send(&mut app, Message::ColumnToggled(column));
-        }
-        let effects = send(&mut app, Message::ColumnToggled(Column::Year));
-        let columns = vec![Column::Album, Column::Rating];
-        assert_eq!(app.mini.preferences.columns, columns);
-        let expected = Preferences {
-            columns,
-            ..Preferences::default()
-        };
-        assert_eq!(effects, [Effect::SaveMiniPreferences(expected)]);
-        let _ = send(&mut app, Message::CoversToggled);
-
         for message in [
             Message::TextChosen(TextSize::Normal),
             Message::ListChosen(false),
+            Message::CoversChosen(true),
             Message::OnTopChosen(false),
         ] {
             let effects = send(&mut app, message.clone());
-            assert_eq!(effects, [Effect::SaveMiniPreferences(app.mini.preferences.clone())]);
+            assert_eq!(effects, [Effect::SaveMiniPreferences(app.mini.preferences)]);
             assert!(send(&mut app, message).is_empty());
         }
         let chosen = Preferences {
             text: TextSize::Normal,
             list: false,
-            columns: vec![Column::Album, Column::Rating],
             covers: true,
             on_top: false,
         };
