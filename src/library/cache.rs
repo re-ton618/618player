@@ -394,7 +394,7 @@ impl Cache {
     ///
     /// What is known of one stays unless more of it was heard, or as much
     /// and it counts or ended since: the order a sync goes by as well
-    /// (`compare::plays`). The tracks of which any was written are given
+    /// (`compare::plays`). The tracks that have more plays now are given
     /// back.
     pub(super) fn merge_listens(&mut self, listens: &[Listen]) -> CacheResult<Vec<i64>> {
         // Of each of those tracks the first listen on the wall clock, how
@@ -457,7 +457,8 @@ impl Cache {
                 *counted_before += counted;
             }
         }
-        Ok(written.into_keys().collect())
+        let counted = written.into_iter().filter(|(_, (_, counted, _))| *counted > 0);
+        Ok(counted.map(|(id, _)| id).collect())
     }
 
     /// Keeps what was said of these tracks where it is the later word. What
@@ -2720,13 +2721,14 @@ mod tests {
             Listen { started: Moment { utc_ms: 1_000, offset_min: 0 }, ..heard(keep, 1_000, 90, true, finished) },
         ];
         assert!(cache.merge_listens(&less)?.is_empty());
+        // One that is new and does not count makes no more plays.
+        assert!(cache.merge_listens(&[heard(other, 9_000, 3, false, Some(ListenEnd::Skipped))])?.is_empty());
 
         // Longer ones, new ones, one of a copy that went, and one twice.
         let more = [
             heard(other, 1_000, 80, true, None),
             heard(other, 5_000, 80, true, finished),
             heard(other, 5_000, 80, true, finished),
-            heard(other, 9_000, 3, false, Some(ListenEnd::Skipped)),
             heard(copy, 500, 90, true, finished),
         ];
         let mut changed = cache.merge_listens(&more)?;
