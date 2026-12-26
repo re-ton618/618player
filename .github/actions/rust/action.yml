@@ -1,5 +1,5 @@
 name: Rust, nsh and the crates built before
-description: Installs Rust and nsh and restores the crates an earlier run built.
+description: Installs Rust, nsh and the system's libraries and restores the crates an earlier run built.
 
 inputs:
   name:
@@ -26,17 +26,23 @@ runs:
     - id: key
       shell: bash
       run: |
+        # GTK 4 and ALSA whatever is built for: nsh first builds the app for the
+        # machine it runs on, to read what the app declares.
+        (sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends \
+          libgtk-4-dev libasound2-dev clang lld llvm pkg-config) > "$RUNNER_TEMP/apt.log" 2>&1 &
+        apt=$!
         rustup toolchain install stable --profile minimal --no-self-update
         rustup default stable
         if [ -n "${{ inputs.target }}" ]; then rustup target add "${{ inputs.target }}"; fi
         curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="$NSH_VERSION" sh
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        wait "$apt" || { cat "$RUNNER_TEMP/apt.log"; exit 1; }
         find .patches -exec touch -h -d @1000000000 {} +
         rustc=$(rustc -vV | sed -n 's/^commit-hash: //p' | cut -c1-12)
         flags=$(env | grep '^CARGO_PROFILE_' | sort | sha256sum | cut -c1-8)
         prefix="release-${{ inputs.name }}-$NSH_VERSION-$rustc-$flags-${{ hashFiles('.patches/**') }}-"
         echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
-        echo "key=$prefix${{ hashFiles('Cargo.lock') }}" >> "$GITHUB_OUTPUT"
+        echo "key=${prefix}${{ hashFiles('Cargo.lock') }}" >> "$GITHUB_OUTPUT"
 
     # Not Swatinem/rust-cache: it keeps the crates of the app's Cargo.lock
     # alone, and drops those only nsh's own workspace (.nsh/rust) has.

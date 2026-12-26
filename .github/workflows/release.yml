@@ -166,14 +166,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # GTK 4 for nsh's runner, ALSA for cpal. No WebKitGTK: the app makes no
-      # web view, so nsh leaves it out (.patches/README.md).
-      - name: Install the build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev libasound2-dev clang pkg-config
-
       - uses: ./.github/actions/rust
         id: rust
         with:
