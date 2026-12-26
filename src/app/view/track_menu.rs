@@ -146,9 +146,9 @@ fn rows(menu: MenuRows, store: Store, item: Option<Item>, about: &About) -> Menu
     .when(present, |menu| delete(menu, store, about))
 }
 
-/// The rows that open the album and the artists of the one song `about` is
-/// about over the window, those there are to go to. Of several artists the
-/// user chooses one in a menu beside theirs.
+/// The rows that go to the pages of a song: its album's and its artists'.
+/// Several artists are listed in a menu beside their row. None where
+/// [`pages_of`] has no page to go to.
 pub(in crate::app) fn go_to(store: Store, about: &About) -> Vec<AnyElement> {
     let (album, artists) = store.peek(|model| pages_of(model, about));
     let to_artist = |label: SharedString, key: SharedString| {

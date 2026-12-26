@@ -1860,10 +1860,12 @@ impl Model {
                 }
             }
             Message::ArtistPressed(artist) => {
-                if self.artists.open(artist) {
-                    self.mark_stale(Listing::Artist);
-                }
+                let another = self.artists.open(artist);
                 self.raise(Listing::Artist);
+                if another {
+                    self.mark_stale(Listing::Artist);
+                    return vec![Effect::ScrollToTop(Listing::Artist)];
+                }
             }
             Message::ArtistClosed => {
                 if self.artists.close() {
@@ -8152,6 +8154,10 @@ mod tests {
         });
         // "Bo feat. Ann" is someone else's.
         assert_eq!(queued_ids(&app), [1, 2, 3]);
+
+        // Gone to from Ann's page, his starts at its top.
+        let gone_to = update(&mut app, Message::ArtistPressed("bo".into()));
+        assert!(gone_to.contains(&Effect::ScrollToTop(Listing::Artist)));
         let _ = update(&mut app, Message::ArtistClosed);
         assert!(app.artists.opened().is_none());
         assert!(app.rows(Listing::Artist).is_empty());
