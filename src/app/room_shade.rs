@@ -2,10 +2,11 @@
 //! open, who is in it, and the button that leaves it, in the notification
 //! that keeps the room going ([`crate::platform::room_shade`]); and what waits
 //! for the user's answer, in one that pops up and takes it. A computer
-//! has no use for it.
+//! shows no notification, but asks the same: the Room menu has all of the
+//! [`questions`], and the mini player one at a time ([`asked_in_mini`]).
 
 use super::playback::Transport;
-use super::room::handing::what_hosting_means;
+use super::room::handing::{asks_in_front, what_hosting_means};
 use super::room::trusting::Remark;
 use super::room::{self, Stage};
 use super::{Effect, Model};
@@ -60,11 +61,11 @@ pub(super) enum Message {
     Rested(u64),
 }
 
-/// What waits for the user's answer, in a notification of its own.
+/// What waits for the user's answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Question {
     session: u64,
-    /// Who asks to be let in, or [`HOST_PEER`].
+    /// Whom it is about: who asks, or [`HOST_PEER`].
     pub(super) who: u64,
     pub(super) title: String,
     /// What the user is to know before.
@@ -185,10 +186,11 @@ fn said(remarks: Vec<Remark>) -> String {
 }
 
 /// What the mini player asks, one thing at a time: the first of the
-/// [`questions`], and once there are none whether to trust somebody of the
-/// room who wants it, which nobody waits outside for.
+/// [`questions`], unless it was put away, and then whether to trust somebody
+/// of the room who wants it, which nobody waits outside for.
 pub(super) fn asked_in_mini(model: &Model) -> Option<Question> {
-    question(model).or_else(|| wish(model))
+    let in_front = |asked: &Question| asked.who != HOST_PEER || asks_in_front(model).is_some();
+    question(model).filter(in_front).or_else(|| wish(model))
 }
 
 /// Whether to trust the first of the room's people who wants that.
