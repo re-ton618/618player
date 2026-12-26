@@ -308,6 +308,7 @@ pub(in crate::app) fn rating(store: Store, about: &About) -> impl IntoElement {
 mod tests {
     use super::*;
     use crate::app::artists::Credits;
+    use crate::app::mini;
     use crate::app::selection::Press;
     use crate::app::update;
     use crate::library::{test_track, test_update, LibraryEvent, Track};
@@ -382,6 +383,9 @@ mod tests {
         assert_eq!(goes_to(&app, 1), (false, keys(&["ann", "bo"])));
         let _ = update(&mut app, Message::ArtistPressed("ann".into()));
         assert_eq!(goes_to(&app, 1), (true, keys(&["bo"])));
+        // The mini player hides them both.
+        let _ = update(&mut app, Message::Mini(mini::Message::Toggled));
+        assert_eq!(goes_to(&app, 1), (true, keys(&["ann", "bo"])));
     }
 
     #[test]

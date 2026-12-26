@@ -37,7 +37,12 @@ pub(in crate::app) fn host_prompt() -> impl IntoElement {
     dynamic(move || {
         asked.get().map(|(question, means)| {
             let send = move |message| store.dispatch(Message::Room(message));
-            let answers = room_answers(store, HOST_PEER, ("No", "Host"), RoomMessage::HostAnswered);
+            let answers = room_answers(
+                store,
+                HOST_PEER,
+                ("No", RoomMessage::HostAnswered(false)),
+                ("Host", RoomMessage::HostAnswered(true)),
+            );
             let close = move || send(RoomMessage::HostPutAway);
             asking(question, vec![means], answers, "Answer later", close).into_element()
         })
@@ -49,8 +54,8 @@ pub(in crate::app) fn host_prompt() -> impl IntoElement {
 pub(super) fn room_answers(
     store: Store,
     who: u64,
-    (no, yes): (&'static str, &'static str),
-    answered: impl Fn(bool) -> RoomMessage + Clone + 'static,
+    (no, declined): (&'static str, RoomMessage),
+    (yes, accepted): (&'static str, RoomMessage),
 ) -> Vec<ButtonElement> {
     let ready = store.select(move |model| model.room.is_settled(who));
     let cell = move |button: ButtonElement| {
@@ -60,13 +65,10 @@ pub(super) fn room_answers(
             .disabled(move || !ready.get())
             .opacity(move || if ready.get() { 1.0 } else { UNREADY_OPACITY })
     };
-    let answer = |yes| {
-        let answered = answered.clone();
-        move || store.dispatch(Message::Room(answered(yes)))
-    };
+    let send = move |message: RoomMessage| move || store.dispatch(Message::Room(message.clone()));
     vec![
-        cell(chrome_text_button(no, answer(false))),
-        cell(chrome_accent_button(yes, answer(true)))
+        cell(chrome_text_button(no, send(declined))),
+        cell(chrome_accent_button(yes, send(accepted)))
             .border_l_1()
             .border_color(move || theme().border),
     ]

@@ -51,10 +51,9 @@ pub(crate) fn root() -> impl IntoElement {
 
 /// What a room asks, right under the top.
 fn room_question(store: Store, asked: Question) -> View {
-    let answers = room_answers(store, asked.who, (asked.no, asked.yes), {
-        let asked = asked.clone();
-        move |yes| asked.answered(yes)
-    });
+    let no = (asked.no, asked.answered(false));
+    let yes = (asked.yes, asked.answered(true));
+    let answers = room_answers(store, asked.who, no, yes);
     let color = if asked.warns { tokens::warning } else { || theme().muted_foreground };
     let says = Some(asked.text).filter(|text| !text.is_empty());
     let question = question_box(asked.title, says.into_iter().collect(), color, answers)

@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 use nsh_core::element::desktop::current_window;
 use nsh_core::prelude::*;
 
-use super::listing::Listing;
 use super::lists::Column;
 use super::store::Store;
 use super::{Effect, Model};
@@ -123,6 +122,11 @@ impl State {
     pub(super) fn shows(&self) -> bool {
         self.shows
     }
+
+    /// Something is to be seen in the full window, which comes back.
+    pub(super) fn gives_way(&mut self) {
+        self.shows = false;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -170,36 +174,22 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     }
 }
 
-/// What is open over the full window and asks nothing, as far as it tells
-/// that something was opened there since.
-#[derive(Clone, Copy)]
-pub(super) struct OverFull {
-    /// An editor, a prompt or a notice is.
-    panel: bool,
-    /// How high the pages of albums and artists are, which each press that
-    /// goes to one changes, also to one that is open.
-    pages: [u32; Listing::COUNT],
+/// Whether an editor, a prompt or a notice is open over the full window:
+/// nothing that asks a question, which the mini player has itself.
+pub(super) fn has_panel(model: &Model) -> bool {
+    let playlists = &model.playlists;
+    model.tag_editor.editor().is_some()
+        || model.musicbrainz.look().is_some()
+        || playlists.prompt.is_some()
+        || playlists.editor.is_some()
+        || playlists.notice().is_some()
 }
 
-impl OverFull {
-    pub(super) fn of(model: &Model) -> Self {
-        let playlists = &model.playlists;
-        let panel = model.tag_editor.editor().is_some()
-            || model.musicbrainz.look().is_some()
-            || playlists.prompt.is_some()
-            || playlists.editor.is_some()
-            || playlists.notice().is_some();
-        Self { panel, pages: model.layers }
-    }
-}
-
-/// After any message: what was opened over the full window since `before`
-/// brings that back. What was open there when the mini player came stays as
-/// it is, and is there once the full window is.
-pub(super) fn sync(model: &mut Model, before: OverFull) {
-    let now = OverFull::of(model);
-    if (now.panel && !before.panel) || now.pages != before.pages {
-        model.mini.shows = false;
+/// After any message: a panel that opened over the full window brings that
+/// back, but not one it had before.
+pub(super) fn sync(model: &mut Model, had_panel: bool) {
+    if !had_panel && has_panel(model) {
+        model.mini.gives_way();
     }
 }
 
@@ -430,6 +420,35 @@ mod tests {
         let _ = update_app(&mut app, AppMessage::Links(links::Message::Opened(Ok(link))));
         assert!(app.links.asked().is_some());
         assert!(app.mini.shows());
+    }
+
+    #[test]
+    fn a_guest_is_asked_to_host_until_it_puts_that_away_and_to_trust_the_host_apart_from_it() {
+        use crate::app::{room, room_shade, settle_rows};
+        use crate::platform::room::friends::{Standing, Word};
+        use crate::platform::room::{Command, Entered, Event, HOST_PEER, Hands, Heard, test_invite};
+
+        let mut app = in_mini();
+        let told = |app: &mut Model, heard| {
+            let _ = update_app(app, AppMessage::Room(room::Message::Linked(Event { session: 1, heard })));
+        };
+        let _ = update_app(&mut app, AppMessage::Room(room::Message::JoinPressed(test_invite().to_string())));
+        told(&mut app, Heard::Joined(Ok(Entered::test("Sam"))));
+        told(&mut app, Heard::Hands(Hands::OfferedMe));
+        let asked = room_shade::asked_in_mini(&app).unwrap();
+        assert_eq!(asked.title, "Sam asks you to host this room.");
+        let _ = update_app(&mut app, AppMessage::Room(room::Message::HostPutAway));
+        assert_eq!(room_shade::asked_in_mini(&app), None);
+
+        // Both are about the host, and the offer still waits.
+        let standing = Standing { knows: true, wished: true, ..Standing::default() };
+        told(&mut app, Heard::Trust { peer: HOST_PEER, standing, news: None });
+        settle_rows(&mut app);
+        let asked = room_shade::asked_in_mini(&app).unwrap();
+        assert_eq!(asked.title, "Trust Sam?");
+        let effects = update_app(&mut app, AppMessage::Room(asked.answered(true)));
+        assert!(effects.contains(&Effect::Room(Command::Trust { peer: HOST_PEER, word: Word::Trust })));
+        assert!(!effects.contains(&Effect::Room(Command::Host(true))));
     }
 
     #[test]
