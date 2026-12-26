@@ -1,11 +1,12 @@
-use nsh_core::element::after_render;
+use nsh_core::element::desktop::current_window;
 use nsh_core::prelude::*;
 
 use super::top::head_width;
 use crate::app::dates;
+use crate::app::jump::playing_row;
 use crate::app::listing::Listing;
 use crate::app::lists::Density;
-use crate::app::mini::{self, Preferences};
+use crate::app::mini::Preferences;
 use crate::app::store::{store, Store};
 use crate::app::view::track_list::{listed, noticed, track_row};
 use crate::app::view::track_rows::Layout;
@@ -31,11 +32,25 @@ pub(super) fn list() -> impl IntoElement {
         let scale = layout.text;
         layout.within(width.get(), scale)
     });
+    // A desktop that tiles gives the window its size once it is open, and the
+    // focus after that: until then the song is kept in the middle.
+    let window = current_window();
+    let placed = stored(false);
+    effect(move || {
+        if window.state().is_some_and(|state| state.focused) {
+            placed.replace(true);
+        }
+    });
     let density = computed(move || chosen.with(|layout| layout.density));
     view()
         .flex_1()
         .min_h(px(0.0))
-        .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))
+        .on_layout(move |frame: &Bounds<Points>| {
+            width.set(frame.size.width.0);
+            if !placed.get() {
+                show_playing(store);
+            }
+        })
         .child(noticed(store, Listing::Library))
         .child(dynamic(move || {
             let density = density.get();
@@ -44,11 +59,6 @@ pub(super) fn list() -> impl IntoElement {
 }
 
 fn rows(store: Store, density: Density, layout: Memo<Layout>) -> impl IntoElement {
-    let list = store.mini_list();
-    if let Some(row) = store.peek(mini::playing_row) {
-        // With the list itself, so that it is never seen elsewhere.
-        after_render(move || list.scroll_to_index(row as u32, percentage(0.5), px(0.0), false));
-    }
     listed(store, Listing::Library, density, move |at| {
         view()
             .w_full()
@@ -58,7 +68,15 @@ fn rows(store: Store, density: Density, layout: Memo<Layout>) -> impl IntoElemen
             }))
             .into_element()
     })
-    .element_ref(&list)
+    .initial_scroll_index(store.peek(playing_row).unwrap_or_default())
+    .element_ref(&store.mini_list())
+}
+
+/// Has the song that plays in the middle of the list, where that can be.
+fn show_playing(store: Store) {
+    if let Some(row) = store.peek(playing_row) {
+        store.mini_list().scroll_to_index(row as u32, percentage(0.5), px(0.0), false);
+    }
 }
 
 #[cfg(test)]

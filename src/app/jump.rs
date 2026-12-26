@@ -23,6 +23,8 @@ pub(super) fn to_playing(model: &mut Model) -> Vec<Effect> {
         tab != Kind::Playlists || !model.tabs.stacked || model.pages.contains(&tab)
     });
     let front = match model.room.picking() {
+        // The one list of the mini player, whatever the full window has.
+        _ if model.mini.shows() => Some(Place::Listing(Listing::Library)),
         Some(room::Picking::Song) => Some(Place::Listing(Listing::Request)),
         Some(room::Picking::Playlist) => None,
         None => over_the_window(model)
@@ -77,8 +79,18 @@ pub(super) fn to_playing(model: &mut Model) -> Vec<Effect> {
 /// when it does not list it.
 fn scroll_to(model: &mut Model, listing: Listing, song: usize) -> Option<Effect> {
     model.sync_listing(listing);
+    row_of(model, listing, song).map(|row| Effect::ScrollToRow(listing, row))
+}
+
+/// The row of the library's list with the song that plays, where it has it.
+pub(super) fn playing_row(model: &Model) -> Option<usize> {
+    let song = model.playable(room::library_track(model)?)?;
+    row_of(model, Listing::Library, song)
+}
+
+fn row_of(model: &Model, listing: Listing, song: usize) -> Option<usize> {
     let row = model.rows(listing).iter().position(|&listed| listed == song)?;
-    Some(Effect::ScrollToRow(listing, model.rows_above(listing) + row))
+    Some(model.rows_above(listing) + row)
 }
 
 #[cfg(test)]
@@ -89,7 +101,7 @@ mod tests {
 
     use super::*;
     use crate::app::keybinds::Action;
-    use crate::app::{folders, update};
+    use crate::app::{folders, mini, update};
     use crate::library::{
         test_library, Folder, LibraryEvent, Mix, Mixes, Moment, Playlist, Rule, Track,
     };
@@ -272,6 +284,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_mini_players_list_goes_to_the_song_and_leaves_the_full_window_as_it_was() {
+        let mut app = app(400);
+        open(&mut app, Kind::Queue);
+        let album = song(&app, 1).album_identity().to_owned();
+        let _ = update(&mut app, Message::AlbumPressed(album.into()));
+        let made = app.queue.made();
+        let _ = update(&mut app, Message::Mini(mini::Message::Toggled));
+        for (typed, left) in [("", ""), ("title 172", "title 172"), ("no such song", "")] {
+            search(&mut app, typed);
+            // Where it opens is where the key goes, unless the search hides it.
+            let opens_at = playing_row(&app);
+            assert_eq!(opens_at.is_some(), typed == left, "{typed}");
+            let effects = jump(&mut app);
+            assert_eq!(landed(&app, &effects), Some((Listing::Library, PLAYING)), "{typed}");
+            assert_eq!(app.search_query, left);
+            if let Some(row) = opens_at {
+                assert_eq!(effects, [Effect::ScrollToRow(Listing::Library, row)]);
+            }
+        }
+        assert!(app.albums.opened().is_some());
+        assert_eq!(app.tabs.in_front(), Some(Kind::Queue));
+        assert_eq!(app.queue.made(), made);
     }
 
     #[test]

@@ -649,7 +649,11 @@ impl Store {
                     self.list(listing).scroll_to_offset(px(0.0), false);
                 }
                 Effect::ScrollToRow(listing, row) => {
-                    let list = self.list(listing);
+                    // The mini player has a list of its own.
+                    let list = match listing {
+                        Listing::Library if self.peek(|model| model.mini.shows()) => self.mini_list,
+                        _ => self.list(listing),
+                    };
                     let scroll = move || {
                         list.scroll_to_index(row as u32, percentage(0.5), px(0.0), false);
                     };
