@@ -649,9 +649,17 @@ impl Store {
                     self.list(listing).scroll_to_offset(px(0.0), false);
                 }
                 Effect::ScrollToRow(listing, row) => {
-                    let middle = percentage(0.5);
-                    self.list(listing)
-                        .scroll_to_index(row as u32, middle, px(0.0), false);
+                    let list = self.list(listing);
+                    let scroll = move || {
+                        list.scroll_to_index(row as u32, percentage(0.5), px(0.0), false);
+                    };
+                    // The list of a tab that opens with this is there on
+                    // the next frame.
+                    if list.node().is_some() {
+                        scroll();
+                    } else {
+                        request_animation_frame(move |_| scroll());
+                    }
                 }
                 Effect::Player(command) => self.player.with(|player| player.send(command)),
                 Effect::Chime(chime) => {
@@ -1184,7 +1192,7 @@ impl Store {
         };
         self.lyric_index.with(|there| match (work, there) {
             (Work::Songs(songs), there) => there.get_or_insert_with(start).songs(songs),
-            (Work::Search { search, typed }, Some(index)) => index.search(search, typed),
+            (Work::Search { search, phrase }, Some(index)) => index.search(search, phrase),
             (Work::Found { track, words }, Some(index)) => index.found(track, words),
             (Work::Close, there) => *there = None,
             (Work::Search { .. } | Work::Found { .. }, None) => {}

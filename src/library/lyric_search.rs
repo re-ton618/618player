@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use super::identity::is_unseen;
 use super::lyrics::Lyrics;
-use super::search::{Words, fold_name, is_whole, places};
+use super::search::{fold_name, is_whole, places};
 
 /// What was typed, ready to be looked for: as in the main search
 /// ([`super::search`]) accents, capitals and punctuation do not matter.
@@ -15,11 +15,10 @@ impl Phrase {
     /// None of what is too short to look for: two characters it takes. None
     /// of what is only punctuation either.
     pub(crate) fn of(typed: &str) -> Option<Self> {
-        typed.trim().chars().nth(1)?;
-        match Words::of(typed) {
-            Words::Folded(folded) => Some(Self(folded)),
-            Words::Everything | Words::Typed(_) => None,
-        }
+        let typed = typed.trim();
+        typed.chars().nth(1)?;
+        let folded = fold_name(typed);
+        (!folded.is_empty()).then_some(Self(folded))
     }
 
     /// The part of `said`, a line as it is written, that is the phrase:
@@ -65,7 +64,8 @@ impl Phrase {
     /// all, and whether it is whole there.
     fn best(&self, folded: &str) -> Option<(Range<usize>, bool)> {
         let mut first = None;
-        for place in places(folded, &self.0) {
+        let folded = folded.as_bytes();
+        for place in places(folded, self.0.as_bytes()) {
             if is_whole(folded, &place) {
                 return Some((place, true));
             }
@@ -113,7 +113,7 @@ impl Sung {
                 folded: folded.len() as u32,
                 at_ms: line.at_ms,
             });
-            written.push_str(line.text.trim());
+            written.push_str(&line.text);
             folded.push_str(&letters);
         }
         Self {
@@ -192,15 +192,6 @@ mod tests {
     }
 
     #[test]
-    fn a_line_is_said_without_the_space_around_it() {
-        let line = |text: &str| crate::library::lyrics::Line { at_ms: None, text: text.to_owned() };
-        let lyrics = Lyrics { lines: vec![line(" One  two "), line("\tthree ")], synced: false };
-        let said = |typed: &str| Phrase::of(typed).unwrap().place(&Sung::of(&lyrics)).unwrap().said;
-        assert_eq!(said("one two"), "One  two");
-        assert_eq!(said("two three"), "One  two three");
-    }
-
-    #[test]
     fn whole_words_come_before_an_earlier_part_of_one() {
         let song = "Another\nI can't\nThe can-can\nthe end";
         let found = |typed: &str| place(typed, song).map(|place| (place.whole, place.said));
@@ -257,38 +248,58 @@ mod tests {
     #[test]
     #[ignore = "a measurement, not a check"]
     fn scale_of_a_search_in_10_000_songs() {
-        const WORDS: [&str; 24] = [
+        const LATIN: [&str; 24] = [
             "the", "paper", "and", "I", "you", "don't", "kettle", "tomorrow", "then", "there", "harbour",
             "a", "to", "nothing", "in", "gravel", "with", "nine", "tin", "that", "owls", "of", "barley", "moth",
         ];
-        let mut seed = 1_u32;
-        let mut line = || {
-            let words = [(); 8].map(|()| {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                WORDS[(seed >> 16) as usize % WORDS.len()]
-            });
-            words.join(" ")
-        };
-        let songs: Vec<Sung> = (0..10_000)
-            .map(|song| {
-                let mut lyrics: String =
-                    (0..40).map(|at| format!("[{:02}:{:02}.00]{}\n", at / 10, at % 10 * 6, line())).collect();
-                if song % 2_500 == 0 {
-                    lyrics.push_str("[05:00.00]The moth they painted");
-                }
-                Sung::of(&parse(&lyrics).unwrap())
-            })
-            .collect();
-        let bytes = |song: &Sung| size_of_val(song) + song.written.len() + song.folded.len() + size_of_val(&*song.lines);
-        println!("{} bytes a song", songs.iter().map(bytes).sum::<usize>() / songs.len());
-        for (typed, places) in
-            [("the moth they counted", 0), ("the moth they", 4), ("zebra", 0), ("th", 10_000), ("moth", 10_000)]
-        {
-            let phrase = Phrase::of(typed).unwrap();
-            let begun = std::time::Instant::now();
-            let found = songs.iter().filter_map(|song| phrase.place(song)).count();
-            println!("{typed}: {found} songs in {:?}", begun.elapsed());
-            assert_eq!(found, places);
+        const CYRILLIC: [&str; 24] = [
+            "и", "чайник", "на", "я", "ты", "не", "бумага", "завтра", "потом", "там", "гавань",
+            "а", "к", "ничего", "в", "гравий", "с", "девять", "олово", "что", "совы", "из", "ячмень", "пароход",
+        ];
+        for (words, once, typed) in [
+            (LATIN, "The moth they painted", [
+                ("the moth they counted", 0),
+                ("the moth they", 4),
+                ("quilt", 0),
+                ("th", 10_000),
+            ]),
+            (CYRILLIC, "Пароход покрасили", [
+                ("пароход посчитали", 0),
+                ("пароход покра", 4),
+                ("щука", 0),
+                ("па", 10_000),
+            ]),
+        ] {
+            let mut seed = 1_u32;
+            let mut line = || {
+                let sung = [(); 8].map(|()| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    words[(seed >> 16) as usize % words.len()]
+                });
+                sung.join(" ")
+            };
+            let songs: Vec<Sung> = (0..10_000)
+                .map(|song| {
+                    let mut lyrics: String =
+                        (0..40).map(|at| format!("[00:{at:02}.00]{}\n", line())).collect();
+                    if song % 2_500 == 0 {
+                        lyrics.push_str("[00:40.00]");
+                        lyrics.push_str(once);
+                    }
+                    Sung::of(&parse(&lyrics).unwrap())
+                })
+                .collect();
+            let bytes = |song: &Sung| {
+                size_of_val(song) + song.written.len() + song.folded.len() + size_of_val(&*song.lines)
+            };
+            println!("{} bytes a song", songs.iter().map(bytes).sum::<usize>() / songs.len());
+            for (typed, places) in typed {
+                let phrase = Phrase::of(typed).unwrap();
+                let begun = std::time::Instant::now();
+                let found = songs.iter().filter_map(|song| phrase.place(song)).count();
+                println!("{typed}: {found} songs in {:?}", begun.elapsed());
+                assert_eq!(found, places);
+            }
         }
     }
 }
