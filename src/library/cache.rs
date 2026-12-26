@@ -55,15 +55,22 @@ pub(super) struct Cache {
     merged_into: HashMap<i64, i64>,
 }
 
+/// Where the database of the user's library is.
+pub(super) fn database_path() -> PathBuf {
+    crate::platform::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("618player/library.sqlite3")
+}
+
 impl Cache {
     /// The user's library, with the system's Music folder in it on the
     /// first run.
     pub(super) fn open() -> CacheResult<Self> {
-        let directory = crate::platform::data_local_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("618player");
-        fs::create_dir_all(&directory)?;
-        let mut cache = Self::open_at(&directory.join("library.sqlite3"))?;
+        let database = database_path();
+        if let Some(directory) = database.parent() {
+            fs::create_dir_all(directory)?;
+        }
+        let mut cache = Self::open_at(&database)?;
         cache.seed(crate::platform::audio_dir())?;
         Ok(cache)
     }
