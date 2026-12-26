@@ -23,7 +23,7 @@ use crate::app::lyrics_lookup::Rests;
 use crate::app::store::{store, Store};
 use crate::app::sync::songs_of;
 use crate::app::thumbnails::Source;
-use crate::app::{Message, Model};
+use crate::app::{Layout, Message, Model};
 use crate::library::lyric_index::Hit;
 use crate::library::{Phrase, Track};
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
@@ -69,7 +69,9 @@ pub(in crate::app) fn lyric_finder(opened: impl Fn() + Clone + 'static) -> impl 
 }
 
 /// The first piece: the search, which has the keyboard as the tab opens,
-/// and at its end the cell that empties it while something is typed.
+/// and at its end the cell that empties it while something is typed. On a
+/// phone, whose keyboard covers the songs, it is not brought up over those
+/// that were found when the tab shows again.
 fn search(store: Store) -> View {
     let typed = signal(store.peek(|model| model.lyric_finder.typed().to_owned()));
     let at = store.lyric_search();
@@ -81,7 +83,7 @@ fn search(store: Store) -> View {
         typed,
         placeholder: "A few words of the song",
         most: TYPED_LENGTH,
-        auto_focus: true,
+        auto_focus: Layout::current() == Layout::Desktop || !any.get_untracked(),
         select_on_focus: true,
         edged: false,
         digits: false,
