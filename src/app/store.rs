@@ -70,7 +70,8 @@ pub(crate) struct Store {
     keyed: Stored<Option<Instant>>,
     /// The search field of the top bar.
     search: ElementRef,
-    /// The main window is open.
+    /// The app has its window: the full one or, in its place, the mini
+    /// player's.
     window_open: Signal<bool>,
     player: Stored<audio::Player>,
     library: Stored<Library>,
@@ -526,6 +527,20 @@ impl Store {
         self.window_open
     }
 
+    /// Whether the mini player's window is open.
+    pub(crate) fn mini_open(&self) -> Memo<bool> {
+        let open = self.window_open;
+        let shows = self.select(|model| model.mini.shows());
+        computed(move || open.get() && shows.get())
+    }
+
+    /// The window that shows closed: the app has none, as the full one that
+    /// the mini player hides goes with it.
+    pub(crate) fn window_closed(&self) {
+        self.window_open.set(false);
+        self.dispatch(Message::Mini(super::mini::Message::WindowClosed));
+    }
+
     /// Hears the app be launched again, be quit and end, for as long as it
     /// runs, whether it has a window or not.
     pub(crate) fn bind_window(&self) {
@@ -579,7 +594,7 @@ impl Store {
         spawn(async move {
             store.window_closing(true);
             if store.peek(|model| model.leaving.is_away()) {
-                store.window_open.set(false);
+                store.window_closed();
             } else {
                 desktop::quit();
             }

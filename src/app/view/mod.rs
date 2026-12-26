@@ -7,6 +7,7 @@ mod edit_panel;
 mod equalizer;
 mod folders;
 mod format;
+pub(super) mod mini;
 mod mixes;
 mod mornye;
 mod musicbrainz;

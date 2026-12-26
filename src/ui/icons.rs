@@ -12,6 +12,8 @@ pub(crate) enum Icon {
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     Maximize,
     Close,
+    /// Two corners drawn apart: from the mini player to the full window.
+    Expand,
     Add,
     /// A minus: less of something.
     Less,
@@ -65,6 +67,7 @@ impl Icon {
             Self::Minimize => r#"<path d="M5 12h14"/>"#,
             Self::Maximize => r#"<rect x="5" y="5" width="14" height="14"/>"#,
             Self::Close => r#"<path d="M18 6 6 18M6 6l12 12"/>"#,
+            Self::Expand => r#"<path d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7"/>"#,
             Self::Add => r#"<path d="M12 5v14M5 12h14"/>"#,
             Self::Previous => r#"<path d="M19 20 9 12l10-8z"/><path d="M5 19V5"/>"#,
             Self::Play => r#"<path d="M6 3l14 9-14 9z"/>"#,

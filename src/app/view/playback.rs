@@ -12,7 +12,7 @@ use crate::app::queue::Repeat;
 use crate::app::room;
 use crate::app::store::{store, Store};
 use crate::app::tabs;
-use crate::app::Message;
+use crate::app::{Message, Model};
 use crate::theme::CHROME_BORDER_WIDTH;
 use crate::ui::{caption, chrome_button, hint, Icon, Tone};
 
@@ -429,20 +429,23 @@ fn clock(milliseconds: u64) -> String {
     }
 }
 
+/// The name of what plays: the current track's, or the room's.
+pub(super) fn playing_title(model: &Model) -> SharedString {
+    let title = match room::showing(model) {
+        Some(song) => &song.title,
+        None if model.room.silent() => return SharedString::from(room::NOTHING_PLAYS),
+        None => return model.current_track().map(|track| track.title.clone().into()).unwrap_or_default(),
+    };
+    SharedString::from(title.clone())
+}
+
 /// The current track's name over its artist, each in its half of the
 /// bar's height and cut to one line with the whole of it in a tooltip;
 /// empty with nothing playing. A guest of a room that plays nothing of
 /// its own is shown what plays there. Its right edge is its own.
 fn track_info() -> impl IntoElement {
     let store = store();
-    let title = store.select(|model| {
-        let title = match room::showing(model) {
-            Some(song) => &song.title,
-            None if model.room.silent() => return SharedString::from(room::NOTHING_PLAYS),
-            None => return model.current_track().map(|track| track.title.clone().into()).unwrap_or_default(),
-        };
-        SharedString::from(title.clone())
-    });
+    let title = store.select(playing_title);
     let artist = store.select(|model| {
         let artist = match room::showing(model) {
             Some(song) => Some(Some(&song.artist).filter(|artist| !artist.is_empty())),

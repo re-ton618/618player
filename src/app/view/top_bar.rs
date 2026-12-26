@@ -7,7 +7,7 @@ use nsh_core::prelude::*;
 
 use super::search_offers::{search_offers, Look};
 use super::{BAR_CELL_WIDTH, BAR_ICON_SIZE, TOP_BAR_HEIGHT};
-use crate::app::bar;
+use crate::app::{bar, mini};
 use crate::app::room::Sync;
 use crate::app::room_shade::{questions, Question};
 use crate::app::store::{store, Store};
@@ -65,6 +65,9 @@ pub(super) fn top_bar() -> impl IntoElement {
             bar_menu(chrome_text_glyph("File").border_r_1().border_color(border))
                 .child(menu_row("Add Folder to Library…", move || {
                     store.dispatch(Message::AddFolderPressed)
+                }))
+                .child(menu_row("Mini Player", move || {
+                    store.dispatch(Message::Mini(mini::Message::Toggled))
                 })),
         );
 
