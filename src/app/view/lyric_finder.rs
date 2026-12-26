@@ -9,6 +9,7 @@ use std::ops::RangeInclusive;
 
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
+use nsh_core::LineHeight;
 
 use super::format::count;
 use super::mornye::{
@@ -41,9 +42,10 @@ const LINE_HEIGHT: f32 = 36.0;
 const BAR_GAP: f32 = 6.0;
 const TYPED_LENGTH: u32 = 200;
 /// A line whose phrase ends further in than this, in bytes, may be cut
-/// before it on the narrowest screen; it is then quoted from this much
-/// before the phrase.
-const SEEN: usize = 80;
+/// before it where its room is the least: beside the names of an untimed
+/// song, in a tab just wide enough for that. It is then quoted from this
+/// much before the phrase.
+const SEEN: usize = 60;
 const LEAD: usize = 40;
 
 /// The Lyric Finder tab. `opened` is told when its cell opened the settings.
@@ -51,6 +53,7 @@ pub(in crate::app) fn lyric_finder(opened: impl Fn() + Clone + 'static) -> impl 
     let store = store();
     let width = signal(f32::INFINITY);
     let wide = computed(move || width.get() >= WIDE_FROM * font_scale());
+    let bar = store.select(bar);
 
     view()
         .flex_1()
@@ -61,15 +64,15 @@ pub(in crate::app) fn lyric_finder(opened: impl Fn() + Clone + 'static) -> impl 
         .gap(px(PIECE_GAP))
         .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))
         .child(search(store))
-        .child(progress(store, opened))
-        .child(found(store, wide))
+        .child(progress(store, bar, opened))
+        .child(found(store, bar, wide))
 }
 
 /// The first piece: the search, which has the keyboard as the tab opens,
 /// and at its end the cell that empties it while something is typed.
 fn search(store: Store) -> View {
     let typed = signal(store.peek(|model| model.lyric_finder.typed().to_owned()));
-    let at = element_ref();
+    let at = store.lyric_search();
     let any = computed(move || typed.with(|typed| !typed.is_empty()));
     let search = move |typed: &str| {
         store.dispatch(Message::LyricFinder(FinderMessage::Typed(typed.to_owned())));
@@ -110,7 +113,9 @@ fn search(store: Store) -> View {
 #[derive(Debug, Clone, PartialEq)]
 struct Going {
     what: &'static str,
-    figures: String,
+    /// None while it rests: nothing counts then, and the words need the
+    /// room.
+    figures: Option<String>,
     share: f32,
 }
 
@@ -130,11 +135,10 @@ impl Going {
             ),
             Bar::Done { .. } => return None,
         };
-        // While it rests nothing counts, and the words need the room.
         let rests = matches!(bar, Bar::Fetching { rests: Some(_), .. });
         Some(Self {
             what,
-            figures: if rests { String::new() } else { format!("{} of {}", count(done), count(of)) },
+            figures: (!rests).then(|| format!("{} of {}", count(done), count(of))),
             share: done as f32 / of.max(1) as f32,
         })
     }
@@ -143,14 +147,21 @@ impl Going {
 /// The second piece: how far reading and looking up are over their bar, and
 /// once they are done how many songs have lyrics. It is as tall for either,
 /// so that the songs under it stay where they are.
-fn progress(store: Store, opened: impl Fn() + Clone + 'static) -> impl IntoElement {
-    let going = store.select(|model| bar(model).as_ref().and_then(Going::of));
-    let done = store.select(|model| match bar(model)? {
+fn progress(
+    store: Store,
+    bar: Memo<Option<Bar>>,
+    opened: impl Fn() + Clone + 'static,
+) -> impl IntoElement {
+    let going = computed(move || bar.with(|bar| bar.as_ref().and_then(Going::of)));
+    let done = computed(move || match bar.get()? {
         Bar::Done { with, without } => Some((with, without)),
         _ => None,
     });
     let goes = computed(move || going.with(Option::is_some));
-    let shown = computed(move || goes.get() || done.with(Option::is_some));
+    let counts = computed(move || {
+        going.with(|going| going.as_ref().is_some_and(|going| going.figures.is_some()))
+    });
+    let shown = computed(move || bar.with(Option::is_some));
     let told = move |of: fn(&Going) -> SharedString| {
         move || going.with(|going| going.as_ref().map(of).unwrap_or_default())
     };
@@ -159,12 +170,26 @@ fn progress(store: Store, opened: impl Fn() + Clone + 'static) -> impl IntoEleme
             .w_full()
             .role(AccessibilityRole::Progressbar)
             .px(px(CELL_PADDING))
+            .py(px(BAR_GAP))
             .gap(px(BAR_GAP))
-            .child(ui::progress_line(
-                told(|going| going.what.into()),
-                told(|going| going.figures.clone().into()),
-                String::new,
-            ))
+            .child(
+                when(counts, move || {
+                    ui::progress_line(
+                        told(|going| going.what.into()),
+                        told(|going| going.figures.clone().unwrap_or_default().into()),
+                        String::new,
+                    )
+                    .into_element()
+                })
+                // Why it rests is read whole, on the lines it needs.
+                .otherwise(move || {
+                    text(told(|going| going.what.into()))
+                        .text_size(px(TEXT_SIZE))
+                        .line_height(LineHeight::Multiple(1.5))
+                        .text_color(move || theme().foreground)
+                        .into_element()
+                }),
+            )
             .child(
                 ui::share_bar(move || going.with(|going| going.as_ref().map_or(0.0, |going| going.share)))
                     .w_full(),
@@ -216,12 +241,12 @@ fn song(model: &Model, at: usize) -> Option<(&Track, &Hit)> {
 }
 
 /// The third piece: the songs that were found, or that there is none.
-fn found(store: Store, wide: Memo<bool>) -> impl IntoElement {
+fn found(store: Store, bar: Memo<Option<Bar>>, wide: Memo<bool>) -> impl IntoElement {
     let phrase = store.select(|model| model.lyric_finder.found().map(|(phrase, _)| phrase.clone()));
     let songs = store.select(|model| model.lyric_finder.found().map(|(_, hits)| hits.len()));
     let shown = computed(move || songs.with(Option::is_some));
     let none = computed(move || songs.get() == Some(0));
-    let goes = store.select(|model| !matches!(bar(model), Some(Bar::Done { .. })));
+    let goes = computed(move || bar.with(|bar| !matches!(bar, Some(Bar::Done { .. }))));
 
     when(shown, move || {
         piece(false, true)
@@ -283,8 +308,9 @@ fn tall(usual: f32) -> f32 {
 }
 
 /// What a row says of its song, but for the line.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 struct Named {
+    id: i64,
     title: String,
     album: String,
     timed: bool,
@@ -293,15 +319,15 @@ struct Named {
 /// A row of the songs, whichever it is given: one button, which plays the
 /// song from its line. The secondary button opens the song's menu.
 fn song_row(store: Store, phrase: Memo<Option<Phrase>>, at: Position, wide: bool) -> View {
-    let id = store.select(move |model| song(model, at.index()).map(|(track, _)| track.id));
     let named = store.select(move |model| {
-        let named = song(model, at.index()).map(|(track, hit)| Named {
+        song(model, at.index()).map(|(track, hit)| Named {
+            id: track.id,
             title: track.title.clone(),
             album: track.album.clone().unwrap_or_default(),
             timed: hit.at_ms.is_some(),
-        });
-        named.unwrap_or_default()
+        })
     });
+    let id = move || named.with(|named| named.as_ref().map(|named| named.id));
     let said = store.select(move |model| song(model, at.index()).map(|(_, hit)| hit.said.clone()));
     let quote = computed(move || {
         phrase.with(|phrase| said.with(|said| Some(quoted(phrase.as_ref()?, said.as_ref()?)))).unwrap_or_default()
@@ -330,11 +356,11 @@ fn song_row(store: Store, phrase: Memo<Option<Phrase>>, at: Position, wide: bool
         .flex_row()
         .child(cover_frame().justify_center().child(cover))
         .child(dynamic(move || {
-            let Named { title, album, .. } = named.get();
-            names(title, album)
+            let Named { title, album, .. } = named.get()?;
+            Some(names(title, album))
         }));
     let untimed = when(
-        move || named.with(|named| !named.timed),
+        move || named.with(|named| named.as_ref().is_some_and(|named| !named.timed)),
         || {
             label_cell("Not timed")
                 .tooltip(hint("The lyrics of this song have no times, so it plays from its start."))
@@ -348,11 +374,13 @@ fn song_row(store: Store, phrase: Memo<Option<Phrase>>, at: Position, wide: bool
         .active(|s| s.bg(move || theme().border))
         .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
         .accessibility_label(move || {
-            let line = quote.with(|quote| quote.concat());
-            SharedString::from(named.with(|named| format!("{}, {}, {line}", named.title, named.album)))
+            let said = |Named { title, album, .. }: &Named| {
+                format!("{title}, {album}, {}", quote.with(|quote| quote.concat()))
+            };
+            SharedString::from(named.with(|named| named.as_ref().map(said).unwrap_or_default()))
         })
         .on_press(move || {
-            if let Some(id) = id.get_untracked() {
+            if let Some(id) = untracked(id) {
                 put_keyboard_away();
                 store.dispatch(Message::LyricFinder(FinderMessage::Pressed(id)));
             }
@@ -377,7 +405,7 @@ fn song_row(store: Store, phrase: Memo<Option<Phrase>>, at: Position, wide: bool
             .child(untimed);
         pressed.child(names).child(line)
     };
-    view().w_full().child(song_menu(pressed, store, move || id.get()))
+    view().w_full().child(song_menu(pressed, store, id))
 }
 
 /// The line `said` in quotes: what is before the phrase in it, the phrase as
@@ -407,12 +435,12 @@ mod tests {
         let fetching = |rests| Going::of(&Bar::Fetching { asked: 578, of: 2_312, rests }).unwrap();
         assert_eq!(
             fetching(None),
-            Going { what: "Fetching lyrics from LRCLIB", figures: "578 of 2,312".to_owned(), share: 0.25 }
+            Going { what: "Fetching lyrics from LRCLIB", figures: Some("578 of 2,312".to_owned()), share: 0.25 }
         );
         for (rests, why) in [(Rests::Asked, "a break"), (Rests::Unreached, "reached")] {
             let Going { what, figures, share } = fetching(Some(rests));
             assert!(what.contains(why) && what.contains("goes on by itself"), "{what}");
-            assert_eq!((figures.as_str(), share), ("", 0.25));
+            assert_eq!((figures, share), (None, 0.25));
         }
         assert_eq!(Going::of(&Bar::Done { with: 3, without: None }), None);
     }

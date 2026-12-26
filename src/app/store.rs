@@ -70,6 +70,8 @@ pub(crate) struct Store {
     keyed: Stored<Option<Instant>>,
     /// The search field of the top bar.
     search: ElementRef,
+    /// The search field of the Lyric Finder tab.
+    lyric_search: ElementRef,
     /// The app has its window: the full one or, in its place, the mini
     /// player's.
     window_open: Signal<bool>,
@@ -140,6 +142,7 @@ impl Store {
             pane_lights: stored(0),
             keyed: stored(None),
             search: element_ref(),
+            lyric_search: element_ref(),
             window_open: signal(true),
             player: stored(player),
             library: stored(Library::spawn(scans, move |event| {
@@ -378,6 +381,11 @@ impl Store {
         self.search
     }
 
+    /// The handle of the search field of the Lyric Finder tab.
+    pub(super) fn lyric_search(&self) -> ElementRef {
+        self.lyric_search
+    }
+
     /// The workspace was laid out as large as `area`.
     pub(super) fn laid_out(&self, area: Size<Points>) {
         self.area.replace(area);
@@ -440,7 +448,8 @@ impl Store {
 
     /// Gives the pane that shows the tab of `kind` the keyboard, on the
     /// next frame: the pane may be made in this one, and the list it was
-    /// picked from gives the keyboard back as it closes.
+    /// picked from gives the keyboard back as it closes. The Lyric Finder is
+    /// there to be typed in: its search has the keyboard.
     fn focus_pane(&self, kind: Kind) {
         let store = *self;
         request_animation_frame(move |_| {
@@ -450,7 +459,10 @@ impl Store {
             {
                 dock.select_panel(kind.panel());
             }
-            store.pane(kind).focus();
+            match kind {
+                Kind::LyricFinder => store.lyric_search.focus(),
+                _ => store.pane(kind).focus(),
+            }
         });
     }
 
