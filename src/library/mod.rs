@@ -181,8 +181,9 @@ pub(crate) enum LibraryCommand {
     /// Tells, as [`LibraryEvent::Settled`] under the same ticket, once the
     /// library is read as it is on the disk: every folder again with
     /// `rescans`, else as far as it knew of by then. It is told whether
-    /// anything was new or not. With `listens` it is told every listen, too.
-    Settle { ticket: u64, rescans: bool, listens: bool },
+    /// anything was new or not. Without `rescans` it is told every listen,
+    /// too.
+    Settle { ticket: u64, rescans: bool },
     /// Finds the songs the library has more than one file of, told back
     /// as [`LibraryEvent::Duplicates`].
     FindDuplicates,
@@ -323,7 +324,8 @@ pub(crate) enum LibraryEvent {
     /// Tracks whose tags were just read.
     MetadataBatch(Vec<Track>),
     /// Everything of a [`LibraryCommand::Settle`] is told by now, and here
-    /// is every listen, where it asked for them.
+    /// is every listen, where it asked for no scan; none when they cannot be
+    /// read, which is told as [`Self::Failed`].
     Settled { ticket: u64, listens: Vec<Listen> },
     /// What is thought of these tracks now, for another reason than the
     /// app having said it of them: copies of a song were merged.

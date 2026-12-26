@@ -630,11 +630,11 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<'_, E> {
                 ));
             }
             LibraryCommand::Rescan => self.rescan(Dirty::Everything),
-            LibraryCommand::Settle { ticket, rescans, listens } => {
+            LibraryCommand::Settle { ticket, rescans } => {
                 if rescans {
                     self.rescan(Dirty::Everything);
                 }
-                self.settling.push((ticket, listens));
+                self.settling.push((ticket, !rescans));
             }
             LibraryCommand::MergeListens(listens) => {
                 let played = self.keep_listens(&listens).into_iter();
@@ -1354,10 +1354,12 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<'_, E> {
                     true => self.cache.listens_since(i64::MIN),
                     false => Ok(Vec::new()),
                 };
-                match listens {
-                    Ok(listens) => self.emit(LibraryEvent::Settled { ticket, listens }),
-                    Err(error) => self.fail(error),
-                }
+                // Whoever waits is answered all the same.
+                let listens = listens.unwrap_or_else(|error| {
+                    self.fail(error);
+                    Vec::new()
+                });
+                self.emit(LibraryEvent::Settled { ticket, listens });
             }
         }
     }
@@ -3498,16 +3500,31 @@ mod tests {
         let (home, music) = music();
         let mut library = Following::start(home.path(), &music);
         // Asked as it is being read, it is told once all of it is.
-        library.send(LibraryCommand::Settle { ticket: 1, rescans: false, listens: false });
+        library.send(LibraryCommand::Settle { ticket: 1, rescans: false });
         library.until_told("the first answer", |library| library.settled == Some(1));
         assert!(all_read(&library, 4));
         // Nothing is new, and yet it is told; and what is new is told first.
-        library.send(LibraryCommand::Settle { ticket: 2, rescans: true, listens: false });
+        library.send(LibraryCommand::Settle { ticket: 2, rescans: true });
         library.until_told("the second answer", |library| library.settled == Some(2));
         copies(&music);
-        library.send(LibraryCommand::Settle { ticket: 3, rescans: true, listens: false });
+        library.send(LibraryCommand::Settle { ticket: 3, rescans: true });
         library.until_told("the third answer", |library| library.settled == Some(3));
         assert!(all_read(&library, 7));
+
+        // It is answered though the listens cannot be read.
+        let database = rusqlite::Connection::open(home.path().join("library.sqlite3")).unwrap();
+        database.execute_batch("DROP TABLE listens").unwrap();
+        library.send(LibraryCommand::Settle { ticket: 4, rescans: false });
+        let deadline = Instant::now() + PATIENCE;
+        let mut failed = false;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match library.events.recv_timeout(left).expect("the fourth answer") {
+                LibraryEvent::Failed(_) => failed = true,
+                LibraryEvent::Settled { ticket: 4, listens } => break assert!(failed && listens.is_empty()),
+                _ => {}
+            }
+        }
     }
 
     #[test]

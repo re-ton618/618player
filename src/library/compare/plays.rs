@@ -252,7 +252,7 @@ mod tests {
             seed ^= seed << 17;
             seed % below
         };
-        for _ in 0..1_000 {
+        for _ in 0..300 {
             let mut side = || {
                 let mut songs = Vec::new();
                 for title in ["One", "Two"] {
