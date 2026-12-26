@@ -589,7 +589,7 @@ fn taken(keybinds: &keybinds::Keybinds, keystroke: &str) -> bool {
 mod tests {
     use std::path::PathBuf;
 
-    use super::super::{opinions, playlists, queue, tabs, update as app_update};
+    use super::super::{mini, opinions, playlists, queue, tabs, update as app_update};
     use super::*;
     use crate::library::{
         test_track, LibraryCommand, LibraryEvent, Playlist, SortColumn, Track,
@@ -853,11 +853,13 @@ mod tests {
     }
 
     #[test]
-    fn the_keys_are_left_to_a_dialog_over_the_window() {
+    fn the_keys_are_left_to_a_dialog_over_the_window_and_off_in_the_mini_player() {
         let mut app = app(2);
         press(&mut app, 1, Press::Toggle);
         assert_eq!(bound(&app, false), (true, true));
         assert_eq!(bound(&app, true), (false, false));
+        app_send(&mut app, AppMessage::Mini(mini::Message::Toggled));
+        assert_eq!(bound(&app, false), (false, false));
     }
 
     #[test]

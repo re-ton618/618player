@@ -36,15 +36,16 @@ const TRAFFIC_LIGHTS_SPAN: f32 = 54.0;
 #[cfg(target_os = "macos")]
 const TRAFFIC_LIGHT_HEIGHT: f32 = 16.0;
 
-/// The main window's.
+/// The attributes of the main window.
 pub(crate) fn window_attributes() -> WindowAttributes {
     // The phone's views, tried at the desk, fit a window as small as one.
     let desktop = crate::app::Layout::current() == crate::app::Layout::Desktop;
     attributes(desktop.then(|| size(px(MIN_SIZE.0), px(MIN_SIZE.1))))
 }
 
-/// The mini player's window's: no narrower or lower than `least`, no taller
-/// than `tallest` where that is given, and never as large as the display.
+/// The attributes of the mini player's window: no narrower or lower than
+/// `least`, no taller than `tallest` where that is given, and never as large
+/// as the display.
 pub(crate) fn mini_attributes(
     least: Size<Points>,
     tallest: Option<Points>,
@@ -57,11 +58,11 @@ pub(crate) fn mini_attributes(
     attributes
 }
 
-/// The app's windows. On Windows and Linux it is frameless, as the app draws
-/// its own title bar, window buttons and resize edges. On macOS a borderless
-/// window can be neither minimized nor put in full screen, so it keeps the
-/// system frame with its title bar hidden: the app draws the bar around the
-/// system's traffic lights, and the system resizes the window.
+/// What both windows have. On Windows and Linux they are frameless, as the
+/// app draws its own title bar, window buttons and resize edges. On macOS a
+/// borderless window can be neither minimized nor put in full screen, so they
+/// keep the system frame with its title bar hidden: the app draws the bar
+/// around the system's traffic lights, and the system resizes the window.
 fn attributes(min_size: Option<Size<Points>>) -> WindowAttributes {
     let mut attributes = WindowAttributes::default();
     #[cfg(target_os = "macos")]

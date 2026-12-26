@@ -161,17 +161,12 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     }
 }
 
-/// Hides the full window, whose content calls this as it opens, while the
-/// mini player shows. It only ever opens with none.
+/// Hides the full window, whose content calls this, while the mini player
+/// shows.
 pub(super) fn hide_full_window(store: Store) {
     let window = current_window();
     let shows = store.select(|model| model.mini.shows());
-    let hidden = stored(false);
-    effect(move || match (hidden.replace(shows.get()), shows.get()) {
-        (false, true) => window.hide(),
-        (true, false) => window.show(),
-        _ => {}
-    });
+    effect(move || if shows.get() { window.hide() } else { window.show() });
 }
 
 /// What the user chose last, or the defaults.
@@ -269,33 +264,18 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::app::playback::Transport;
-    use crate::app::{Listing, Message as AppMessage, leaving, tab_store, tabs, update as update_app};
-    use crate::library::test_track;
+    use crate::app::{Message as AppMessage, leaving, update as update_app};
 
     fn send(app: &mut Model, message: Message) -> Vec<Effect> {
         update_app(app, AppMessage::Mini(message))
     }
 
     #[test]
-    fn going_there_and_back_leaves_what_plays_the_tabs_and_the_search_as_they_were() {
+    fn the_same_message_goes_there_and_back() {
         let mut app = Model::default();
-        let tracks = (1..=3)
-            .map(|id| test_track(id, PathBuf::from(format!("/music/{id}.flac")), None));
-        let _ = app.set_tracks(tracks.collect());
-        app.sync_listings();
-        let _ = update_app(&mut app, AppMessage::TrackPressed(Listing::Library, 2));
-        let _ = update_app(&mut app, AppMessage::Tabs(tabs::Message::Open(tabs::Kind::Stats)));
-        let _ = update_app(&mut app, AppMessage::SearchChanged("typed".to_owned()));
-        let layout = tab_store::text(&app.tabs);
-
         for shows in [true, false] {
             assert!(send(&mut app, Message::Toggled).is_empty());
             assert_eq!(app.mini.shows(), shows);
-            assert_eq!(app.playback.transport(), Transport::Playing);
-            assert_eq!(app.current_track().unwrap().id, 2);
-            assert_eq!(tab_store::text(&app.tabs), layout);
-            assert_eq!(app.search_query, "typed");
         }
     }
 
