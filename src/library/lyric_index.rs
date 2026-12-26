@@ -177,7 +177,7 @@ struct Visit {
 struct Standing {
     search: u64,
     phrase: Phrase,
-    /// The songs that were told of: none is told twice.
+    /// The songs that were told of: none is told twice while it is there.
     told: HashSet<i64>,
 }
 
@@ -267,6 +267,10 @@ impl<T: FnMut(Told) -> bool> Worker<T> {
                 entry.words = looked_up(&mut lookups, &entry.song)?;
             }
             self.songs.push(entry);
+        }
+        // Those that are left are gone: once back, they are told of anew.
+        if let Some(standing) = &mut self.standing {
+            standing.told.retain(|track| !known.contains_key(track));
         }
         self.songs.sort_by(|left, right| left.song.title_key.cmp(&right.song.title_key));
         let mut folders: HashMap<Option<&Path>, Vec<usize>> = HashMap::new();
@@ -898,6 +902,22 @@ mod tests {
         assert_eq!(finder.told(), Told::Reading { read: 0, of: 1 });
         assert_eq!(finder.told(), Told::Read { with: 1, without: 1, unasked: vec![1] });
         assert_eq!(finder.found("garden"), [3]);
+    }
+
+    #[test]
+    fn a_song_that_went_away_and_came_back_is_told_again_to_the_search_that_stands() {
+        let mut finder = Finder::of(&["a.wav", "b.wav"]);
+        finder.tag(0, "A garden of stones");
+        finder.tag(1, "The garden sleeps");
+        finder.open();
+        finder.read();
+        assert_eq!(finder.found("garden"), [1, 2]);
+        finder.to(|index| {
+            index.songs(finder.songs[1..].to_vec());
+            index.songs(finder.songs.clone());
+        });
+        // The one that stayed is not.
+        assert_eq!(tracks(&finder.hits(7)), [1]);
     }
 
     #[test]
