@@ -467,7 +467,8 @@ fn not_there(cache: &Cache, folders: &[Folder], track: i64) -> WriteError {
 }
 
 /// Whether `command` does no more than write what the user did, or
-/// listened to, to the database. Such a one never waits for the end of a
+/// listened to, to the database, or words that were looked up to an `.lrc`,
+/// which no walk looks at. Such a one never waits for the end of a
 /// walk of the folders ([`Walks::between_files`]): it is done between two
 /// files, also ahead of a command that waits, which finds it done then as
 /// it would have found it later. What changes folders or files, looks at
@@ -484,6 +485,7 @@ fn only_writes(command: &LibraryCommand) -> bool {
         | LibraryCommand::RemoveFromPlaylist { .. }
         | LibraryCommand::RecordListen(_)
         | LibraryCommand::MergeListens(_)
+        | LibraryCommand::KeepLyricsLookup { .. }
         | LibraryCommand::KeepOpinions(_)
         | LibraryCommand::SettleOpinions { .. }
         | LibraryCommand::DismissDuplicates(_)
@@ -506,8 +508,7 @@ fn only_writes(command: &LibraryCommand) -> bool {
         | LibraryCommand::WriteTags { .. }
         | LibraryCommand::UndoTags { .. }
         | LibraryCommand::ForgetTagUndo(_)
-        | LibraryCommand::FindLyricsLookup(_)
-        | LibraryCommand::KeepLyricsLookup { .. } => false,
+        | LibraryCommand::FindLyricsLookup(_) => false,
     }
 }
 
@@ -2849,7 +2850,8 @@ mod tests {
         let (home, music) = music();
         let mut library = Following::start(home.path(), &music);
         library.until("the first scan", |library| all_read(library, 4));
-        let id = library.named("1.wav").unwrap().id;
+        let song = library.named("1.wav").unwrap();
+        let (id, lrc) = (song.id, song.path.with_extension("lrc"));
         library.stop();
 
         // The next run has a new file to find. It is held before its first
@@ -2877,6 +2879,10 @@ mod tests {
             counted: true,
             end: None,
         }));
+        library.send(LibraryCommand::KeepLyricsLookup {
+            track: id,
+            lookup: Lookup::beside("The kettle hums".to_owned()),
+        });
         library.send(LibraryCommand::CreatePlaylist {
             name: "Mix".into(),
             tracks: vec![id],
@@ -2910,6 +2916,7 @@ mod tests {
                         )
                         .unwrap();
                     assert_eq!(kept, (4, 1));
+                    assert_eq!(fs::read_to_string(&lrc).unwrap(), "The kettle hums");
                     told.push("the new file");
                 }
                 LibraryEvent::Folders(folders) if folders.len() == 2 => {
