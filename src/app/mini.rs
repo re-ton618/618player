@@ -20,6 +20,16 @@ pub(super) enum TextSize {
     Normal,
 }
 
+impl TextSize {
+    /// How large text is beside the full window's.
+    pub(super) fn scale(self) -> f32 {
+        match self {
+            Self::Small => 1.0,
+            Self::Normal => 7.0 / 6.0,
+        }
+    }
+}
+
 /// What of the mini player is the user's choice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Preferences {
