@@ -473,7 +473,7 @@ fn playing_byline(
 /// with nothing playing. A guest of a room that plays nothing of its own is
 /// shown what plays there.
 fn track_info() -> impl IntoElement {
-    names(playing_title, playing_artist, TRACK_TITLE_TEXT_SIZE, TRACK_ARTIST_TEXT_SIZE)
+    names(playing_title, playing_artist, TRACK_TITLE_TEXT_SIZE, TRACK_ARTIST_TEXT_SIZE, false)
         .min_w(px(TRACK_INFO_WIDTH))
         .transition_colors()
         .group_hover(|s| s.bg(move || theme().background))
@@ -481,12 +481,15 @@ fn track_info() -> impl IntoElement {
 
 /// What plays in two lines, `title` over `byline`, each in its half of the
 /// bar's height and cut to one line with the whole of it in a tooltip. Its
-/// right edge is its own.
+/// right edge is its own. With `drags` a press on it drags the window: a
+/// line says so itself, as its tooltip would keep the press from what is
+/// around it.
 pub(super) fn names(
     title: fn(&Model) -> SharedString,
     byline: fn(&Model) -> SharedString,
     title_size: f32,
     byline_size: f32,
+    drags: bool,
 ) -> View {
     let store = store();
     let line = move |value: Memo<SharedString>,
@@ -498,6 +501,7 @@ pub(super) fn names(
             .w_full()
             .min_w(px(0.0))
             .justify_center()
+            .window_drag(drags)
             .tooltip(hint(move || value.get()))
             .child(
                 text(move || value.get())

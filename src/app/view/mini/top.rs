@@ -82,6 +82,7 @@ fn playing(store: Store, text: TextSize) -> impl IntoElement {
             playing_album,
             TRACK_TITLE_TEXT_SIZE * text.scale(),
             TRACK_ARTIST_TEXT_SIZE * text.scale(),
+            true,
         ));
     view()
         .flex_1()
