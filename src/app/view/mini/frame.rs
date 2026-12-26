@@ -17,10 +17,9 @@ use nsh_core::storage::Storage;
 use super::list::least_width;
 use super::top::{head_height, row};
 use crate::app::dates;
-use crate::app::lists::Density;
 use crate::app::mini::Preferences;
 use crate::app::store::Store;
-use crate::app::view::track_rows::row_height;
+use crate::app::view::track_rows::{row_height, Layout};
 use crate::settings;
 
 /// The rows of the list that show at least.
@@ -50,13 +49,13 @@ impl Frame {
     /// in it, 0 while that is nothing.
     fn of(preferences: &Preferences, dates: dates::Format, asked: f32) -> Self {
         let head = head_height(preferences.text);
-        let density = if preferences.covers { Density::Detailed } else { Density::Compact };
-        let rows = LEAST_ROWS * row_height(density);
+        let layout = Layout::mini(preferences, dates);
+        let rows = LEAST_ROWS * row_height(layout.density);
         let shown = if preferences.list { head + rows } else { head };
         // Linux has no way for a window to ask for it.
         let floats = cfg!(target_os = "windows") && preferences.on_top;
         Self {
-            least: size(px(least_width(preferences, dates)), px(shown.max(asked).ceil())),
+            least: size(px(least_width(&layout, preferences.text)), px(shown.max(asked).ceil())),
             listed: preferences.list,
             asks: asked > 0.0,
             level: if floats { WindowLevel::Floating } else { WindowLevel::Normal },
@@ -117,7 +116,8 @@ impl Held {
     /// list, and gives it if it is another than before.
     fn wish(&mut self) -> Option<Points> {
         let Frame { least, listed, asks, .. } = self.frame;
-        let wished = listed && !asks && (self.tall >= least.height || same(self.tall, least.height));
+        // A display's scale rounds what a window tells of itself.
+        let wished = listed && !asks && self.tall > least.height - px(1.0);
         (wished && self.listed != self.tall).then(|| {
             self.listed = self.tall;
             self.tall
@@ -275,13 +275,13 @@ mod tests {
     }
 
     #[test]
-    fn a_window_whose_list_goes_and_comes_back_is_as_tall_as_it_was() {
-        let (listed, alone) = (of(&Preferences::default(), 0.0), of(&without_list(), 0.0));
-        let mut held = Held::new(listed, WITH_LIST);
-        assert_eq!(held.turn(alone), Some(alone.least.height));
-        assert_eq!(held.wish(), None);
-        assert_eq!(held.turn(listed), Some(WITH_LIST));
-        assert_eq!(held.turn(listed), None);
+    fn a_window_that_opens_without_the_list_leaves_the_height_it_has_with_it() {
+        let alone = of(&without_list(), 0.0);
+        let mut held = Held::new(alone, WITH_LIST);
+        assert_eq!((held.tall, held.wish()), (alone.least.height, None));
+
+        let mut held = Held::new(of(&Preferences::default(), 0.0), held.listed);
+        assert_eq!((held.tall, held.wish()), (WITH_LIST, None));
     }
 
     #[test]

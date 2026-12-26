@@ -4,11 +4,10 @@ use nsh_core::element::desktop::current_window;
 use nsh_core::prelude::*;
 
 use super::top::head_width;
-use crate::app::dates;
 use crate::app::jump::playing_row;
 use crate::app::listing::Listing;
 use crate::app::lists::Density;
-use crate::app::mini::Preferences;
+use crate::app::mini::TextSize;
 use crate::app::store::{store, Store};
 use crate::app::view::track_list::{listed, noticed, track_row};
 use crate::app::view::track_rows::Layout;
@@ -17,10 +16,9 @@ use crate::app::view::track_rows::Layout;
 /// its size.
 const PLACED: Duration = Duration::from_millis(500);
 
-/// The least the mini player is wide with what the user has its rows tell.
-pub(super) fn least_width(preferences: &Preferences, dates: dates::Format) -> f32 {
-    let row = Layout::mini(preferences, dates).least_width().ceil();
-    row.max(head_width(preferences.text))
+/// The least the mini player is wide, whose rows are laid out by `layout`.
+pub(super) fn least_width(layout: &Layout, text: TextSize) -> f32 {
+    layout.least_width().ceil().max(head_width(text))
 }
 
 /// The library as its tab has it, found and sorted, in rows of its own. It
@@ -85,7 +83,8 @@ fn show_playing(store: Store) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::mini::TextSize;
+    use crate::app::dates;
+    use crate::app::mini::Preferences;
 
     /// Every mini player there can be with the first columns that are
     /// offered, from none of them to all.
@@ -111,7 +110,7 @@ mod tests {
         let dates = dates::Format::default();
         for looks in each_width() {
             let head = head_width(looks[0].text);
-            let widths: Vec<_> = looks.iter().map(|look| least_width(look, dates)).collect();
+            let widths: Vec<_> = looks.iter().map(|look| least_width(&Layout::mini(look, dates), look.text)).collect();
             assert_eq!(widths[0], head);
             assert!(widths.is_sorted_by(|less, more| less < more || *more == head), "{widths:?}");
             assert!(widths.last() > Some(&head));

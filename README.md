@@ -162,15 +162,18 @@ For Hyprland, in its Lua config:
 hl.window_rule({ name = "618-player-mini", match = { title = "^618 Player Mini$" }, float = true, pin = true })
 ```
 
-`pin` keeps it in sight on every workspace. It opens in the size it had last.
-To give it a size and a place each time it opens, here at the bottom right, add
-this before the closing brace:
+`pin` keeps it in sight on every workspace. It opens in the size it had last,
+in the middle of the screen. To have it open somewhere else, here at the bottom
+right, add this before the closing brace:
 
 ```lua
-, size = "420 480", move = "monitor_w-440 monitor_h-500"
+, move = "monitor_w-window_w-20 monitor_h-window_h-80"
 ```
 
-It needs more width with larger text or more columns.
+Leave some room above or below it, as here: without its list the window is low,
+and it grows both ways while it asks you something. Set no `size`: larger text
+and more columns make the window wider by themselves, and a rule's size gets in
+the way.
 
 ## Search
 

@@ -24,13 +24,14 @@ pub(crate) fn root() -> impl IntoElement {
     crate::ui::use_app_scrollbars();
     let store = store();
     frame::hold(store);
-    let listed = store.select(|model| model.mini.preferences.list);
+    // Chosen in the Settings of the full window, which this one hides.
+    let listed = store.peek(|model| model.mini.preferences.list);
     let asked = store.select(asked_in_mini);
     let dialog = dialog_open();
     let under_top = view()
         .flex_1()
         .min_h(px(0.0))
-        .child(when(move || listed.get(), list::list))
+        .children(listed.then(list::list))
         // One question at a time.
         .child(dynamic(move || {
             asked.get().filter(|_| !dialog()).map(|asked| room_question(store, asked).into_element())
@@ -43,9 +44,7 @@ pub(crate) fn root() -> impl IntoElement {
         .child(top::top())
         .child(under_top);
     #[cfg(not(target_os = "macos"))]
-    let root = root.child(
-        when(move || listed.get(), resize_edges).otherwise(side_edges),
-    );
+    let root = if listed { root.children(resize_edges()) } else { root.children(side_edges()) };
     root.child(join_prompt()).child(questions())
 }
 
