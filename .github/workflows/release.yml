@@ -29,6 +29,10 @@ name: Release
 on:
   push:
     tags: ["v*"]
+    # A tag's run reads the caches of main and of no other tag: this fills them
+    # when what the crates are built from changes, and publishes nothing.
+    branches: [main]
+    paths: ["Cargo.lock", ".patches/**", ".github/workflows/release.yml", ".github/actions/**"]
   workflow_dispatch:
 
 permissions:
@@ -39,18 +43,18 @@ env:
   # new one locally.
   NSH_VERSION: v0.11.0
   CARGO_TERM_COLOR: always
-  # The release profile. The workspace nsh builds the app in (.nsh/rust) sets
-  # none and a [profile.release] in Cargo.toml is not seen from it, so cargo
-  # is told here: the whole program optimized as one unit, and no symbols,
-  # for a smaller exe. Panics still unwind: nsh and the app catch them (a tag
-  # parser that panics on a file costs its cover, not the app).
-  CARGO_PROFILE_RELEASE_LTO: fat
-  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
-  CARGO_PROFILE_RELEASE_STRIP: symbols
+  # `nsh package` builds with a profile of its own (`runner`), fat LTO over one
+  # codegen unit, which leaves most of the machine idle for most of the build.
+  # Thin LTO over 16 uses every core. Panics still unwind: nsh and the app
+  # catch them (a tag parser that panics on a file costs its cover, not the
+  # app).
+  CARGO_PROFILE_RUNNER_LTO: thin
+  CARGO_PROFILE_RUNNER_CODEGEN_UNITS: "16"
+  CARGO_INCREMENTAL: "0"
 
 defaults:
   run:
-    shell: pwsh
+    shell: bash
 
 jobs:
   # The version every other job names its files by, checked against the tag.
@@ -64,66 +68,101 @@ jobs:
 
       - name: Read the version
         id: read
+        shell: pwsh
         run: |
           $version = (Get-Content nsh.json -Raw | ConvertFrom-Json).version
-          if ("${{ github.event_name }}" -eq "push" -and "v$version" -ne "${{ github.ref_name }}") {
+          if ("${{ github.ref_type }}" -eq "tag" -and "v$version" -ne "${{ github.ref_name }}") {
             throw "The tag ${{ github.ref_name }} does not match nsh.json's version $version"
           }
           if (-not (Test-Path RELEASE_NOTES.txt)) { throw "RELEASE_NOTES.txt is missing" }
           "version=$version" >> $env:GITHUB_OUTPUT
           "tag=v$version" >> $env:GITHUB_OUTPUT
 
+  # Built on Linux, whose runners compile the same crates faster than the
+  # Windows ones; only the installer needs Windows (`installer`).
   windows:
     needs: version
-    runs-on: windows-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust
-        run: rustup update stable --no-self-update && rustup default stable
+      - uses: ./.github/actions/rust
+        id: rust
+        with:
+          name: windows
+          target: x86_64-pc-windows-msvc
 
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Install nsh
-        run: |
-          irm https://nsh.dev/install.ps1 | iex
-          "$env:LOCALAPPDATA\nsh\bin" >> $env:GITHUB_PATH
-
-      - name: Install Inno Setup
-        run: |
-          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
-            choco install innosetup --no-progress -y
-          }
+      # What nsh builds for Windows with elsewhere: Microsoft's CRT and SDK,
+      # and clang for the C in the crates.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-xwin@0.23.1
 
       - name: Package
-        run: nsh package --target windows
+        run: nsh package -v --target windows
 
       - name: Gather
         run: |
-          $version = "${{ needs.version.outputs.version }}"
-          $out = ".nsh\out"
-          $archive = "$out\618player-$version-windows-x86_64.zip"
-          if (-not (Test-Path $archive)) { throw "nsh package wrote no $archive" }
-          # Inno Setup's output, wherever nsh had it written.
-          $setup = Get-ChildItem $out -Recurse -Filter "618player-setup.exe" | Select-Object -First 1
-          if (-not $setup) { throw "nsh package wrote no installer: is Inno Setup installed?" }
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item $archive, $setup.FullName dist
-          Get-ChildItem dist
+          version="${{ needs.version.outputs.version }}"
+          out=.nsh/out
+          archive="$out/618player-$version-windows-x86_64.zip"
+          [ -f "$archive" ] || { echo "nsh package wrote no $archive"; ls -R "$out"; exit 1; }
+          [ -f "$out/618player.iss" ] || { echo "nsh package wrote no installer script"; ls "$out"; exit 1; }
+          mkdir -p dist installer
+          cp "$archive" dist/
+          cp -r "$out/618player" "$out/618player.iss" installer/
 
       - uses: actions/upload-artifact@v4
         with:
           name: windows
           path: dist
+          compression-level: 0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-input
+          path: installer
+          compression-level: 1
+          retention-days: 1
+
+      - uses: ./.github/actions/rust-save
+        with:
+          key: ${{ steps.rust.outputs.key }}
+          hit: ${{ steps.rust.outputs.hit }}
+
+  # Inno Setup runs on Windows alone; this compiles nothing else.
+  installer:
+    needs: windows
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: installer-input
+          path: input
+
+      - name: Build the installer
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
+          & $iscc /Q "/O$PWD\dist" input\618player.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+          if (-not (Test-Path dist\618player-setup.exe)) { throw "Inno Setup wrote no 618player-setup.exe" }
+          Get-ChildItem dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer
+          path: dist
+          compression-level: 0
 
   # Built on the oldest Ubuntu with GTK 4.14: a newer glibc than the user's
   # stops the app from starting, and Arch, Fedora and the rest are newer.
   linux:
     needs: version
     runs-on: ubuntu-24.04
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@v4
 
@@ -135,21 +174,16 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libgtk-4-dev libasound2-dev clang pkg-config
 
-      - name: Install Rust
-        run: rustup update stable --no-self-update && rustup default stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Install nsh
-        run: |
-          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="$NSH_VERSION" sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/rust
+        id: rust
+        with:
+          name: linux
 
       # The archive (and what self-updates install), then the .deb and .rpm,
       # which reuse the build.
       - name: Package
         run: |
-          nsh package --target linux --format deb
+          nsh package -v --target linux --format deb
           nsh package --target linux --format rpm
 
       - name: Gather
@@ -175,10 +209,16 @@ jobs:
         with:
           name: linux
           path: dist
+          compression-level: 0
+
+      - uses: ./.github/actions/rust-save
+        with:
+          key: ${{ steps.rust.outputs.key }}
+          hit: ${{ steps.rust.outputs.hit }}
 
   android:
     needs: version
-    runs-on: windows-latest
+    runs-on: ubuntu-24.04
     env:
       # The NDK docs/android.md builds with.
       NDK_VERSION: 28.2.13676358
@@ -191,36 +231,32 @@ jobs:
           java-version: "21"
 
       # Platform 36 is what nsh targets and compiles the app against, 35 what
-      # android\build-media.cmd compiles the Java against.
+      # android/build-media.sh compiles the Java against.
       - name: Install the Android SDK parts
         run: |
-          $sdkmanager = "$env:ANDROID_HOME\cmdline-tools\latest\bin\sdkmanager.bat"
-          ("y`n" * 20) | & $sdkmanager --install "platforms;android-36" "platforms;android-35" "build-tools;35.0.0" "ndk;$env:NDK_VERSION" | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "sdkmanager failed" }
-          $ndk = "$env:ANDROID_HOME\ndk\$env:NDK_VERSION"
-          if (-not (Test-Path $ndk)) { throw "No NDK at $ndk" }
-          "ANDROID_NDK_HOME=$ndk" >> $env:GITHUB_ENV
-          "ANDROID_NDK_ROOT=$ndk" >> $env:GITHUB_ENV
+          missing=()
+          for part in "platforms;android-36" "platforms;android-35" "build-tools;35.0.0" "ndk;$NDK_VERSION"; do
+            [ -d "$ANDROID_HOME/${part//;//}" ] || missing+=("$part")
+          done
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "Installing ${missing[*]}"
+            (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "${missing[@]}" > /dev/null
+          fi
+          ndk="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$ndk" ] || { echo "No NDK at $ndk"; exit 1; }
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ndk" >> "$GITHUB_ENV"
 
-      - name: Install Rust
-        run: |
-          rustup update stable --no-self-update
-          rustup default stable
-          rustup target add aarch64-linux-android
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Install nsh
-        run: |
-          irm https://nsh.dev/install.ps1 | iex
-          "$env:LOCALAPPDATA\nsh\bin" >> $env:GITHUB_PATH
+      - uses: ./.github/actions/rust
+        id: rust
+        with:
+          name: android
+          target: aarch64-linux-android
 
       # The Java (media controls, updates) as the sources say, not as the
       # committed jar last had it.
       - name: Build android/media.jar
-        run: |
-          & android\build-media.cmd
-          if ($LASTEXITCODE -ne 0) { throw "build-media.cmd failed" }
+        run: sh android/build-media.sh
 
       # Signed with the release key: Android installs an update only over an
       # app signed with the same key, so this key must never change. 64-bit
@@ -231,49 +267,52 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           NSH_KEYSTORE_PASSWORD: ${{ secrets.NSH_KEYSTORE_PASSWORD }}
         run: |
-          if (-not $env:ANDROID_KEYSTORE) { throw "The ANDROID_KEYSTORE secret is not set" }
-          if (-not $env:ANDROID_KEY_ALIAS) { throw "The ANDROID_KEY_ALIAS secret is not set" }
-          if (-not $env:NSH_KEYSTORE_PASSWORD) { throw "The NSH_KEYSTORE_PASSWORD secret is not set" }
-          $keystore = Join-Path $env:RUNNER_TEMP release.jks
-          [IO.File]::WriteAllBytes($keystore, [Convert]::FromBase64String($env:ANDROID_KEYSTORE.Trim()))
-          try {
-            nsh package --target android --abi arm64-v8a --keystore $keystore --key-alias $env:ANDROID_KEY_ALIAS
-            if ($LASTEXITCODE -ne 0) { throw "nsh package failed" }
-          } finally {
-            Remove-Item $keystore -Force
-          }
-          $apk = Get-ChildItem .nsh\out -Filter *.apk | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-          if (-not $apk) { throw "nsh package wrote no APK" }
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item $apk.FullName "dist\618player-${{ needs.version.outputs.version }}-android.apk"
-          Get-ChildItem dist
+          for name in ANDROID_KEYSTORE ANDROID_KEY_ALIAS NSH_KEYSTORE_PASSWORD; do
+            [ -n "${!name}" ] || { echo "The $name secret is not set"; exit 1; }
+          done
+          keystore="$RUNNER_TEMP/release.jks"
+          trap 'rm -f "$keystore"' EXIT
+          (umask 077; printf '%s' "$ANDROID_KEYSTORE" | base64 --decode --ignore-garbage > "$keystore")
+          nsh package -v --target android --abi arm64-v8a --keystore "$keystore" --key-alias "$ANDROID_KEY_ALIAS"
+          version="${{ needs.version.outputs.version }}"
+          apk=".nsh/out/618player-$version-android-aarch64.apk"
+          [ -f "$apk" ] || { echo "nsh package wrote no $apk"; ls .nsh/out; exit 1; }
+          mkdir -p dist
+          cp "$apk" "dist/618player-$version-android.apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "dist/618player-$version-android.apk"
 
       - uses: actions/upload-artifact@v4
         with:
           name: android
           path: dist
+          compression-level: 0
+
+      - uses: ./.github/actions/rust-save
+        with:
+          key: ${{ steps.rust.outputs.key }}
+          hit: ${{ steps.rust.outputs.hit }}
 
   publish:
-    needs: [version, windows, linux, android]
-    runs-on: windows-latest
+    needs: [version, windows, installer, linux, android]
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
       - name: Install nsh
         run: |
-          irm https://nsh.dev/install.ps1 | iex
-          "$env:LOCALAPPDATA\nsh\bin" >> $env:GITHUB_PATH
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
+          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="$NSH_VERSION" sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Install the manifest signer's library
-        run: python -m pip install --disable-pip-version-check cryptography
+        run: |
+          python3 -m venv "$RUNNER_TEMP/signer"
+          "$RUNNER_TEMP/signer/bin/pip" install --disable-pip-version-check cryptography
 
       - uses: actions/download-artifact@v4
         with:
           path: built
+          pattern: "{windows,installer,linux,android}"
           merge-multiple: true
 
       - name: Write the update manifest
@@ -281,56 +320,49 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NSH_UPDATE_KEY: ${{ secrets.NSH_UPDATE_KEY }}
         run: |
-          $version = "${{ needs.version.outputs.version }}"
-          $tag = "${{ needs.version.outputs.tag }}"
-          $base = "https://github.com/${{ github.repository }}/releases/download/$tag/"
-          $archive = "built\618player-$version-windows-x86_64.zip"
-          $linux = "built\618player-$version-linux-x86_64.tar.gz"
-          $apk = "618player-$version-android.apk"
-          if (-not (Test-Path $archive)) { throw "No $archive" }
-          if (-not (Test-Path $linux)) { throw "No $linux" }
-          if (-not (Test-Path "built\$apk")) { throw "No built\$apk" }
-          New-Item -ItemType Directory -Force dist, previous | Out-Null
+          version="${{ needs.version.outputs.version }}"
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/${{ needs.version.outputs.tag }}/"
+          archive="built/618player-$version-windows-x86_64.zip"
+          linux="built/618player-$version-linux-x86_64.tar.gz"
+          apk="618player-$version-android.apk"
+          for file in "$archive" "$linux" "built/$apk" built/618player-setup.exe; do
+            [ -f "$file" ] || { echo "No $file"; ls built; exit 1; }
+          done
+          mkdir -p dist previous
 
           # The last release's archives: Windows and Linux apps running it
           # download a small patch instead of the whole app.
-          $previous = @()
-          foreach ($pattern in "*-windows-x86_64.zip", "*-linux-x86_64.tar.gz") {
-              gh release download --repo "${{ github.repository }}" --pattern $pattern --dir previous
-            if ($LASTEXITCODE -ne 0) {
-                Write-Host "No earlier ${pattern}: no patch for it this time."
-                $global:LASTEXITCODE = 0
-            }
-          }
-          $previous = Get-ChildItem previous -File | ForEach-Object { "--previous"; $_.FullName }
+          for pattern in '*-windows-x86_64.zip' '*-linux-x86_64.tar.gz'; do
+            gh release download --repo "$GITHUB_REPOSITORY" --pattern "$pattern" --dir previous ||
+              echo "No earlier $pattern: no patch for it this time."
+          done
+          previous=()
+          for file in previous/*; do
+            if [ -f "$file" ]; then previous+=(--previous "$file"); fi
+          done
 
-          if (-not $env:NSH_UPDATE_KEY) { throw "The NSH_UPDATE_KEY secret is not set" }
-          $key = Join-Path $env:RUNNER_TEMP update.secret
-          Set-Content -Path $key -Value $env:NSH_UPDATE_KEY.Trim() -NoNewline -Encoding ascii
-          try {
-            nsh update-manifest $archive $linux --key $key --notes RELEASE_NOTES.txt `
-              --base-url $base --link "android=$base$apk" `
-              @previous -o dist
-            if ($LASTEXITCODE -ne 0) { throw "nsh update-manifest failed" }
-            # The APK's SHA-256 and size under the signature: the app
-            # downloads and checks it itself.
-            python scripts\sign-android-update.py dist "built\$apk" $key
-            if ($LASTEXITCODE -ne 0) { throw "sign-android-update.py failed" }
-          } finally {
-            Remove-Item $key -Force
-          }
-          Copy-Item built\* dist
-          Get-ChildItem dist
+          [ -n "$NSH_UPDATE_KEY" ] || { echo "The NSH_UPDATE_KEY secret is not set"; exit 1; }
+          key="$RUNNER_TEMP/update.secret"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s' "$NSH_UPDATE_KEY" | tr -d '[:space:]' > "$key")
+          nsh update-manifest "$archive" "$linux" --key "$key" --notes RELEASE_NOTES.txt \
+            --base-url "$base" --link "android=$base$apk" "${previous[@]}" -o dist
+          # The APK's SHA-256 and size under the signature: the app
+          # downloads and checks it itself.
+          "$RUNNER_TEMP/signer/bin/python" scripts/sign-android-update.py dist "built/$apk" "$key"
+          cp built/* dist/
+          ls -l dist
 
       - name: Keep what a release would hold (a run by hand)
-        if: github.event_name != 'push'
+        if: github.ref_type != 'tag'
         uses: actions/upload-artifact@v4
         with:
           name: 618player-${{ needs.version.outputs.version }}
           path: dist
 
       - name: Publish the release
-        if: github.event_name == 'push'
+        if: github.ref_type == 'tag'
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
