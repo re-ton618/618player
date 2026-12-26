@@ -54,6 +54,7 @@ pub(super) use folders::{folder_menu, folder_notice, with_folder_menu};
 pub(super) use format::{
     count, file_name, file_size, sample_rate, time_left, total_duration,
 };
+pub(super) use lyric_finder::lyric_finder;
 pub(super) use mixes::mix_view;
 pub(super) use musicbrainz::musicbrainz;
 pub(super) use playback::{progress, skip_cell};

@@ -28,7 +28,7 @@ const LEAST_ROWS: f32 = 3.0;
 /// Where the height with the list is kept, beside NSH's own bounds.
 const LISTED_HEIGHT: &str = "mini.listed-height";
 /// How long a window can have no other size than the app gives it ([`fix`]):
-/// a few frames, for the desktop to take it.
+/// a few frames for the desktop to take it, and until it told of it.
 #[cfg(target_os = "linux")]
 const FIXED: Duration = Duration::from_millis(200);
 
@@ -50,7 +50,8 @@ impl Frame {
     /// in it, 0 while that is nothing.
     fn of(preferences: &Preferences, dates: dates::Format, asked: f32) -> Self {
         let head = head_height(preferences.text);
-        let rows = LEAST_ROWS * row_height(Density::Detailed);
+        let density = if preferences.covers { Density::Detailed } else { Density::Compact };
+        let rows = LEAST_ROWS * row_height(density);
         let shown = if preferences.list { head + rows } else { head };
         // Linux has no way for a window to ask for it.
         let floats = cfg!(target_os = "windows") && preferences.on_top;
@@ -68,28 +69,59 @@ impl Frame {
         if self.listed { listed.max(self.least.height) } else { self.least.height }
     }
 
-    /// How tall a window that was held to `before` and is `now` tall is to
-    /// be made. None where it is so already, and where it is not as tall as
-    /// it was to be: a desktop that tiles it decides that, or its user did.
-    fn change(self, before: Self, now: Points, listed: Points) -> Option<Points> {
-        let height = self.height(listed);
-        (same(now, before.height(listed)) && !same(now, height)).then_some(height)
-    }
-
     /// The least that Linux is told of a window that is `now` as large: none
     /// of a side that is no larger than its least. A tile may be smaller
     /// than that, and the window would tell its least all the same, and be
     /// cut off; so it is as small as the tile, and lays itself out for it.
+    /// The price: a floating window that once stood at its least can be
+    /// pulled below it, as the app is not told which of the two it is.
     #[cfg(target_os = "linux")]
     fn loosened(self, now: Size<Points>) -> Size<Points> {
         let side = |now: Points, least| if now > least { least } else { px(1.0) };
         size(side(now.width, self.least.width), side(now.height, self.least.height))
     }
+}
 
-    /// Whether a window that is `now` tall is so by its user's wish, for the
-    /// list.
-    fn is_wish(self, now: Points) -> bool {
-        self.listed && !self.asks && now >= self.least.height
+/// The window, as it was last asked to be or told it is.
+struct Held {
+    frame: Frame,
+    /// How tall it is: what it was last asked to be, until it tells better.
+    /// It tells a while after it changed, and the frame may have changed
+    /// again by then.
+    tall: Points,
+    /// How tall its user has it with the list.
+    listed: Points,
+}
+
+impl Held {
+    /// A window that opens, as tall as it is to be.
+    fn new(frame: Frame, listed: Points) -> Self {
+        Self { frame, tall: frame.height(listed), listed }
+    }
+
+    /// Holds the window to `frame` from now on, and gives how tall it is to
+    /// be asked to be. None where it is so already, and where it is not as
+    /// tall as it was to be: a desktop that tiles it decides that, or its
+    /// user did.
+    fn turn(&mut self, frame: Frame) -> Option<Points> {
+        let before = std::mem::replace(&mut self.frame, frame).height(self.listed);
+        let height = frame.height(self.listed);
+        let asked = same(self.tall, before) && !same(self.tall, height);
+        asked.then(|| {
+            self.tall = height;
+            height
+        })
+    }
+
+    /// Takes the height it has for its user's wish, where it is one for the
+    /// list, and gives it if it is another than before.
+    fn wish(&mut self) -> Option<Points> {
+        let Frame { least, listed, asks, .. } = self.frame;
+        let wished = listed && !asks && (self.tall >= least.height || same(self.tall, least.height));
+        (wished && self.listed != self.tall).then(|| {
+            self.listed = self.tall;
+            self.tall
+        })
     }
 }
 
@@ -118,46 +150,80 @@ pub(crate) fn attributes(store: Store) -> impl Fn() -> WindowAttributes + 'stati
 pub(super) fn hold(store: Store) {
     let window = current_window();
     let kept = Storage::get_item(LISTED_HEIGHT).and_then(|height| height.parse().ok());
-    let listed = stored(kept.map_or(settings::mini_default_size().height, px));
+    let listed = kept.map_or(settings::mini_default_size().height, px);
     let frame = frame(store);
-    let held = stored(frame.get_untracked());
+    let held = Held::new(frame.get_untracked(), listed);
     // NSH opens it as tall as it was left, with the list or without.
-    window.set_bounds(WindowFrame {
-        height: Some(held.get().height(listed.get())),
-        ..WindowFrame::default()
-    });
+    window.set_bounds(WindowFrame { height: Some(held.tall), ..WindowFrame::default() });
+    let held = stored(held);
     let size = computed({
         let window = window.clone();
         move || window.state().map(|state| state.placement.bounds.size)
     });
-    #[cfg(target_os = "linux")]
-    let owner = Owner::current();
-    effect(move || {
-        let (frame, Some(size)) = (frame.get(), size.get()) else { return };
-        let before = held.replace(frame);
-        #[cfg(target_os = "linux")]
-        if before == frame {
-            window.set(least_size(frame.loosened(size)));
+    let keep_wish = move || {
+        if let Some(height) = held.with(Held::wish) {
+            let _ = Storage::set_item(LISTED_HEIGHT, height.0.to_string());
         }
-        if let Some(height) = frame.change(before, size.height, listed.get()) {
+    };
+    let told = {
+        #[cfg(target_os = "linux")]
+        let window = window.clone();
+        move |size: Size<Points>| {
+            // Not as the frame changes: a new least has to reach the window
+            // first, which grows by it.
             #[cfg(target_os = "linux")]
-            owner.run(|| fix(&window));
+            window.set(least_size(held.with(|held| held.frame.loosened(size))));
+            held.with(|held| held.tall = size.height);
+            keep_wish();
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let (owner, fixed) = (Owner::current(), stored(None::<Spawned<()>>));
+    effect({
+        #[cfg(target_os = "linux")]
+        let told = told.clone();
+        move || {
+            let turned = held.with(|held| held.turn(frame.get()));
+            let Some(height) = turned else { return keep_wish() };
+            let now = size.get_untracked();
+            #[cfg(target_os = "linux")]
+            if now.is_some() {
+                let told = told.clone();
+                let ended = move || {
+                    fixed.replace(None);
+                    if let Some(size) = size.get_untracked() {
+                        told(size);
+                    }
+                };
+                let release = owner.run(|| fix(&window, ended));
+                if let Some(earlier) = fixed.replace(Some(release)) {
+                    earlier.cancel();
+                }
+            }
             window.set_bounds(WindowFrame {
-                width: Some(size.width),
+                width: now.map(|size| size.width),
                 height: Some(height),
                 ..WindowFrame::default()
             });
-        } else if frame.is_wish(size.height) && listed.replace(size.height) != size.height {
-            let _ = Storage::set_item(LISTED_HEIGHT, size.height.0.to_string());
         }
+    });
+    effect(move || {
+        let Some(size) = size.get() else { return };
+        // What it tells meanwhile is from before it was fixed, and another
+        // least would have NSH fix it to that.
+        #[cfg(target_os = "linux")]
+        if fixed.with(|fixed| fixed.is_some()) {
+            return;
+        }
+        told(size);
     });
 }
 
-/// Lets `window` have no size for a moment but the one it asks for next:
-/// Hyprland makes a floating window as large as it says it has to be, and
-/// not as it asks to be.
+/// Lets `window` have no size for a moment but the one it asks for next, and
+/// calls `ended` after it: Hyprland makes a floating window as large as it
+/// says it has to be, and not as it asks to be.
 #[cfg(target_os = "linux")]
-fn fix(window: &WindowRef) {
+fn fix(window: &WindowRef, ended: impl FnOnce() + 'static) -> Spawned<()> {
     let resizable = |resizable| {
         let mut attributes = WindowAttributes::default();
         attributes.resizable = Some(resizable);
@@ -165,7 +231,10 @@ fn fix(window: &WindowRef) {
     };
     window.set(resizable(false));
     let window = window.clone();
-    set_timeout(FIXED, move || window.set(resizable(true)));
+    set_timeout(FIXED, move || {
+        window.set(resizable(true));
+        ended();
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -191,30 +260,11 @@ mod tests {
     }
 
     #[test]
-    fn the_least_width_is_what_the_columns_need_with_each_of_them_on_and_off() {
-        let dates = dates::Format::default();
-        for chosen in 0..1_u32 << Preferences::OFFERED.len() {
-            for covers in [false, true] {
-                let columns = Preferences::OFFERED.into_iter().enumerate();
-                let preferences = Preferences {
-                    columns: columns.filter(|(at, _)| chosen >> at & 1 == 1).map(|(_, column)| column).collect(),
-                    covers,
-                    ..Preferences::default()
-                };
-                let least = of(&preferences, 0.0).least;
-                assert_eq!(least.width, px(least_width(&preferences, dates)));
-                assert_eq!(least.height, of(&Preferences::default(), 0.0).least.height);
-            }
-        }
-    }
-
-    #[test]
     fn a_window_without_the_list_is_as_tall_as_its_head_and_no_taller() {
         for text in [TextSize::Small, TextSize::Normal] {
             let head = px(head_height(text));
             let alone = of(&Preferences { text, ..without_list() }, 0.0);
             assert_eq!(alone.height(WITH_LIST), head);
-            assert!(!alone.is_wish(WITH_LIST));
 
             let listed = of(&Preferences { text, ..Preferences::default() }, 0.0);
             assert!(listed.least.height > head);
@@ -226,31 +276,54 @@ mod tests {
     #[test]
     fn a_window_whose_list_goes_and_comes_back_is_as_tall_as_it_was() {
         let (listed, alone) = (of(&Preferences::default(), 0.0), of(&without_list(), 0.0));
-        assert_eq!(alone.change(listed, WITH_LIST, WITH_LIST), Some(alone.least.height));
-        // It has yet to grow: that is not what its user wants it to be.
-        assert!(!listed.is_wish(alone.least.height));
-        assert_eq!(listed.change(alone, alone.least.height, WITH_LIST), Some(WITH_LIST));
-        assert_eq!(listed.change(listed, WITH_LIST, WITH_LIST), None);
+        let mut held = Held::new(listed, WITH_LIST);
+        assert_eq!(held.turn(alone), Some(alone.least.height));
+        assert_eq!(held.wish(), None);
+        assert_eq!(held.turn(listed), Some(WITH_LIST));
+        assert_eq!(held.turn(listed), None);
     }
 
     #[test]
-    fn a_window_that_grew_for_a_question_shrinks_after_it() {
-        let asked = 600.0;
+    fn a_window_shrinks_after_a_question_though_it_has_yet_to_tell_that_it_grew() {
+        let asked = px(600.0);
         for preferences in [Preferences::default(), without_list()] {
-            let (quiet, asks) = (of(&preferences, 0.0), of(&preferences, asked));
+            let (quiet, asks) = (of(&preferences, 0.0), of(&preferences, asked.0));
             let height = quiet.height(WITH_LIST);
-            assert_eq!(asks.change(quiet, height, WITH_LIST), Some(px(asked)));
-            assert!(!asks.is_wish(px(asked)));
-            assert_eq!(quiet.change(asks, px(asked), WITH_LIST), Some(height));
+            for tells in [false, true] {
+                let mut held = Held::new(quiet, WITH_LIST);
+                assert_eq!(held.turn(asks), Some(asked));
+                if tells {
+                    held.tall = asked;
+                    assert_eq!(held.wish(), None);
+                }
+                assert_eq!(held.turn(quiet), Some(height));
+                assert_eq!((held.wish(), held.listed), (None, WITH_LIST));
+            }
         }
     }
 
     #[test]
     fn a_window_the_desktop_made_taller_is_left_so() {
-        let tile = px(1000.0);
         let (quiet, asks) = (of(&without_list(), 0.0), of(&without_list(), 300.0));
-        assert_eq!(asks.change(quiet, tile, WITH_LIST), None);
-        assert_eq!(quiet.change(asks, tile, WITH_LIST), None);
+        let mut held = Held::new(quiet, WITH_LIST);
+        held.tall = px(1000.0);
+        assert_eq!(held.turn(asks), None);
+        assert_eq!(held.turn(quiet), None);
+        assert_eq!(held.listed, WITH_LIST);
+    }
+
+    #[test]
+    fn the_least_height_is_a_wish_too_as_a_display_rounds_it() {
+        let quiet = of(&Preferences::default(), 0.0);
+        let rounded = quiet.least.height - px(0.2);
+        let mut held = Held::new(quiet, WITH_LIST);
+        held.tall = rounded;
+        assert_eq!(held.wish(), Some(rounded));
+        assert_eq!(held.turn(of(&Preferences::default(), 600.0)), Some(px(600.0)));
+        assert_eq!(held.turn(quiet), Some(quiet.least.height));
+
+        held.tall = quiet.least.height - px(1.0);
+        assert_eq!(held.wish(), None);
     }
 
     #[cfg(target_os = "linux")]

@@ -18,7 +18,7 @@
 use super::lyrics_lookup::Rests;
 use super::{tabs, Effect, Model};
 use crate::library::lrclib::Question;
-use crate::library::lyric_index::{Hit, Song, Told};
+use crate::library::lyric_index::{Command, Hit, Song, Told};
 use crate::library::{LibraryEvent, Phrase};
 
 /// How long before its line a song starts.
@@ -37,12 +37,8 @@ pub(super) enum Message {
 /// What an update asks of the index, which is there while the tab is open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Work {
-    /// The songs there are: the index starts with the first word of them.
-    Songs(Vec<Song>),
-    /// This is looked for from here on, or nothing any more.
-    Search { search: u64, phrase: Option<Phrase> },
-    /// These words were found for the track.
-    Found { track: i64, words: String },
+    /// The first of these are the songs: the index starts with them.
+    Tell(Command),
     /// The tab was closed.
     Close,
 }
@@ -136,17 +132,17 @@ impl State {
             *with += 1;
             *without = without.saturating_sub(1);
         }
-        Effect::LyricFinder(Work::Found { track, words })
+        Effect::LyricFinder(Work::Tell(Command::Found { track, words }))
     }
 
-    fn has_index(&self) -> bool {
+    pub(super) fn has_index(&self) -> bool {
         !matches!(self.index, Index::Awaited | Index::Closed)
     }
 
     /// The last search, which is for `phrase`: none while what is typed is
     /// too short to look for.
     fn searches(&self, phrase: Option<Phrase>) -> Effect {
-        Effect::LyricFinder(Work::Search { search: self.search, phrase })
+        Effect::LyricFinder(Work::Tell(Command::Search { search: self.search, phrase }))
     }
 }
 
@@ -269,7 +265,7 @@ pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
         title_key: track.title_key().to_owned(),
         question: Question::of(track),
     });
-    let songs = Effect::LyricFinder(Work::Songs(songs.collect()));
+    let songs = Effect::LyricFinder(Work::Tell(Command::Songs(songs.collect())));
     std::iter::once(songs).chain(searches).collect()
 }
 
@@ -280,7 +276,7 @@ pub(super) mod tests {
     use super::super::queue::Repeat;
     use super::super::{lyrics_lookup, update as app_update, Listing, Message as AppMessage};
     use super::*;
-    use crate::audio::{Command, Event};
+    use crate::audio::{self, Event};
     use crate::library::{lrclib, test_track, ListenEnd, LibraryCommand, Track};
 
     fn song(id: i64) -> Track {
@@ -349,7 +345,7 @@ pub(super) mod tests {
     /// The tracks of the only thing `effects` ask of the index.
     fn given(effects: &[Effect]) -> Vec<i64> {
         match works(effects)[..] {
-            [Work::Songs(songs)] => songs.iter().map(|song| song.track).collect(),
+            [Work::Tell(Command::Songs(songs))] => songs.iter().map(|song| song.track).collect(),
             ref other => panic!("the songs are given, and nothing else: {other:?}"),
         }
     }
@@ -357,7 +353,7 @@ pub(super) mod tests {
     /// The number of the only thing `effects` ask of the index, a search.
     fn searched(effects: &[Effect]) -> u64 {
         match works(effects)[..] {
-            [&Work::Search { search, .. }] => search,
+            [&Work::Tell(Command::Search { search, .. })] => search,
             ref other => panic!("a search is asked, and nothing else: {other:?}"),
         }
     }
@@ -384,7 +380,7 @@ pub(super) mod tests {
             _ => None,
         });
         let (first, second) = (commands.next(), commands.next());
-        let (Some(Command::Cue { ticket, path, position, .. }), Some(Command::Play)) = (first, second) else {
+        let (Some(audio::Command::Cue { ticket, path, position, .. }), Some(audio::Command::Play)) = (first, second) else {
             panic!("it is loaded where it is to start, and played: {effects:?}");
         };
         (*ticket, path.display().to_string(), *position)
@@ -400,7 +396,9 @@ pub(super) mod tests {
         let mut tracks: Vec<Track> = (1..=3).map(song).collect();
         tracks[1].present = false;
         let effects = library(&mut app, LibraryEvent::Loaded(tracks));
-        let [Work::Songs(songs), Work::Search { search: 1, phrase: asked }] = works(&effects)[..] else {
+        let [Work::Tell(Command::Songs(songs)), Work::Tell(Command::Search { search: 1, phrase: asked })] =
+            works(&effects)[..]
+        else {
             panic!("the songs, then what was typed by then: {effects:?}");
         };
         assert_eq!(*asked, Phrase::of("paper"));
@@ -427,7 +425,7 @@ pub(super) mod tests {
     fn what_was_found_stays_until_the_songs_of_the_next_phrase_are_there() {
         let mut app = app();
         let nothing = |app: &mut Model| {
-            matches!(works(&typed(app, "p"))[..], [Work::Search { phrase: None, .. }])
+            matches!(works(&typed(app, "p"))[..], [Work::Tell(Command::Search { phrase: None, .. })])
         };
         assert!(nothing(&mut app));
         assert_eq!(found(&app), None);
@@ -498,7 +496,7 @@ pub(super) mod tests {
         let answer = lrclib::Answer::Found(lrclib::Found::Words(words.clone()));
         let answered = AppMessage::LyricsLookup(lyrics_lookup::Message::Answered(answer));
         let effects = app_update(&mut app, answered);
-        assert_eq!(works(&effects), [&Work::Found { track: 6, words }]);
+        assert_eq!(works(&effects), [&Work::Tell(Command::Found { track: 6, words })]);
         assert_eq!(bar(&app), Some(Bar::Fetching { asked: 1, of: 2, rests: None }));
         let _ = choose_lookup(&mut app, false);
         assert_eq!(bar(&app), Some(Bar::Done { with: 6, without: Some(2) }));

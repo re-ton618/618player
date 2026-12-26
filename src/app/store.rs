@@ -1174,8 +1174,8 @@ impl Store {
         }
     }
 
-    /// Hands `work` to the Lyric Finder's index, which the first word of the
-    /// songs starts. What it tells comes back until it ends.
+    /// Hands `work` to the Lyric Finder's index, which the first word to it
+    /// starts. What it tells comes back until it ends.
     fn work_on_lyrics(&self, work: super::lyric_finder::Work) {
         use super::lyric_finder::{Message as FinderMessage, Work};
 
@@ -1189,12 +1189,9 @@ impl Store {
             });
             library::lyric_index::LyricIndex::spawn(move |told| events.send(told).is_ok())
         };
-        self.lyric_index.with(|there| match (work, there) {
-            (Work::Songs(songs), there) => there.get_or_insert_with(start).songs(songs),
-            (Work::Search { search, phrase }, Some(index)) => index.search(search, phrase),
-            (Work::Found { track, words }, Some(index)) => index.found(track, words),
-            (Work::Close, there) => *there = None,
-            (Work::Search { .. } | Work::Found { .. }, None) => {}
+        self.lyric_index.with(|index| match work {
+            Work::Tell(command) => index.get_or_insert_with(start).send(command),
+            Work::Close => *index = None,
         });
     }
 
