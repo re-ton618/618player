@@ -1,6 +1,8 @@
 //! The Settings tab's categories. Which one is shown belongs to the model,
 //! so it stays chosen while other tabs are shown.
 
+use super::Layout;
+
 /// A category of settings: one entry of the list on the left of the tab,
 /// and the page of sections it shows on the right.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -25,6 +27,9 @@ pub(super) enum Category {
     /// The theme the app is drawn in, and (a computer's) how the playback
     /// bar shows the volume.
     Appearance,
+    /// How large the mini player's text is, and what its list shows (a
+    /// computer's).
+    MiniPlayer,
     /// The keys that tile the panes and work the playback (a computer's).
     Keybinds,
     /// The app's version, and its updates.
@@ -36,7 +41,7 @@ pub(super) enum Category {
 
 impl Category {
     /// Every category, in the order the list shows them.
-    pub(super) const ALL: [Self; 10] = [
+    pub(super) const ALL: [Self; 11] = [
         Self::Library,
         Self::Playback,
         Self::ListenTogether,
@@ -44,16 +49,18 @@ impl Category {
         Self::Albums,
         Self::Artists,
         Self::Appearance,
+        Self::MiniPlayer,
         Self::Keybinds,
         Self::About,
         Self::Debug,
     ];
 
-    /// The categories there are something to set in: a phone has no keys.
-    pub(super) fn offered() -> impl Iterator<Item = Self> {
-        Self::ALL
-            .into_iter()
-            .filter(|&category| !(cfg!(target_os = "android") && category == Self::Keybinds))
+    /// The categories there are something to set in: a phone has no keys
+    /// and no mini player.
+    pub(super) fn offered(layout: Layout) -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().filter(move |category| {
+            layout == Layout::Desktop || !matches!(category, Self::MiniPlayer | Self::Keybinds)
+        })
     }
 
     pub(super) const fn label(self) -> &'static str {
@@ -65,6 +72,7 @@ impl Category {
             Self::Albums => "Albums",
             Self::Artists => "Artists",
             Self::Appearance => "Appearance",
+            Self::MiniPlayer => "Mini player",
             Self::Keybinds => "Keybinds",
             Self::About => "About",
             Self::Debug => "Debug",
@@ -92,9 +100,23 @@ impl Category {
             }
             Self::Appearance if cfg!(target_os = "android") => "The theme the app is drawn in.",
             Self::Appearance => "The theme, and how the playback bar shows the volume.",
+            Self::MiniPlayer => "The mini player's text size, and what its list shows.",
             Self::Keybinds => "The keys that tile the panes and work the playback.",
             Self::About => "The version that runs, updates, and backing up your settings.",
             Self::Debug => "Debug information to copy into a bug report.",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_phone_is_offered_neither_the_keys_nor_the_mini_player() {
+        let computers = [Category::MiniPlayer, Category::Keybinds];
+        assert!(Category::offered(Layout::Desktop).eq(Category::ALL));
+        let phones = Category::ALL.into_iter().filter(|category| !computers.contains(category));
+        assert!(Category::offered(Layout::Mobile).eq(phones));
     }
 }

@@ -110,7 +110,7 @@ impl Column {
         }
     }
 
-    const fn slug(self) -> &'static str {
+    pub(super) const fn slug(self) -> &'static str {
         match self {
             Self::Title => "title",
             Self::Artist => "artist",
