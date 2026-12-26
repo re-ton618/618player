@@ -21,7 +21,6 @@ mod loudness;
 /// The lyrics of a song that has none, as LRCLIB answers for them.
 pub(crate) mod lrclib;
 pub(crate) mod lyric_index;
-#[allow(dead_code)]
 mod lyric_search;
 mod lyrics;
 pub(crate) mod m3u;

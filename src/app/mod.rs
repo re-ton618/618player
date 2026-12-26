@@ -23,7 +23,6 @@ mod links;
 mod listening;
 mod listing;
 mod lists;
-#[allow(dead_code)]
 mod lyric_finder;
 mod lyrics;
 mod lyrics_lookup;
@@ -736,7 +735,6 @@ enum Message {
     /// it asked for came back.
     LyricsLookup(lyrics_lookup::Message),
     /// The Lyric Finder tab was used, or its index told something.
-    #[allow(dead_code)]
     LyricFinder(lyric_finder::Message),
     /// Every setting is to be backed up to a file the user chooses.
     BackUpPressed,
