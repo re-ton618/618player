@@ -47,8 +47,8 @@ const MOST_IN_LINE: usize = 2_000;
 /// The characters of a title or a name, and of an identifier, at most.
 const MOST_TEXT: usize = 300;
 const MOST_ID: usize = 64;
-/// The bytes of a library or a plan as it is told, at most: more than twice
-/// what one of [`MOST_SONGS`] comes to.
+/// The bytes of a library or a plan as it is told, at most: one of
+/// [`MOST_SONGS`] with [`MOST_PLAYS`] comes to about two thirds of it.
 const MOST_TOLD: usize = 192 * 1024 * 1024;
 /// The bytes of the rules of a playlist that fills itself, at most, about a
 /// hundred of them, and how many such playlists there may be: each is filled

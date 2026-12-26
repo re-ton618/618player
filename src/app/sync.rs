@@ -33,7 +33,7 @@ use std::time::Duration;
 
 pub(super) use choice::{songs_of, Choice, Line, Ticked};
 pub(super) use going::{Over, Progress};
-use choice::{plays_of, tally_said};
+use choice::{listens_of, tally_said};
 use going::{Ended, Flow, Going};
 #[cfg(target_os = "android")]
 pub(super) use shade::bind;
@@ -1179,15 +1179,13 @@ fn go(model: &mut Model, plan: Plan) -> Vec<Effect> {
     };
     let track = |song: usize| run.songs.get(song).and_then(|id| model.track(*id));
     let bytes = plan.sends.iter().filter_map(|song| track(*song)).fold(0u64, |sum, track| sum.saturating_add(track.size));
-    let known = plan.words.iter().filter_map(|(item, word)| match item {
-        Item::There(song) => Some((*run.songs.get(*song)?, *word)),
+    let there = |item: &Item| match item {
+        Item::There(song) => run.songs.get(*song).copied(),
         Item::Comes(_) => None,
-    });
+    };
+    let known = plan.words.iter().filter_map(|(item, word)| Some((there(item)?, *word)));
     let known: Vec<(i64, Opinion)> = known.collect();
-    let heard = plan.plays.iter().filter_map(|(item, play)| match item {
-        Item::There(song) => Some(listen(*run.songs.get(*song)?, play)),
-        Item::Comes(_) => None,
-    });
+    let heard = plan.plays.iter().filter_map(|(item, play)| Some(listen(there(item)?, play)));
     let heard: Vec<Listen> = heard.collect();
     let gets_songs = plan.gets.0 > 0;
     let mut going = Going::of(plan, bytes);
@@ -1449,7 +1447,7 @@ fn told_of(name: &str, going: &Going, (grown, made): (usize, usize), thought: Ta
         lists(made, "is new", "are new"),
         lists(grown, "got songs at its end", "got songs at their ends"),
         (!thought.is_nothing()).then(|| format!("Favourites and ratings here: {}", tally_said(thought))),
-        (heard > 0).then(|| format!("Play history here: {} from {name}", plays_of(heard))),
+        (heard > 0).then(|| format!("Play history here: {} from {name}", listens_of(heard))),
     ];
     let mut lines: Vec<String> = lines.into_iter().flatten().collect();
     if lines.is_empty() {

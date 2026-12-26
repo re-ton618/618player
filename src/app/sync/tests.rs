@@ -9,7 +9,7 @@ use nsh_core::geometry::{px, size};
 
 use super::*;
 use crate::app::Message as AppMessage;
-use crate::library::{test_track, test_update, LibraryEvent, ListenEnd, Moment, Playlist, Rating, Said, Track};
+use crate::library::{test_track, test_update, LibraryEvent, ListenEnd, Mixes, Moment, Playlist, Rating, Said, Track};
 use crate::platform::sync::{Abilities, Step};
 
 const PHONE: usize = 1;
@@ -815,7 +815,13 @@ fn a_plan_that_names_what_there_is_not_does_nothing_and_comes_to_an_end() {
         gets: (0, 0),
         gains: vec![letters::Gain { name: "Mix".to_owned(), onto: Some(9), songs: vec![Item::There(8), Item::Comes(3)], rules: None }],
         words: vec![(Item::There(6), Opinion::default()), (Item::Comes(usize::MAX), Opinion::default())],
-        plays: vec![(Item::There(6), PLAY), (Item::Comes(usize::MAX), PLAY)],
+        plays: vec![
+            (Item::There(6), PLAY),
+            (Item::Comes(usize::MAX), PLAY),
+            // Of a song there is, but of no time and no length there can be.
+            (Item::There(0), Play { started: moment(0), ..PLAY }),
+            (Item::There(0), Play { heard_ms: 25 * 3_600_000, ..PLAY }),
+        ],
     };
     said(&mut pair, &page(&plan));
     assert!(pair.lists(COMPUTER).is_empty() && pair.apps[COMPUTER].listens.is_empty());
@@ -1107,7 +1113,7 @@ fn an_album_of_many_artists_is_one_line_as_the_albums_tab_has_it() {
         pair.compare(at);
         let way = if at == COMPUTER { Way::To } else { Way::From };
         let choice = pair.apps[at].choice();
-        let titles: Vec<String> = (0..2).map(|album| choice.row(way, Line::Album(album), "there").title).collect();
+        let titles: Vec<String> = (0..2).map(|album| choice.row(way, Line::Album(album), "Phone").title).collect();
         // Another folder's of the same name is another album.
         assert_eq!(titles, ["Album \u{2014} Various Artists"; 2]);
         assert_eq!(choice.lines(way).len(), 3);
@@ -1221,7 +1227,9 @@ fn plays_that_overlap_are_the_same_on_both_after_a_sync_and_the_next_moves_none(
     const HOUR: i64 = 3_600_000;
     // The phone's clock is right, or an hour ahead: a play is told as it was
     // recorded, though it is of a time that is yet to come on the other.
-    for (clock, ahead) in [((|| moment(EVENING)) as fn() -> Moment, 0), (|| moment(EVENING + HOUR), 60)] {
+    let right: (fn() -> Moment, i64) = (|| moment(EVENING), 0);
+    let fast: (fn() -> Moment, i64) = (|| moment(EVENING + HOUR), 60);
+    for (at, (clock, ahead)) in [(COMPUTER, right), (COMPUTER, fast), (PHONE, right), (PHONE, fast)] {
         let mut pair = Pair::of_an_evening(&["One", "Two"], &["One", "Two"]);
         pair.apps[PHONE].model.clock = clock;
         // The one is a FLAC here and an MP3 there.
@@ -1233,12 +1241,12 @@ fn plays_that_overlap_are_the_same_on_both_after_a_sync_and_the_next_moves_none(
         for (title, minutes, seconds) in [("One", 80, 60), ("Two", 70, 200), ("Two", 5 - ahead, 200)] {
             pair.apps[PHONE].heard(title, minutes, seconds);
         }
-        pair.compare(COMPUTER);
-        pair.press(COMPUTER, Message::StartPressed);
+        pair.compare(at);
+        pair.press(at, Message::StartPressed);
         let both = [("One", 80, 60), ("One", 90, 200), ("Two", 5 - ahead, 200), ("Two", 70, 200)];
         for (at, line) in [
-            (COMPUTER, "Play history here: 2 plays from Phone"),
-            (PHONE, "Play history here: 1 play from Computer"),
+            (COMPUTER, "Play history here: 2 listens from Phone"),
+            (PHONE, "Play history here: 1 listen from Computer"),
         ] {
             assert_eq!(pair.apps[at].history(), both);
             assert_eq!(pair.apps[at].over().lines, [line]);
@@ -1317,9 +1325,10 @@ fn a_device_whose_version_knows_no_plays_syncs_all_else_and_is_said_to_need_an_u
             let choice = pair.apps[COMPUTER].choice();
             for way in [Way::To, Way::From] {
                 assert_eq!(choice.lines(way).last(), Some(&plays));
-                let row = choice.row(way, plays, "there");
+                // By the name the rest of the tab has for it.
+                let row = choice.row(way, plays, "Phone (ab12)");
                 assert_eq!(row.ticked, Ticked::None);
-                assert!(row.detail.ends_with("needs an update of 618 Player for play history."), "{}", row.detail);
+                assert_eq!(row.detail, "Phone (ab12) needs an update of 618 Player for play history.");
             }
             // Nothing else comes from it, and a press on the line changes nothing.
             assert!(choice.is_empty(Way::From));
@@ -1356,23 +1365,23 @@ fn a_song_that_still_plays_is_told_with_the_next_sync_and_one_a_crash_cut_off_at
 }
 
 #[test]
-fn plays_that_come_have_the_open_stats_worked_out_again_after_them() {
+fn plays_that_come_have_the_open_stats_and_mixes_worked_out_again_after_them() {
     let mut pair = Pair::of_an_evening(&["One"], &["One"]);
-    let aside = tabs::Message::OpenAside {
-        kind: tabs::Kind::Stats,
-        side: Placement::Right,
-        area: size(px(1600.0), px(900.0)),
-    };
-    pair.send(PHONE, AppMessage::Tabs(aside));
+    for kind in [tabs::Kind::Stats, tabs::Kind::Mixes] {
+        let aside = tabs::Message::OpenAside { kind, side: Placement::Right, area: size(px(3_200.0), px(900.0)) };
+        pair.send(PHONE, AppMessage::Tabs(aside));
+    }
     pair.run();
     pair.apps[PHONE].library(LibraryEvent::Stats(Box::default()));
+    let day = moment(EVENING).local().date();
+    pair.apps[PHONE].library(LibraryEvent::Mixes(Box::new(Mixes { day, mixes: Vec::new(), awaited: Vec::new() })));
     pair.apps[COMPUTER].heard("One", 90, 200);
     pair.run();
     pair.apps[PHONE].asked.clear();
     pair.compare(COMPUTER);
     pair.press(COMPUTER, Message::StartPressed);
     let asked = &pair.apps[PHONE].asked[..];
-    assert!(matches!(asked, [.., LibraryCommand::MergeListens(_), LibraryCommand::Stats(_)]), "{asked:?}");
+    assert!(matches!(asked, [.., LibraryCommand::MergeListens(_), LibraryCommand::Stats(_), LibraryCommand::Mixes(_)]), "{asked:?}");
 }
 
 /// A device without a screen, with its own library and its own link, for the
