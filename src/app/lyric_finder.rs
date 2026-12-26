@@ -216,7 +216,11 @@ fn play(model: &mut Model, track: i64) -> Vec<Effect> {
     let Some(hit) = hit.filter(|_| model.can_play(track)) else {
         return Vec::new();
     };
-    let from_ms = hit.at_ms.unwrap_or(0).saturating_sub(BEFORE_LINE_MS);
+    // Past the song's end, as in the lyrics of a longer version of it, a line
+    // is no moment of this one.
+    let end = model.track(track).and_then(|track| track.duration_ms);
+    let at_ms = hit.at_ms.filter(|&at| end.is_none_or(|end| at < end));
+    let from_ms = at_ms.unwrap_or(0).saturating_sub(BEFORE_LINE_MS);
     let current = model.queue.current().map(|entry| entry.key);
     let last = state.played.filter(|_| state.played == current);
     model.lyric_finder.played = model.queue.go_on_with([track], false).first().map(|entry| entry.key);
@@ -279,6 +283,7 @@ pub(super) mod tests {
     use super::super::{lyrics_lookup, update as app_update, Listing, Message as AppMessage};
     use super::*;
     use crate::audio::{Command, Event};
+    use crate::library::lrclib::{self, Answer};
     use crate::library::{test_track, ListenEnd, LibraryCommand, Track};
 
     fn song(id: i64) -> Track {
@@ -488,13 +493,13 @@ pub(super) mod tests {
 
         let _ = choose_lookup(&mut app, true);
         assert_eq!(bar(&app), Some(Bar::Fetching { asked: 0, of: 2, rests: None }));
-        let _ = choose_lookup(&mut app, false);
-        assert_eq!(bar(&app), Some(Bar::Done { with: 5, without: Some(3) }));
-
         // Words that are found count at once, and go to the index.
         let words = "The paper boats go down the river".to_owned();
-        let work = Work::Found { track: 6, words: words.clone() };
-        assert_eq!(app.lyric_finder.gets(6, words), Effect::LyricFinder(work));
+        let answer = Answer::Found(lrclib::Found::Words(words.clone()));
+        let answered = AppMessage::LyricsLookup(lyrics_lookup::Message::Answered(answer));
+        assert_eq!(works(&app_update(&mut app, answered)), [&Work::Found { track: 6, words }]);
+        assert_eq!(bar(&app), Some(Bar::Fetching { asked: 1, of: 2, rests: None }));
+        let _ = choose_lookup(&mut app, false);
         assert_eq!(bar(&app), Some(Bar::Done { with: 6, without: Some(2) }));
 
         // Nothing left to ask about.
@@ -510,6 +515,7 @@ pub(super) mod tests {
             (Some(5_000), 0),
             (Some(3_000), 0),
             (Some(0), 0),
+            (Some(200_000), 0),
             (None, 0),
         ] {
             let mut app = app();
