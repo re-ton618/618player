@@ -55,13 +55,12 @@ pub fn App() -> impl IntoElement {
 /// The mini player's window, whose title is what a window manager's rules
 /// know it by.
 fn mini_window(store: app::Store) -> impl IntoElement {
-    let asks = store.mini_asks();
     app_window()
         .id("mini")
         .title(settings::MINI_TITLE)
         .default_size(settings::mini_default_size())
         .restore_bounds(true)
-        .attributes(move || settings::mini_attributes(asks.get()))
+        .attributes(app::mini_attributes(store))
         // Closed, it closes the app, as the main window does.
         .on_close_press(move |_| store.window_closing(false))
         .open(store.mini_open())

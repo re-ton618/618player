@@ -1,3 +1,4 @@
+mod frame;
 mod list;
 mod top;
 
@@ -7,8 +8,12 @@ use nsh_core::prelude::*;
 use super::join_prompt::{join_prompt, room_answers};
 use crate::app::room_shade::{asked_in_mini, Question};
 use crate::app::store::{store, Store};
+#[cfg(not(target_os = "macos"))]
+use crate::app::view::window_frame::{resize_edges, side_edges};
 use crate::theme as tokens;
 use crate::ui::{dialog_open, question_box, questions, tells_height};
+
+pub(crate) use frame::attributes;
 
 /// The mini player's content: what plays over the library's songs, over the
 /// edges that resize the frameless window (macOS resizes its framed one
@@ -18,6 +23,7 @@ use crate::ui::{dialog_open, question_box, questions, tells_height};
 pub(crate) fn root() -> impl IntoElement {
     crate::ui::use_app_scrollbars();
     let store = store();
+    frame::hold(store);
     let listed = store.select(|model| model.mini.preferences.list);
     let asked = store.select(asked_in_mini);
     let dialog = dialog_open();
@@ -37,17 +43,18 @@ pub(crate) fn root() -> impl IntoElement {
         .child(top::top())
         .child(under_top);
     #[cfg(not(target_os = "macos"))]
-    let root = root.child(super::window_frame::resize_edges());
+    let root = root.child(
+        when(move || listed.get(), resize_edges).otherwise(side_edges),
+    );
     root.child(join_prompt()).child(questions())
 }
 
 /// What a room asks, right under the top.
 fn room_question(store: Store, asked: Question) -> View {
-    let answers =
-        room_answers(store, asked.who, (asked.no, asked.yes), {
-            let asked = asked.clone();
-            move |yes| asked.answered(yes)
-        });
+    let answers = room_answers(store, asked.who, (asked.no, asked.yes), {
+        let asked = asked.clone();
+        move |yes| asked.answered(yes)
+    });
     let color = if asked.warns { tokens::warning } else { || theme().muted_foreground };
     let says = Some(asked.text).filter(|text| !text.is_empty());
     let question = question_box(asked.title, says.into_iter().collect(), color, answers)

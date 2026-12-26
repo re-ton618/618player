@@ -101,6 +101,8 @@ pub(crate) fn root() -> impl nsh_core::prelude::IntoElement {
     }
 }
 
+pub(crate) use view::mini::attributes as mini_attributes;
+
 /// The content of the mini player's window.
 pub(crate) fn mini_root() -> impl nsh_core::prelude::IntoElement {
     watch_window(store::store());
