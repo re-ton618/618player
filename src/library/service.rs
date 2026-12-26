@@ -16,7 +16,7 @@ use super::cache::{Cache, CacheResult};
 use super::duplicates::{self, Merge, Merged, Removal};
 use super::identity::{IdentityIndex, TrackIdentity};
 use super::features;
-use super::listens::{self, Moment};
+use super::listens::{self, Listen, Moment};
 use super::loudness;
 use super::lrclib::{self, Found, Lookup};
 use super::lyrics;
@@ -607,13 +607,7 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<'_, E> {
                 self.playlists_changed(done);
             }
             LibraryCommand::RecordListen(listen) => {
-                if let Err(error) = self.cache.record_listen(&listen) {
-                    self.fail(error);
-                }
-                // A listen from before the day is the day's mixes' to count.
-                if self.heard.as_ref().is_some_and(|kept| kept.counts(&listen)) {
-                    self.heard = None;
-                }
+                self.keep_listens(&[listen]);
             }
             LibraryCommand::KeepOpinions(said) => match self.cache.keep_opinions(&said) {
                 Ok(others) => self.tell_opinions(others),
@@ -642,7 +636,15 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<'_, E> {
                 }
                 self.settling.push((ticket, listens));
             }
-            LibraryCommand::MergeListens(_) => todo!(),
+            LibraryCommand::MergeListens(listens) => {
+                let played = self.keep_listens(&listens).into_iter();
+                let tracks: Vec<_> = played.filter_map(|id| self.cache.track(id).cloned()).collect();
+                // Nothing of their files is another: the library is as
+                // complete as it was.
+                if !tracks.is_empty() {
+                    self.emit(LibraryEvent::Changed(tracks));
+                }
+            }
             LibraryCommand::FindDuplicates => self.find_duplicates(),
             LibraryCommand::DismissDuplicates(tracks) => {
                 if let Err(error) = self.cache.dismiss_duplicates(&tracks) {
@@ -753,6 +755,16 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<'_, E> {
             .and_then(|database| Path::new(database).parent())
             .filter(|folder| folder.is_dir())
             .map_or_else(std::env::temp_dir, Path::to_path_buf)
+    }
+
+    /// Keeps `listens`, and gives the tracks that have more plays now.
+    fn keep_listens(&mut self, listens: &[Listen]) -> Vec<i64> {
+        // A listen from before the day is the day's mixes' to count.
+        self.heard.take_if(|kept| listens.iter().any(|listen| kept.counts(listen)));
+        self.cache.merge_listens(listens).unwrap_or_else(|error| {
+            self.fail(error);
+            Vec::new()
+        })
     }
 
     /// Tells the app what is thought of `tracks` now.
@@ -1852,6 +1864,17 @@ mod tests {
         );
         assert_eq!(merged.plays, [(keep.id, 2), (lesser.id, 0)]);
         assert_eq!(repeated(&library), Some(2));
+
+        // Two more that another device had, of a third song: the app is told
+        // of the track, and the mixes count them as well.
+        let third = library.named("2.wav").unwrap().id;
+        let had = [20, 25].map(|minutes| match heard(third, minutes) {
+            LibraryCommand::RecordListen(listen) => listen,
+            _ => unreachable!(),
+        });
+        library.send(LibraryCommand::MergeListens(had.to_vec()));
+        library.until_told("the listens", |library| library.tracks[&third].play_count == 2);
+        assert_eq!(repeated(&library), Some(3));
         library.stop();
     }
 

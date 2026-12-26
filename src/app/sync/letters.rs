@@ -18,8 +18,9 @@
 use serde_json::{json, Map, Value};
 
 use crate::library::compare::playlists::{mark, Listed, Rules};
+use crate::library::compare::plays::{Gained, Heard, Play};
 use crate::library::compare::{Entry, Format, Item, MOST_SONGS};
-use crate::library::{Opinion, Rating, Said, TrackIdentity};
+use crate::library::{ListenEnd, Moment, Opinion, Rating, Said, TrackIdentity};
 use crate::names;
 use crate::platform::sync::Failure;
 
@@ -32,13 +33,22 @@ const MOST_PAGES: u32 = 2_048;
 /// The playlists of a library, and the songs of all of them, at most.
 const MOST_LISTS: usize = 10_000;
 const MOST_LISTED: usize = 2_000_000;
-/// The songs a line of a playlist names: a longer one goes on on the next.
+/// The plays of a library, at most: four hours of songs a day come to that in
+/// eighty years.
+pub(super) const MOST_PLAYS: usize = 2_000_000;
+/// When the year 2000 began: no play this app wrote down is as old.
+const FIRST_PLAY_MS: i64 = 946_684_800_000;
+/// How far the clock a play is held to may be behind the one it was told by.
+const CLOCK_SLACK_MS: i64 = 60_000;
+const DAY_MIN: u32 = 24 * 60;
+/// The songs a line of a playlist names, and the plays a line tells: a longer
+/// one goes on on the next.
 const MOST_IN_LINE: usize = 2_000;
 /// The characters of a title or a name, and of an identifier, at most.
 const MOST_TEXT: usize = 300;
 const MOST_ID: usize = 64;
-/// The bytes of a library or a plan as it is told, at most: more than twice
-/// what one of [`MOST_SONGS`] comes to.
+/// The bytes of a library or a plan as it is told, at most: one of
+/// [`MOST_SONGS`] with [`MOST_PLAYS`] comes to about two thirds of it.
 const MOST_TOLD: usize = 192 * 1024 * 1024;
 /// The bytes of the rules of a playlist that fills itself, at most, about a
 /// hundred of them, and how many such playlists there may be: each is filled
@@ -252,12 +262,16 @@ pub(in crate::app) struct Catalogue {
     pub(super) free: Option<u64>,
     pub(super) songs: Vec<Entry>,
     pub(super) lists: Vec<Listed>,
+    /// How its songs were listened to; none of a version of the app that does
+    /// not tell.
+    pub(super) plays: Option<Heard>,
 }
 
 impl Paged for Catalogue {
     fn lines(&self, mut tell: impl FnMut(Value)) {
         tell(json!({
             "songs": self.songs.len(), "free": self.free, "name": self.name,
+            "plays": self.plays.as_ref().map(Vec::len),
         }));
         for song in &self.songs {
             tell(written(song));
@@ -273,6 +287,7 @@ impl Paged for Catalogue {
             tell(json!({"list": list.name, "of": first, "rules": rules, "kept": kept}));
             parts.for_each(|part| tell(json!({"more": part})));
         }
+        tell_plays(self.plays.as_deref().unwrap_or_default(), |song| json!(song), tell);
     }
 
     fn take(&mut self, line: &Value, counted: &mut Counted) -> Option<()> {
@@ -280,6 +295,9 @@ impl Paged for Catalogue {
             self.count = usize::try_from(count).ok().filter(|count| *count <= MOST_SONGS)?;
             self.free = line["free"].as_u64();
             self.name = text(&line["name"]).unwrap_or_default();
+            if let Some(plays) = line["plays"].as_u64() {
+                self.plays = Some((plays <= MOST_PLAYS as u64).then(Vec::new)?);
+            }
         } else if line["t"].is_string() {
             let fits = self.songs.len() < MOST_SONGS;
             self.songs.push(song(line).filter(|_| fits)?);
@@ -298,6 +316,11 @@ impl Paged for Catalogue {
             let more = places(&line["more"]);
             counted.list(more.len())?;
             self.lists.last_mut()?.songs.extend(more);
+        } else if line["heard"].is_array() {
+            let songs = self.songs.len();
+            take_plays(self.plays.as_mut()?, line, |song| {
+                usize::try_from(song.as_u64()?).ok().filter(|song| *song < songs)
+            })?;
         }
         Some(())
     }
@@ -316,7 +339,8 @@ pub(in crate::app) struct Gain {
 }
 
 /// What a device is to do for a sync: what it sends, what it gets, and what
-/// it is to make of its playlists and to think of its songs.
+/// it is to make of its playlists, to think of its songs and to write down of
+/// how they were listened to.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(in crate::app) struct Plan {
     /// The songs it is to send, by their places in its list.
@@ -325,6 +349,7 @@ pub(in crate::app) struct Plan {
     pub(super) gets: (usize, u64),
     pub(super) gains: Vec<Gain>,
     pub(super) words: Vec<(Item, Opinion)>,
+    pub(super) plays: Gained,
 }
 
 impl Paged for Plan {
@@ -345,6 +370,7 @@ impl Paged for Plan {
             line.insert("word".to_owned(), item_written(*item));
             tell(Value::Object(line));
         }
+        tell_plays(&self.plays, item_written, tell);
     }
 
     fn take(&mut self, line: &Value, counted: &mut Counted) -> Option<()> {
@@ -372,6 +398,8 @@ impl Paged for Plan {
         } else if let Some(item) = item(&line["word"]) {
             let fits = self.words.len() < 2 * MOST_SONGS;
             self.words.push(fits.then_some((item, opinion(line)))?);
+        } else if line["heard"].is_array() {
+            take_plays(&mut self.plays, line, item)?;
         }
         Some(())
     }
@@ -497,6 +525,49 @@ fn opinion(line: &Value) -> Opinion {
     }
 }
 
+/// Tells of plays, many to a line as there are many: of each the song, as `of`
+/// writes it, the moment it started and its offset, how much was heard,
+/// whether it counted, and how it ended.
+fn tell_plays<Of: Copy>(plays: &[(Of, Play)], of: impl Fn(Of) -> Value, mut tell: impl FnMut(Value)) {
+    for part in plays.chunks(MOST_IN_LINE) {
+        let part = part.iter().map(|(song, play)| {
+            let Play { started, heard_ms, counted, end } = play;
+            let end = end.map(ListenEnd::code);
+            json!([of(*song), started.utc_ms, started.offset_min, heard_ms, u8::from(*counted), end])
+        });
+        tell(json!({"heard": part.collect::<Vec<Value>>()}));
+    }
+}
+
+/// Takes the plays of a line, but for those that are none; none when there
+/// are more by now than an honest device tells.
+fn take_plays<Of>(plays: &mut Vec<(Of, Play)>, line: &Value, of: impl Fn(&Value) -> Option<Of>) -> Option<()> {
+    let play = |told: &Value| {
+        let play = Play {
+            started: Moment {
+                utc_ms: told[1].as_i64()?,
+                offset_min: i32::try_from(told[2].as_i64()?).ok()?,
+            },
+            heard_ms: told[3].as_u64()?,
+            counted: told[4] == 1,
+            end: told[5].as_i64().and_then(ListenEnd::from_code),
+        };
+        Some((of(&told[0])?, play))
+    };
+    plays.extend(line["heard"].as_array().into_iter().flatten().filter_map(play));
+    (plays.len() <= MOST_PLAYS).then_some(())
+}
+
+/// Whether `play` can have been, when it is `now_ms` on the clock of the two
+/// devices that is ahead: either may have been heard by that one, and a play
+/// is told as it was recorded. One that cannot is left out on both sides, or
+/// every sync would find it lacking on one of them.
+pub(super) fn makes_sense(play: &Play, now_ms: i64) -> bool {
+    (FIRST_PLAY_MS..=now_ms.saturating_add(CLOCK_SLACK_MS)).contains(&play.started.utc_ms)
+        && play.started.offset_min.unsigned_abs() < DAY_MIN
+        && play.heard_ms <= u64::from(DAY_MIN) * 60_000
+}
+
 /// A song by its place: one that is there, or one that is sent (`true`).
 fn item_written(item: Item) -> Value {
     match item {
@@ -550,6 +621,10 @@ mod tests {
             },
             ..Opinion::default()
         }
+    }
+
+    fn play(utc_ms: i64) -> Play {
+        Play { started: Moment { utc_ms, offset_min: -300 }, heard_ms: 9, counted: true, end: None }
     }
 
     fn entry(title: &str) -> Entry {
@@ -638,6 +713,7 @@ mod tests {
             free: Some(5),
             songs,
             lists: vec![list("Road", (0..5_000).collect()), list("Empty", Vec::new()), list("Last", vec![3])],
+            plays: Some((0..4_500).map(|at| (at, play(at as i64))).collect()),
         };
         let pages = told.pages();
         assert!(pages.len() > 2 && pages.iter().all(|page| page.len() <= MOST_PAGE));
@@ -655,8 +731,81 @@ mod tests {
                 Gain { name: "New".to_owned(), onto: None, songs: vec![Item::There(4)], rules: Some("{}".to_owned()) },
             ],
             words: vec![(Item::There(4), rated(0, 9)), (Item::Comes(1), rated(5, 8))],
+            plays: vec![
+                (Item::There(4), play(-1)),
+                (Item::Comes(1), Play { end: Some(ListenEnd::Skipped), counted: false, ..play(9) }),
+            ],
         };
         assert_eq!(taken(&plan.pages()), Some(plan));
+    }
+
+    /// What the version before plays were told takes a line for.
+    fn is_known_to_the_old(line: &Value) -> bool {
+        let is = |key: &str| !line[key].is_null();
+        ["songs", "t", "list", "more", "gets", "send", "gain", "word"].into_iter().any(is)
+    }
+
+    #[test]
+    fn a_version_that_knows_no_plays_reads_all_else_as_it_always_did() {
+        fn told(what: &impl Paged) -> Vec<Value> {
+            let mut lines = Vec::new();
+            what.lines(|line| lines.push(line));
+            lines
+        }
+        let old = Catalogue { count: 2, songs: vec![entry("One"); 2], ..Catalogue::default() };
+        let new = Catalogue { plays: Some(vec![(0, play(1)), (1, play(2))]), ..old.clone() };
+        let gain = Gain { name: "Mix".to_owned(), onto: None, songs: vec![Item::There(1)], rules: None };
+        let old_plan = Plan { sends: vec![1], gains: vec![gain], words: vec![(Item::There(0), rated(1, 2))], ..Plan::default() };
+        let new_plan = Plan { plays: vec![(Item::There(0), play(1))], ..old_plan.clone() };
+        for (old, new) in [(told(&old), told(&new)), (told(&old_plan), told(&new_plan))] {
+            let read = new.into_iter().filter(is_known_to_the_old).map(|mut line| {
+                if line["plays"].is_u64() {
+                    line["plays"] = Value::Null;
+                }
+                line
+            });
+            assert_eq!(read.collect::<Vec<Value>>(), old);
+        }
+        // And what it tells is a library whose plays nothing is known of.
+        assert_eq!(taken::<Catalogue>(&[b"{\"songs\":2,\"name\":\"Phone\"}\n".to_vec()]).unwrap().plays, None);
+    }
+
+    #[test]
+    fn plays_that_are_none_are_left_out_and_more_than_a_life_holds_end_it() {
+        let mut told = Catalogue { songs: vec![entry("One")], ..Catalogue::default() };
+        let mut counted = Counted::default();
+        let mut take = |line: Value| told.take(&line, &mut counted).map(|()| told.plays.as_ref().map_or(0, Vec::len));
+        // Told by one that did not say it would.
+        assert_eq!(take(json!({"heard": [[0, 5, 60, 9, 1, 1]]})), None);
+        assert_eq!(take(json!({"songs": 1, "plays": MOST_PLAYS + 1})), None);
+        assert_eq!(take(json!({"songs": 1, "plays": 2})), Some(0));
+        // Of a song there is not, and with what is no number.
+        let bad = json!([[1, 5, 60, 9, 1, 1], [0, "5", 60, 9, 1, 1], [0, 5, 1_i64 << 40, 9, 1, 1], [0, 5, 60, -9, 1, 1], 3]);
+        assert_eq!(take(json!({"heard": bad})), Some(0));
+        // How it ended may be a way that is not known yet.
+        assert_eq!(take(json!({"heard": [[0, 5, 60, 9, 1, 77]]})), Some(1));
+        let mut plays = vec![(0, play(1)); MOST_PLAYS - 1];
+        let line = json!({"heard": [[0, 5, 60, 9, 1, 1]]});
+        assert!([Some(()), None].into_iter().all(|fits| take_plays(&mut plays, &line, |_| Some(0)) == fits));
+    }
+
+    #[test]
+    fn a_play_is_of_this_century_and_by_now_and_no_longer_than_a_day() {
+        let now = 1_750_000_000_000;
+        let at = |utc_ms, offset_min, heard_ms| {
+            makes_sense(&Play { started: Moment { utc_ms, offset_min }, heard_ms, ..play(0) }, now)
+        };
+        let day = 24 * 3_600_000;
+        assert!([(FIRST_PLAY_MS, -720, 0), (now + 60_000, 840, day)].into_iter().all(|(ms, min, heard)| at(ms, min, heard)));
+        for (ms, min, heard) in [
+            (FIRST_PLAY_MS - 1, 0, 0),
+            (now + 60_001, 0, 0),
+            (now, 24 * 60, 0),
+            (now, i32::MIN, 0),
+            (now, 0, day + 1),
+        ] {
+            assert!(!at(ms, min, heard), "{ms} {min} {heard}");
+        }
     }
 
     #[test]

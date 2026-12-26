@@ -26,6 +26,7 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 use nsh_core::WheelEvent;
 
+use crate::app::store::store;
 use crate::app::visualizer::{Analyzer, Picture, Style, WINDOW};
 use crate::audio::tap;
 use crate::ui::caption;
@@ -238,10 +239,11 @@ fn pill(shown: impl Fn() -> bool + 'static) -> View {
 /// analysis with it every display frame. At rest a style that idles is
 /// stepped on through the silence, less often; for another it only looks
 /// now and then for something playing. Puts away the style's name once
-/// its time is up.
+/// its time is up. While the mini player hides the tab it draws nothing.
 fn listen(picture: Signal<Picture>, style: Signal<Style>, named_until: Signal<Option<Instant>>) {
     let listener = tap::Listener::new();
     cleanup(move || drop(listener));
+    let store = store();
     spawn(async move {
         let mut analyzer = Analyzer::new();
         let mut samples = vec![0.0; WINDOW];
@@ -249,6 +251,10 @@ fn listen(picture: Signal<Picture>, style: Signal<Style>, named_until: Signal<Op
         let mut played_at = None::<Instant>;
         let mut last = Instant::now();
         loop {
+            if store.peek(|model| model.mini.shows()) {
+                timer(IDLE_POLL).await;
+                continue;
+            }
             let resting = picture.with_untracked(Picture::at_rest);
             let idles = design(style.get_untracked()).idles;
             if resting {

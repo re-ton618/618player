@@ -8,6 +8,7 @@ use super::choice::songs_of;
 use super::letters::{Failed, Gain, Plan};
 use crate::app::view::{count, file_size, time_left};
 use crate::library::compare::opinions::Tally;
+use crate::library::compare::plays::Play;
 use crate::library::compare::Item;
 use crate::library::Opinion;
 use crate::platform::sync::{Failure, Step, Way};
@@ -244,10 +245,14 @@ pub(super) struct Going {
     pub(super) gains: Vec<Gain>,
     /// What is thought of the songs that come, for when they are here.
     pub(super) words: Vec<(u32, Opinion)>,
+    /// And how they were listened to.
+    pub(super) plays: Vec<(u32, Play)>,
     /// The files that came, by the numbers the plan knows their songs by.
     pub(super) landed: BTreeMap<u32, PathBuf>,
     /// What is thought of the songs here in another way since.
     pub(super) changed: Tally,
+    /// How many plays of theirs were written down.
+    pub(super) heard: usize,
     /// The other device has the plan, and files may go.
     pub(super) is_begun: bool,
     /// This device said that it has sent all there was, and the other did.
@@ -265,10 +270,6 @@ impl Going {
     /// The plan of this device; what it says of songs that are here already
     /// is the caller's to see to.
     pub(super) fn of(plan: Plan, bytes: u64) -> Self {
-        let words = plan.words.into_iter().filter_map(|(item, word)| match item {
-            Item::Comes(song) => Some((u32::try_from(song).ok()?, word)),
-            Item::There(_) => None,
-        });
         // Each once, and by a number the link has for it.
         let mut sends = plan.sends;
         let mut told = HashSet::new();
@@ -278,9 +279,11 @@ impl Going {
             from: Flow::of(plan.gets.0, plan.gets.1),
             sends,
             gains: plan.gains,
-            words: words.collect(),
+            words: of_coming(plan.words),
+            plays: of_coming(plan.plays),
             landed: BTreeMap::new(),
             changed: Tally::default(),
+            heard: 0,
             is_begun: false,
             has_told: false,
             was_told: false,
@@ -314,6 +317,15 @@ impl Going {
     pub(super) fn is_across(&self) -> bool {
         self.ended.is_some() || self.has_told && (self.was_told || self.from.is_over())
     }
+}
+
+/// What of `said` is of songs that come, by the numbers the link has for them.
+fn of_coming<Said>(said: Vec<(Item, Said)>) -> Vec<(u32, Said)> {
+    let coming = said.into_iter().filter_map(|(item, said)| match item {
+        Item::Comes(song) => Some((u32::try_from(song).ok()?, said)),
+        Item::There(_) => None,
+    });
+    coming.collect()
 }
 
 /// What came of a sync, as it is shown on either device.

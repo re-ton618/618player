@@ -4,9 +4,12 @@
 
 use std::collections::VecDeque;
 
+use nsh_core::element::Placement;
+use nsh_core::geometry::{px, size};
+
 use super::*;
 use crate::app::Message as AppMessage;
-use crate::library::{test_track, test_update, LibraryEvent, Moment, Playlist, Rating, Said, Track};
+use crate::library::{test_track, test_update, LibraryEvent, ListenEnd, Mixes, Moment, Playlist, Rating, Said, Track};
 use crate::platform::sync::{Abilities, Step};
 
 const PHONE: usize = 1;
@@ -23,8 +26,13 @@ struct App {
     receives: bool,
     /// What it is to be told next.
     inbox: VecDeque<AppMessage>,
-    /// The tickets its library has yet to answer, as it is not read.
-    waiting: Vec<u64>,
+    /// Its version of the app is one that knows nothing of plays.
+    is_old: bool,
+    /// The tickets its library has yet to answer, as it is not read, and
+    /// whether the listens are wanted.
+    waiting: Vec<(u64, bool)>,
+    /// What its library wrote down of what was heard.
+    listens: Vec<Listen>,
     /// What its library was asked, and the last wait there is.
     asked: Vec<LibraryCommand>,
     wait: Option<(u64, Duration)>,
@@ -95,8 +103,10 @@ impl App {
             id: device(seed),
             name,
             receives: true,
+            is_old: false,
             inbox: VecDeque::new(),
             waiting: Vec::new(),
+            listens: Vec::new(),
             asked: Vec::new(),
             wait: None,
             links: Vec::new(),
@@ -151,11 +161,61 @@ impl App {
     /// Its library says that it is read, if it is.
     fn answer(&mut self) {
         if unread(&self.model.tracks) == 0 {
-            for ticket in std::mem::take(&mut self.waiting) {
-                self.library(LibraryEvent::Settled { ticket, listens: Vec::new() });
+            for (ticket, listens) in std::mem::take(&mut self.waiting) {
+                let listens = if listens { self.listens.clone() } else { Vec::new() };
+                self.library(LibraryEvent::Settled { ticket, listens });
             }
         }
     }
+
+    /// A song was heard for so many seconds, this many minutes before
+    /// [`EVENING`].
+    fn heard(&mut self, title: &str, minutes: i64, seconds: u64) {
+        let started = Moment { utc_ms: EVENING - minutes * 60_000, offset_min: 60 };
+        let track_id = self.id_of(title).unwrap();
+        let end = Some(ListenEnd::Finished);
+        self.listens.push(Listen { track_id, started, heard_ms: seconds * 1_000, counted: true, end });
+    }
+
+    /// What was heard, by the titles of the songs: minutes before
+    /// [`EVENING`] and seconds.
+    fn history(&self) -> Vec<(&str, i64, u64)> {
+        let listens = self.listens.iter();
+        let mut history: Vec<(&str, i64, u64)> = listens
+            .map(|listen| {
+                let title = self.model.track(listen.track_id).unwrap().title.as_str();
+                (title, (EVENING - listen.started.utc_ms) / 60_000, listen.heard_ms / 1_000)
+            })
+            .collect();
+        history.sort_unstable();
+        history
+    }
+
+    /// Writes down `listen` too: of one it has, the longer.
+    fn merge(&mut self, listen: Listen) {
+        let is_it = |own: &&mut Listen| (own.track_id, own.started.utc_ms) == (listen.track_id, listen.started.utc_ms);
+        match self.listens.iter_mut().find(is_it) {
+            Some(own) => own.heard_ms = own.heard_ms.max(listen.heard_ms),
+            None => self.listens.push(listen),
+        }
+    }
+}
+
+/// A moment of an evening on which plays are synced.
+const EVENING: i64 = 1_750_000_000_000;
+
+/// `letter` with what a version that knows nothing of plays says and reads.
+fn as_old(letter: Vec<u8>) -> Vec<u8> {
+    let Some((run, Word::Page { page, of, now_ms, lines })) = letters::read(&letter) else {
+        return letter;
+    };
+    let mut told = Vec::new();
+    for line in lines.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()) {
+        let mut line: serde_json::Value = serde_json::from_slice(line).unwrap();
+        line.as_object_mut().unwrap().retain(|key, _| key != "plays" && key != "heard");
+        told.extend(line.to_string().bytes().chain(*b"\n"));
+    }
+    letters::letter(run, &Word::Page { page, of, now_ms, lines: told })
 }
 
 impl Pair {
@@ -168,6 +228,24 @@ impl Pair {
         pair.run();
         pair.meet(true);
         pair
+    }
+
+    /// Two on whose clocks it is [`EVENING`].
+    fn of_an_evening(computer: &[&str], phone: &[&str]) -> Self {
+        let mut pair = Self::new(computer, phone);
+        for app in &mut pair.apps {
+            app.model.clock = || moment(EVENING);
+        }
+        pair
+    }
+
+    /// Compares on the device `at`, which is to find nothing to do.
+    fn finds_nothing(&mut self, at: usize) {
+        self.compare(at);
+        let said = self.apps[at].model.sync.said().map(|(said, _)| said.as_str());
+        let other = self.apps[1 - at].name;
+        let same = format!("This device and {other} have the same songs, playlists, ratings and play history.");
+        assert_eq!(said, Some(same.as_str()));
     }
 
     /// The two are there for each other, or no longer.
@@ -246,6 +324,8 @@ impl Pair {
             Command::Open { .. } => self.tell(at, Event::Opened(Vec::new())),
             Command::Tell { letter, .. } if self.is_near => {
                 let from = self.apps[at].id;
+                let is_old = self.apps.iter().any(|app| app.is_old);
+                let letter = if is_old { as_old(letter) } else { letter };
                 self.tell(1 - at, Event::Told { from, letter: letter.into() });
             }
             Command::Send { files, .. } if self.holds => {
@@ -292,7 +372,7 @@ impl Pair {
     /// everything is read.
     fn library(&mut self, at: usize, command: LibraryCommand) {
         let app = &mut self.apps[at];
-        if let LibraryCommand::Settle { ticket, rescans, .. } = command {
+        if let LibraryCommand::Settle { ticket, rescans, listens } = command {
             if rescans {
                 let mut found = Vec::new();
                 FOUND.with_borrow_mut(|all| {
@@ -309,8 +389,11 @@ impl Pair {
                     app.library(LibraryEvent::Complete);
                 }
             }
-            app.waiting.push(ticket);
+            app.waiting.push((ticket, listens));
             app.answer();
+        }
+        if let LibraryCommand::MergeListens(listens) = &command {
+            listens.iter().for_each(|listen| app.merge(*listen));
         }
         app.asked.push(command);
     }
@@ -713,8 +796,15 @@ fn told_by_a_phone(songs: &[&str]) -> (Pair, impl Fn(&mut Pair, &Word)) {
     (pair, said)
 }
 
+const PLAY: Play = Play {
+    started: Moment { utc_ms: EVENING, offset_min: 60 },
+    heard_ms: 9_000,
+    counted: true,
+    end: None,
+};
+
 fn page(plan: &Plan) -> Word {
-    Word::Page { page: 0, of: 1, now_ms: 0, lines: plan.pages().remove(0) }
+    Word::Page { page: 0, of: 1, now_ms: EVENING, lines: plan.pages().remove(0) }
 }
 
 #[test]
@@ -725,9 +815,16 @@ fn a_plan_that_names_what_there_is_not_does_nothing_and_comes_to_an_end() {
         gets: (0, 0),
         gains: vec![letters::Gain { name: "Mix".to_owned(), onto: Some(9), songs: vec![Item::There(8), Item::Comes(3)], rules: None }],
         words: vec![(Item::There(6), Opinion::default()), (Item::Comes(usize::MAX), Opinion::default())],
+        plays: vec![
+            (Item::There(6), PLAY),
+            (Item::Comes(usize::MAX), PLAY),
+            // Of a song there is, but of no time and no length there can be.
+            (Item::There(0), Play { started: moment(0), ..PLAY }),
+            (Item::There(0), Play { heard_ms: 25 * 3_600_000, ..PLAY }),
+        ],
     };
     said(&mut pair, &page(&plan));
-    assert!(pair.lists(COMPUTER).is_empty());
+    assert!(pair.lists(COMPUTER).is_empty() && pair.apps[COMPUTER].listens.is_empty());
     assert!(!pair.apps[COMPUTER].links.iter().any(|command| matches!(command, Command::Send { .. })));
     // The song there is not is told of, once.
     assert_eq!(pair.apps[COMPUTER].over().failed.len(), 1);
@@ -835,6 +932,8 @@ fn a_device_that_had_nothing_to_get_is_not_said_to_have_been_closed() {
     let mut pair = Pair::new(&[], &["One"]);
     pair.compare(COMPUTER);
     pair.send(COMPUTER, AppMessage::Sync(Message::StartPressed));
+    // It does its own part, and the plan of the phone is written out.
+    pair.step_of(COMPUTER);
     pair.step_of(COMPUTER);
     // The phone does its part alone, and the line breaks on its answers.
     while pair.apps[PHONE].model.sync.run.is_some() {
@@ -1014,7 +1113,7 @@ fn an_album_of_many_artists_is_one_line_as_the_albums_tab_has_it() {
         pair.compare(at);
         let way = if at == COMPUTER { Way::To } else { Way::From };
         let choice = pair.apps[at].choice();
-        let titles: Vec<String> = (0..2).map(|album| choice.row(way, Line::Album(album), "there").title).collect();
+        let titles: Vec<String> = (0..2).map(|album| choice.row(way, Line::Album(album), "Phone").title).collect();
         // Another folder's of the same name is another album.
         assert_eq!(titles, ["Album \u{2014} Various Artists"; 2]);
         assert_eq!(choice.lines(way).len(), 3);
@@ -1121,6 +1220,168 @@ fn an_app_that_closes_ends_the_link_once_and_has_it_again_should_it_come_back() 
     assert_eq!(model.sync.shows(), Shown::Devices);
     let again = asks(model, AppMessage::Leaving(Leaving::Launched));
     assert!(matches!(&again[..], [Work::Link(Command::Open { .. }), Work::Wait { .. }]), "{again:?}");
+}
+
+#[test]
+fn plays_that_overlap_are_the_same_on_both_after_a_sync_and_the_next_moves_none() {
+    const HOUR: i64 = 3_600_000;
+    // The phone's clock is right, or an hour ahead: a play is told as it was
+    // recorded, though it is of a time that is yet to come on the other.
+    let right: (fn() -> Moment, i64) = (|| moment(EVENING), 0);
+    let fast: (fn() -> Moment, i64) = (|| moment(EVENING + HOUR), 60);
+    for (at, (clock, ahead)) in [(COMPUTER, right), (COMPUTER, fast), (PHONE, right), (PHONE, fast)] {
+        let mut pair = Pair::of_an_evening(&["One", "Two"], &["One", "Two"]);
+        pair.apps[PHONE].model.clock = clock;
+        // The one is a FLAC here and an MP3 there.
+        let there = &mut pair.apps[PHONE].model.tracks[0];
+        (there.codec, there.bit_depth, there.bitrate_kbps) = (Some("MP3".to_owned()), None, Some(320));
+        for (title, minutes, seconds) in [("One", 90, 200), ("One", 80, 50), ("Two", 70, 200)] {
+            pair.apps[COMPUTER].heard(title, minutes, seconds);
+        }
+        for (title, minutes, seconds) in [("One", 80, 60), ("Two", 70, 200), ("Two", 5 - ahead, 200)] {
+            pair.apps[PHONE].heard(title, minutes, seconds);
+        }
+        pair.compare(at);
+        pair.press(at, Message::StartPressed);
+        let both = [("One", 80, 60), ("One", 90, 200), ("Two", 5 - ahead, 200), ("Two", 70, 200)];
+        for (at, line) in [
+            (COMPUTER, "Play history here: 2 listens from Phone"),
+            (PHONE, "Play history here: 1 listen from Computer"),
+        ] {
+            assert_eq!(pair.apps[at].history(), both);
+            assert_eq!(pair.apps[at].over().lines, [line]);
+        }
+        pair.finds_nothing(COMPUTER);
+        pair.finds_nothing(PHONE);
+    }
+}
+
+#[test]
+fn a_song_that_is_sent_takes_its_plays_along_and_a_way_that_is_not_ticked_tells_none() {
+    let mut pair = Pair::of_an_evening(&["One", "Two"], &["Two", "Three"]);
+    pair.apps[COMPUTER].heard("One", 90, 200);
+    pair.apps[COMPUTER].heard("Two", 80, 200);
+    pair.apps[PHONE].heard("Two", 70, 200);
+    pair.apps[PHONE].heard("Three", 60, 200);
+    pair.compare(COMPUTER);
+    pair.press(COMPUTER, Message::TickPressed(Way::From, Line::Section(choice::Section::Plays)));
+    pair.press(COMPUTER, Message::StartPressed);
+    assert_eq!(pair.apps[PHONE].history(), [("One", 90, 200), ("Three", 60, 200), ("Two", 70, 200), ("Two", 80, 200)]);
+    assert_eq!(pair.apps[COMPUTER].history(), [("One", 90, 200), ("Two", 80, 200)]);
+    // Now that both songs are on both, the next one has the rest of them.
+    pair.compare(PHONE);
+    pair.press(PHONE, Message::StartPressed);
+    assert_eq!(pair.apps[COMPUTER].history(), pair.apps[PHONE].history());
+    pair.finds_nothing(COMPUTER);
+}
+
+#[test]
+fn a_sync_that_was_cut_off_anywhere_is_put_right_by_the_next() {
+    let mut cut_short = 0;
+    for after in 0..60 {
+        let mut pair = Pair::of_an_evening(&["One", "Two"], &["Two", "Three"]);
+        pair.apps[COMPUTER].heard("One", 90, 200);
+        pair.apps[COMPUTER].heard("Two", 80, 200);
+        pair.apps[PHONE].heard("Two", 70, 200);
+        pair.apps[PHONE].heard("Three", 60, 200);
+        pair.compare(COMPUTER);
+        pair.send(COMPUTER, AppMessage::Sync(Message::StartPressed));
+        for _ in 0..after {
+            pair.step();
+        }
+        cut_short += usize::from(pair.apps.iter().any(|app| app.history().len() < 4));
+        // Both apps are closed, and find what came as they are opened again.
+        for at in [COMPUTER, PHONE] {
+            pair.apps[at].inbox.clear();
+            pair.apps[at].model.sync.run = None;
+            pair.library(at, LibraryCommand::Settle { ticket: 0, rescans: true, listens: false });
+        }
+        pair.run();
+        pair.compare(PHONE);
+        if pair.apps[PHONE].model.sync.choice().is_some() {
+            pair.press(PHONE, Message::StartPressed);
+        }
+        let all = [("One", 90, 200), ("Three", 60, 200), ("Two", 70, 200), ("Two", 80, 200)];
+        for app in &pair.apps {
+            assert_eq!(app.history(), all, "{} after {after}", app.name);
+        }
+        pair.finds_nothing(COMPUTER);
+    }
+    assert!(cut_short > 5, "it was over before it was cut off");
+}
+
+#[test]
+fn a_device_whose_version_knows_no_plays_syncs_all_else_and_is_said_to_need_an_update() {
+    let plays = Line::Section(choice::Section::Plays);
+    // Whichever of the two asks: the computer's app is the new one.
+    for at in [COMPUTER, PHONE] {
+        let mut pair = Pair::of_an_evening(&["One", "Two"], &["Two"]);
+        pair.apps[PHONE].is_old = true;
+        pair.apps[COMPUTER].heard("Two", 80, 200);
+        pair.apps[PHONE].heard("Two", 70, 200);
+        pair.apps[COMPUTER].rate("Two", 4, EVENING - 9);
+        pair.compare(at);
+        if at == COMPUTER {
+            let choice = pair.apps[COMPUTER].choice();
+            for way in [Way::To, Way::From] {
+                assert_eq!(choice.lines(way).last(), Some(&plays));
+                // By the name the rest of the tab has for it.
+                let row = choice.row(way, plays, "Phone (ab12)");
+                assert_eq!(row.ticked, Ticked::None);
+                assert_eq!(row.detail, "Phone (ab12) needs an update of 618 Player for play history.");
+            }
+            // Nothing else comes from it, and a press on the line changes nothing.
+            assert!(choice.is_empty(Way::From));
+            pair.press(COMPUTER, Message::TickPressed(Way::To, plays));
+            assert_eq!(pair.apps[COMPUTER].choice().ticked(Way::To, plays), Ticked::None);
+        }
+        pair.press(at, Message::StartPressed);
+        assert_eq!((pair.apps[PHONE].titles(), pair.apps[PHONE].stars("Two")), (vec!["One", "Two"], Some(4)));
+        assert_eq!(pair.apps.each_ref().map(|app| app.listens.len()), [1, 1]);
+        // With nothing else to do, it is said why no play goes.
+        pair.compare(COMPUTER);
+        let said = pair.apps[COMPUTER].model.sync.said().unwrap().0.as_str();
+        assert_eq!(said, "There is nothing to sync with Phone. Phone needs an update of 618 Player for play history.");
+    }
+}
+
+#[test]
+fn a_song_that_still_plays_is_told_with_the_next_sync_and_one_a_crash_cut_off_at_once() {
+    let mut pair = Pair::of_an_evening(&["One"], &["One"]);
+    pair.apps[COMPUTER].heard("One", 90, 40);
+    pair.apps[COMPUTER].heard("One", 1, 15);
+    pair.apps[COMPUTER].listens.iter_mut().for_each(|listen| listen.end = None);
+    let plays = pair.apps[COMPUTER].listens[1].started;
+    pair.apps[COMPUTER].model.listens.insert(1, plays);
+    pair.compare(COMPUTER);
+    pair.press(COMPUTER, Message::StartPressed);
+    assert_eq!(pair.apps[PHONE].history(), [("One", 90, 40)]);
+    pair.finds_nothing(PHONE);
+    pair.apps[COMPUTER].model.listens.clear();
+    pair.apps[COMPUTER].listens[1].heard_ms = 200_000;
+    pair.compare(PHONE);
+    pair.press(PHONE, Message::StartPressed);
+    assert_eq!(pair.apps[PHONE].history(), [("One", 1, 200), ("One", 90, 40)]);
+}
+
+#[test]
+fn plays_that_come_have_the_open_stats_and_mixes_worked_out_again_after_them() {
+    let mut pair = Pair::of_an_evening(&["One"], &["One"]);
+    for kind in [tabs::Kind::Stats, tabs::Kind::Mixes] {
+        let aside = tabs::Message::OpenAside { kind, side: Placement::Right, area: size(px(3_200.0), px(900.0)) };
+        pair.send(PHONE, AppMessage::Tabs(aside));
+    }
+    pair.run();
+    pair.apps[PHONE].library(LibraryEvent::Stats(Box::default()));
+    let day = moment(EVENING).local().date();
+    pair.apps[PHONE].library(LibraryEvent::Mixes(Box::new(Mixes { day, mixes: Vec::new(), awaited: Vec::new() })));
+    pair.apps[COMPUTER].heard("One", 90, 200);
+    pair.run();
+    pair.apps[PHONE].asked.clear();
+    pair.compare(COMPUTER);
+    pair.press(COMPUTER, Message::StartPressed);
+    let asked = &pair.apps[PHONE].asked[..];
+    assert!(matches!(asked, [.., LibraryCommand::MergeListens(_), LibraryCommand::Stats(_), LibraryCommand::Mixes(_)]), "{asked:?}");
 }
 
 /// A device without a screen, with its own library and its own link, for the
