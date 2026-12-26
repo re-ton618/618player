@@ -8,10 +8,11 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::columns;
+use crate::app::keybinds::Action;
 use crate::app::listing::Listing;
 use crate::app::selection::{self, over_the_window, About, Item, Of};
 use crate::app::store::Store;
-use crate::app::{musicbrainz, opinions, tag_editor, Layout, Message, Model};
+use crate::app::{musicbrainz, opinions, room, tag_editor, Layout, Message, Model};
 use crate::library::Rating;
 use crate::ui::{
     menu_choice, menu_divider, menu_line, menu_row, menu_submenu, menu_submenu_showing,
@@ -19,6 +20,10 @@ use crate::ui::{
 };
 
 const MIXED_TEXT_SIZE: f32 = 11.0;
+
+/// The row that shows the song that plays in the list in front, or in the
+/// Library.
+pub(in crate::app) const SHOW_IN_LIBRARY: &str = "Show in Library";
 
 /// The menu about the song `subject` shows, or about every selected one
 /// where that is one of them: it queues them, puts them in a playlist or
@@ -43,6 +48,8 @@ pub(super) fn track_menu(
 }
 
 /// The same menu about one song that no list shows, whatever is selected.
+/// While that song plays, a row more shows what plays in the library:
+/// another song, if that is what plays by the time the row is chosen.
 pub(super) fn song_menu(
     subject: impl IntoElement,
     store: Store,
@@ -81,7 +88,13 @@ fn rows(menu: MenuRows, store: Store, item: Option<Item>, about: &About) -> Menu
             && one.is_some()
             && !store.peek(|model| model.selection.picking(item.place()))
     });
-    let mut places = go_to(store, about);
+    let playing = item.is_none() && store.peek(room::library_track) == one;
+    let mut places = Vec::new();
+    if playing {
+        let show = menu_row(SHOW_IN_LIBRARY, move || store.press(Action::ShowPlaying));
+        places.push(show.into_element());
+    }
+    places.extend(go_to(store, about));
     places.extend(SHOW_IN_FOLDER.zip(one.filter(|_| present)).map(|(label, track)| {
         menu_row(label, move || store.dispatch(Message::ShowTrackInFolderPressed(track)))
             .into_element()
@@ -133,9 +146,9 @@ fn rows(menu: MenuRows, store: Store, item: Option<Item>, about: &About) -> Menu
     .when(present, |menu| delete(menu, store, about))
 }
 
-/// The rows that open the album and the artists of the one song `about` is
-/// about over the window, those there are to go to. Of several artists the
-/// user chooses one in a menu beside theirs.
+/// The rows that go to the pages of a song: its album's and its artists'.
+/// Several artists are listed in a menu beside their row. None where
+/// [`pages_of`] has no page to go to.
 pub(in crate::app) fn go_to(store: Store, about: &About) -> Vec<AnyElement> {
     let (album, artists) = store.peek(|model| pages_of(model, about));
     let to_artist = |label: SharedString, key: SharedString| {

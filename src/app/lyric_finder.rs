@@ -39,7 +39,8 @@ pub(super) enum Message {
 pub(super) enum Work {
     /// The songs there are: the index starts with the first word of them.
     Songs(Vec<Song>),
-    Search { search: u64, typed: String },
+    /// This is looked for from here on, or nothing any more.
+    Search { search: u64, phrase: Option<Phrase> },
     /// These words were found for the track.
     Found { track: i64, words: String },
     /// The tab was closed.
@@ -142,13 +143,10 @@ impl State {
         !matches!(self.index, Index::Awaited | Index::Closed)
     }
 
-    /// The search for what is typed, if that is long enough to look for.
-    fn searches(&self) -> Option<Effect> {
-        Phrase::of(&self.typed)?;
-        Some(Effect::LyricFinder(Work::Search {
-            search: self.search,
-            typed: self.typed.clone(),
-        }))
+    /// The last search, which is for `phrase`: none while what is typed is
+    /// too short to look for.
+    fn searches(&self, phrase: Option<Phrase>) -> Effect {
+        Effect::LyricFinder(Work::Search { search: self.search, phrase })
     }
 }
 
@@ -176,12 +174,12 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
         Message::Typed(typed) if typed != state.typed => {
             state.typed = typed;
             state.search += 1;
-            let searches = state.searches();
-            if searches.is_none() {
+            let phrase = Phrase::of(&state.typed);
+            if phrase.is_none() {
                 state.found = None;
             }
             // An index that is yet to start is asked as it does.
-            return searches.filter(|_| state.has_index()).into_iter().collect();
+            return state.has_index().then(|| state.searches(phrase)).into_iter().collect();
         }
         Message::Typed(_) => {}
         Message::Pressed(track) => return play(model, track),
@@ -216,7 +214,11 @@ fn play(model: &mut Model, track: i64) -> Vec<Effect> {
     let Some(hit) = hit.filter(|_| model.can_play(track)) else {
         return Vec::new();
     };
-    let from_ms = hit.at_ms.unwrap_or(0).saturating_sub(BEFORE_LINE_MS);
+    // Past the song's end, as in the lyrics of a longer version of it, a line
+    // is no moment of this one.
+    let end = model.track(track).and_then(|track| track.duration_ms);
+    let at_ms = hit.at_ms.filter(|&at| end.is_none_or(|end| at < end));
+    let from_ms = at_ms.unwrap_or(0).saturating_sub(BEFORE_LINE_MS);
     let current = model.queue.current().map(|entry| entry.key);
     let last = state.played.filter(|_| state.played == current);
     model.lyric_finder.played = model.queue.go_on_with([track], false).first().map(|entry| entry.key);
@@ -249,7 +251,7 @@ pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
     }
     let searches = match state.index {
         Index::Awaited | Index::Current | Index::Changing => return Vec::new(),
-        Index::Closed => state.searches(),
+        Index::Closed => Phrase::of(&state.typed).map(|phrase| state.searches(Some(phrase))),
         // It goes on with the search it has.
         Index::Behind => None,
     };
@@ -398,10 +400,10 @@ pub(super) mod tests {
         let mut tracks: Vec<Track> = (1..=3).map(song).collect();
         tracks[1].present = false;
         let effects = library(&mut app, LibraryEvent::Loaded(tracks));
-        let [Work::Songs(songs), Work::Search { search: 1, typed: asked }] = works(&effects)[..] else {
+        let [Work::Songs(songs), Work::Search { search: 1, phrase: asked }] = works(&effects)[..] else {
             panic!("the songs, then what was typed by then: {effects:?}");
         };
-        assert_eq!(asked, "paper");
+        assert_eq!(*asked, Phrase::of("paper"));
         assert_eq!(songs.iter().map(|song| song.track).collect::<Vec<_>>(), [1, 3]);
         assert_eq!(songs[1].question, Question::of(&song(3)));
 
@@ -424,7 +426,10 @@ pub(super) mod tests {
     #[test]
     fn what_was_found_stays_until_the_songs_of_the_next_phrase_are_there() {
         let mut app = app();
-        assert!(works(&typed(&mut app, "p")).is_empty());
+        let nothing = |app: &mut Model| {
+            matches!(works(&typed(app, "p"))[..], [Work::Search { phrase: None, .. }])
+        };
+        assert!(nothing(&mut app));
         assert_eq!(found(&app), None);
 
         let paper = searched(&typed(&mut app, "paper"));
@@ -449,7 +454,7 @@ pub(super) mod tests {
 
         // Too short, it finds nothing, nor does what was asked before.
         let last = searched(&typed(&mut app, "pa"));
-        assert!(works(&typed(&mut app, "p")).is_empty());
+        assert!(nothing(&mut app));
         assert_eq!(found(&app), None);
         told(&mut app, Told::Found { search: last, hits: vec![hit(1, None)] });
         assert_eq!(found(&app), None);
@@ -488,7 +493,6 @@ pub(super) mod tests {
 
         let _ = choose_lookup(&mut app, true);
         assert_eq!(bar(&app), Some(Bar::Fetching { asked: 0, of: 2, rests: None }));
-
         // Words that are found count at once, and go to the index.
         let words = "The paper boats go down the river".to_owned();
         let answer = lrclib::Answer::Found(lrclib::Found::Words(words.clone()));
@@ -512,6 +516,7 @@ pub(super) mod tests {
             (Some(5_000), 0),
             (Some(3_000), 0),
             (Some(0), 0),
+            (Some(200_000), 0),
             (None, 0),
         ] {
             let mut app = app();

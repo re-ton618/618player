@@ -15,6 +15,7 @@ mod friends;
 mod genres;
 mod input;
 mod interruption;
+mod jump;
 mod keybinds;
 mod layout;
 mod leveling;
@@ -175,6 +176,9 @@ pub(crate) struct Model {
     sort_column: SortColumn,
     sort_direction: SortDirection,
     tabs: tabs::State,
+    /// The tabs of a phone that show the page of what was chosen in them,
+    /// not what there is to choose from ([`mobile`]).
+    pages: Vec<tabs::Kind>,
     /// The category the Settings tab shows.
     settings_category: settings_tab::Category,
     /// The theme the app is drawn in, when it follows no album art.
@@ -329,6 +333,7 @@ impl Default for Model {
             sort_column: SortColumn::Added,
             sort_direction: SortDirection::Descending,
             tabs: tabs::State::default(),
+            pages: Vec::new(),
             settings_category: settings_tab::Category::default(),
             theme: crate::theme::Id::default(),
             adaptive_theme: false,
@@ -487,6 +492,12 @@ enum Message {
     /// The kept preset of this name is to go.
     EqualizerPresetForgotten(SharedString),
     Tabs(tabs::Message),
+    /// The tab of `kind` of a phone is to show the page of what was chosen
+    /// in it (`open`), or what there is to choose from.
+    PageTurned {
+        kind: tabs::Kind,
+        open: bool,
+    },
     /// The Settings tab is to show this category.
     SettingsCategoryPressed(settings_tab::Category),
     /// A theme was chosen (the Settings tab).
@@ -1578,6 +1589,12 @@ impl Model {
                 return self.tune(true, |equalizer| equalizer.forget(&name));
             }
             Message::Tabs(message) => return self.arrange(message),
+            Message::PageTurned { kind, open } => {
+                self.pages.retain(|&page| page != kind);
+                if open {
+                    self.pages.push(kind);
+                }
+            }
             Message::Keybinds(message) => return keybinds::handle(self, message),
             Message::KeyPressed { action, area } => return self.key_pressed(action, area),
             Message::ViewPicked { kind, area } => return self.view_picked(kind, area),
@@ -1845,10 +1862,12 @@ impl Model {
                 }
             }
             Message::ArtistPressed(artist) => {
-                if self.artists.open(artist) {
-                    self.mark_stale(Listing::Artist);
-                }
+                let another = self.artists.open(artist);
                 self.raise(Listing::Artist);
+                if another {
+                    self.mark_stale(Listing::Artist);
+                    return vec![Effect::ScrollToTop(Listing::Artist)];
+                }
             }
             Message::ArtistClosed => {
                 if self.artists.close() {
@@ -2750,9 +2769,7 @@ impl Model {
     /// is behind is sorted first: a press reads it whether its tab shows
     /// or not.
     fn listed_tracks(&mut self, listing: Listing) -> Vec<i64> {
-        if self.stale[listing.index()] {
-            self.rebuild_listing(listing);
-        }
+        self.sync_listing(listing);
         self.rows(listing)
             .iter()
             .map(|&position| self.tracks[position].id)
@@ -2947,9 +2964,16 @@ impl Model {
     /// rest wait for their tab, or for a press ([`Self::listed_tracks`]).
     fn sync_listings(&mut self) {
         for listing in Listing::ALL {
-            if self.stale[listing.index()] && self.lists(listing) {
-                self.rebuild_listing(listing);
+            if self.lists(listing) {
+                self.sync_listing(listing);
             }
+        }
+    }
+
+    /// Sorts `listing` if it is behind.
+    fn sync_listing(&mut self, listing: Listing) {
+        if self.stale[listing.index()] {
+            self.rebuild_listing(listing);
         }
     }
 
@@ -3193,6 +3217,11 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn show_playing(app: &mut Model) -> Vec<Effect> {
+        let (action, area) = (keybinds::Action::ShowPlaying, Size::default());
+        update(app, Message::KeyPressed { action, area })
     }
 
     fn current_id(app: &Model) -> Option<i64> {
@@ -6421,6 +6450,45 @@ mod tests {
         let details = view::current_details(&guest).expect("something plays");
         assert_eq!(&*details.title, "Track 002");
         assert_eq!(details.field("ROOM", "File"), Some("From your library"));
+        // Which can show it.
+        assert_eq!(room::library_track(&guest), Some(2));
+        assert_eq!(guest.listed_track(Listing::Library, 1).map(|track| track.id), Some(2));
+        let shown = show_playing(&mut guest);
+        assert!(shown.contains(&Effect::ScrollToRow(Listing::Library, 1)), "{shown:?}");
+        // Not once its file is gone, though it is heard on.
+        let gone = absent(&guest, 2);
+        let _ = update(&mut guest, gone);
+        assert!(room::showing(&guest).is_some());
+        assert_eq!(room::library_track(&guest), None);
+    }
+
+    #[test]
+    fn the_file_of_a_rooms_host_is_shown_in_no_list() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = hears_a_room(folder.path());
+        let _ = update(&mut app, Message::SearchChanged("zzzz".to_owned()));
+        assert_eq!(room::library_track(&app), None);
+        assert!(show_playing(&mut app).is_empty());
+        assert_eq!(app.search_query, "zzzz");
+    }
+
+    #[test]
+    fn a_guest_that_picks_a_song_is_shown_what_plays_in_what_it_picks_from() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = hears_a_room(folder.path());
+        let _ = update(&mut app, in_room(crate::platform::room::Heard::Lets(true)));
+        let _ = update(&mut app, Message::TrackPressed(Listing::Library, 5));
+        let pick = |app: &mut Model, message| drop(update(app, Message::Room(message)));
+        pick(&mut app, room::Message::PickPressed(room::Picking::Song));
+        pick(&mut app, room::Message::PickSearched("Track 003".to_owned()));
+        let shown = show_playing(&mut app);
+        assert!(shown.contains(&Effect::ScrollToRow(Listing::Request, 4)), "{shown:?}");
+        assert_eq!(app.room.pick_query(), "");
+        // The playlists it picks from cover the Library.
+        pick(&mut app, room::Message::PickPressed(room::Picking::Playlist));
+        let shown = show_playing(&mut app);
+        assert!(shown.contains(&Effect::ScrollToRow(Listing::Library, 4)), "{shown:?}");
+        assert_eq!(app.room.picking(), None);
     }
 
     #[test]
@@ -8088,6 +8156,10 @@ mod tests {
         });
         // "Bo feat. Ann" is someone else's.
         assert_eq!(queued_ids(&app), [1, 2, 3]);
+
+        // Gone to from Ann's page, his starts at its top.
+        let gone_to = update(&mut app, Message::ArtistPressed("bo".into()));
+        assert!(gone_to.contains(&Effect::ScrollToTop(Listing::Artist)));
         let _ = update(&mut app, Message::ArtistClosed);
         assert!(app.artists.opened().is_none());
         assert!(app.rows(Listing::Artist).is_empty());

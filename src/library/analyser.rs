@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 
-use super::cache::CacheResult;
+use super::cache::{connect, CacheResult};
 use super::features::{self, Counts, Job};
 use super::loudness;
 use crate::audio::analysis::{self, Failure, Features};
@@ -358,8 +358,7 @@ impl<T: FnMut(Told)> Worker<T> {
     /// Analyses what is due until it is stopped, from a connection of
     /// its own: the library's thread keeps its own for itself.
     fn work(&mut self, database: &Path) -> CacheResult<()> {
-        let connection = Connection::open(database)?;
-        connection.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+        let connection = connect(database)?;
         while !self.stopped() {
             self.measure_first(&connection)?;
             // Counted here, where what it does changes or a waking came;

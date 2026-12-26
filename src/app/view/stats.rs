@@ -777,9 +777,10 @@ fn actions(report: Arc<Report>) -> View {
         ))
         .child(
             strip(
-                "Listening is counted on this device only, by the time each track \
-                 plays: pauses and skipped-over parts add nothing. The export holds \
-                 every listen, with when and how it ended.",
+                "Listening is counted by the time each track plays: pauses and \
+                 skipped-over parts add nothing. It stays on this device, unless you \
+                 send it to another of yours with Sync. The export holds every \
+                 listen, with when and how it ended.",
             )
             .border_b_1()
             .border_color(border),

@@ -268,7 +268,7 @@ pub(super) struct State {
     /// The group that fills the workspace, while one does: the focused one.
     zoomed: Option<NodeId>,
     /// The workspace is a phone's ([`Self::stacked`]).
-    stacked: bool,
+    pub(super) stacked: bool,
     /// The first workspace, not yet laid out: its left group takes a third
     /// of the room it is first given ([`Message::Fit`]).
     unfitted: bool,
@@ -444,7 +444,13 @@ impl State {
 
     /// Whether the tab of `kind` is open, shown or not.
     pub(super) fn is_open(&self, kind: Kind) -> bool {
-        self.group_of(kind).is_some()
+        let mut open = false;
+        self.tree.root().walk(&mut |node| {
+            if let PaneRef::Tabs { panels, .. } = node.kind() {
+                open |= panels.iter().any(|panel| panel.as_str() == kind.slug());
+            }
+        });
+        open
     }
 
     /// Whether `kind` is the tab its group shows.
