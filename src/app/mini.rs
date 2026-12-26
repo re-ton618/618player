@@ -123,6 +123,11 @@ impl State {
         self.shows
     }
 
+    /// Whether it shows and its user has it show no list.
+    pub(super) fn has_no_list(&self) -> bool {
+        self.shows && !self.preferences.list
+    }
+
     /// Something is to be seen in the full window, which comes back.
     pub(super) fn gives_way(&mut self) {
         self.shows = false;

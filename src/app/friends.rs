@@ -312,7 +312,7 @@ pub(super) fn lets_in(model: &Model, event: &room::Event) -> Option<u64> {
 /// user wants them to, and their rooms asked after closely while they are on
 /// screen.
 pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
-    let near = model.friends.in_front && model.tabs.shows(tabs::Kind::Room);
+    let near = model.friends.in_front && model.on_screen(tabs::Kind::Room);
     let was = std::mem::replace(&mut model.friends.near, near);
     let nears = (near != was).then_some(Effect::Friends(Command::Near(near)));
     nears.into_iter().chain(shows(model)).collect()

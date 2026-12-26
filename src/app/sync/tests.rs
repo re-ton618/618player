@@ -1018,6 +1018,21 @@ fn a_library_may_take_longer_to_read_than_a_user_is_waited_for() {
     }
 }
 
+#[test]
+fn a_choice_behind_the_mini_player_is_waited_for_as_with_the_tab_left() {
+    let mut pair = Pair::new(&["One"], &["Two"]);
+    pair.compare(COMPUTER);
+    assert_eq!(pair.apps[COMPUTER].shown(), Shown::Choosing);
+    let toggled = || AppMessage::Mini(crate::app::mini::Message::Toggled);
+    pair.send(COMPUTER, toggled());
+    pair.run();
+    let computer = &pair.apps[COMPUTER];
+    assert_eq!((computer.model.sync.waits, computer.wait.unwrap().1), (Waits::Look, PATIENCE));
+    pair.send(COMPUTER, toggled());
+    pair.run();
+    assert_eq!(pair.apps[COMPUTER].model.sync.waits, Waits::Nothing);
+}
+
 /// What the device `at` last had the link do with files of the other.
 fn takes(pair: &Pair, at: usize) -> Option<bool> {
     pair.apps[at].links.iter().rev().find_map(|command| match command {
