@@ -13,7 +13,6 @@ use crate::app::room_shade::{questions, Question};
 use crate::app::store::{store, Store};
 use crate::app::tabs::{Kind, Message as TabMessage};
 use crate::app::Message;
-use crate::platform::room::HOST_PEER;
 #[cfg(target_os = "macos")]
 use crate::settings::TRAFFIC_LIGHTS_CELL_WIDTH;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
@@ -269,8 +268,7 @@ fn question(store: Store, asked: Question) -> View {
                 .gap(px(QUESTION_GAP))
                 .child(said(asked.title.clone(), || theme().popover_foreground))
                 .when(!asked.text.is_empty(), |lines| {
-                    // Of one who asks to be let in it is a warning.
-                    let color = if who == HOST_PEER { || theme().muted_foreground } else { tokens::warning };
+                    let color = if asked.warns { tokens::warning } else { || theme().muted_foreground };
                     lines.child(said(asked.text.clone(), color))
                 }),
         )

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use nsh_core::element::desktop::current_window;
 use nsh_core::prelude::*;
 
+use super::listing::Listing;
 use super::lists::Column;
 use super::store::Store;
 use super::{Effect, Model};
@@ -169,6 +170,39 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     }
 }
 
+/// What is open over the full window and asks nothing, as far as it tells
+/// that something was opened there since.
+#[derive(Clone, Copy)]
+pub(super) struct OverFull {
+    /// An editor, a prompt or a notice is.
+    panel: bool,
+    /// How high the pages of albums and artists are, which each press that
+    /// goes to one changes, also to one that is open.
+    pages: [u32; Listing::COUNT],
+}
+
+impl OverFull {
+    pub(super) fn of(model: &Model) -> Self {
+        let playlists = &model.playlists;
+        let panel = model.tag_editor.editor().is_some()
+            || model.musicbrainz.look().is_some()
+            || playlists.prompt.is_some()
+            || playlists.editor.is_some()
+            || playlists.notice().is_some();
+        Self { panel, pages: model.layers }
+    }
+}
+
+/// After any message: what was opened over the full window since `before`
+/// brings that back. What was open there when the mini player came stays as
+/// it is, and is there once the full window is.
+pub(super) fn sync(model: &mut Model, before: OverFull) {
+    let now = OverFull::of(model);
+    if (now.panel && !before.panel) || now.pages != before.pages {
+        model.mini.shows = false;
+    }
+}
+
 /// Hides the full window, whose content calls this, while the mini player
 /// shows.
 pub(super) fn hide_full_window(store: Store) {
@@ -272,7 +306,10 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::app::{Message as AppMessage, leaving, update as update_app};
+    use crate::app::{
+        Message as AppMessage, leaving, musicbrainz, playlists, smart, tag_editor, update as update_app,
+    };
+    use crate::library::test_track;
 
     fn send(app: &mut Model, message: Message) -> Vec<Effect> {
         update_app(app, AppMessage::Mini(message))
@@ -298,6 +335,101 @@ mod tests {
         let _ = send(&mut app, Message::WindowClosed);
         let _ = update_app(&mut app, AppMessage::Leaving(leaving::Message::Launched));
         assert!(!app.mini.shows());
+    }
+
+    /// An app of one song of an album in its mini player.
+    fn in_mini() -> Model {
+        let mut app = Model::default();
+        let _ = app.set_tracks(vec![test_track(1, PathBuf::from("/music/1.flac"), Some("Blue"))]);
+        app.sync_listings();
+        let _ = send(&mut app, Message::Toggled);
+        app
+    }
+
+    #[test]
+    fn what_opens_over_the_full_window_brings_it_back() {
+        let blue = in_mini().tracks[0].album_identity().to_owned();
+        for asked_for in [
+            AppMessage::TagEditor(tag_editor::Message::TrackPressed(1)),
+            AppMessage::MusicBrainz(musicbrainz::Message::TrackPressed(1)),
+            AppMessage::NewPlaylistPressed(vec![1]),
+            AppMessage::Smart(smart::Message::NewPressed),
+            AppMessage::Playlists(playlists::Message::Exported(Err("No room.".to_owned()))),
+            AppMessage::AlbumPressed(blue.into()),
+            AppMessage::ArtistPressed("ann".into()),
+        ] {
+            let mut app = in_mini();
+            let _ = update_app(&mut app, asked_for.clone());
+            assert!(!app.mini.shows(), "{asked_for:?}");
+            // It is no reason to come back a second time.
+            let _ = send(&mut app, Message::Toggled);
+            let _ = update_app(&mut app, AppMessage::PlayPausePressed);
+            assert!(app.mini.shows(), "{asked_for:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_that_was_open_stays_behind_the_mini_player_until_it_is_gone_to_again() {
+        let mut app = in_mini();
+        let blue = AppMessage::AlbumPressed(app.tracks[0].album_identity().to_owned().into());
+        let _ = update_app(&mut app, blue.clone());
+        let _ = send(&mut app, Message::Toggled);
+        assert!(app.mini.shows() && app.albums.opened().is_some());
+        let _ = update_app(&mut app, blue);
+        assert!(!app.mini.shows());
+        let _ = send(&mut app, Message::Toggled);
+        let _ = update_app(&mut app, AppMessage::AlbumClosed);
+        assert!(app.mini.shows());
+    }
+
+    #[test]
+    fn a_question_is_asked_in_the_mini_player() {
+        use crate::app::{links, room, room_shade, settle_rows};
+        use crate::platform::room::friends::{Standing, Word};
+        use crate::platform::room::{Command, Event, Heard, Invite, test_invite};
+
+        let mut app = in_mini();
+        let told = |app: &mut Model, heard| {
+            update_app(app, AppMessage::Room(room::Message::Linked(Event { session: 1, heard })))
+        };
+        let answer = |app: &mut Model, yes| {
+            settle_rows(app);
+            let asked = room_shade::asked_in_mini(app).unwrap();
+            update_app(app, AppMessage::Room(asked.answered(yes)))
+        };
+        let _ = update_app(&mut app, AppMessage::Room(room::Message::CreatePressed));
+        let _ = told(&mut app, Heard::Opened(Ok(test_invite())));
+        assert_eq!(room_shade::asked_in_mini(&app), None);
+        let _ = told(&mut app, Heard::Asked {
+            peer: 1,
+            name: "Ada".to_owned(),
+            sound: true,
+            votes: true,
+            hands: true,
+            standing: Standing::default(),
+        });
+        assert_eq!(room_shade::asked_in_mini(&app).unwrap().title, "Ada asks to be let in");
+        let effects = answer(&mut app, true);
+        assert!(effects.contains(&Effect::Room(Command::Answer { peer: 1, accepted: true })));
+
+        // In the room she wants to be trusted: another question about her.
+        for (yes, word) in [(false, Word::No), (true, Word::Trust)] {
+            assert_eq!(room_shade::asked_in_mini(&app), None);
+            let standing = Standing { knows: true, wished: true, ..Standing::default() };
+            let _ = told(&mut app, Heard::Trust { peer: 1, standing, news: None });
+            assert_eq!(room_shade::asked_in_mini(&app).unwrap().title, "Trust Ada?");
+            let effects = answer(&mut app, yes);
+            assert!(effects.contains(&Effect::Room(Command::Trust { peer: 1, word })), "{effects:?}");
+            let _ = told(&mut app, Heard::Trust { peer: 1, standing: Standing::default(), news: None });
+        }
+
+        let mut invite = test_invite().to_string();
+        invite.pop();
+        invite.push('1');
+        let link = links::JoinLink::new(Invite::read(&invite).unwrap(), "Bo");
+        let _ = update_app(&mut app, AppMessage::Links(links::Message::Opened(Ok(link))));
+        assert!(app.links.asked().is_some());
+        assert!(app.mini.shows());
     }
 
     #[test]

@@ -1111,6 +1111,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     }
     let (held, tuned) = (model.room.holds_engine(), model.room.tuned());
     let had_guests = interruption::has_guests(model);
+    let over = mini::OverFull::of(model);
     let mut effects = model.handle(message);
     // What the guests of a room voted away is skipped as its host skips.
     if !closing && room::voted_out(model) {
@@ -1136,6 +1137,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
         // A move of the equalizer that never ended.
         effects.extend(model.save_equalizer());
     }
+    mini::sync(model, over);
     model.sync_catalog();
     model.sync_albums();
     model.sync_artists();
@@ -2939,9 +2941,10 @@ impl Model {
 
     /// Has the open page of `listing` in front of the others over the
     /// window. A mix and a genre are opened from their tabs alone, under
-    /// any other, and need no raising.
+    /// any other, and need no raising. Its layer is another after each call,
+    /// which tells that it was asked for ([`mini::OverFull`]).
     fn raise(&mut self, listing: Listing) {
-        if let Some(front) = selection::over_the_window(self).filter(|&front| front != listing) {
+        if let Some(front) = selection::over_the_window(self) {
             self.layers[listing.index()] = self.layers[front.index()] + 1;
         }
     }

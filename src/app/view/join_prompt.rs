@@ -34,28 +34,42 @@ pub(in crate::app) fn join_prompt() -> impl IntoElement {
 pub(in crate::app) fn host_prompt() -> impl IntoElement {
     let store = store();
     let asked = store.select(asks_in_front);
-    let ready = store.select(|model| model.room.is_settled(HOST_PEER));
     dynamic(move || {
         asked.get().map(|(question, means)| {
             let send = move |message| store.dispatch(Message::Room(message));
-            // A press that was on its way as the question came answers nothing.
-            let cell = move |button: ButtonElement| {
-                button
-                    .flex_1()
-                    .h_full()
-                    .disabled(move || !ready.get())
-                    .opacity(move || if ready.get() { 1.0 } else { UNREADY_OPACITY })
-            };
-            let answers = vec![
-                cell(chrome_text_button("No", move || send(RoomMessage::HostAnswered(false)))),
-                cell(chrome_accent_button("Host", move || send(RoomMessage::HostAnswered(true))))
-                    .border_l_1()
-                    .border_color(move || theme().border),
-            ];
+            let answers = room_answers(store, HOST_PEER, ("No", "Host"), RoomMessage::HostAnswered);
             let close = move || send(RoomMessage::HostPutAway);
             asking(question, vec![means], answers, "Answer later", close).into_element()
         })
     })
+}
+
+/// The cells that say no and yes to what a room asks about `who`. A press
+/// that was on its way as the question came answers nothing.
+pub(super) fn room_answers(
+    store: Store,
+    who: u64,
+    (no, yes): (&'static str, &'static str),
+    answered: impl Fn(bool) -> RoomMessage + Clone + 'static,
+) -> Vec<ButtonElement> {
+    let ready = store.select(move |model| model.room.is_settled(who));
+    let cell = move |button: ButtonElement| {
+        button
+            .flex_1()
+            .h_full()
+            .disabled(move || !ready.get())
+            .opacity(move || if ready.get() { 1.0 } else { UNREADY_OPACITY })
+    };
+    let answer = |yes| {
+        let answered = answered.clone();
+        move || store.dispatch(Message::Room(answered(yes)))
+    };
+    vec![
+        cell(chrome_text_button(no, answer(false))),
+        cell(chrome_accent_button(yes, answer(true)))
+            .border_l_1()
+            .border_color(move || theme().border),
+    ]
 }
 
 fn prompt(store: Store, asked: &Asked) -> impl IntoElement {

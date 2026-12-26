@@ -132,7 +132,8 @@ fn same(one: Points, other: Points) -> bool {
 }
 
 fn frame(store: Store) -> Memo<Frame> {
-    store.select(|model| Frame::of(&model.mini.preferences, model.dates, 0.0))
+    let asks = store.mini_asks();
+    store.select(move |model| Frame::of(&model.mini.preferences, model.dates, asks.get()))
 }
 
 /// The window's attributes, as the user's choices change them.
