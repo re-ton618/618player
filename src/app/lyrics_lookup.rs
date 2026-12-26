@@ -27,7 +27,6 @@ use nsh_core::prelude::*;
 use super::lyrics::Shown;
 use super::playback::Transport;
 use super::store::Store;
-use super::tabs::Kind;
 use super::{room, Effect, Message as AppMessage, Model};
 use crate::library::lrclib::{Answer, Found, Lookup, Question};
 use crate::library::{parse_lyrics, LibraryCommand, LibraryEvent};
@@ -299,7 +298,7 @@ fn answered(model: &mut Model, answer: Answer) -> Vec<Effect> {
     let stands = model.track(track).and_then(Question::of).as_ref() == Some(&question);
     if model.lyrics_lookup.enabled && stands {
         let lookup = Lookup::new(question, found, (model.clock)().utc_ms);
-        let finds = model.tabs.is_open(Kind::LyricFinder);
+        let finds = model.lyric_finder.has_index();
         let State { subject, visit, .. } = &mut model.lyrics_lookup;
         if let Some(subject) = subject
             && subject.track == track
@@ -489,10 +488,11 @@ mod tests {
     use tempfile::tempdir;
 
     use super::super::lyrics::{current_lyrics, Request};
-    use super::super::tabs::Message as TabMessage;
+    use super::super::tabs::{Kind, Message as TabMessage};
     use super::super::{lyric_finder, update as app_update, Listing};
     use super::*;
-    use crate::library::{test_track, Moment};
+    use crate::library::lyric_index::Command;
+    use crate::library::{test_track, LibraryEvent, Moment};
     use crate::platform::room::{test_invite, Entered, Event, Heard, Programme, Song};
 
     thread_local! {
@@ -513,8 +513,8 @@ mod tests {
             track
         };
         let mut app = Model::default();
-        let _ = app.set_tracks((1..=5).map(song).collect());
-        app.sync_listings();
+        let loaded = LibraryEvent::Loaded((1..=5).map(song).collect());
+        let _ = app_update(&mut app, AppMessage::LibraryEvent(loaded));
         app.lyrics_lookup.enabled = enabled;
         app.clock = || Moment {
             utc_ms: NOW_MS.get(),
@@ -874,7 +874,7 @@ mod tests {
         effects
             .iter()
             .filter_map(|effect| match effect {
-                Effect::LyricFinder(lyric_finder::Work::Found { track, words }) => {
+                Effect::LyricFinder(lyric_finder::Work::Tell(Command::Found { track, words })) => {
                     assert_eq!(Found::Words(words.clone()), self::words());
                     Some(*track)
                 }

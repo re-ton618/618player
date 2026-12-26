@@ -79,15 +79,20 @@ pub(crate) struct Hit {
 }
 
 /// What the thread is told.
-enum Input {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Command {
+    /// The songs there are: at first, and whenever the library is another.
     Songs(Vec<Song>),
+    /// Looks for the phrase in place of the one before; for none, nothing is
+    /// looked for any more, and nothing told.
     Search { search: u64, phrase: Option<Phrase> },
+    /// These words were found for the track, which had none.
     Found { track: i64, words: String },
 }
 
 /// The handle of the thread, which ends when this is dropped.
 pub(crate) struct LyricIndex {
-    inputs: Sender<Input>,
+    commands: Sender<Command>,
 }
 
 impl LyricIndex {
@@ -98,9 +103,9 @@ impl LyricIndex {
     }
 
     fn spawn_at(database: PathBuf, tell: impl FnMut(Told) -> bool + Send + 'static) -> Self {
-        let (inputs, told) = mpsc::channel();
+        let (commands, received) = mpsc::channel();
         let worker = Worker {
-            inputs: told,
+            commands: received,
             tell,
             listening: true,
             songs: Vec::new(),
@@ -120,28 +125,12 @@ impl LyricIndex {
         if let Err(error) = started {
             crate::platform::report_error(&format!("Lyrics thread failed to start: {error}"));
         }
-        Self { inputs }
+        Self { commands }
     }
 
-    /// The songs there are: at first, and whenever the library is another.
-    pub(crate) fn songs(&self, songs: Vec<Song>) {
-        self.send(Input::Songs(songs));
-    }
-
-    /// Looks for `phrase` in place of the one before; for none, nothing is
-    /// looked for any more, and nothing told.
-    pub(crate) fn search(&self, search: u64, phrase: Option<Phrase>) {
-        self.send(Input::Search { search, phrase });
-    }
-
-    /// These words were found for the track, which had none.
-    pub(crate) fn found(&self, track: i64, words: String) {
-        self.send(Input::Found { track, words });
-    }
-
-    fn send(&self, input: Input) {
+    pub(crate) fn send(&self, command: Command) {
         // It only goes away before this when it failed, and said so.
-        let _ = self.inputs.send(input);
+        let _ = self.commands.send(command);
     }
 }
 
@@ -150,6 +139,8 @@ struct Entry {
     song: Song,
     /// When the `.lrc` beside it was written, as its words were read.
     lrc: Option<i64>,
+    /// Whether its folder was looked through for that `.lrc` in this visit.
+    listed: bool,
     words: Words,
 }
 
@@ -183,7 +174,7 @@ struct Standing {
 }
 
 struct Worker<T> {
-    inputs: Receiver<Input>,
+    commands: Receiver<Command>,
     tell: T,
     /// Whether anybody still listens to what it tells.
     listening: bool,
@@ -205,19 +196,19 @@ impl<T: FnMut(Told) -> bool> Worker<T> {
     fn run(mut self, database: &Path) -> CacheResult<()> {
         let mut connection = cache::connect(database)?;
         while self.listening {
-            let input = if self.visit.is_none() && self.asked.is_none() {
-                self.inputs.recv().map_err(|RecvError| TryRecvError::Disconnected)
+            let command = if self.visit.is_none() && self.asked.is_none() {
+                self.commands.recv().map_err(|RecvError| TryRecvError::Disconnected)
             } else {
-                self.inputs.try_recv()
+                self.commands.try_recv()
             };
-            match input {
-                Ok(Input::Songs(songs)) => self.take(&mut connection, songs)?,
+            match command {
+                Ok(Command::Songs(songs)) => self.take(&mut connection, songs)?,
                 // Of several that wait the last counts.
-                Ok(Input::Search { search, phrase }) => {
+                Ok(Command::Search { search, phrase }) => {
                     self.standing = None;
                     self.asked = phrase.map(|phrase| (search, phrase));
                 }
-                Ok(Input::Found { track, words }) => self.found(track, &words),
+                Ok(Command::Found { track, words }) => self.found(track, &words),
                 Err(TryRecvError::Empty) => match self.asked.take() {
                     Some((search, phrase)) => self.answer(search, phrase),
                     None => self.go_on(&mut connection)?,
@@ -237,7 +228,9 @@ impl<T: FnMut(Told) -> bool> Worker<T> {
 
     /// Makes `songs` the songs there are. What is known of those that are as
     /// they were stays, and what is kept of the others' files as they are
-    /// now can be searched from here on.
+    /// now can be searched from here on. A folder is listed again only for
+    /// songs that are new, changed or still unread: the library is told
+    /// every few seconds while songs come in.
     fn take(&mut self, connection: &mut Connection, songs: Vec<Song>) -> CacheResult<()> {
         self.write(connection);
         let mut known: HashMap<i64, Entry> =
@@ -264,7 +257,7 @@ impl<T: FnMut(Told) -> bool> Worker<T> {
                         }
                         None => (None, Words::Unread),
                     };
-                    Entry { song, lrc, words }
+                    Entry { song, lrc, listed: false, words }
                 }
             };
             // One that had none may have been looked up since.
@@ -280,6 +273,9 @@ impl<T: FnMut(Told) -> bool> Worker<T> {
         self.songs.sort_by(|left, right| left.song.title_key.cmp(&right.song.title_key));
         let mut folders: HashMap<Option<&Path>, Vec<usize>> = HashMap::new();
         for (place, entry) in self.songs.iter().enumerate() {
+            if entry.listed && !matches!(entry.words, Words::Unread) {
+                continue;
+            }
             folders.entry(entry.song.path.parent()).or_default().push(place);
         }
         self.visit = Some(Visit {
@@ -338,6 +334,7 @@ impl<T: FnMut(Told) -> bool> Worker<T> {
         let lrcs = folder.and_then(|folder| lrcs(folder).ok());
         for &place in places {
             let entry = &mut self.songs[place];
+            entry.listed = lrcs.is_some();
             let lrc = match &lrcs {
                 Some(lrcs) => {
                     entry.song.path.file_stem().and_then(|name| lrcs.get(&loose(name))).copied()
@@ -621,7 +618,7 @@ mod tests {
                 }
                 tell.send(told).is_ok()
             });
-            opened.songs(self.songs.clone());
+            opened.send(Command::Songs(self.songs.clone()));
             *index = Some(opened);
         }
 
@@ -663,7 +660,7 @@ mod tests {
         }
 
         fn find(&self, typed: &str) -> Vec<Hit> {
-            self.to(|index| index.search(7, Phrase::of(typed)));
+            self.to(|index| index.send(Command::Search { search: 7, phrase: Phrase::of(typed) }));
             self.hits(7)
         }
 
@@ -764,21 +761,23 @@ mod tests {
         write_lrc(&finder.lrc(3), "Four lanterns", 1);
         finder.tag(4, "Five lanterns");
         finder.songs[4].modified_ns += 1;
-        for again in [false, true] {
-            if again {
-                finder.open();
-            } else {
-                // Told the songs again, an open tab does as a new visit.
-                finder.to(|index| index.songs(finder.songs.clone()));
-            }
-            assert_eq!(finder.read(), (if again { 0 } else { 4 }, 5, 0, vec![]));
+        // Told the songs again, an open tab looks at the one that is another,
+        // and through no folder for the rest.
+        finder.to(|index| index.send(Command::Songs(finder.songs.clone())));
+        assert_eq!(finder.read(), (1, 4, 1, vec![4]));
+        assert_eq!(sorted(finder.found("lantern")), [1, 2, 3, 5]);
+        for files in [3, 0] {
+            finder.open();
+            assert_eq!(finder.read(), (files, 5, 0, vec![]));
             assert_eq!(finder.found("candle"), [1]);
-            assert_eq!(finder.find("tags of a lantern")[0].track, 2);
+            assert_eq!(finder.found("tags of a lantern"), [2]);
             assert_eq!(sorted(finder.found("lantern")), [2, 3, 4, 5]);
         }
 
+        // Told them again before all folders were, it still looks at them.
         fs::remove_file(finder.lrc(0)).unwrap();
         finder.open();
+        finder.to(|index| index.send(Command::Songs(finder.songs.clone())));
         assert_eq!(finder.read(), (1, 4, 1, vec![1]));
         assert!(finder.found("candle").is_empty());
     }
@@ -814,7 +813,7 @@ mod tests {
         assert_eq!(finder.read(), (5, 0, 5, vec![2, 3, 5]));
         // Asked about since, it is not again.
         finder.look_up(4, question(5), Found::Instrumental, 0);
-        finder.to(|index| index.songs(finder.songs.clone()));
+        finder.to(|index| index.send(Command::Songs(finder.songs.clone())));
         assert_eq!(finder.read(), (0, 0, 5, vec![2, 3]));
     }
 
@@ -845,8 +844,8 @@ mod tests {
         }
         finder.open_and(|index| {
             let index = index.as_ref().unwrap();
-            index.search(1, Phrase::of("kettle"));
-            index.search(2, Phrase::of("clock"));
+            index.send(Command::Search { search: 1, phrase: Phrase::of("kettle") });
+            index.send(Command::Search { search: 2, phrase: Phrase::of("clock") });
         });
         // Of the two that waited the last is answered, one song later.
         assert_eq!(finder.told(), Told::Reading { read: 0, of: 200 });
@@ -887,8 +886,8 @@ mod tests {
         finder.read();
         assert_eq!(finder.found("garden"), [2]);
         finder.to(|index| {
-            index.found(3, "[00:09.00]The garden sleeps".to_owned());
-            index.found(99, "The garden of nobody".to_owned());
+            index.send(Command::Found { track: 3, words: "[00:09.00]The garden sleeps".to_owned() });
+            index.send(Command::Found { track: 99, words: "The garden of nobody".to_owned() });
         });
         let more = finder.hits(7);
         assert_eq!((tracks(&more), more[0].at_ms), (vec![3], Some(9_000)));
@@ -896,7 +895,8 @@ mod tests {
         // The library put them beside the song, and another song is gone.
         write_lrc(&finder.lrc(2), "[00:09.00]The garden sleeps", 1);
         finder.songs.remove(1);
-        finder.to(|index| index.songs(finder.songs.clone()));
+        finder.songs[1].modified_ns += 1;
+        finder.to(|index| index.send(Command::Songs(finder.songs.clone())));
         assert_eq!(finder.told(), Told::Reading { read: 0, of: 1 });
         assert_eq!(finder.told(), Told::Read { with: 1, without: 1, unasked: vec![1] });
         assert_eq!(finder.found("garden"), [3]);
@@ -911,8 +911,8 @@ mod tests {
         finder.read();
         assert_eq!(finder.found("garden"), [1, 2]);
         finder.to(|index| {
-            index.songs(finder.songs[1..].to_vec());
-            index.songs(finder.songs.clone());
+            index.send(Command::Songs(finder.songs[1..].to_vec()));
+            index.send(Command::Songs(finder.songs.clone()));
         });
         // The one that stayed is not.
         assert_eq!(tracks(&finder.hits(7)), [1]);
@@ -925,9 +925,9 @@ mod tests {
         finder.read();
         assert!(finder.found("garden").is_empty());
         finder.to(|index| {
-            index.search(8, None);
-            index.found(1, "The garden sleeps".to_owned());
-            index.songs(finder.songs.clone());
+            index.send(Command::Search { search: 8, phrase: None });
+            index.send(Command::Found { track: 1, words: "The garden sleeps".to_owned() });
+            index.send(Command::Songs(finder.songs.clone()));
         });
         assert_eq!(finder.told(), Told::Read { with: 1, without: 0, unasked: vec![] });
     }
