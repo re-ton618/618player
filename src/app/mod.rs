@@ -2142,6 +2142,8 @@ impl Model {
         self.deletion = deletion;
         self.volume_style = volume_style;
         self.mini.preferences = mini;
+        // The mini player's window reads them as it opens.
+        self.mini.gives_way();
         self.crossfade = crossfade;
         self.waveform = waveform;
         self.quality.shown = quality_box;
@@ -7670,6 +7672,7 @@ mod tests {
             folders: vec![PathBuf::from("/music"), PathBuf::from("/more music")],
             playlists: vec![smart("Here"), smart("Other")],
         };
+        let _ = update(&mut app, Message::Mini(mini::Message::Toggled));
         let effects = update(
             &mut app,
             Message::SettingsImported {
@@ -7679,6 +7682,7 @@ mod tests {
         );
         assert_eq!(app.theme_choice(), theme);
         assert_eq!(app.mini.preferences, mini);
+        assert!(!app.mini.shows());
         let added: Vec<_> = effects
             .iter()
             .filter_map(|effect| match effect {

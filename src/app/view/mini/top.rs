@@ -46,11 +46,8 @@ pub(super) fn head_width(text: TextSize) -> f32 {
 /// What plays and the cells that work it, over how far it is and the volume.
 pub(super) fn top() -> impl IntoElement {
     let store = store();
-    let text = store.select(|model| model.mini.preferences.text);
-    dynamic(move || head(store, text.get()).into_element())
-}
-
-fn head(store: Store, text: TextSize) -> View {
+    // As it was chosen before this window opened ([`super::root`]).
+    let text = store.peek(|model| model.mini.preferences.text);
     let border = move || theme().border;
     let icon_size = BAR_ICON_SIZE * text.scale();
     let line = move || view().flex_1().w_full().flex_row().border_b_1().border_color(border);
