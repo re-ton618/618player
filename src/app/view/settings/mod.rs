@@ -12,6 +12,7 @@ mod keybinds;
 mod library;
 mod listen_together;
 mod lists;
+mod mini;
 #[cfg(not(target_os = "android"))]
 mod mornye;
 #[cfg(not(target_os = "android"))]
@@ -23,7 +24,7 @@ use nsh_core::prelude::*;
 
 use crate::app::settings_tab::Category;
 use crate::app::store::{store, Store};
-use crate::app::Message;
+use crate::app::{Layout, Message};
 use crate::theme::CHROME_BORDER_WIDTH;
 use crate::ui::{named_page, scroll};
 
@@ -80,6 +81,7 @@ pub(in crate::app) fn category_page(store: Store, category: Category) -> View {
         Category::Albums => albums::page(store),
         Category::Artists => artists::page(store),
         Category::Appearance => appearance::page(store),
+        Category::MiniPlayer => mini::page(store),
         Category::Keybinds => keybinds::page(store),
         Category::About => about::page(store),
         Category::Debug => debug::page(),
@@ -101,7 +103,7 @@ fn categories(store: Store) -> View {
         .child(
             scroll().flex_1().min_h(px(0.0)).child(
                 view().w_full().children(
-                    Category::offered().map(|category| category_row(store, category)),
+                    Category::offered(Layout::Desktop).map(|category| category_row(store, category)),
                 ),
             ),
         )

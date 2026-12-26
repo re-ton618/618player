@@ -887,6 +887,7 @@ impl Store {
                 Effect::SaveDates(format) => super::dates::save(format),
                 Effect::SaveDeletion(mode) => super::deletion::save(mode),
                 Effect::SaveVolumeStyle(style) => super::volume_style::save(style),
+                Effect::SaveMiniPreferences(preferences) => super::mini::save(&preferences),
                 Effect::ListOutputDevices => self.list_output_devices(),
                 Effect::SaveOutputDevice(device) => super::output_device::save(device.as_ref()),
                 Effect::SaveLeveling(leveling) => super::leveling::save(leveling),

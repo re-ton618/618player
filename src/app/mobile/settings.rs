@@ -10,7 +10,7 @@ use crate::app::settings_tab::Category;
 use crate::app::store::{store, Store};
 use crate::app::tabs::Kind;
 use crate::app::view::category_page;
-use crate::app::Message;
+use crate::app::{Layout, Message};
 use crate::ui::scroll;
 
 const KIND: Kind = Kind::Settings;
@@ -45,7 +45,7 @@ fn index(store: Store, pages: Pages) -> impl IntoElement {
             .w_full()
             .role(AccessibilityRole::List)
             .label("Settings categories")
-            .children(Category::offered().map(row)),
+            .children(Category::offered(Layout::Mobile).map(row)),
     )
 }
 
