@@ -3,14 +3,16 @@
 //! line being sung can be followed; plain text is kept as its lines.
 
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{self, Write};
 use std::panic::catch_unwind;
 use std::path::Path;
 
 use lofty::config::ParseOptions;
-use lofty::file::{TaggedFile, TaggedFileExt};
+use lofty::file::TaggedFileExt;
 use lofty::probe::Probe;
 use lofty::tag::{ItemKey, Tag};
+
+use super::scanner::supports_embedded_metadata;
 
 /// The most lines of a track's lyrics that are read, and the most characters
 /// of one: a line that is longer goes on in the next. Lyrics come from
@@ -51,23 +53,27 @@ impl Lyrics {
 
 /// The lyrics of the file at `path`, or none when it has none.
 pub(crate) fn load(path: &Path) -> Result<Option<Lyrics>, String> {
-    if let Some((_, lyrics)) = beside(path) {
+    if let Some((_, lyrics)) = beside(path).ok().flatten() {
         return Ok(Some(lyrics));
     }
-    let file = read_tags(path)?;
-    Ok(tagged(file.tags(), usize::MAX).map(|(_, lyrics)| lyrics))
+    Ok(in_tags(path)?.map(|(_, lyrics)| lyrics))
 }
 
-/// The tags of the file at `path`, for [`tagged`]. A file its reader gives
-/// up on (a panic) is one that cannot be read.
-pub(super) fn read_tags(path: &Path) -> Result<TaggedFile, String> {
+/// The lyrics in the tags of the file at `path`, as they are written and as
+/// they read; none of a file whose tags no reader here takes. One its reader
+/// gives up on (a panic) is a file that cannot be read.
+pub(super) fn in_tags(path: &Path) -> Result<Option<(String, Lyrics)>, String> {
+    if !supports_embedded_metadata(path) {
+        return Ok(None);
+    }
     let options = ParseOptions::new()
         .read_cover_art(false)
         .read_properties(false);
     let read = || Probe::open(path)?.options(options).read();
-    catch_unwind(read)
+    let file = catch_unwind(read)
         .map_err(|_| "its tags cannot be read".to_owned())?
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    Ok(tagged(file.tags(), usize::MAX).map(|(written, lyrics)| (written.to_owned(), lyrics)))
 }
 
 /// The lyrics `tags` hold, as they are written and as they read: the first
@@ -84,22 +90,29 @@ pub(super) fn tagged(tags: &[Tag], most: usize) -> Option<(&str, Lyrics)> {
         .find_map(|written| Some((written, parse(written)?)))
 }
 
-/// What the `.lrc` beside the file at `path`, its name the file's own, says, as it is written and as
-/// it reads; none when there is none or it holds no lyrics.
-pub(super) fn beside(path: &Path) -> Option<(String, Lyrics)> {
-    ["lrc", "LRC"].into_iter().find_map(|extension| {
-        let bytes = std::fs::read(path.with_extension(extension)).ok()?;
+/// What the `.lrc` beside the file at `path` says, as it is written and as
+/// it reads. Its name is the file's own. None when there is none or it holds
+/// no lyrics.
+pub(super) fn beside(path: &Path) -> io::Result<Option<(String, Lyrics)>> {
+    for extension in ["lrc", "LRC"] {
+        let bytes = match std::fs::read(path.with_extension(extension)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
         let written = String::from_utf8_lossy(&bytes).into_owned();
-        let lyrics = parse(&written)?;
-        Some((written, lyrics))
-    })
+        if let Some(lyrics) = parse(&written) {
+            return Ok(Some((written, lyrics)));
+        }
+    }
+    Ok(None)
 }
 
 /// Writes `words` in an `.lrc` beside the song at `path`, and tells whether
 /// lyrics are there now: these, or ones that came meanwhile. No file that
 /// is there is written over, whatever it holds.
 pub(super) fn put_beside(path: &Path, words: &str) -> bool {
-    if beside(path).is_some() {
+    if beside(path).is_ok_and(|beside| beside.is_some()) {
         return true;
     }
     // A song that is gone has no file its words belong to.

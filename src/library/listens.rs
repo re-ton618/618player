@@ -68,7 +68,7 @@ pub(crate) enum ListenEnd {
 }
 
 impl ListenEnd {
-    pub(super) fn code(self) -> i64 {
+    pub(crate) fn code(self) -> i64 {
         match self {
             Self::Finished => 1,
             Self::Skipped => 2,
@@ -76,7 +76,7 @@ impl ListenEnd {
         }
     }
 
-    pub(super) fn from_code(code: i64) -> Option<Self> {
+    pub(crate) fn from_code(code: i64) -> Option<Self> {
         match code {
             1 => Some(Self::Finished),
             2 => Some(Self::Skipped),

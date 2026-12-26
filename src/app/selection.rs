@@ -62,7 +62,7 @@ impl Place {
     }
 
     /// The list the tab of `kind` shows; none for a tab of anything else.
-    fn of(kind: Kind) -> Option<Self> {
+    pub(super) fn of(kind: Kind) -> Option<Self> {
         if kind == Kind::Queue {
             return Some(Self::Queue);
         }
