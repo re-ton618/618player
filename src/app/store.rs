@@ -549,7 +549,7 @@ impl Store {
     pub(crate) fn bind_window(&self) {
         let store = *self;
         // The window that is open comes to the front by itself
-        // ([`super::root`]).
+        // ([`super::watch_window`]).
         desktop::on_reopen(move || {
             store.dispatch(Message::Leaving(leaving::Message::Launched));
             store.window_open.set(true);
