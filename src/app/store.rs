@@ -83,6 +83,9 @@ pub(crate) struct Store {
     /// for anything until the app closes, and what it tells comes by.
     sync: Stored<Option<crate::platform::sync::Link>>,
     sync_events: Stored<UnboundedSender<crate::platform::sync::Event>>,
+    /// The lyrics the Lyric Finder searches, while its tab is open.
+    #[allow(dead_code)]
+    lyric_index: Stored<Option<library::lyric_index::LyricIndex>>,
     /// The covers the lists show beside their tracks.
     thumbnails: Thumbnails,
     /// The covers of the Albums tab's tiles.
@@ -147,6 +150,7 @@ impl Store {
             friends: stored(friends),
             sync: stored(None),
             sync_events: stored(sync_events),
+            lyric_index: stored(None),
             thumbnails: Thumbnails::new(Limits::ROWS),
             album_covers: Thumbnails::new(Limits::TILES),
             waveforms: Waveforms::new(),
@@ -617,6 +621,7 @@ impl Store {
                     self.load_lyrics(path, request_id);
                 }
                 Effect::LyricsLookup(work) => super::lyrics_lookup::carry_out(*self, work),
+                Effect::LyricFinder(work) => self.work_on_lyrics(work),
                 Effect::MusicBrainz(work) => super::musicbrainz::carry_out(*self, work),
                 Effect::ScrollToTop(listing) => {
                     self.list(listing).scroll_to_offset(px(0.0), false);
@@ -1138,6 +1143,12 @@ impl Store {
                 });
             }
         }
+    }
+
+    /// Hands `_work` to the Lyric Finder's index, which starts with the
+    /// first of it.
+    fn work_on_lyrics(&self, _work: super::lyric_finder::Work) {
+        todo!()
     }
 
     /// Reads the artwork embedded in the file at `path` off the UI thread,

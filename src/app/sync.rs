@@ -45,7 +45,7 @@ use crate::library::compare::playlists::Listed;
 use crate::library::compare::{Entry, Item, MOST_SONGS};
 use crate::library::smart::Kept;
 use crate::library::compare::opinions::{Change, Tally};
-use crate::library::{Catalog, Folder, LibraryCommand, MetadataState, Opinion, Track};
+use crate::library::{Catalog, Folder, LibraryCommand, Listen, MetadataState, Opinion, Track};
 use crate::platform::sync::{
     parts, CodeOver, Command, Device, DeviceId, Event, Failure, Link, Outgoing, Step, Way,
 };
@@ -489,11 +489,11 @@ fn read(model: &mut Model, rescans: bool) -> Vec<Effect> {
         return Vec::new();
     };
     run.reads = Some(ticket);
-    vec![Effect::Library(LibraryCommand::Settle { ticket, rescans })]
+    vec![Effect::Library(LibraryCommand::Settle { ticket, rescans, listens: false })]
 }
 
 /// The library is read as it is: whatever of the sync waited for that goes on.
-pub(super) fn settled(model: &mut Model, ticket: u64) -> Vec<Effect> {
+pub(super) fn settled(model: &mut Model, ticket: u64, _listens: Vec<Listen>) -> Vec<Effect> {
     let Some(run) = model.sync.run.as_mut().filter(|run| run.reads == Some(ticket)) else {
         return Vec::new();
     };

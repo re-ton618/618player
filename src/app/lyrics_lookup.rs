@@ -102,6 +102,43 @@ enum Known {
     Told(Option<Lookup>),
 }
 
+/// Why nothing is asked for a while though there are songs to ask about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Rests {
+    /// LRCLIB asks for a break.
+    #[allow(dead_code)]
+    Asked,
+    /// It could not be reached, or gave no answer to go by.
+    #[allow(dead_code)]
+    Unreached,
+}
+
+/// How far looking up the songs of the whole library is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) struct Going {
+    /// The songs that were asked about since the tab was opened, and those
+    /// and the ones that are left.
+    pub(super) asked: usize,
+    pub(super) of: usize,
+    pub(super) rests: Option<Rests>,
+}
+
+#[allow(dead_code)]
+impl State {
+    /// These songs without lyrics are to be asked about too, behind the one
+    /// that plays, in place of those that were; none once the Lyric Finder
+    /// is closed.
+    pub(super) fn ask_about(&mut self, _songs: Vec<i64>) {
+        todo!()
+    }
+
+    /// How far that is; none with nothing left to ask, or the lookup off.
+    pub(super) fn going(&self) -> Option<Going> {
+        todo!()
+    }
+}
+
 impl State {
     /// As the user left it.
     pub(super) fn restored() -> Self {

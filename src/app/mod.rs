@@ -22,6 +22,8 @@ mod links;
 mod listening;
 mod listing;
 mod lists;
+#[allow(dead_code)]
+mod lyric_finder;
 mod lyrics;
 mod lyrics_lookup;
 mod media_session;
@@ -247,6 +249,9 @@ pub(crate) struct Model {
     /// Looking them up online for a track that has none (the Settings
     /// tab turns it on).
     lyrics_lookup: lyrics_lookup::State,
+    /// What the Lyric Finder tab shows.
+    #[allow(dead_code)]
+    lyric_finder: lyric_finder::State,
     /// What the Stats tab shows.
     stats: stats_tab::State,
     /// The songs the library has more than one file of, and what is
@@ -337,6 +342,7 @@ impl Default for Model {
             genres: genres::State::default(),
             lyrics: lyrics::State::default(),
             lyrics_lookup: lyrics_lookup::State::default(),
+            lyric_finder: lyric_finder::State::default(),
             stats: stats_tab::State::default(),
             duplicates: duplicates::State::default(),
             sync: sync::State::default(),
@@ -689,6 +695,9 @@ enum Message {
     /// Looking up lyrics was turned on or off (the Settings tab), or what
     /// it asked for came back.
     LyricsLookup(lyrics_lookup::Message),
+    /// The Lyric Finder tab was used, or its index told something.
+    #[allow(dead_code)]
+    LyricFinder(lyric_finder::Message),
     /// Every setting is to be backed up to a file the user chooses.
     BackUpPressed,
     /// A backup the user chooses is to be taken up.
@@ -757,6 +766,9 @@ enum Effect {
     LoadLyrics(lyrics::Request),
     /// What looking up lyrics asks for.
     LyricsLookup(lyrics_lookup::Work),
+    /// What the Lyric Finder asks of its index.
+    #[allow(dead_code)]
+    LyricFinder(lyric_finder::Work),
     /// What looking a song or an album up asks for.
     MusicBrainz(musicbrainz::Work),
     ScrollToTop(Listing),
@@ -1099,6 +1111,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     effects.extend(leveling::sync(model));
     effects.extend(model.sync_playlist_artwork());
     effects.extend(model.sync_lyrics());
+    effects.extend(lyric_finder::sync(model));
     effects.extend(lyrics_lookup::sync(model));
     effects.extend(model.sync_mornye());
     effects.extend(room::sync(model));
@@ -1132,7 +1145,7 @@ impl Model {
                     return effects;
                 }
                 LibraryEvent::Opinions(told) => opinions::take(self, &told),
-                LibraryEvent::Settled(ticket) => return sync::settled(self, ticket),
+                LibraryEvent::Settled { ticket, listens } => return sync::settled(self, ticket, listens),
                 LibraryEvent::Folders(folders) => {
                     self.folders = folders;
                     self.reads_folders = true;
@@ -1935,6 +1948,7 @@ impl Model {
             Message::Sync(message) => return sync::update(self, message),
             Message::Opinions(message) => return opinions::update(self, message),
             Message::LyricsLookup(message) => return lyrics_lookup::update(self, message),
+            Message::LyricFinder(message) => return lyric_finder::update(self, message),
             Message::TagEditor(message) => return tag_editor::update(self, message),
             Message::Leaving(message) => return leaving::update(self, message),
             Message::MusicBrainz(message) => return musicbrainz::update(self, message),
