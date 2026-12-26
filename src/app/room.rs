@@ -4460,7 +4460,7 @@ pub(super) fn library_track(model: &Model) -> Option<i64> {
     }
     showing(model)?;
     let copy = model.room.hearing()?.playing()?;
-    copy.own.filter(|_| copy.whose.mine().is_some())
+    copy.own.filter(|&id| copy.whose.mine().is_some() && model.playable(id).is_some())
 }
 
 /// After any message: has whoever's rows moved take no yes for a moment. All

@@ -158,7 +158,6 @@ pub(crate) enum LibraryCommand {
     /// here as well: one that is known already as far as more of it was
     /// heard. The tracks whose plays changed are told as
     /// [`LibraryEvent::Changed`].
-    #[allow(dead_code)]
     MergeListens(Vec<Listen>),
     /// Keeps what the user said of these tracks, each of the two (a
     /// favourite, the rating) where it is the later word.

@@ -463,10 +463,7 @@ fn covered(model: &Model) -> bool {
 /// Whether an album or the like is open over the window: the edited song
 /// may have been opened from it, and the notice is over that then.
 pub(super) fn under_panel(model: &Model) -> bool {
-    model.albums.opened().is_some()
-        || model.artists.opened().is_some()
-        || model.genres.opened().is_some()
-        || model.mixes.opened().is_some()
+    super::selection::over_the_window(model).is_some()
 }
 
 /// What the notice says, while there is one.
