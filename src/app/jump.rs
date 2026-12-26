@@ -10,8 +10,12 @@ use crate::library::Search;
 /// Shows the song that plays in the list in front, or in the Library where
 /// that list does not have it. A search that hides it is cleared, and what
 /// is open over the window closes when it would hide the Library. Nothing
-/// happens while nothing plays, or a song this library does not have.
+/// happens while nothing plays, or a song this library does not have, nor in
+/// a mini player without its list.
 pub(super) fn to_playing(model: &mut Model) -> Vec<Effect> {
+    if model.mini.shows() && !model.mini.preferences.list {
+        return Vec::new();
+    }
     let playing = room::library_track(model);
     let Some((id, song)) = playing.and_then(|id| Some((id, model.playable(id)?))) else {
         return Vec::new();
@@ -306,6 +310,12 @@ mod tests {
                 assert_eq!(effects, [Effect::ScrollToRow(Listing::Library, row)]);
             }
         }
+        // Without the list there is nothing to show it in.
+        search(&mut app, "no such song");
+        let _ = update(&mut app, Message::Mini(mini::Message::ListChosen(false)));
+        assert!(jump(&mut app).is_empty());
+        assert_eq!(app.search_query, "no such song");
+
         assert!(app.albums.opened().is_some());
         assert_eq!(app.tabs.in_front(), Some(Kind::Queue));
         assert_eq!(app.queue.made(), made);
