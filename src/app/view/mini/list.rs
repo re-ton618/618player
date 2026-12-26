@@ -12,7 +12,6 @@ use crate::app::view::track_list::{listed, noticed, track_row};
 use crate::app::view::track_rows::Layout;
 
 /// The least the mini player is wide with what the user has its rows tell.
-#[allow(dead_code)]
 pub(super) fn least_width(preferences: &Preferences, dates: dates::Format) -> f32 {
     let row = Layout::mini(preferences, dates).least_width().ceil();
     row.max(head_width(preferences.text))
