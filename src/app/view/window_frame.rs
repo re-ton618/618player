@@ -19,6 +19,11 @@ pub(super) fn resize_edges() -> [View; 8] {
     .map(edge)
 }
 
+/// Those at its sides alone, for a window that is as tall as it can be.
+pub(super) fn side_edges() -> [View; 2] {
+    [ResizeEdge::Left, ResizeEdge::Right].map(edge)
+}
+
 fn edge(edge: ResizeEdge) -> View {
     let handle = px(RESIZE_HANDLE_SIZE);
     let zero = px(0.0);
