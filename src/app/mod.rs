@@ -23,7 +23,6 @@ mod links;
 mod listening;
 mod listing;
 mod lists;
-#[allow(dead_code)]
 mod lyric_finder;
 mod lyrics;
 mod lyrics_lookup;
@@ -100,6 +99,8 @@ pub(crate) fn root() -> impl nsh_core::prelude::IntoElement {
         Layout::Mobile => mobile::root().into_element(),
     }
 }
+
+pub(crate) use view::mini::attributes as mini_attributes;
 
 /// The content of the mini player's window.
 pub(crate) fn mini_root() -> impl nsh_core::prelude::IntoElement {
@@ -734,7 +735,6 @@ enum Message {
     /// it asked for came back.
     LyricsLookup(lyrics_lookup::Message),
     /// The Lyric Finder tab was used, or its index told something.
-    #[allow(dead_code)]
     LyricFinder(lyric_finder::Message),
     /// Every setting is to be backed up to a file the user chooses.
     BackUpPressed,
@@ -780,11 +780,12 @@ enum Message {
     /// The tag editor was asked for or used, or what it asked for came
     /// back.
     TagEditor(tag_editor::Message),
+    Leaving(leaving::Message),
+    /// The mini player is to come or to go, or something of it was chosen in
+    /// Settings.
+    Mini(mini::Message),
     /// A song or an album is to be looked up on MusicBrainz, or what that
     /// asked for came back.
-    Leaving(leaving::Message),
-    /// The mini player is to come or to go.
-    Mini(mini::Message),
     MusicBrainz(musicbrainz::Message),
     TagSaves(tag_saves::Message),
     /// The system opened the app with a link.
@@ -993,6 +994,8 @@ enum Effect {
     SaveDeletion(deletion::Mode),
     /// Keeps how the volume is shown for the next launch.
     SaveVolumeStyle(volume_style::Style),
+    /// Keeps what was chosen of the mini player for the next launch.
+    SaveMiniPreferences(mini::Preferences),
     /// Looks for the output devices there are; they come back as
     /// [`output_device::Message::Listed`].
     ListOutputDevices,
@@ -2110,6 +2113,7 @@ impl Model {
             dates,
             deletion,
             volume_style,
+            mini,
             waveform,
             quality_box,
             equalizer,
@@ -2135,6 +2139,7 @@ impl Model {
         self.dates = dates;
         self.deletion = deletion;
         self.volume_style = volume_style;
+        self.mini.preferences = mini;
         self.crossfade = crossfade;
         self.waveform = waveform;
         self.quality.shown = quality_box;
@@ -2219,6 +2224,7 @@ impl Model {
             dates: dates::saved(),
             deletion: deletion::saved(),
             volume_style: volume_style::saved(),
+            mini: mini::State::restored(),
             crossfade: crossfade::saved(),
             sync: sync::State::restored(),
             output_device: output_device::State::restored(),
@@ -7636,6 +7642,10 @@ mod tests {
             id: crate::theme::Id::Nord,
             adaptive: true,
         };
+        let mini = mini::Preferences {
+            covers: true,
+            ..mini::Preferences::default()
+        };
         let restored = backup::Restored {
             theme,
             discord_presence: app.discord_presence,
@@ -7643,6 +7653,7 @@ mod tests {
             dates: dates::Format::default(),
             deletion: deletion::Mode::default(),
             volume_style: volume_style::Style::default(),
+            mini: mini.clone(),
             waveform: true,
             quality_box: false,
             equalizer: equalizer::State::default(),
@@ -7664,6 +7675,7 @@ mod tests {
             },
         );
         assert_eq!(app.theme_choice(), theme);
+        assert_eq!(app.mini.preferences, mini);
         let added: Vec<_> = effects
             .iter()
             .filter_map(|effect| match effect {

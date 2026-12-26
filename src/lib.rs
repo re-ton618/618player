@@ -60,7 +60,7 @@ fn mini_window(store: app::Store) -> impl IntoElement {
         .title(settings::MINI_TITLE)
         .default_size(settings::mini_default_size())
         .restore_bounds(true)
-        .attributes(settings::mini_attributes())
+        .attributes(app::mini_attributes(store))
         // Closed, it closes the app, as the main window does.
         .on_close_press(move |_| store.window_closing(false))
         .open(store.mini_open())

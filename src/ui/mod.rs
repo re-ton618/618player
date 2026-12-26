@@ -47,11 +47,11 @@ pub(crate) use menus::{
     menu_submenu_showing, row_text_size as menu_text_size, subject_menu, MenuRows, SHOW_IN_FOLDER,
 };
 pub(crate) use panel::{kept_panel, window_panel, window_view, PanelFit};
-pub(crate) use progress::{progress_fill, progress_line};
+pub(crate) use progress::{progress_fill, progress_line, share_bar};
 pub(crate) use question::{ask, asking, questions, tell, Question};
 pub(crate) use rows::{
-    accent_button, asked_row, button, choice, choices_row, field, label_column_row, section_title,
-    select_once_open, select_text, wrap, Field,
+    accent_button, asked_row, button, choice, choices_row, field, field_at, label_column_row,
+    section_title, select_once_open, select_text, wrap, wrapped_row, Field,
     LABEL_COLUMN_WIDTH, named_page, ROW_HEIGHT,
 };
 pub(crate) use scrollbar::use_app_scrollbars;

@@ -557,7 +557,7 @@ impl Store {
     pub(crate) fn bind_window(&self) {
         let store = *self;
         // The window that is open comes to the front by itself
-        // ([`super::root`]).
+        // ([`super::watch_window`]).
         desktop::on_reopen(move || {
             store.dispatch(Message::Leaving(leaving::Message::Launched));
             store.window_open.set(true);
@@ -907,6 +907,7 @@ impl Store {
                 Effect::SaveDates(format) => super::dates::save(format),
                 Effect::SaveDeletion(mode) => super::deletion::save(mode),
                 Effect::SaveVolumeStyle(style) => super::volume_style::save(style),
+                Effect::SaveMiniPreferences(preferences) => super::mini::save(&preferences),
                 Effect::ListOutputDevices => self.list_output_devices(),
                 Effect::SaveOutputDevice(device) => super::output_device::save(device.as_ref()),
                 Effect::SaveLeveling(leveling) => super::leveling::save(leveling),
@@ -1179,8 +1180,8 @@ impl Store {
         }
     }
 
-    /// Hands `work` to the Lyric Finder's index, which the first word of the
-    /// songs starts. What it tells comes back until it ends.
+    /// Hands `work` to the Lyric Finder's index, which the first word to it
+    /// starts. What it tells comes back until it ends.
     fn work_on_lyrics(&self, work: super::lyric_finder::Work) {
         use super::lyric_finder::{Message as FinderMessage, Work};
 
@@ -1194,12 +1195,9 @@ impl Store {
             });
             library::lyric_index::LyricIndex::spawn(move |told| events.send(told).is_ok())
         };
-        self.lyric_index.with(|there| match (work, there) {
-            (Work::Songs(songs), there) => there.get_or_insert_with(start).songs(songs),
-            (Work::Search { search, phrase }, Some(index)) => index.search(search, phrase),
-            (Work::Found { track, words }, Some(index)) => index.found(track, words),
-            (Work::Close, there) => *there = None,
-            (Work::Search { .. } | Work::Found { .. }, None) => {}
+        self.lyric_index.with(|index| match work {
+            Work::Tell(command) => index.get_or_insert_with(start).send(command),
+            Work::Close => *index = None,
         });
     }
 

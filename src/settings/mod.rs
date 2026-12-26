@@ -1,4 +1,4 @@
-use nsh_core::desktop::WindowAttributes;
+use nsh_core::desktop::{WindowAttributes, WindowLevel};
 #[cfg(not(target_os = "macos"))]
 use nsh_core::desktop::WindowFrameStyle;
 #[cfg(target_os = "macos")]
@@ -16,6 +16,9 @@ pub const APP_ID: &str = "com.player618.app";
 pub const DEFAULT_SIZE: (i32, i32) = (1280, 800);
 const MIN_SIZE: (f32, f32) = (840.0, 520.0);
 pub(crate) const MINI_TITLE: &str = "618 Player Mini";
+/// Wider than any display: a window with a greatest height needs a greatest
+/// width beside it.
+const WIDEST: f32 = 32_767.0;
 /// The top bar's place in the window (`app::view`): the window's padding
 /// from its top left corner, and its height.
 #[cfg(target_os = "macos")]
@@ -33,23 +36,33 @@ const TRAFFIC_LIGHTS_SPAN: f32 = 54.0;
 #[cfg(target_os = "macos")]
 const TRAFFIC_LIGHT_HEIGHT: f32 = 16.0;
 
-/// The main window's.
+/// The attributes of the main window.
 pub(crate) fn window_attributes() -> WindowAttributes {
     // The phone's views, tried at the desk, fit a window as small as one.
     let desktop = crate::app::Layout::current() == crate::app::Layout::Desktop;
     attributes(desktop.then(|| size(px(MIN_SIZE.0), px(MIN_SIZE.1))))
 }
 
-/// The mini player's window's.
-pub(crate) fn mini_attributes() -> WindowAttributes {
-    attributes(Some(mini_min_size()))
+/// The attributes of the mini player's window: no narrower or lower than
+/// `least`, no taller than `tallest` where that is given, and never as large
+/// as the display.
+pub(crate) fn mini_attributes(
+    least: Size<Points>,
+    tallest: Option<Points>,
+    level: WindowLevel,
+) -> WindowAttributes {
+    let mut attributes = attributes(Some(least));
+    attributes.max_size = Some(tallest.map(|height| size(px(WIDEST), height)));
+    attributes.maximizable = Some(false);
+    attributes.level = Some(level);
+    attributes
 }
 
-/// The app's windows. On Windows and Linux it is frameless, as the app draws
-/// its own title bar, window buttons and resize edges. On macOS a borderless
-/// window can be neither minimized nor put in full screen, so it keeps the
-/// system frame with its title bar hidden: the app draws the bar around the
-/// system's traffic lights, and the system resizes the window.
+/// What both windows have. On Windows and Linux they are frameless, as the
+/// app draws its own title bar, window buttons and resize edges. On macOS a
+/// borderless window can be neither minimized nor put in full screen, so they
+/// keep the system frame with its title bar hidden: the app draws the bar
+/// around the system's traffic lights, and the system resizes the window.
 fn attributes(min_size: Option<Size<Points>>) -> WindowAttributes {
     let mut attributes = WindowAttributes::default();
     #[cfg(target_os = "macos")]
@@ -74,11 +87,6 @@ fn attributes(min_size: Option<Size<Points>>) -> WindowAttributes {
 
 pub(crate) fn default_size() -> Size<Points> {
     size(px(DEFAULT_SIZE.0 as f32), px(DEFAULT_SIZE.1 as f32))
-}
-
-/// The least the mini player is wide and tall.
-fn mini_min_size() -> Size<Points> {
-    size(px(360.0), px(120.0))
 }
 
 /// The mini player's size the first time it opens.

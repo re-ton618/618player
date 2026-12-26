@@ -234,12 +234,22 @@ fn explained_row(
 ) -> View {
     match Layout::current() {
         Layout::Desktop => named_row(name, help).children(cells.into_iter().collect::<Vec<_>>()),
-        // The first line's edge is the line of what is over the row.
-        Layout::Mobile => wrapped(name, help, cells)
-            .mt(px(-CHROME_BORDER_WIDTH))
-            .border_b_1()
-            .border_color(move || theme().border),
+        Layout::Mobile => wrapped_row(name, help, cells),
     }
+}
+
+/// A [`choices_row`] with more cells than a narrow pane has room for: they
+/// [`wrap`] in either layout.
+pub(crate) fn wrapped_row(
+    name: &'static str,
+    help: Option<&'static str>,
+    cells: impl IntoIterator<Item = ButtonElement>,
+) -> View {
+    // The first line's edge is the line of what is over the row.
+    wrapped(name, help, cells)
+        .mt(px(-CHROME_BORDER_WIDTH))
+        .border_b_1()
+        .border_color(move || theme().border)
 }
 
 /// A name and the `cells` that choose for it, on as many lines as they
@@ -306,8 +316,19 @@ pub(crate) fn field<P: IntoReactive<String>>(
     on_change: impl Fn(&str) + 'static,
     on_submit: impl Fn() + 'static,
 ) -> View {
+    field_at(element_ref(), of, on_change, on_submit)
+}
+
+/// A [`field`] that its caller may give the focus, as `at`.
+pub(crate) fn field_at<P: IntoReactive<String>>(
+    at: ElementRef,
+    of: Field<P>,
+    on_change: impl Fn(&str) + 'static,
+    on_submit: impl Fn() + 'static,
+) -> View {
     let typed = of.typed;
     let input = nsh_base::input()
+        .element_ref(&at)
         .value(typed)
         .on_change(move |text: &str| {
             typed.set(text.to_owned());
