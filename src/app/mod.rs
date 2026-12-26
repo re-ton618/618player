@@ -1823,10 +1823,12 @@ impl Model {
                 self.playlists.art_loaded(request_id, result);
             }
             Message::AlbumPressed(album) => {
-                if self.albums.open(album) {
-                    self.mark_stale(Listing::Album);
-                }
+                let another = self.albums.open(album);
                 self.raise(Listing::Album);
+                if another {
+                    self.mark_stale(Listing::Album);
+                    return vec![Effect::ScrollToTop(Listing::Album)];
+                }
             }
             Message::AlbumClosed => {
                 if self.albums.close() {

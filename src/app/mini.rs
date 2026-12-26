@@ -386,7 +386,9 @@ mod tests {
     fn a_page_that_was_open_stays_behind_the_mini_player_until_it_is_gone_to_again() {
         let mut app = in_mini();
         let blue = AppMessage::AlbumPressed(app.tracks[0].album_identity().to_owned().into());
-        let _ = update_app(&mut app, blue.clone());
+        let effects = update_app(&mut app, blue.clone());
+        // The page may have been another album's, scrolled down.
+        assert!(effects.contains(&Effect::ScrollToTop(Listing::Album)));
         let _ = send(&mut app, Message::Toggled);
         assert!(app.mini.shows() && app.albums.opened().is_some());
         let _ = update_app(&mut app, blue);
@@ -441,9 +443,17 @@ mod tests {
         invite.pop();
         invite.push('1');
         let link = links::JoinLink::new(Invite::read(&invite).unwrap(), "Bo");
-        let _ = update_app(&mut app, AppMessage::Links(links::Message::Opened(Ok(link))));
+        let effects = update_app(&mut app, AppMessage::Links(links::Message::Opened(Ok(link))));
         assert!(app.links.asked().is_some());
         assert!(app.mini.shows());
+        // What comes of joining is told in the full window.
+        for effect in effects {
+            if let Effect::ReadyLink { turn, .. } = effect {
+                let _ = update_app(&mut app, AppMessage::Links(links::Message::Ready(turn)));
+            }
+        }
+        let _ = update_app(&mut app, AppMessage::Links(links::Message::JoinPressed));
+        assert!(!app.mini.shows());
     }
 
     #[test]
