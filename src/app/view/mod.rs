@@ -8,6 +8,7 @@ mod equalizer;
 mod folders;
 mod format;
 mod lyric_finder;
+pub(super) mod mini;
 mod mixes;
 mod mornye;
 mod musicbrainz;
@@ -76,7 +77,7 @@ pub(super) use song_information::{
 pub(super) use top_bar::room_cell;
 pub(super) use track_list::{folder_list, track_list};
 pub(super) use track_rows::LARGE_TEXT;
-pub(super) use track_menu::{favourite, go_to, rating};
+pub(super) use track_menu::{favourite, go_to, rating, SHOW_IN_LIBRARY};
 pub(super) use workspace::content;
 
 use nsh_base::theme;

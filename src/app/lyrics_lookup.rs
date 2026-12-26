@@ -103,6 +103,10 @@ struct Subject {
     /// The library changed since: its tags may have.
     stale: bool,
     known: Known,
+    /// There was no answer about it. It has no turn before the Lyric
+    /// Finder's songs then: LRCLIB may fail at this song alone, which is
+    /// not to keep it from them.
+    failed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -144,33 +148,6 @@ pub(super) struct Going {
 }
 
 impl State {
-    /// These songs without lyrics are to be asked about too, behind the one
-    /// that plays, in place of those that were; none once the Lyric Finder
-    /// is closed.
-    pub(super) fn ask_about(&mut self, mut songs: Vec<i64>) {
-        if songs.is_empty() {
-            self.visit = Visit::default();
-            return;
-        }
-        songs.retain(|track| !self.visit.answered.contains(track));
-        self.visit.waiting = songs.into();
-    }
-
-    /// How far that is; none with nothing left to ask, or the lookup off.
-    pub(super) fn going(&self) -> Option<Going> {
-        let Visit { waiting, asked, .. } = &self.visit;
-        (self.enabled && !waiting.is_empty()).then(|| Going {
-            asked: *asked,
-            of: asked + waiting.len(),
-            rests: match self.phase {
-                Phase::Resting(rests) => rests,
-                Phase::Idle | Phase::Asking { .. } => None,
-            },
-        })
-    }
-}
-
-impl State {
     /// As the user left it.
     pub(super) fn restored() -> Self {
         Self {
@@ -181,6 +158,34 @@ impl State {
 
     pub(super) fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// These songs without lyrics are to be asked about too, behind the one
+    /// that plays, in place of those that were. What was asked about since
+    /// the Lyric Finder was opened stays counted.
+    pub(super) fn ask_about(&mut self, mut songs: Vec<i64>) {
+        songs.retain(|track| !self.visit.answered.contains(track));
+        self.visit.waiting = songs.into();
+    }
+
+    /// The Lyric Finder was closed: none but the song that plays is asked
+    /// about, and the next visit counts from its own start.
+    pub(super) fn closed(&mut self) {
+        self.visit = Visit::default();
+    }
+
+    /// How far asking about the finder's songs is; none with nothing left
+    /// to ask, or the lookup off.
+    pub(super) fn going(&self) -> Option<Going> {
+        let Visit { waiting, asked, .. } = &self.visit;
+        (self.enabled && !waiting.is_empty()).then(|| Going {
+            asked: *asked,
+            of: asked + waiting.len(),
+            rests: match self.phase {
+                Phase::Resting(rests) => rests,
+                Phase::Idle | Phase::Asking { .. } => None,
+            },
+        })
     }
 
     /// What is known of the lyrics of `track`, whose file has none.
@@ -277,12 +282,17 @@ fn answered(model: &mut Model, answer: Answer) -> Vec<Effect> {
     let Phase::Asking { track, question } = phase else {
         return effects;
     };
-    let waiting = &mut state.visit.waiting;
     let Some(found) = found else {
-        // It goes behind the others: LRCLIB may fail at this song alone,
-        // which is not to keep it from them.
-        if rests == Some(Rests::Unreached) && waiting.front() == Some(&track) {
-            waiting.rotate_left(1);
+        // It goes behind the others, as [`Subject::failed`] says.
+        if rests == Some(Rests::Unreached) {
+            if state.visit.waiting.front() == Some(&track) {
+                state.visit.waiting.rotate_left(1);
+            }
+            if let Some(subject) = &mut state.subject
+                && subject.track == track
+            {
+                subject.failed = true;
+            }
         }
         return effects;
     };
@@ -360,6 +370,7 @@ fn sync_current(model: &mut Model) -> Option<Effect> {
                     question,
                     stale: false,
                     known: Known::Awaited,
+                    failed: false,
                 });
                 model.lyrics.set_found(None);
                 return Some(Effect::Library(LibraryCommand::FindLyricsLookup(id)));
@@ -383,6 +394,7 @@ fn sync_current(model: &mut Model) -> Option<Effect> {
     }
     if !state.enabled
         || state.phase != Phase::Idle
+        || (subject.failed && !state.visit.waiting.is_empty())
         || model.playback.transport() != Transport::Playing
         || room::showing(model).is_some()
         || (subject.lookup()).is_some_and(|lookup| lookup.holds((model.clock)().utc_ms))
@@ -973,6 +985,19 @@ mod tests {
     }
 
     #[test]
+    fn a_song_that_plays_without_an_answer_does_not_hold_up_the_finders() {
+        let mut app = app(true);
+        assert_eq!(asked(&play(&mut app, 4, None)), [&question(&app, 4)]);
+        assert!(asked(&visit(&mut app, &[2, 3])).is_empty());
+        let _ = fail(&mut app);
+        for id in [2, 3] {
+            assert_eq!(asked(&send(&mut app, Message::Rested)), [&question(&app, id)]);
+            let _ = answer(&mut app, Found::Nothing);
+        }
+        assert_eq!(asked(&send(&mut app, Message::Rested)), [&question(&app, 4)]);
+    }
+
+    #[test]
     fn turned_off_half_way_nothing_more_is_asked_and_turned_on_it_goes_on() {
         let mut app = app(true);
         let _ = visit(&mut app, &[2, 3, 4]);
@@ -1009,6 +1034,13 @@ mod tests {
         assert_eq!(going(&app), Some((3, 5)));
         let _ = answer(&mut app, Found::Nothing);
         assert_eq!(asked(&send(&mut app, Message::Rested)), [&question(&app, 1)]);
+
+        // Nothing was left for a while, with the tab open.
+        let _ = answer(&mut app, Found::Nothing);
+        let _ = visit(&mut app, &[]);
+        assert_eq!(going(&app), None);
+        let _ = visit(&mut app, &[5]);
+        assert_eq!(going(&app), Some((5, 6)));
     }
 
     #[test]
@@ -1018,7 +1050,7 @@ mod tests {
         let _ = answer(&mut app, Found::Nothing);
         let _ = send(&mut app, Message::Rested);
         let _ = app_update(&mut app, AppMessage::Tabs(TabMessage::Close(Kind::LyricFinder)));
-        app.lyrics_lookup.ask_about(Vec::new());
+        app.lyrics_lookup.closed();
         assert_eq!(going(&app), None);
         let effects = answer(&mut app, words());
         assert_eq!(kept(&effects), [(3, &lookup(&app, 3, words()))]);

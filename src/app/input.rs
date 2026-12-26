@@ -7,10 +7,10 @@ use nsh_core::geometry::{Axis, Points, Size};
 use nsh_core::keymap::{Key, Keystroke, Modifiers, OverFocused, When};
 use nsh_core::prelude::*;
 
-use super::keybinds::{Action, APPLE};
+use super::keybinds::{Action, APPLE, Section};
 use super::store::Store;
 use super::tabs::{Direction, Message as TabMessage, Tile};
-use super::{Effect, Message, Model};
+use super::{Effect, Message, Model, mini};
 use crate::ui::dialog_open;
 
 /// How far a seeking key goes.
@@ -28,16 +28,22 @@ pub(super) enum Spot {
 }
 
 /// Binds the user's keys for as long as the calling owner lives, again when
-/// they change, and while they are heard ([`bound`]).
+/// they change, and while they are heard ([`bound`]). In the mini player
+/// only those of the playback are: what the others work is out of sight.
 pub(super) fn bind(store: Store) {
     let dialog = dialog_open();
-    let keys = store.select(move |model| (bound(model, dialog()), model.keybinds.clone()));
+    let keys = store.select(move |model| {
+        (bound(model, dialog()), model.mini.shows(), model.keybinds.clone())
+    });
     effect(move || {
-        let (bound, keybinds) = keys.get();
+        let (bound, mini, keybinds) = keys.get();
         if !bound {
             return;
         }
         for &action in Action::ALL {
+            if mini && action.section() != Section::Playback {
+                continue;
+            }
             let Some(keystroke) = keybinds.keystroke(action) else {
                 continue;
             };
@@ -130,6 +136,7 @@ enum Asked {
     Tile(Tile),
     Pick(Spot),
     Search,
+    Playing,
 }
 
 impl Model {
@@ -184,7 +191,9 @@ impl Model {
             }
             Action::Shuffle => Asked::Message(Message::ShufflePressed),
             Action::Repeat => Asked::Message(Message::RepeatPressed),
+            Action::MiniPlayer => Asked::Message(Message::Mini(mini::Message::Toggled)),
             Action::Search => Asked::Search,
+            Action::ShowPlaying => Asked::Playing,
         };
         match asked {
             Asked::Message(message) => self.handle(message),
@@ -195,6 +204,7 @@ impl Model {
                 Vec::new()
             }
             Asked::Search => vec![Effect::FocusSearch],
+            Asked::Playing => super::jump::to_playing(self),
         }
     }
 

@@ -15,6 +15,7 @@ mod friends;
 mod genres;
 mod input;
 mod interruption;
+mod jump;
 mod keybinds;
 mod layout;
 mod leveling;
@@ -27,6 +28,7 @@ mod lyric_finder;
 mod lyrics;
 mod lyrics_lookup;
 mod media_session;
+mod mini;
 mod mixes_tab;
 mod mobile;
 mod mornye;
@@ -84,25 +86,45 @@ pub(crate) use layout::Layout;
 use listing::Listing;
 pub(crate) use store::Store;
 
-/// The window's content, in the layout the app runs in: the desktop's
+/// The full window's content, in the layout the app runs in: the desktop's
 /// views and the phone's share the store, and nothing else.
 pub(crate) fn root() -> impl nsh_core::prelude::IntoElement {
     use nsh_core::prelude::IntoElement as _;
-    crate::diagnostics::watch_window();
-    // The app was opened once more, from its launcher or by a link: it runs
-    // once, so the window it has is what was asked for.
-    let window = nsh_core::element::desktop::current_window();
     let store = store::store();
+    watch_window(store);
+    match Layout::current() {
+        Layout::Desktop => {
+            mini::hide_full_window(store);
+            view::root().into_element()
+        }
+        Layout::Mobile => mobile::root().into_element(),
+    }
+}
+
+/// The content of the mini player's window.
+pub(crate) fn mini_root() -> impl nsh_core::prelude::IntoElement {
+    watch_window(store::store());
+    view::mini::root()
+}
+
+/// What the app does as the window whose content calls this comes to the
+/// front, and when it is to.
+fn watch_window(store: Store) {
+    crate::diagnostics::watch_window();
+    let window = nsh_core::element::desktop::current_window();
     window.on_focus_change(move |focused| {
         if focused {
             store.dispatch(Message::Links(links::Message::Focused));
         }
     });
-    nsh_core::element::desktop::on_reopen(move || window.focus());
-    match Layout::current() {
-        Layout::Desktop => view::root().into_element(),
-        Layout::Mobile => mobile::root().into_element(),
-    }
+    // The app was opened once more, from its launcher or by a link: it runs
+    // once, so the window it has, of the two the one that shows, is what was
+    // asked for.
+    nsh_core::element::desktop::on_reopen(move || {
+        if store.peek(|model| model.mini.shows()) != window.is_main() {
+            window.focus();
+        }
+    });
 }
 
 /// Tracks in a row the player may fail on before the queue gives up.
@@ -152,6 +174,9 @@ pub(crate) struct Model {
     sort_column: SortColumn,
     sort_direction: SortDirection,
     tabs: tabs::State,
+    /// The tabs of a phone that show the page of what was chosen in them,
+    /// not what there is to choose from ([`mobile`]).
+    pages: Vec<tabs::Kind>,
     /// The category the Settings tab shows.
     settings_category: settings_tab::Category,
     /// The theme the app is drawn in, when it follows no album art.
@@ -239,6 +264,8 @@ pub(crate) struct Model {
     /// What is looked up on MusicBrainz, while that is open.
     leaving: leaving::State,
     musicbrainz: musicbrainz::State,
+    /// The mini player, which may show in place of the full window.
+    mini: mini::State,
     /// The last save of tags, while it can be undone.
     tag_saves: tag_saves::State,
     /// What the Albums tab shows, and the album open over the window.
@@ -304,6 +331,7 @@ impl Default for Model {
             sort_column: SortColumn::Added,
             sort_direction: SortDirection::Descending,
             tabs: tabs::State::default(),
+            pages: Vec::new(),
             settings_category: settings_tab::Category::default(),
             theme: crate::theme::Id::default(),
             adaptive_theme: false,
@@ -338,6 +366,7 @@ impl Default for Model {
             playlists: playlists::State::default(),
             tag_editor: tag_editor::State::default(),
             leaving: leaving::State::default(),
+            mini: mini::State::default(),
             musicbrainz: musicbrainz::State::default(),
             tag_saves: tag_saves::State::default(),
             albums: albums::State::default(),
@@ -461,6 +490,12 @@ enum Message {
     /// The kept preset of this name is to go.
     EqualizerPresetForgotten(SharedString),
     Tabs(tabs::Message),
+    /// The tab of `kind` of a phone is to show the page of what was chosen
+    /// in it (`open`), or what there is to choose from.
+    PageTurned {
+        kind: tabs::Kind,
+        open: bool,
+    },
     /// The Settings tab is to show this category.
     SettingsCategoryPressed(settings_tab::Category),
     /// A theme was chosen (the Settings tab).
@@ -748,6 +783,8 @@ enum Message {
     /// A song or an album is to be looked up on MusicBrainz, or what that
     /// asked for came back.
     Leaving(leaving::Message),
+    /// The mini player is to come or to go.
+    Mini(mini::Message),
     MusicBrainz(musicbrainz::Message),
     TagSaves(tag_saves::Message),
     /// The system opened the app with a link.
@@ -1550,6 +1587,12 @@ impl Model {
                 return self.tune(true, |equalizer| equalizer.forget(&name));
             }
             Message::Tabs(message) => return self.arrange(message),
+            Message::PageTurned { kind, open } => {
+                self.pages.retain(|&page| page != kind);
+                if open {
+                    self.pages.push(kind);
+                }
+            }
             Message::Keybinds(message) => return keybinds::handle(self, message),
             Message::KeyPressed { action, area } => return self.key_pressed(action, area),
             Message::ViewPicked { kind, area } => return self.view_picked(kind, area),
@@ -1954,6 +1997,7 @@ impl Model {
             Message::LyricFinder(message) => return lyric_finder::update(self, message),
             Message::TagEditor(message) => return tag_editor::update(self, message),
             Message::Leaving(message) => return leaving::update(self, message),
+            Message::Mini(message) => return mini::update(self, message),
             Message::MusicBrainz(message) => return musicbrainz::update(self, message),
             Message::TagSaves(message) => return tag_saves::update(self, message),
             Message::Links(message) => return links::update(self, message),
@@ -2721,9 +2765,7 @@ impl Model {
     /// is behind is sorted first: a press reads it whether its tab shows
     /// or not.
     fn listed_tracks(&mut self, listing: Listing) -> Vec<i64> {
-        if self.stale[listing.index()] {
-            self.rebuild_listing(listing);
-        }
+        self.sync_listing(listing);
         self.rows(listing)
             .iter()
             .map(|&position| self.tracks[position].id)
@@ -2918,9 +2960,16 @@ impl Model {
     /// rest wait for their tab, or for a press ([`Self::listed_tracks`]).
     fn sync_listings(&mut self) {
         for listing in Listing::ALL {
-            if self.stale[listing.index()] && self.lists(listing) {
-                self.rebuild_listing(listing);
+            if self.lists(listing) {
+                self.sync_listing(listing);
             }
+        }
+    }
+
+    /// Sorts `listing` if it is behind.
+    fn sync_listing(&mut self, listing: Listing) {
+        if self.stale[listing.index()] {
+            self.rebuild_listing(listing);
         }
     }
 
@@ -3164,6 +3213,11 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn show_playing(app: &mut Model) -> Vec<Effect> {
+        let (action, area) = (keybinds::Action::ShowPlaying, Size::default());
+        update(app, Message::KeyPressed { action, area })
     }
 
     fn current_id(app: &Model) -> Option<i64> {
@@ -6392,6 +6446,45 @@ mod tests {
         let details = view::current_details(&guest).expect("something plays");
         assert_eq!(&*details.title, "Track 002");
         assert_eq!(details.field("ROOM", "File"), Some("From your library"));
+        // Which can show it.
+        assert_eq!(room::library_track(&guest), Some(2));
+        assert_eq!(guest.listed_track(Listing::Library, 1).map(|track| track.id), Some(2));
+        let shown = show_playing(&mut guest);
+        assert!(shown.contains(&Effect::ScrollToRow(Listing::Library, 1)), "{shown:?}");
+        // Not once its file is gone, though it is heard on.
+        let gone = absent(&guest, 2);
+        let _ = update(&mut guest, gone);
+        assert!(room::showing(&guest).is_some());
+        assert_eq!(room::library_track(&guest), None);
+    }
+
+    #[test]
+    fn the_file_of_a_rooms_host_is_shown_in_no_list() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = hears_a_room(folder.path());
+        let _ = update(&mut app, Message::SearchChanged("zzzz".to_owned()));
+        assert_eq!(room::library_track(&app), None);
+        assert!(show_playing(&mut app).is_empty());
+        assert_eq!(app.search_query, "zzzz");
+    }
+
+    #[test]
+    fn a_guest_that_picks_a_song_is_shown_what_plays_in_what_it_picks_from() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = hears_a_room(folder.path());
+        let _ = update(&mut app, in_room(crate::platform::room::Heard::Lets(true)));
+        let _ = update(&mut app, Message::TrackPressed(Listing::Library, 5));
+        let pick = |app: &mut Model, message| drop(update(app, Message::Room(message)));
+        pick(&mut app, room::Message::PickPressed(room::Picking::Song));
+        pick(&mut app, room::Message::PickSearched("Track 003".to_owned()));
+        let shown = show_playing(&mut app);
+        assert!(shown.contains(&Effect::ScrollToRow(Listing::Request, 4)), "{shown:?}");
+        assert_eq!(app.room.pick_query(), "");
+        // The playlists it picks from cover the Library.
+        pick(&mut app, room::Message::PickPressed(room::Picking::Playlist));
+        let shown = show_playing(&mut app);
+        assert!(shown.contains(&Effect::ScrollToRow(Listing::Library, 4)), "{shown:?}");
+        assert_eq!(app.room.picking(), None);
     }
 
     #[test]

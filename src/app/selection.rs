@@ -62,7 +62,7 @@ impl Place {
     }
 
     /// The list the tab of `kind` shows; none for a tab of anything else.
-    fn of(kind: Kind) -> Option<Self> {
+    pub(super) fn of(kind: Kind) -> Option<Self> {
         if kind == Kind::Queue {
             return Some(Self::Queue);
         }
@@ -542,7 +542,8 @@ pub(super) fn leave_or(store: Store, listing: Listing, close: impl Fn()) {
 /// Binds the keys of the selection for as long as the calling owner lives:
 /// all of a list, while the keys work one, and Escape, while anything is
 /// selected. Neither while a dialog is open, which has the keyboard to
-/// itself, and neither that the user gave to an action.
+/// itself, or the mini player hides the lists; and neither that the user
+/// gave to an action.
 pub(super) fn bind(store: Store) {
     let dialog = dialog_open();
     let keys = store.select(move |model| bound(model, dialog()));
@@ -564,7 +565,7 @@ pub(super) fn bind(store: Store) {
 /// Whether the key for all of a list and Escape do anything here, while
 /// a `dialog` is open or not.
 fn bound(model: &Model, dialog: bool) -> (bool, bool) {
-    let busy = dialog || model.rebinding().is_some();
+    let busy = dialog || model.rebinding().is_some() || model.mini.shows();
     let free = |keystroke: &str| !busy && !taken(&model.keybinds, keystroke);
     (
         free(ALL_KEY) && worked(model).is_some(),

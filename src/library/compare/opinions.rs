@@ -1,7 +1,7 @@
 //! What a sync says of the songs of both sides: whether each is a favourite
 //! and how many stars it has. The latest word there is of a song on either
 //! side holds on both, and of every copy of it. How often a song was played
-//! is no opinion and is not told.
+//! is no opinion ([`super::plays`]).
 //!
 //! When a word was said is told by the clock of the device it was said on,
 //! and one clock may be ahead of the other: the two are compared as they are
@@ -76,26 +76,7 @@ pub(crate) fn opinions(
     now_ms: i64,
     goes: (impl Fn(usize) -> bool, impl Fn(usize) -> bool),
 ) -> (Vec<Change>, Vec<Change>) {
-    // The songs of both, theirs behind this device's own, in sets of one.
-    let count = ours.len() + theirs.len();
-    let mut set: Vec<usize> = (0..count).collect();
-    for (at, there) in compared.ours.iter().enumerate().take(ours.len()) {
-        let same = match *there {
-            There::Twice(better) => Some(better).filter(|better| *better < ours.len()),
-            there => there.same().filter(|same| *same < theirs.len()).map(|same| same + ours.len()),
-        };
-        same.into_iter().for_each(|same| join(&mut set, at, same));
-    }
-    for (at, there) in compared.theirs.iter().enumerate().take(theirs.len()) {
-        let same = match *there {
-            There::Twice(better) => {
-                Some(better).filter(|better| *better < theirs.len()).map(|better| better + ours.len())
-            }
-            there => there.same().filter(|same| *same < ours.len()),
-        };
-        same.into_iter().for_each(|same| join(&mut set, at + ours.len(), same));
-    }
-
+    let mut set = sets(compared);
     let entry = |at: usize| ours.get(at).unwrap_or_else(|| &theirs[at - ours.len()]);
     let is_sent = |at: usize| match at.checked_sub(ours.len()) {
         None => goes.0(at),
@@ -103,7 +84,7 @@ pub(crate) fn opinions(
     };
     // Of each set the latest word, and whether it is on both sides then.
     let mut words: HashMap<usize, (Opinion, [bool; 2])> = HashMap::new();
-    for at in 0..count {
+    for at in 0..set.len() {
         let (word, is_on) = words.entry(root(&mut set, at)).or_default();
         *word = word.latest(entry(at).opinion.held_to(now_ms));
         let side = usize::from(at >= ours.len());
@@ -111,7 +92,7 @@ pub(crate) fn opinions(
         is_on[1 - side] |= is_sent(at);
     }
     let (mut here, mut there) = (Vec::new(), Vec::new());
-    for at in 0..count {
+    for at in 0..set.len() {
         let (word, is_on) = words[&root(&mut set, at)];
         if is_on != [true; 2] {
             continue;
@@ -147,7 +128,29 @@ fn change(item: Item, was: Opinion, word: Opinion, now_ms: i64) -> Option<Change
     (told != Opinion::default()).then_some(change)
 }
 
-fn root(set: &mut [usize], mut at: usize) -> usize {
+/// The songs of both sides, theirs behind this device's own, in sets of the
+/// copies of one: each leads to the first of its set ([`root`]).
+pub(super) fn sets(compared: &Compared) -> Vec<usize> {
+    let ours = compared.ours.len();
+    let mut set: Vec<usize> = (0..ours + compared.theirs.len()).collect();
+    for (at, there) in compared.ours.iter().enumerate() {
+        let same = match *there {
+            There::Twice(better) => Some(better),
+            there => there.same().map(|same| same + ours),
+        };
+        same.into_iter().for_each(|same| join(&mut set, at, same));
+    }
+    for (at, there) in compared.theirs.iter().enumerate() {
+        let same = match *there {
+            There::Twice(better) => Some(better + ours),
+            there => there.same(),
+        };
+        same.into_iter().for_each(|same| join(&mut set, at + ours, same));
+    }
+    set
+}
+
+pub(super) fn root(set: &mut [usize], mut at: usize) -> usize {
     while set[at] != at {
         set[at] = set[set[at]];
         at = set[at];
@@ -155,7 +158,7 @@ fn root(set: &mut [usize], mut at: usize) -> usize {
     at
 }
 
-fn join(set: &mut [usize], one: usize, other: usize) {
+pub(super) fn join(set: &mut [usize], one: usize, other: usize) {
     let (one, other) = (root(set, one), root(set, other));
     set[one.max(other)] = one.min(other);
 }

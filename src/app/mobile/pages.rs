@@ -1,7 +1,7 @@
 //! The phone's tabs of two pages, where the desktop's put a column beside
 //! what it opens: first the index of what the tab holds, then, in its
 //! place, the page of the entry chosen from it under the bar that goes
-//! back. The screen keeps which tabs show their page, not the tabs'
+//! back. The model keeps which tabs show their page, not the tabs'
 //! bodies, which are made again whenever their tab shows: a tab comes back
 //! as it was left, until it is closed.
 
@@ -10,8 +10,9 @@ use nsh_core::prelude::*;
 
 use super::split::Split;
 use crate::app::selection;
-use crate::app::store::store;
+use crate::app::store::{store, Store};
 use crate::app::tabs::Kind;
+use crate::app::Message;
 use crate::ui::Icon;
 
 /// The bar over an index or a page: its cells are this tall, its bottom
@@ -38,36 +39,34 @@ const OPEN_ICON_SIZE: f32 = 16.0;
 /// says whether the tab group has the room to show either.
 #[derive(Clone, Copy)]
 pub(super) struct Pages {
-    open: Signal<Vec<Kind>>,
+    store: Store,
     split: Signal<Split>,
 }
 
 impl Pages {
-    /// Every tab on its index.
+    /// What the model has every tab show, in the room `split` gives.
     pub(super) fn new(split: Signal<Split>) -> Self {
         Self {
-            open: signal(Vec::new()),
+            store: store(),
             split,
         }
     }
 
     /// Whether the tab of `kind` shows its page; tracked.
     pub(super) fn shows_page(self, kind: Kind) -> bool {
-        self.open.with(|open| open.contains(&kind))
+        self.store.select(move |model| model.pages.contains(&kind)).get()
     }
 
     /// The tab of `kind` shows its page.
     pub(super) fn open(self, kind: Kind) {
-        if !self.open.with_untracked(|open| open.contains(&kind)) {
-            self.open.update(|open| open.push(kind));
-        }
+        self.store.dispatch(Message::PageTurned { kind, open: true });
     }
 
     /// The tab of `kind` shows its index; false when it already did.
     pub(super) fn back(self, kind: Kind) -> bool {
-        let shown = self.open.with_untracked(|open| open.contains(&kind));
+        let shown = self.store.peek(|model| model.pages.contains(&kind));
         if shown {
-            self.open.update(|open| open.retain(|&open| open != kind));
+            self.store.dispatch(Message::PageTurned { kind, open: false });
         }
         shown
     }

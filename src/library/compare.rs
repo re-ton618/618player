@@ -28,7 +28,6 @@
 
 pub(crate) mod opinions;
 pub(crate) mod playlists;
-#[allow(dead_code)]
 pub(crate) mod plays;
 
 use std::cmp::Reverse;
@@ -179,6 +178,9 @@ pub(crate) struct Compared {
     pub(crate) ours: Vec<There>,
     /// What this device has of the other's.
     pub(crate) theirs: Vec<There>,
+    /// Of each side the songs that are the very same as one before them in
+    /// its list, in whatever version, and that one.
+    copies: [Vec<(usize, usize)>; 2],
 }
 
 /// Where a song of one side is on the other once the sync is done: what a
@@ -212,6 +214,7 @@ pub(crate) fn songs(ours: &[Entry], theirs: &[Entry]) -> Compared {
     Compared {
         ours: us.beside(&them),
         theirs: them.beside(&us),
+        copies: [us.copies(), them.copies()],
     }
 }
 
@@ -311,12 +314,23 @@ impl<'a> Side<'a> {
             }
             // The surest come first, but one that only differs by its album
             // is graded as low as one that may be another take.
-            let sure = is_strong || folded.is_as_long(theirs);
+            let sure = is_sure(level, folded, theirs);
             if apart.is_none_or(|(_, before)| sure && !before) {
                 apart = Some((place, sure));
             }
         }
         apart.map_or(There::Lacks, |(at, sure)| There::Apart { at, sure })
+    }
+
+    /// The songs that have a copy before them, each with that one.
+    fn copies(&self) -> Vec<(usize, usize)> {
+        let copy = |(at, folded): (usize, &Folded)| {
+            let is_copy = |&(level, place): &(MatchLevel, usize)| {
+                place < at && is_sure(level, folded, &self.folded[place])
+            };
+            self.matches(folded).into_iter().find(is_copy).map(|(_, place)| (at, place))
+        };
+        self.folded.iter().enumerate().filter_map(copy).collect()
     }
 
     /// Of several copies of one song that the other side lacks only the
@@ -356,6 +370,11 @@ impl<'a> Side<'a> {
         let rank = |at: usize| (self.entries[at].format.fineness(), Reverse(at));
         rank(one) > rank(other)
     }
+}
+
+/// Whether two that match at `level` are one recording, as far as can be told.
+fn is_sure(level: MatchLevel, one: &Folded, other: &Folded) -> bool {
+    level >= MatchLevel::Strong || one.is_as_long(other)
 }
 
 /// The identifiers that songs of different names have in common, which say

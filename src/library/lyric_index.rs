@@ -20,8 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
-use lofty::file::TaggedFileExt;
-use rusqlite::{params, Connection, OptionalExtension, Statement, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Statement};
 
 use super::cache::{self, CacheResult};
 use super::listens::Moment;
@@ -82,7 +81,7 @@ pub(crate) struct Hit {
 /// What the thread is told.
 enum Input {
     Songs(Vec<Song>),
-    Search { search: u64, typed: String },
+    Search { search: u64, phrase: Option<Phrase> },
     Found { track: i64, words: String },
 }
 
@@ -129,9 +128,10 @@ impl LyricIndex {
         self.send(Input::Songs(songs));
     }
 
-    /// Looks for what was typed, in place of what was before.
-    pub(crate) fn search(&self, search: u64, typed: String) {
-        self.send(Input::Search { search, typed });
+    /// Looks for `phrase` in place of the one before; for none, nothing is
+    /// looked for any more, and nothing told.
+    pub(crate) fn search(&self, search: u64, phrase: Option<Phrase>) {
+        self.send(Input::Search { search, phrase });
     }
 
     /// These words were found for the track, which had none.
@@ -156,8 +156,9 @@ struct Entry {
 enum Words {
     /// Its files are to be read, or could not be: it may have some.
     Unread,
-    /// It has none of its own, and none were found for it.
-    Lacking,
+    /// It has none of its own, and none were found for it. Whether LRCLIB
+    /// was asked, and what it answered still holds.
+    Lacking { answered: bool },
     Sung(Sung),
 }
 
@@ -177,7 +178,7 @@ struct Visit {
 struct Standing {
     search: u64,
     phrase: Phrase,
-    /// The songs that were told of: none is told twice.
+    /// The songs that were told of: none is told twice while it is there.
     told: HashSet<i64>,
 }
 
@@ -193,7 +194,7 @@ struct Worker<T> {
     /// their words as they are written.
     unwritten: Vec<(usize, Option<String>)>,
     /// The search that is to be answered.
-    asked: Option<(u64, String)>,
+    asked: Option<(u64, Phrase)>,
     standing: Option<Standing>,
     /// The places of the songs that may have got words since the search that
     /// stands was answered.
@@ -202,10 +203,7 @@ struct Worker<T> {
 
 impl<T: FnMut(Told) -> bool> Worker<T> {
     fn run(mut self, database: &Path) -> CacheResult<()> {
-        let mut connection = Connection::open(database)?;
-        connection.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
-        // As the library's own ([`cache::Cache::open_at`]).
-        connection.set_transaction_behavior(TransactionBehavior::Immediate);
+        let mut connection = cache::connect(database)?;
         while self.listening {
             let input = if self.visit.is_none() && self.asked.is_none() {
                 self.inputs.recv().map_err(|RecvError| TryRecvError::Disconnected)
@@ -215,10 +213,13 @@ impl<T: FnMut(Told) -> bool> Worker<T> {
             match input {
                 Ok(Input::Songs(songs)) => self.take(&mut connection, songs)?,
                 // Of several that wait the last counts.
-                Ok(Input::Search { search, typed }) => self.asked = Some((search, typed)),
+                Ok(Input::Search { search, phrase }) => {
+                    self.standing = None;
+                    self.asked = phrase.map(|phrase| (search, phrase));
+                }
                 Ok(Input::Found { track, words }) => self.found(track, &words),
                 Err(TryRecvError::Empty) => match self.asked.take() {
-                    Some((search, typed)) => self.answer(search, &typed),
+                    Some((search, phrase)) => self.answer(search, phrase),
                     None => self.go_on(&mut connection)?,
                 },
                 Err(TryRecvError::Disconnected) => break,
@@ -246,6 +247,7 @@ impl<T: FnMut(Told) -> bool> Worker<T> {
              WHERE track_id = ?1 AND size = ?2 AND modified_ns = ?3",
         )?;
         let mut lookups = lrclib::lookups(connection)?;
+        let now_ms = Moment::now().utc_ms;
         self.songs.reserve(songs.len());
         for song in songs {
             let mut entry = match known.remove(&song.track) {
@@ -256,17 +258,24 @@ impl<T: FnMut(Told) -> bool> Worker<T> {
                         .query_row(of, |row| Ok((row.get(0)?, row.get::<_, Option<String>>(1)?)))
                         .optional()?;
                     let (lrc, words) = match row {
-                        Some((lrc, words)) => (lrc, sung(words.as_deref()).unwrap_or(Words::Lacking)),
+                        Some((lrc, words)) => {
+                            let words = words.and_then(|words| sung(&words));
+                            (lrc, words.unwrap_or(Words::Lacking { answered: false }))
+                        }
                         None => (None, Words::Unread),
                     };
                     Entry { song, lrc, words }
                 }
             };
             // One that had none may have been looked up since.
-            if matches!(entry.words, Words::Lacking) {
-                entry.words = looked_up(&mut lookups, &entry.song)?;
+            if matches!(entry.words, Words::Lacking { .. }) {
+                entry.words = looked_up(&mut lookups, &entry.song, now_ms)?;
             }
             self.songs.push(entry);
+        }
+        // Those that are left are gone: once back, they are told of anew.
+        if let Some(standing) = &mut self.standing {
+            standing.told.retain(|track| !known.contains_key(track));
         }
         self.songs.sort_by(|left, right| left.song.title_key.cmp(&right.song.title_key));
         let mut folders: HashMap<Option<&Path>, Vec<usize>> = HashMap::new();
@@ -288,7 +297,7 @@ impl<T: FnMut(Told) -> bool> Worker<T> {
     fn found(&mut self, track: i64, words: &str) {
         let place = self.songs.iter().position(|entry| entry.song.track == track);
         if let Some(place) = place
-            && let Some(words) = sung(Some(words))
+            && let Some(words) = sung(words)
         {
             self.songs[place].words = words;
             self.fresh.push(place);
@@ -308,7 +317,8 @@ impl<T: FnMut(Told) -> bool> Worker<T> {
         }
         let read = visit.of - visit.unread.len();
         let Some(place) = visit.unread.pop() else {
-            return self.finish(connection);
+            self.finish(connection);
+            return Ok(());
         };
         if visit.told.is_none_or(|told| told.elapsed() >= TOLD_EVERY) {
             visit.told = Some(Instant::now());
@@ -358,7 +368,8 @@ impl<T: FnMut(Told) -> bool> Worker<T> {
         if let Some(lyrics) = lyrics {
             entry.words = Words::Sung(Sung::of(&lyrics));
         } else if !matches!(entry.words, Words::Sung(_)) {
-            entry.words = looked_up(&mut lrclib::lookups(connection)?, &entry.song)?;
+            let mut lookups = lrclib::lookups(connection)?;
+            entry.words = looked_up(&mut lookups, &entry.song, Moment::now().utc_ms)?;
         }
         self.fresh.push(place);
         self.unwritten.push((place, written));
@@ -369,32 +380,25 @@ impl<T: FnMut(Told) -> bool> Worker<T> {
     }
 
     /// Everything is read: says so, and which songs LRCLIB is to be asked
-    /// about. What it answered is looked up now, as songs that played were
-    /// asked about meanwhile.
-    fn finish(&mut self, connection: &mut Connection) -> CacheResult<()> {
+    /// about.
+    fn finish(&mut self, connection: &mut Connection) {
         self.visit = None;
         self.write(connection);
         self.tell_more();
-        let now_ms = Moment::now().utc_ms;
-        let mut lookups = lrclib::lookups(connection)?;
         let (mut with, mut without, mut unasked) = (0, 0, Vec::new());
         for Entry { song, words, .. } in &self.songs {
             match words {
                 Words::Unread => {}
                 Words::Sung(_) => with += 1,
-                Words::Lacking => {
+                Words::Lacking { answered } => {
                     without += 1;
-                    let Some(question) = &song.question else { continue };
-                    let answered = lrclib::kept_of(&mut lookups, song.track)?
-                        .is_some_and(|kept| kept.is_of(Some(question)) && kept.holds(now_ms));
-                    if !answered {
+                    if !answered && song.question.is_some() {
                         unasked.push(song.track);
                     }
                 }
             }
         }
         self.tell(Told::Read { with, without, unasked });
-        Ok(())
     }
 
     /// Keeps the songs that were read. Those that cannot be kept are read
@@ -409,19 +413,15 @@ impl<T: FnMut(Told) -> bool> Worker<T> {
         self.unwritten.clear();
     }
 
-    /// Looks through all songs for what was typed.
-    fn answer(&mut self, search: u64, typed: &str) {
+    /// Looks through all songs for `phrase`.
+    fn answer(&mut self, search: u64, phrase: Phrase) {
         self.fresh.clear();
-        self.standing = None;
-        let mut hits = Vec::new();
-        if let Some(phrase) = Phrase::of(typed) {
-            hits = hits_in(&phrase, self.songs.iter());
-            self.standing = Some(Standing {
-                search,
-                phrase,
-                told: hits.iter().map(|hit| hit.track).collect(),
-            });
-        }
+        let hits = hits_in(&phrase, self.songs.iter());
+        self.standing = Some(Standing {
+            search,
+            phrase,
+            told: hits.iter().map(|hit| hit.track).collect(),
+        });
         self.tell(Told::Found { search, hits });
     }
 
@@ -466,34 +466,31 @@ fn hits_in<'a>(phrase: &Phrase, songs: impl Iterator<Item = &'a Entry>) -> Vec<H
 
 /// Words as they are written, ready to be searched; none when they read as
 /// no lyrics.
-fn sung(written: Option<&str>) -> Option<Words> {
-    lyrics::parse(written?).map(|lyrics| Words::Sung(Sung::of(&lyrics)))
+fn sung(written: &str) -> Option<Words> {
+    lyrics::parse(written).map(|lyrics| Words::Sung(Sung::of(&lyrics)))
 }
 
 /// What was looked up for a song without words of its own, if that is of
 /// what its tags say now.
-fn looked_up(lookups: &mut Statement<'_>, song: &Song) -> rusqlite::Result<Words> {
+fn looked_up(lookups: &mut Statement<'_>, song: &Song, now_ms: i64) -> rusqlite::Result<Words> {
     let kept = lrclib::kept_of(lookups, song.track)?;
-    let words = match &kept {
-        Some(lookup) if lookup.is_of(song.question.as_ref()) => match &lookup.found {
-            Found::Words(words) => sung(Some(words)),
-            Found::Nothing | Found::Instrumental => None,
-        },
-        _ => None,
-    };
-    Ok(words.unwrap_or(Words::Lacking))
+    let kept = kept.filter(|kept| kept.is_of(song.question.as_ref()));
+    let words = kept.as_ref().and_then(|kept| match &kept.found {
+        Found::Words(words) => sung(words),
+        Found::Nothing | Found::Instrumental => None,
+    });
+    let answered = kept.is_some_and(|kept| kept.holds(now_ms));
+    Ok(words.unwrap_or(Words::Lacking { answered }))
 }
 
 /// The words the song at `path` has of its own, as they are written and as
-/// they read: those of the `.lrc` beside it, if there is one, else those of
-/// its tags. As [`lyrics::load`], which looks for the `.lrc` itself.
+/// they read: as [`lyrics::load`], but an `.lrc` is looked for only where
+/// there is one, and one that cannot be read may have some.
 fn own(path: &Path, lrc: bool) -> Result<Option<(String, Lyrics)>, String> {
-    if lrc && let Some(own) = lyrics::beside(path) {
+    if lrc && let Some(own) = lyrics::beside(path).map_err(|error| error.to_string())? {
         return Ok(Some(own));
     }
-    let file = lyrics::read_tags(path)?;
-    let tagged = lyrics::tagged(file.tags(), usize::MAX);
-    Ok(tagged.map(|(written, lyrics)| (written.to_owned(), lyrics)))
+    lyrics::in_tags(path)
 }
 
 /// When each `.lrc` in `folder` was written, by its name ([`loose`]): the
@@ -666,7 +663,7 @@ mod tests {
         }
 
         fn find(&self, typed: &str) -> Vec<Hit> {
-            self.to(|index| index.search(7, typed.to_owned()));
+            self.to(|index| index.search(7, Phrase::of(typed)));
             self.hits(7)
         }
 
@@ -717,7 +714,8 @@ mod tests {
 
     #[test]
     fn words_are_found_beside_the_songs_in_their_tags_and_among_those_looked_up() {
-        let names = ["beside.wav", "both.wav", "tags.wav", "kept.wav", "other.wav", "none.wav"];
+        // No reader here takes the tags of a WMA.
+        let names = ["beside.wav", "both.wav", "tags.wav", "kept.wav", "other.wav", "none.wma"];
         let mut finder = Finder::of(&names);
         write_lrc(&finder.lrc(0), "[00:07.50]Paper boats go down the river", 1);
         write_lrc(&finder.lrc(1), "[00:01.00]Paper boats in the harbour", 1);
@@ -787,16 +785,22 @@ mod tests {
 
     #[test]
     fn a_file_that_cannot_be_read_is_tried_again_and_not_told_to_have_no_lyrics() {
-        let mut finder = Finder::of(&["a.wav", "b.wav"]);
+        let mut finder = Finder::of(&["a.wav", "b.wav", "c.wav"]);
         let sound = fs::read(&finder.songs[0].path).unwrap();
         fs::write(&finder.songs[0].path, "no sound").unwrap();
-        finder.open();
-        assert_eq!(finder.read(), (2, 0, 1, vec![2]));
+        // It is there, and no file that can be read.
+        fs::create_dir(finder.lrc(1)).unwrap();
+        for files in [3, 2] {
+            finder.open();
+            assert_eq!(finder.read(), (files, 0, 1, vec![3]));
+        }
         fs::write(&finder.songs[0].path, sound).unwrap();
         finder.tag(0, "The snow has a colour");
+        fs::remove_dir(finder.lrc(1)).unwrap();
+        write_lrc(&finder.lrc(1), "Snow on the sill", 1);
         finder.open();
-        assert_eq!(finder.read(), (1, 1, 1, vec![2]));
-        assert_eq!(finder.found("snow"), [1]);
+        assert_eq!(finder.read(), (2, 2, 1, vec![3]));
+        assert_eq!(sorted(finder.found("snow")), [1, 2]);
     }
 
     #[test]
@@ -841,8 +845,8 @@ mod tests {
         }
         finder.open_and(|index| {
             let index = index.as_ref().unwrap();
-            index.search(1, "kettle".to_owned());
-            index.search(2, "clock".to_owned());
+            index.search(1, Phrase::of("kettle"));
+            index.search(2, Phrase::of("clock"));
         });
         // Of the two that waited the last is answered, one song later.
         assert_eq!(finder.told(), Told::Reading { read: 0, of: 200 });
@@ -873,8 +877,6 @@ mod tests {
         finder.open();
         finder.read();
         assert_eq!(finder.found("lamp"), [3, 1, 4, 2]);
-        // Too short to look for, it is answered all the same.
-        assert!(finder.found("l").is_empty());
     }
 
     #[test]
@@ -901,6 +903,36 @@ mod tests {
     }
 
     #[test]
+    fn a_song_that_went_away_and_came_back_is_told_again_to_the_search_that_stands() {
+        let mut finder = Finder::of(&["a.wav", "b.wav"]);
+        finder.tag(0, "A garden of stones");
+        finder.tag(1, "The garden sleeps");
+        finder.open();
+        finder.read();
+        assert_eq!(finder.found("garden"), [1, 2]);
+        finder.to(|index| {
+            index.songs(finder.songs[1..].to_vec());
+            index.songs(finder.songs.clone());
+        });
+        // The one that stayed is not.
+        assert_eq!(tracks(&finder.hits(7)), [1]);
+    }
+
+    #[test]
+    fn a_search_that_is_taken_back_is_not_looked_for_any_more() {
+        let mut finder = Finder::of(&["a.wav"]);
+        finder.open();
+        finder.read();
+        assert!(finder.found("garden").is_empty());
+        finder.to(|index| {
+            index.search(8, None);
+            index.found(1, "The garden sleeps".to_owned());
+            index.songs(finder.songs.clone());
+        });
+        assert_eq!(finder.told(), Told::Read { with: 1, without: 0, unasked: vec![] });
+    }
+
+    #[test]
     fn what_was_read_goes_with_its_track() {
         let mut finder = Finder::of(&["a.wav", "b.wav"]);
         finder.open();
@@ -920,7 +952,7 @@ mod tests {
         assert_eq!(finder.read(), (1, 0, 2, vec![1, 2]));
     }
 
-    /// `sprint cargo test --release --lib scale_of_the_lyrics -- --ignored --nocapture`
+    /// `cargo test --release --lib scale_of_the_lyrics -- --ignored --nocapture`
     #[test]
     #[ignore = "a measurement, not a check"]
     fn scale_of_the_lyrics_of_10_000_songs() {
