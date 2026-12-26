@@ -388,54 +388,76 @@ impl Cache {
         }
     }
 
-    /// Keeps what is known of `listen`: the first word of it makes its
-    /// row, the later ones bring it up to date. The word that first says it
-    /// counted counts one more play of its track.
-    pub(super) fn record_listen(&mut self, listen: &Listen) -> CacheResult<()> {
-        let id = self.merged(listen.track_id);
+    /// Keeps what is known of `listens`, all or none: the first word of one
+    /// makes its row, the later ones bring it up to date. The word that
+    /// first says it counted counts one more play of its track.
+    ///
+    /// What is known of one stays unless more of it was heard, or as much
+    /// and it counts or ended since: the order a sync goes by as well
+    /// (`compare::plays`). The tracks of which any was written are given
+    /// back.
+    pub(super) fn merge_listens(&mut self, listens: &[Listen]) -> CacheResult<Vec<i64>> {
+        // Of each of those tracks the first listen on the wall clock, how
+        // many more counted, and the last of those.
+        let mut written: HashMap<i64, (i64, u32, Option<i64>)> = HashMap::new();
         let transaction = self.connection.transaction()?;
-        let counted_before: bool = transaction
-            .query_row(
-                "SELECT counted FROM listens WHERE track_id = ?1 AND started_at = ?2",
-                params![id, listen.started.utc_ms],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(false);
-        transaction.execute(
-            "INSERT INTO listens (track_id, started_at, utc_offset_min, heard_ms, counted, ended)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT (track_id, started_at) DO UPDATE SET
-                 heard_ms = MAX(heard_ms, excluded.heard_ms),
-                 counted = MAX(counted, excluded.counted),
-                 ended = COALESCE(excluded.ended, ended)",
-            params![
-                id,
-                listen.started.utc_ms,
-                listen.started.offset_min,
-                to_i64(listen.heard_ms),
-                listen.counted,
-                listen.end.map(ListenEnd::code),
-            ],
-        )?;
-        let newly_counted = listen.counted && !counted_before;
-        if newly_counted {
-            transaction.execute(
-                "UPDATE tracks SET play_count = play_count + 1 WHERE id = ?1",
-                [id],
+        {
+            let mut counted_before = transaction
+                .prepare("SELECT counted FROM listens WHERE track_id = ?1 AND started_at = ?2")?;
+            let mut write = transaction.prepare(
+                "INSERT INTO listens (track_id, started_at, utc_offset_min, heard_ms, counted, ended)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (track_id, started_at) DO UPDATE SET
+                     heard_ms = excluded.heard_ms,
+                     counted = MAX(counted, excluded.counted),
+                     ended = COALESCE(excluded.ended, ended)
+                 WHERE (excluded.heard_ms, excluded.counted, COALESCE(excluded.ended, 0))
+                     > (heard_ms, counted, COALESCE(ended, 0))",
             )?;
+            for listen in listens {
+                let id = merged(&self.merged_into, listen.track_id);
+                let before: Option<bool> = counted_before
+                    .query_row(params![id, listen.started.utc_ms], |row| row.get(0))
+                    .optional()?;
+                let rows = write.execute(params![
+                    id,
+                    listen.started.utc_ms,
+                    listen.started.offset_min,
+                    to_i64(listen.heard_ms),
+                    listen.counted,
+                    listen.end.map(ListenEnd::code),
+                ])?;
+                if rows == 0 {
+                    continue;
+                }
+                let (first, counted, last) = written.entry(id).or_insert((i64::MAX, 0, None));
+                if before.is_none() {
+                    *first = (*first).min(listen.started.local_ms());
+                }
+                if listen.counted && before != Some(true) {
+                    *counted += 1;
+                    *last = (*last).max(Some(listen.started.utc_ms));
+                }
+            }
+            let mut count =
+                transaction.prepare("UPDATE tracks SET play_count = play_count + ?2 WHERE id = ?1")?;
+            for (id, (_, counted, _)) in written.iter().filter(|(_, (_, counted, _))| *counted > 0) {
+                count.execute(params![id, counted])?;
+            }
         }
         transaction.commit()?;
-        if newly_counted && let Some(track) = self.tracks.get_mut(&id) {
-            track.play_count = track.play_count.saturating_add(1);
-            track.last_played_ms = track.last_played_ms.max(Some(listen.started.utc_ms));
+        for (&id, &(first, counted, last)) in &written {
+            if let Some(track) = self.tracks.get_mut(&id) {
+                track.play_count = track.play_count.saturating_add(counted);
+                track.last_played_ms = track.last_played_ms.max(last);
+            }
+            if let Some(listened) = &mut self.listened {
+                let (first_before, counted_before) = listened.entry(id).or_insert((i64::MAX, 0));
+                *first_before = (*first_before).min(first);
+                *counted_before += counted;
+            }
         }
-        if let Some(listened) = &mut self.listened {
-            let (first, counted) = listened.entry(id).or_insert((i64::MAX, 0));
-            *first = (*first).min(listen.started.local_ms());
-            *counted += u32::from(newly_counted);
-        }
-        Ok(())
+        Ok(written.into_keys().collect())
     }
 
     /// Keeps what was said of these tracks where it is the later word. What
@@ -466,7 +488,7 @@ impl Cache {
         let mut changed: HashMap<i64, Opinion> = HashMap::new();
         let mut unnamed = Vec::new();
         for &(id, opinion) in said {
-            let into = self.merged(id);
+            let into = merged(&self.merged_into, id);
             for of in [Some(id), (into != id).then_some(into)].into_iter().flatten() {
                 let Some(track) = self.tracks.get(&of) else {
                     continue;
@@ -544,19 +566,6 @@ impl Cache {
             }
         };
         Ok((&self.tracks, self.listened.insert(listened)))
-    }
-
-    /// The track a listen of track `id` is kept as: itself, or the copy of
-    /// its song that took its listens when it was merged in this run.
-    fn merged(&self, mut id: i64) -> i64 {
-        // No longer than the merges there were: a chain never closes.
-        for _ in 0..self.merged_into.len() {
-            match self.merged_into.get(&id) {
-                Some(&into) => id = into,
-                None => break,
-            }
-        }
-        id
     }
 
     /// The files of `tracks`, copies merged in this run, were not removed
@@ -1330,6 +1339,19 @@ fn write_records(
     transaction.commit()
 }
 
+/// The track a listen of track `id` is kept as: itself, or the copy of its
+/// song that took its listens when it was merged in this run.
+fn merged(merged_into: &HashMap<i64, i64>, mut id: i64) -> i64 {
+    // No longer than the merges there were: a chain never closes.
+    for _ in 0..merged_into.len() {
+        match merged_into.get(&id) {
+            Some(&into) => id = into,
+            None => break,
+        }
+    }
+    id
+}
+
 /// Writes what is thought of each of these tracks.
 fn write_opinions(
     transaction: &Transaction<'_>,
@@ -1438,6 +1460,12 @@ mod tests {
     use tempfile::{TempDir, tempdir};
 
     use super::*;
+
+    impl Cache {
+        fn record_listen(&mut self, listen: &Listen) -> CacheResult<()> {
+            self.merge_listens(std::slice::from_ref(listen)).map(drop)
+        }
+    }
 
     /// A library of one folder, which is the temporary directory itself.
     fn library() -> CacheResult<(TempDir, Cache, i64)> {
@@ -2646,6 +2674,94 @@ mod tests {
 
         assert_eq!(cache.track(id).unwrap().play_count, 1);
         assert_eq!(cache.listens_since(0)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn listens_of_another_device_count_once_and_only_as_far_as_they_say_more() -> CacheResult<()> {
+        let (directory, mut cache, folder) = library()?;
+        let root = directory.path();
+        let names = ["keep.flac", "copy.mp3", "other.mp3"];
+        let scanned = scan(
+            &mut cache,
+            folder,
+            root,
+            (0u64..).zip(names).map(|(at, name)| file(root, name, 10 + at, None)).collect(),
+        );
+        let id = |name: &str| {
+            scanned.changed.iter().find(|track| track.path.ends_with(name)).unwrap().id
+        };
+        let (keep, copy, other) = (id(names[0]), id(names[1]), id(names[2]));
+        // Plays from before there was a history, which stay.
+        cache.connection.execute("UPDATE tracks SET play_count = 7 WHERE id = ?1", [other])?;
+        drop(cache);
+        let mut cache = Cache::open_at(&root.join("library.sqlite3"))?;
+        cache.merge_duplicates(&[(copy, keep)])?;
+
+        let heard = |track_id: i64, at: i64, heard_ms: u64, counted: bool, end| Listen {
+            track_id,
+            started: Moment {
+                utc_ms: at,
+                offset_min: 60,
+            },
+            heard_ms,
+            counted,
+            end,
+        };
+        let finished = Some(ListenEnd::Finished);
+        cache.record_listen(&heard(keep, 1_000, 90, true, finished))?;
+        cache.record_listen(&heard(other, 1_000, 20, false, Some(ListenEnd::Stopped)))?;
+        let _ = cache.tracks_and_listened()?;
+
+        // Shorter, or the same: nothing, though its zone or its end differ.
+        let less = [
+            heard(keep, 1_000, 89, true, Some(ListenEnd::Skipped)),
+            heard(copy, 1_000, 90, true, None),
+            Listen { started: Moment { utc_ms: 1_000, offset_min: 0 }, ..heard(keep, 1_000, 90, true, finished) },
+        ];
+        assert!(cache.merge_listens(&less)?.is_empty());
+
+        // Longer ones, new ones, one of a copy that went, and one twice.
+        let more = [
+            heard(other, 1_000, 80, true, None),
+            heard(other, 5_000, 80, true, finished),
+            heard(other, 5_000, 80, true, finished),
+            heard(other, 9_000, 3, false, Some(ListenEnd::Skipped)),
+            heard(copy, 500, 90, true, finished),
+        ];
+        let mut changed = cache.merge_listens(&more)?;
+        changed.sort_unstable();
+        let mut expected = [keep, other];
+        expected.sort_unstable();
+        assert_eq!(changed, expected);
+        assert!(cache.merge_listens(&more)?.is_empty());
+
+        // All of it as a reading of the database tells it.
+        let told = |cache: &mut Cache| -> CacheResult<_> {
+            let of = |id: i64| {
+                let track = cache.track(id).unwrap();
+                (track.play_count, track.last_played_ms)
+            };
+            let tracks = [keep, copy, other].map(of);
+            Ok((tracks, cache.listens_since(0)?, cache.tracks_and_listened()?.1.clone()))
+        };
+        let (tracks, listens, listened) = told(&mut cache)?;
+        assert_eq!(tracks, [(2, Some(1_000)), (0, None), (9, Some(5_000))]);
+        assert_eq!(
+            listens,
+            [
+                heard(keep, 500, 90, true, finished),
+                heard(keep, 1_000, 90, true, finished),
+                // What only the shorter one said of it is not lost.
+                heard(other, 1_000, 80, true, Some(ListenEnd::Stopped)),
+                heard(other, 5_000, 80, true, finished),
+                heard(other, 9_000, 3, false, Some(ListenEnd::Skipped)),
+            ]
+        );
+        assert_eq!(listened, HashMap::from([(keep, (3_600_500, 2)), (other, (3_601_000, 2))]));
+        drop(cache);
+        let mut cache = Cache::open_at(&root.join("library.sqlite3"))?;
+        assert_eq!(told(&mut cache)?, (tracks, listens, listened));
         Ok(())
     }
 
