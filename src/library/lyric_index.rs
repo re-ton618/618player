@@ -121,6 +121,8 @@ impl LyricIndex {
                 if let Err(error) = worker.run(&database) {
                     crate::platform::report_error(&format!("Reading lyrics failed: {error}"));
                 }
+                // The words of all songs went with the worker.
+                crate::platform::give_memory_back();
             });
         if let Err(error) = started {
             crate::platform::report_error(&format!("Lyrics thread failed to start: {error}"));

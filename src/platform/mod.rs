@@ -34,8 +34,8 @@ pub(crate) use system::leave_screen;
 #[cfg(not(target_os = "android"))]
 pub(crate) use system::presence;
 pub(crate) use system::{
-    audio_dir, cache_dir, config_dir, data_local_dir, device_name, export_dir, index, init,
-    may_analyse, music_access_name,
+    audio_dir, cache_dir, config_dir, data_local_dir, device_name, export_dir, give_memory_back,
+    index, init, may_analyse, music_access_name,
     report_error, request_audio_access, takes_songs,
 };
 
