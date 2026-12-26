@@ -4,21 +4,59 @@ mod top;
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
-use crate::app::store::store;
+use super::join_prompt::{join_prompt, room_answers};
+use crate::app::room_shade::{asked_in_mini, Question};
+use crate::app::store::{store, Store};
+use crate::theme as tokens;
+use crate::ui::{dialog_open, question_box, questions, tells_height};
 
 /// The mini player's content: what plays over the library's songs, over the
 /// edges that resize the frameless window (macOS resizes its framed one
-/// itself).
+/// itself), and over all that what the user is asked. What a room asks lies
+/// over the songs alone, so that what plays can be worked meanwhile. Every
+/// scroll view in it draws the app's bar.
 pub(crate) fn root() -> impl IntoElement {
+    crate::ui::use_app_scrollbars();
     let store = store();
     let listed = store.select(|model| model.mini.preferences.list);
+    let asked = store.select(asked_in_mini);
+    let dialog = dialog_open();
+    let under_top = view()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(when(move || listed.get(), list::list))
+        // One question at a time.
+        .child(dynamic(move || {
+            asked.get().filter(|_| !dialog()).map(|asked| room_question(store, asked).into_element())
+        }));
     let root = view()
         .flex_1()
         .bg(move || theme().background)
         .text_color(move || theme().foreground)
+        .text_size(px(11.0))
         .child(top::top())
-        .child(when(move || listed.get(), list::list));
+        .child(under_top);
     #[cfg(not(target_os = "macos"))]
     let root = root.child(super::window_frame::resize_edges());
-    root
+    root.child(join_prompt()).child(questions())
+}
+
+/// What a room asks, right under the top.
+fn room_question(store: Store, asked: Question) -> View {
+    let answers =
+        room_answers(store, asked.who, (asked.no, asked.yes), {
+            let asked = asked.clone();
+            move |yes| asked.answered(yes)
+        });
+    let color = if asked.warns { tokens::warning } else { || theme().muted_foreground };
+    let says = Some(asked.text).filter(|text| !text.is_empty());
+    let question = question_box(asked.title, says.into_iter().collect(), color, answers)
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .right(px(0.0))
+        .border_b_1()
+        .border_color(move || theme().border);
+    let top = store.peek(|model| top::head_height(model.mini.preferences.text));
+    tells_height(question, top)
 }

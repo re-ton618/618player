@@ -83,6 +83,8 @@ pub(super) use workspace::content;
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
+use super::store::store;
+
 /// The app bar (the window's title bar), border included.
 pub(super) const TOP_BAR_HEIGHT: f32 = 40.0;
 /// The playback bar: an app bar at the bottom, border included.
@@ -103,6 +105,7 @@ const REGION_GAP: f32 = 8.0;
 /// app's bar.
 pub(crate) fn root() -> impl IntoElement {
     crate::ui::use_app_scrollbars();
+    let mini = store().select(|model| model.mini.shows());
     let root = view()
         .flex_1()
         .bg(move || theme().background)
@@ -134,10 +137,14 @@ pub(crate) fn root() -> impl IntoElement {
         .child(playlist_prompt::playlist_prompt())
         .child(smart_editor::smart_editor())
         .child(playlist_notice::playlist_notice())
-        .child(join_prompt::host_prompt())
-        .child(join_prompt::join_prompt())
-        .child(update_prompt::update_prompt())
-        // Over all else: any of those may ask.
-        .child(crate::ui::questions())
+        // Over all else, as any of those may ask. The mini player has its own
+        // while it shows, and an update waits until it is gone.
+        .child(when(move || !mini.get(), || {
+            view()
+                .child(join_prompt::host_prompt())
+                .child(join_prompt::join_prompt())
+                .child(update_prompt::update_prompt())
+                .child(crate::ui::questions())
+        }))
         .child(tag_saves::tag_saves())
 }

@@ -158,8 +158,8 @@ pub(in crate::app) fn go_to(store: Store, about: &About) -> Vec<AnyElement> {
 
 /// The album of the one song `about` is about, by its identity, and its
 /// artists, by key and name, as the Artists tab has them. Without the one
-/// whose page is in front; none of several songs, nor of one whose file is
-/// gone, which no page lists.
+/// whose page is in front, unless the mini player hides it; none of several
+/// songs, nor of one whose file is gone, which no page lists.
 fn pages_of(
     model: &Model,
     about: &About,
@@ -168,7 +168,7 @@ fn pages_of(
     let Some(track) = one.and_then(|&id| model.track(id)) else {
         return (None, Vec::new());
     };
-    let front = over_the_window(model);
+    let front = over_the_window(model).filter(|_| !model.mini.shows());
     let open_album = model.albums.opened().filter(|_| front == Some(Listing::Album));
     let open_artist = model.artists.opened().filter(|_| front == Some(Listing::Artist));
     let album = Some(track.album_identity())

@@ -9,6 +9,7 @@ use super::room::handing::what_hosting_means;
 use super::room::trusting::Remark;
 use super::room::{self, Stage};
 use super::{Effect, Model};
+use crate::platform::room::friends::Word;
 use crate::platform::room::HOST_PEER;
 
 /// How long a host may be alone in a room where nothing plays, on a phone:
@@ -68,14 +69,21 @@ pub(super) struct Question {
     pub(super) title: String,
     /// What the user is to know before.
     pub(super) text: String,
+    /// That is a warning.
+    pub(super) warns: bool,
     pub(super) yes: &'static str,
     pub(super) no: &'static str,
+    /// Who it is about wants to be trusted.
+    trust: bool,
 }
 
 impl Question {
     /// The answer to it, given where it is told apart from any other.
     pub(super) fn answered(&self, yes: bool) -> room::Message {
         match (self.who, yes) {
+            (peer, yes) if self.trust => {
+                room::Message::TrustPressed(peer, if yes { Word::Trust } else { Word::No })
+            }
             (HOST_PEER, yes) => room::Message::HostAnswered(yes),
             (peer, true) => room::Message::AcceptPressed(peer),
             (peer, false) => room::Message::DeclinePressed(peer),
@@ -155,7 +163,7 @@ pub(super) fn questions(model: &Model) -> Vec<Question> {
     let session = room.session();
     let hosts = room.host_question().map(|title| {
         let text = what_hosting_means(model);
-        Question { session, who: HOST_PEER, title, text, yes: "Host", no: "No" }
+        Question { session, who: HOST_PEER, title, text, warns: false, yes: "Host", no: "No", trust: false }
     });
     let asks = room.asking().iter().map(|person| {
         let name = person.called();
@@ -163,14 +171,47 @@ pub(super) fn questions(model: &Model) -> Vec<Question> {
             true => format!("{name} is already in the room and asks again"),
             false => format!("{name} asks to be let in"),
         };
-        let remarks: Vec<String> = (person.trust.remarks(name).into_iter())
-            .map(|remark| match remark {
-                Remark::Beware(said) | Remark::Says(said) => said,
-            })
-            .collect();
-        Question { session, who: person.id, title, text: remarks.join(" "), yes: "Let in", no: "Decline" }
+        let text = said(person.trust.remarks(name));
+        Question { session, who: person.id, title, text, warns: true, yes: "Let in", no: "Decline", trust: false }
     });
     hosts.into_iter().chain(asks).collect()
+}
+
+fn said(remarks: Vec<Remark>) -> String {
+    let remarks = remarks.into_iter().map(|remark| match remark {
+        Remark::Beware(said) | Remark::Says(said) => said,
+    });
+    remarks.collect::<Vec<_>>().join(" ")
+}
+
+/// What the mini player asks, one thing at a time: the first of the
+/// [`questions`], and once there are none whether to trust somebody of the
+/// room who wants it, which nobody waits outside for.
+pub(super) fn asked_in_mini(model: &Model) -> Option<Question> {
+    question(model).or_else(|| wish(model))
+}
+
+/// Whether to trust the first of the room's people who wants that.
+fn wish(model: &Model) -> Option<Question> {
+    let room = &model.room;
+    let host = room.host().zip(room.host_trust()).map(|(name, trust)| (HOST_PEER, name, trust));
+    let guests = room.guests().iter().map(|guest| (guest.id, guest.called(), &guest.trust));
+    host.into_iter().chain(guests).find_map(|(who, name, trust)| {
+        let wants = trust.asks(name)?;
+        let mut remarks = trust.remarks(name);
+        let warns = remarks.iter().any(|remark| matches!(remark, Remark::Beware(_)));
+        remarks.push(Remark::Says(wants));
+        Some(Question {
+            session: room.session(),
+            who,
+            title: format!("Trust {name}?"),
+            text: said(remarks),
+            warns,
+            yes: "Trust",
+            no: "No",
+            trust: true,
+        })
+    })
 }
 
 fn question(model: &Model) -> Option<Question> {
@@ -318,7 +359,7 @@ pub(super) fn bind(store: super::Store) {
     let asks = std::cell::Cell::new(false);
     effect(move || {
         asked.with(|asked| match asked {
-            Some(Question { session, who, title, text, yes, no }) => {
+            Some(Question { session, who, title, text, yes, no, .. }) => {
                 room_shade::ask((*session, *who), title, text, yes, no);
                 asks.set(true);
             }

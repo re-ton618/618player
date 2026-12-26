@@ -40,9 +40,11 @@ pub(crate) fn window_attributes() -> WindowAttributes {
     attributes(desktop.then(|| size(px(MIN_SIZE.0), px(MIN_SIZE.1))))
 }
 
-/// The mini player's window's.
-pub(crate) fn mini_attributes() -> WindowAttributes {
-    attributes(Some(mini_min_size()))
+/// The mini player's window's, which is never lower than what is asked in it
+/// (`asked`).
+pub(crate) fn mini_attributes(asked: f32) -> WindowAttributes {
+    let least = mini_min_size();
+    attributes(Some(size(least.width, least.height.max(px(asked)))))
 }
 
 /// The app's windows. On Windows and Linux it is frameless, as the app draws

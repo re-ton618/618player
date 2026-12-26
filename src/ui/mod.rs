@@ -48,7 +48,7 @@ pub(crate) use menus::{
 };
 pub(crate) use panel::{kept_panel, window_panel, window_view, PanelFit};
 pub(crate) use progress::{progress_fill, progress_line};
-pub(crate) use question::{ask, asking, questions, tell, Question};
+pub(crate) use question::{ask, asked_height, asking, question_box, questions, tell, tells_height, Question};
 pub(crate) use rows::{
     accent_button, asked_row, button, choice, choices_row, field, label_column_row, section_title,
     select_once_open, select_text, wrap, Field,

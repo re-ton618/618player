@@ -537,6 +537,12 @@ impl Store {
         computed(move || open.get() && shows.get())
     }
 
+    /// How tall the mini player's window is to be for what is asked in it: 0
+    /// while nothing is.
+    pub(crate) fn mini_asks(&self) -> Memo<f32> {
+        crate::ui::asked_height()
+    }
+
     /// The window that shows closed: the app has none, as the full one that
     /// the mini player hides goes with it.
     pub(crate) fn window_closed(&self) {
