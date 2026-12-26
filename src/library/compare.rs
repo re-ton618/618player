@@ -28,6 +28,8 @@
 
 pub(crate) mod opinions;
 pub(crate) mod playlists;
+#[allow(dead_code)]
+pub(crate) mod plays;
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};

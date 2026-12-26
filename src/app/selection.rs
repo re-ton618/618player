@@ -62,7 +62,7 @@ impl Place {
     }
 
     /// The list the tab of `kind` shows; none for a tab of anything else.
-    fn of(kind: Kind) -> Option<Self> {
+    pub(super) fn of(kind: Kind) -> Option<Self> {
         if kind == Kind::Queue {
             return Some(Self::Queue);
         }
@@ -372,11 +372,13 @@ fn subject(model: &Model, place: Place) -> Option<String> {
     }
 }
 
-/// The list open over the window, which has the keys while it is.
-fn over_the_window(model: &Model) -> Option<Listing> {
+/// The list open over the window, which has the keys while it is: the one
+/// in front, where an album or an artist was gone to from another.
+pub(super) fn over_the_window(model: &Model) -> Option<Listing> {
     [Listing::Mix, Listing::Genre, Listing::Artist, Listing::Album]
         .into_iter()
-        .find(|&listing| model.lists(listing))
+        .filter(|&listing| model.lists(listing))
+        .max_by_key(|listing| model.layers[listing.index()])
 }
 
 /// The list the keys work: the one over the window, else that of the

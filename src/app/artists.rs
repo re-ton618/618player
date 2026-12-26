@@ -379,6 +379,12 @@ impl State {
         positions
     }
 
+    /// Everyone `track` credits, by key and as it names them, read as the
+    /// user chose.
+    pub(super) fn credited_by<'t>(&self, track: &'t Track) -> Vec<(String, &'t str)> {
+        Crediting::of(&self.preferences).names(track)
+    }
+
     /// Whether `track` credits the artist `key` names, read as the user
     /// chose.
     pub(super) fn credits(&self, track: &Track, key: &str) -> bool {

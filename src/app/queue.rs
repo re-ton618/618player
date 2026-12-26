@@ -627,9 +627,6 @@ mod tests {
         queue.set_shuffle(true);
         queue.clear(true);
         assert_eq!(queue.made(), made);
-        queue.show_current();
-        assert_ne!(queue.made(), made);
-        let made = queue.made();
         queue.replace([10, 20], 1);
         assert_ne!(queue.made(), made);
         let made = queue.made();

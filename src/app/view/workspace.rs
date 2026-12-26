@@ -237,6 +237,7 @@ pub(in crate::app) fn content(kind: Kind) -> AnyElement {
         Kind::Stats => stats::stats().into_element(),
         Kind::Mornye => mornye::mornye().into_element(),
         Kind::Room => room::room().into_element(),
+        Kind::LyricFinder => super::lyric_finder::lyric_finder().into_element(),
         Kind::Visualizer => visualizer::visualizer().into_element(),
         Kind::Equalizer => equalizer::equalizer().into_element(),
         Kind::Duplicates => super::duplicates::duplicates().into_element(),

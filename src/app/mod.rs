@@ -23,6 +23,8 @@ mod links;
 mod listening;
 mod listing;
 mod lists;
+#[allow(dead_code)]
+mod lyric_finder;
 mod lyrics;
 mod lyrics_lookup;
 mod media_session;
@@ -129,6 +131,9 @@ pub(crate) struct Model {
     /// order. They are sorted when their tab shows or a press reads them
     /// ([`Self::sync_listings`]), not when they fall behind.
     stale: [bool; Listing::COUNT],
+    /// How high the page of each listing that opens over the window is: of
+    /// those that are open the highest is in front ([`Self::raise`]).
+    layers: [u32; Listing::COUNT],
     /// Tags came in since the tracks last changed: what the end of a scan
     /// sorts the listings again for.
     retagged: bool,
@@ -251,6 +256,8 @@ pub(crate) struct Model {
     /// Looking them up online for a track that has none (the Settings
     /// tab turns it on).
     lyrics_lookup: lyrics_lookup::State,
+    /// What the Lyric Finder tab shows.
+    lyric_finder: lyric_finder::State,
     /// What the Stats tab shows.
     stats: stats_tab::State,
     /// The songs the library has more than one file of, and what is
@@ -289,6 +296,7 @@ impl Default for Model {
             track_positions: HashMap::new(),
             listed: Default::default(),
             stale: [false; Listing::COUNT],
+            layers: [0; Listing::COUNT],
             retagged: false,
             folders: Vec::new(),
             reads_folders: true,
@@ -342,6 +350,7 @@ impl Default for Model {
             genres: genres::State::default(),
             lyrics: lyrics::State::default(),
             lyrics_lookup: lyrics_lookup::State::default(),
+            lyric_finder: lyric_finder::State::default(),
             stats: stats_tab::State::default(),
             duplicates: duplicates::State::default(),
             sync: sync::State::default(),
@@ -609,8 +618,8 @@ enum Message {
         request_id: u64,
         result: Result<Option<SharedString>, String>,
     },
-    /// A tile of the Albums tab was pressed: the album of this identity
-    /// opens over the window.
+    /// A tile of the Albums tab was pressed, or "Go to Album" in a song's
+    /// menu: the album of this identity opens over the window.
     AlbumPressed(SharedString),
     /// The open album is to close.
     AlbumClosed,
@@ -628,8 +637,8 @@ enum Message {
     AlbumOrderChosen(albums::Order),
     /// The open album is to show its cover, or not (the Settings tab).
     AlbumCoverChosen(bool),
-    /// A tile of the Artists tab was pressed: the artist of this key opens
-    /// over the window.
+    /// A tile of the Artists tab was pressed, or "Go to Artist" in a song's
+    /// menu: the artist of this key opens over the window.
     ArtistPressed(SharedString),
     /// The open artist is to close.
     ArtistClosed,
@@ -700,6 +709,9 @@ enum Message {
     /// Looking up lyrics was turned on or off (the Settings tab), or what
     /// it asked for came back.
     LyricsLookup(lyrics_lookup::Message),
+    /// The Lyric Finder tab was used, or its index told something.
+    #[allow(dead_code)]
+    LyricFinder(lyric_finder::Message),
     /// Every setting is to be backed up to a file the user chooses.
     BackUpPressed,
     /// A backup the user chooses is to be taken up.
@@ -768,6 +780,8 @@ enum Effect {
     LoadLyrics(lyrics::Request),
     /// What looking up lyrics asks for.
     LyricsLookup(lyrics_lookup::Work),
+    /// What the Lyric Finder asks of its index.
+    LyricFinder(lyric_finder::Work),
     /// What looking a song or an album up asks for.
     MusicBrainz(musicbrainz::Work),
     ScrollToTop(Listing),
@@ -1060,12 +1074,11 @@ enum Effect {
 /// session that differs from the saved one is given out to be saved.
 fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     let closing = matches!(message, Message::Closing);
-    if matches!(message, Message::LibraryEvent(_)) {
-        model.mornye.library_changed();
-        model.lyrics_lookup.library_changed();
-    }
     if let Message::LibraryEvent(event) = &message {
+        model.mornye.library_changed();
+        model.lyrics_lookup.library_changed(event);
         model.duplicates.library_changed(event);
+        model.lyric_finder.library_changed(event);
     }
     let (held, tuned) = (model.room.holds_engine(), model.room.tuned());
     let had_guests = interruption::has_guests(model);
@@ -1110,6 +1123,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     effects.extend(leveling::sync(model));
     effects.extend(model.sync_playlist_artwork());
     effects.extend(model.sync_lyrics());
+    effects.extend(lyric_finder::sync(model));
     effects.extend(lyrics_lookup::sync(model));
     effects.extend(model.sync_mornye());
     effects.extend(room::sync(model));
@@ -1143,7 +1157,7 @@ impl Model {
                     return effects;
                 }
                 LibraryEvent::Opinions(told) => opinions::take(self, &told),
-                LibraryEvent::Settled(ticket) => return sync::settled(self, ticket),
+                LibraryEvent::Settled { ticket, listens } => return sync::settled(self, ticket, listens),
                 LibraryEvent::Folders(folders) => {
                     self.folders = folders;
                     self.reads_folders = true;
@@ -1781,6 +1795,7 @@ impl Model {
                 if self.albums.open(album) {
                     self.mark_stale(Listing::Album);
                 }
+                self.raise(Listing::Album);
             }
             Message::AlbumClosed => {
                 if self.albums.close() {
@@ -1822,6 +1837,7 @@ impl Model {
                 if self.artists.open(artist) {
                     self.mark_stale(Listing::Artist);
                 }
+                self.raise(Listing::Artist);
             }
             Message::ArtistClosed => {
                 if self.artists.close() {
@@ -1952,6 +1968,7 @@ impl Model {
             Message::Sync(message) => return sync::update(self, message),
             Message::Opinions(message) => return opinions::update(self, message),
             Message::LyricsLookup(message) => return lyrics_lookup::update(self, message),
+            Message::LyricFinder(message) => return lyric_finder::update(self, message),
             Message::TagEditor(message) => return tag_editor::update(self, message),
             Message::Leaving(message) => return leaving::update(self, message),
             Message::MusicBrainz(message) => return musicbrainz::update(self, message),
@@ -2883,6 +2900,15 @@ impl Model {
     fn mark_stale(&mut self, listing: Listing) {
         self.stale[listing.index()] = true;
         self.listed[listing.index()] = Vec::new();
+    }
+
+    /// Has the open page of `listing` in front of the others over the
+    /// window. A mix and a genre are opened from their tabs alone, under
+    /// any other, and need no raising.
+    fn raise(&mut self, listing: Listing) {
+        if let Some(front) = selection::over_the_window(self).filter(|&front| front != listing) {
+            self.layers[listing.index()] = self.layers[front.index()] + 1;
+        }
     }
 
     /// Whether the list of `listing` is there to be read: the library's
@@ -5153,6 +5179,52 @@ mod tests {
         app
     }
 
+    #[test]
+    fn a_song_of_the_lyric_finder_plays_in_a_room_as_one_of_the_library_does() {
+        use crate::platform::room::{test_invite, Command, Heard};
+
+        let from_its_line = |effects: &[Effect]| {
+            matches!(commands(effects)[..2], [
+                audio::Command::Cue { path, position, .. },
+                audio::Command::Play,
+            ] if *path == track_path(2) && *position == Duration::from_secs(55))
+        };
+        let found = |app: &mut Model| {
+            let tracks = app.tracks.clone();
+            let _ = update(app, Message::LibraryEvent(LibraryEvent::Loaded(tracks)));
+            lyric_finder::tests::finds(app, &[(2, Some(60_000))]);
+        };
+
+        // A guest goes on to music of its own.
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = hears_a_room(folder.path());
+        found(&mut app);
+        assert!(app.room.tuned());
+        let effects = lyric_finder::tests::press(&mut app, 2);
+        assert!(from_its_line(&effects), "{effects:?}");
+        assert!(!app.room.tuned() && app.room.can_listen());
+        assert_eq!(app.playback.transport(), playback::Transport::Playing);
+
+        // A host has its room hear it.
+        let mut app = app_with_tracks(3);
+        let _ = update(&mut app, Message::TrackPressed(Listing::Library, 1));
+        let _ = update(&mut app, Message::Room(room::Message::CreatePressed));
+        let _ = update(&mut app, in_room(Heard::Opened(Ok(test_invite()))));
+        found(&mut app);
+        let effects = lyric_finder::tests::press(&mut app, 2);
+        assert!(from_its_line(&effects), "{effects:?}");
+        let room = room_commands(&effects);
+        let tells = |command: &Command| {
+            matches!(command, Command::Tell(told)
+                if told.playing.as_ref().is_some_and(|song| song.title == "Track 002"))
+        };
+        assert!(room.iter().any(tells), "{room:?}");
+        let carries = |command: &Command| {
+            matches!(command, Command::Carry { playing: Some(path), .. } if *path == track_path(2))
+        };
+        assert!(room.iter().any(carries), "{room:?}");
+    }
+
     /// The ticket the room's track is played under, and the one of what is
     /// queued behind it.
     fn streamed(effects: &[Effect]) -> Vec<u64> {
@@ -6352,6 +6424,11 @@ mod tests {
         assert_eq!(guest.listed_track(Listing::Library, 1).map(|track| track.id), Some(2));
         let shown = show_playing(&mut guest);
         assert!(shown.contains(&Effect::ScrollToRow(Listing::Library, 1)), "{shown:?}");
+        // Not once its file is gone, though it is heard on.
+        let gone = absent(&guest, 2);
+        let _ = update(&mut guest, gone);
+        assert!(room::showing(&guest).is_some());
+        assert_eq!(room::library_track(&guest), None);
     }
 
     #[test]
@@ -6362,11 +6439,13 @@ mod tests {
         assert_eq!(room::library_track(&app), None);
         assert!(show_playing(&mut app).is_empty());
         assert_eq!(app.search_query, "zzzz");
+    }
 
-        // Its own song, while it picks one for the host: under the search
-        // of what it picks from.
+    #[test]
+    fn a_guest_that_picks_a_song_is_shown_what_plays_in_what_it_picks_from() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = hears_a_room(folder.path());
         let _ = update(&mut app, in_room(crate::platform::room::Heard::Lets(true)));
-        let _ = update(&mut app, Message::SearchChanged(String::new()));
         let _ = update(&mut app, Message::TrackPressed(Listing::Library, 5));
         let pick = |app: &mut Model, message| drop(update(app, Message::Room(message)));
         pick(&mut app, room::Message::PickPressed(room::Picking::Song));
@@ -8131,6 +8210,36 @@ mod tests {
         let _ = update(&mut app, gone);
         assert_eq!(app.albums.opened(), None);
         assert!(rows(&app).is_empty());
+    }
+
+    #[test]
+    fn the_page_gone_to_is_in_front_and_closing_it_shows_the_one_it_was_opened_from() {
+        let (mut app, album, other) = app_with_two_albums();
+        for track in &mut app.tracks {
+            let mut retagged = crate::library::test_update(track.id, &track.title.clone());
+            retagged.metadata.album = track.album.clone();
+            retagged.metadata.artist = Some("Ann".to_owned());
+            track.apply(retagged);
+        }
+        let front = selection::over_the_window;
+        let _ = update(&mut app, Message::AlbumPressed(album.clone()));
+        let _ = update(&mut app, Message::ArtistPressed("ann".into()));
+        assert_eq!(front(&app), Some(Listing::Artist));
+
+        // Another album takes the place of the first, and goes over the
+        // artist: its page is made anew, as it was under theirs.
+        let under = app.layers[Listing::Album.index()];
+        let _ = update(&mut app, Message::AlbumPressed(other.clone()));
+        assert_eq!(front(&app), Some(Listing::Album));
+        assert_ne!(app.layers[Listing::Album.index()], under);
+        // So does the artist that is open under it.
+        let _ = update(&mut app, Message::ArtistPressed("ann".into()));
+        assert_eq!(front(&app), Some(Listing::Artist));
+
+        let _ = update(&mut app, Message::ArtistClosed);
+        assert_eq!((front(&app), app.albums.opened()), (Some(Listing::Album), Some(&other)));
+        let _ = update(&mut app, Message::AlbumClosed);
+        assert_eq!(front(&app), None);
     }
 
     #[test]

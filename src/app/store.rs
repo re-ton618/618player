@@ -83,6 +83,8 @@ pub(crate) struct Store {
     /// for anything until the app closes, and what it tells comes by.
     sync: Stored<Option<crate::platform::sync::Link>>,
     sync_events: Stored<UnboundedSender<crate::platform::sync::Event>>,
+    /// The lyrics the Lyric Finder searches, while its tab is open.
+    lyric_index: Stored<Option<library::lyric_index::LyricIndex>>,
     /// The covers the lists show beside their tracks.
     thumbnails: Thumbnails,
     /// The covers of the Albums tab's tiles.
@@ -147,6 +149,7 @@ impl Store {
             friends: stored(friends),
             sync: stored(None),
             sync_events: stored(sync_events),
+            lyric_index: stored(None),
             thumbnails: Thumbnails::new(Limits::ROWS),
             album_covers: Thumbnails::new(Limits::TILES),
             waveforms: Waveforms::new(),
@@ -617,6 +620,7 @@ impl Store {
                     self.load_lyrics(path, request_id);
                 }
                 Effect::LyricsLookup(work) => super::lyrics_lookup::carry_out(*self, work),
+                Effect::LyricFinder(work) => self.work_on_lyrics(work),
                 Effect::MusicBrainz(work) => super::musicbrainz::carry_out(*self, work),
                 Effect::ScrollToTop(listing) => {
                     self.list(listing).scroll_to_offset(px(0.0), false);
@@ -1146,6 +1150,30 @@ impl Store {
                 });
             }
         }
+    }
+
+    /// Hands `work` to the Lyric Finder's index, which the first word of the
+    /// songs starts. What it tells comes back until it ends.
+    fn work_on_lyrics(&self, work: super::lyric_finder::Work) {
+        use super::lyric_finder::{Message as FinderMessage, Work};
+
+        let store = *self;
+        let start = || {
+            let (events, mut reports) = unbounded_channel();
+            spawn(async move {
+                while let Some(told) = reports.recv().await {
+                    store.dispatch(Message::LyricFinder(FinderMessage::Index(told)));
+                }
+            });
+            library::lyric_index::LyricIndex::spawn(move |told| events.send(told).is_ok())
+        };
+        self.lyric_index.with(|there| match (work, there) {
+            (Work::Songs(songs), there) => there.get_or_insert_with(start).songs(songs),
+            (Work::Search { search, typed }, Some(index)) => index.search(search, typed),
+            (Work::Found { track, words }, Some(index)) => index.found(track, words),
+            (Work::Close, there) => *there = None,
+            (Work::Search { .. } | Work::Found { .. }, None) => {}
+        });
     }
 
     /// Reads the artwork embedded in the file at `path` off the UI thread,

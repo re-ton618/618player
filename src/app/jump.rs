@@ -2,6 +2,7 @@
 //! it, or the Library opens at it.
 
 use super::listing::Listing;
+use super::selection::{over_the_window, Place};
 use super::tabs::{Kind, Message as TabMessage};
 use super::{genres, mixes_tab, room, Effect, Message, Model};
 use crate::library::Search;
@@ -16,29 +17,33 @@ pub(super) fn to_playing(model: &mut Model) -> Vec<Effect> {
         return Vec::new();
     };
 
-    let open = |listing: &Listing| listing.tab().is_none() && model.lists(*listing);
-    let over = Listing::ALL.into_iter().find(open);
-    let covered = over.is_some() || model.room.picking().is_some();
-    let tab = model.tabs.in_front().filter(|_| !covered);
+    // On a phone the playlists to choose from may show in place of the
+    // chosen one's songs.
+    let tab = model.tabs.in_front().filter(|&tab| {
+        tab != Kind::Playlists || !model.tabs.stacked || model.pages.contains(&tab)
+    });
+    let front = match model.room.picking() {
+        Some(room::Picking::Song) => Some(Place::Listing(Listing::Request)),
+        Some(room::Picking::Playlist) => None,
+        None => over_the_window(model)
+            .map(Place::Listing)
+            .or_else(|| tab.and_then(Place::of)),
+    };
     let queued = model.queue.current().is_some_and(|entry| entry.track_id == id);
-    if tab == Some(Kind::Queue) && queued {
+    if front == Some(Place::Queue) && queued {
         model.queue.show_current();
         return Vec::new();
     }
-    // On a phone the playlists to choose from may show in place of the
-    // chosen one's songs.
-    let tab = tab.filter(|&tab| {
-        tab != Kind::Playlists || !model.tabs.stacked || model.pages.contains(&tab)
-    });
-    let shown = |tab| Listing::ALL.into_iter().find(|listing| listing.tab() == Some(tab));
-    let front = over.or_else(|| tab.and_then(shown));
-    let scroll = |model: &mut Model| front.and_then(|listing| scroll_to(model, listing, song));
+    let scroll = |model: &mut Model| match front {
+        Some(Place::Listing(listing)) => scroll_to(model, listing, song),
+        _ => None,
+    };
 
     if let Some(effect) = scroll(model) {
         return vec![effect];
     }
     let (typed, cleared) = match front {
-        Some(Listing::Request) => {
+        Some(Place::Listing(Listing::Request)) => {
             let cleared = room::Message::PickSearched(String::new());
             (model.room.pick_query(), Message::Room(cleared))
         }
@@ -216,6 +221,26 @@ mod tests {
     }
 
     #[test]
+    fn of_two_pages_over_the_window_the_one_on_top_is_in_front() {
+        let mut app = app(400);
+        let album = song(&app, PLAYING).album_identity().to_owned();
+        let artist = song(&app, PLAYING).artist.as_ref().unwrap().to_lowercase();
+        let album = || Message::AlbumPressed(album.clone().into());
+        let artist = || Message::ArtistPressed(artist.clone().into());
+        for (under, over, listing) in [
+            (album(), artist(), Listing::Artist),
+            (artist(), album(), Listing::Album),
+        ] {
+            let _ = update(&mut app, under);
+            let _ = update(&mut app, over);
+            let effects = jump(&mut app);
+            assert_eq!(landed(&app, &effects), Some((listing, PLAYING)));
+            let _ = update(&mut app, Message::AlbumClosed);
+            let _ = update(&mut app, Message::ArtistClosed);
+        }
+    }
+
+    #[test]
     fn a_list_without_the_song_gives_way_to_the_library_and_what_covers_that_closes() {
         let mut app = app(400);
         told(&mut app, playlist(&[1, 2]));
@@ -243,8 +268,7 @@ mod tests {
                     assert_eq!(found, Some((Listing::Library, PLAYING)), "{kind} {over:?}");
                     assert_eq!(app.tabs.in_front(), Some(Kind::Library));
                     assert_eq!(app.search_query, left);
-                    let covers = |listing: Listing| listing.tab().is_none() && app.lists(listing);
-                    assert!(!Listing::ALL.into_iter().any(covers));
+                    assert!(over_the_window(&app).is_none());
                 }
             }
         }

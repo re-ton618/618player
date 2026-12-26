@@ -152,7 +152,7 @@ impl App {
     fn answer(&mut self) {
         if unread(&self.model.tracks) == 0 {
             for ticket in std::mem::take(&mut self.waiting) {
-                self.library(LibraryEvent::Settled(ticket));
+                self.library(LibraryEvent::Settled { ticket, listens: Vec::new() });
             }
         }
     }
@@ -292,7 +292,7 @@ impl Pair {
     /// everything is read.
     fn library(&mut self, at: usize, command: LibraryCommand) {
         let app = &mut self.apps[at];
-        if let LibraryCommand::Settle { ticket, rescans } = command {
+        if let LibraryCommand::Settle { ticket, rescans, .. } = command {
             if rescans {
                 let mut found = Vec::new();
                 FOUND.with_borrow_mut(|all| {
