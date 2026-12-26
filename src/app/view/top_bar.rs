@@ -332,38 +332,41 @@ fn window_controls() -> View {
         controls = controls
             .child(window_button(
                 Icon::Minimize,
+                BAR_CELL_WIDTH,
                 BAR_ICON_SIZE,
                 "Minimize",
                 Tone::Warning,
                 WindowControl::Minimize,
-            ).w(px(BAR_CELL_WIDTH)))
+            ))
             .child(window_button(
                 Icon::Maximize,
+                BAR_CELL_WIDTH,
                 BAR_ICON_SIZE,
                 "Maximize",
                 Tone::Success,
                 WindowControl::Maximize,
-            ).w(px(BAR_CELL_WIDTH)));
+            ));
     }
-    controls.child(close_cell(BAR_ICON_SIZE).w(px(BAR_CELL_WIDTH)))
+    controls.child(close_cell(BAR_CELL_WIDTH, BAR_ICON_SIZE))
 }
 
-/// The cell that closes the window it is in, with its left edge; the
-/// caller sets its width.
+/// The cell that closes the window it is in, `cell` wide with its left edge.
 #[cfg(not(target_os = "macos"))]
-pub(super) fn close_cell(icon_size: f32) -> View {
-    window_button(Icon::Close, icon_size, "Close", Tone::Danger, WindowControl::Close)
+pub(super) fn close_cell(cell: f32, icon_size: f32) -> View {
+    window_button(Icon::Close, cell, icon_size, "Close", Tone::Danger, WindowControl::Close)
 }
 
 #[cfg(not(target_os = "macos"))]
 fn window_button(
     icon: Icon,
+    cell: f32,
     icon_size: f32,
     label: &'static str,
     tone: Tone,
     control: WindowControl,
 ) -> View {
     chrome_glyph(icon, icon_size, label, tone)
+        .w(px(cell))
         .border_l_1()
         .border_color(move || theme().border)
         // Linux reads the bar's drag before the button: a press here

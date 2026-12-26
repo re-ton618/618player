@@ -642,6 +642,37 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_reads_of_the_song_its_room_plays_and_nothing_while_the_room_is_silent() {
+        use crate::app::update;
+        use crate::platform::room::{test_invite, Entered, Event, Heard, Programme, Tally};
+        let mut app = Model::default();
+        let _ = app.set_tracks(vec![crate::library::test_track(1, "/music/1.flac".into(), Some("Blue"))]);
+        app.sync_listings();
+        let _ = update(&mut app, Message::TrackPressed(crate::app::Listing::Library, 1));
+        let song = Song {
+            title: "One".to_owned(),
+            artist: "Someone".to_owned(),
+            album: String::new(),
+            year: None,
+        };
+        let plays = Programme { playing: Some(song), ..Programme::default() };
+        let silent = Programme { votes: Some(Tally { has: 0, needs: 1 }), ..Programme::default() };
+        let join = room::Message::JoinPressed(test_invite().to_string());
+        let _ = update(&mut app, Message::Room(join));
+        let entered = Heard::Joined(Ok(Entered::test("Studio")));
+        for (heard, artist, album) in [
+            (entered, "Unknown artist", "Blue"),
+            (Heard::Told(plays), "Someone", "No album"),
+            (Heard::Told(silent), "", ""),
+        ] {
+            let linked = room::Message::Linked(Event { session: 1, heard });
+            let _ = update(&mut app, Message::Room(linked));
+            assert_eq!(playing_artist(&app), artist);
+            assert_eq!(playing_album(&app), album);
+        }
+    }
+
+    #[test]
     fn clock_reads_minutes_and_hours() {
         assert_eq!(clock(0), "0:00");
         assert_eq!(clock(59_999), "0:59");

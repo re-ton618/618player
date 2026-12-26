@@ -16,13 +16,15 @@ use crate::app::view::track_menu::song_menu;
 use crate::app::view::volume_control::minimal;
 use crate::app::view::{BAR_ICON_SIZE, PLAYBACK_BAR_HEIGHT};
 use crate::app::Message;
+#[cfg(target_os = "macos")]
+use crate::settings::TRAFFIC_LIGHTS_CELL_WIDTH;
 use crate::theme::CHROME_BORDER_WIDTH;
 use crate::ui::{chrome_button, hint, Icon, Tone};
 
 /// How tall the top is, and the progress under it, each with its bottom
 /// line: whole points, so that the lines stay sharp. A cell is as wide with
 /// the line beside it, which leaves its sign a square.
-fn row(text: TextSize) -> f32 {
+pub(super) fn row(text: TextSize) -> f32 {
     (PLAYBACK_BAR_HEIGHT * text.scale()).round()
 }
 
@@ -31,10 +33,14 @@ pub(super) fn head_height(text: TextSize) -> f32 {
     2.0 * row(text)
 }
 
-/// The least the top is wide: the cover, the names and five cells.
-#[allow(dead_code)]
+/// The least the top is wide: the cover, the names, four cells and the
+/// window's buttons.
 pub(super) fn head_width(text: TextSize) -> f32 {
-    6.0 * row(text) + (TRACK_INFO_WIDTH * text.scale()).round()
+    #[cfg(target_os = "macos")]
+    let buttons = TRAFFIC_LIGHTS_CELL_WIDTH;
+    #[cfg(not(target_os = "macos"))]
+    let buttons = row(text);
+    5.0 * row(text) + (TRACK_INFO_WIDTH * text.scale()).round() + buttons
 }
 
 /// What plays and the cells that work it, over how far it is and the volume.
@@ -54,7 +60,7 @@ fn head(store: Store, text: TextSize) -> View {
         .child(transport(store, row(text), icon_size))
         .child(full_window_cell(store, icon_size).w(px(row(text) - CHROME_BORDER_WIDTH)));
     #[cfg(not(target_os = "macos"))]
-    let cells = cells.child(close_cell(icon_size).w(px(row(text))));
+    let cells = cells.child(close_cell(row(text), icon_size));
     view()
         .h(px(head_height(text)))
         .flex_shrink_0()
@@ -63,7 +69,7 @@ fn head(store: Store, text: TextSize) -> View {
         .child(
             line()
                 .child(progress(store, PROGRESS_HIT_HEIGHT, TIME_TEXT_SIZE * text.scale()))
-                .child(minimal(row(text))),
+                .child(minimal(row(text), text.scale())),
         )
 }
 
