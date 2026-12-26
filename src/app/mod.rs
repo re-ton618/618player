@@ -250,7 +250,6 @@ pub(crate) struct Model {
     /// tab turns it on).
     lyrics_lookup: lyrics_lookup::State,
     /// What the Lyric Finder tab shows.
-    #[allow(dead_code)]
     lyric_finder: lyric_finder::State,
     /// What the Stats tab shows.
     stats: stats_tab::State,
@@ -767,7 +766,6 @@ enum Effect {
     /// What looking up lyrics asks for.
     LyricsLookup(lyrics_lookup::Work),
     /// What the Lyric Finder asks of its index.
-    #[allow(dead_code)]
     LyricFinder(lyric_finder::Work),
     /// What looking a song or an album up asks for.
     MusicBrainz(musicbrainz::Work),
@@ -1067,6 +1065,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     }
     if let Message::LibraryEvent(event) = &message {
         model.duplicates.library_changed(event);
+        model.lyric_finder.library_changed(event);
     }
     let (held, tuned) = (model.room.holds_engine(), model.room.tuned());
     let had_guests = interruption::has_guests(model);
