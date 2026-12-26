@@ -493,6 +493,12 @@ pub(super) mod tests {
         let _ = choose_lookup(&mut app, false);
         assert_eq!(bar(&app), Some(Bar::Done { with: 5, without: Some(3) }));
 
+        // Words that are found count at once, and go to the index.
+        let words = "The paper boats go down the river".to_owned();
+        let work = Work::Found { track: 6, words: words.clone() };
+        assert_eq!(super::found(&mut app, 6, words), Some(Effect::LyricFinder(work)));
+        assert_eq!(bar(&app), Some(Bar::Done { with: 6, without: Some(2) }));
+
         // Nothing left to ask about.
         told(&mut app, Told::Read { with: 5, without: 3, unasked: Vec::new() });
         let _ = choose_lookup(&mut app, true);
@@ -558,9 +564,14 @@ pub(super) mod tests {
             assert_eq!(queue(&app).0.len(), order.len() + 1);
             assert_eq!(queue(&app).1, Some(3));
 
+            // The order they were queued in has both where they were pressed.
             app.queue.set_shuffle(false);
-            let in_order = queue(&app).0;
-            assert_eq!(in_order[..8], [1, 2, 3, 4, 5, 6, 2, 7], "{in_order:?}");
+            let mut queued: Vec<i64> = (1..=8).collect();
+            for (behind, track) in [(6, 2), (after, 3)] {
+                let at = queued.iter().position(|&track| track == behind).unwrap();
+                queued.insert(at + 1, track);
+            }
+            assert_eq!(queue(&app).0, queued);
         }
     }
 
