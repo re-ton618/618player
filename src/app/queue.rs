@@ -101,8 +101,9 @@ pub(super) struct State {
     /// Counts every change, so that who saves the queue can tell that
     /// there is something to save.
     revision: u64,
-    /// Counts the queues that were made in place of another, so that who
-    /// shows it can tell another queue from a change to it.
+    /// Counts the queues that were made in place of another, and the times
+    /// what plays was to be shown, so that who shows it can tell either from
+    /// a change to it.
     made: u64,
 }
 
@@ -199,10 +200,16 @@ impl State {
         self.revision
     }
 
-    /// Another number for every queue that takes the place of one, and the
-    /// same whatever is done to it.
+    /// Another number for every queue that takes the place of one and every
+    /// [`Self::show_current`], and the same whatever else is done to it.
     pub(super) fn made(&self) -> u64 {
         self.made
+    }
+
+    /// Has a list of the queue go to what plays, as it does for another
+    /// queue.
+    pub(super) fn show_current(&mut self) {
+        self.made += 1;
     }
 
     /// The entry a list of the queue opens at: the one before the current
@@ -620,6 +627,9 @@ mod tests {
         queue.set_shuffle(true);
         queue.clear(true);
         assert_eq!(queue.made(), made);
+        queue.show_current();
+        assert_ne!(queue.made(), made);
+        let made = queue.made();
         queue.replace([10, 20], 1);
         assert_ne!(queue.made(), made);
         let made = queue.made();

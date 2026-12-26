@@ -4451,6 +4451,18 @@ pub(super) fn shows_own(model: &Model) -> bool {
     !model.room.silent() && showing(model).is_none()
 }
 
+/// The library's track that the playback bar shows: this player's own, or
+/// its own copy of what its room plays, while that is the file played. None
+/// for the host's file.
+pub(super) fn library_track(model: &Model) -> Option<i64> {
+    if shows_own(model) {
+        return model.current_track().map(|track| track.id);
+    }
+    showing(model)?;
+    let copy = model.room.hearing()?.playing()?;
+    copy.own.filter(|_| copy.whose.mine().is_some())
+}
+
 /// After any message: has whoever's rows moved take no yes for a moment. All
 /// that comes and goes over the people counts, but for what a guest could make
 /// come and go to keep the host from answering.

@@ -15,11 +15,14 @@ use nsh_core::geometry::Percentage;
 use nsh_core::prelude::*;
 
 use super::ROW_HEIGHT;
+use crate::app::keybinds::Action;
 use crate::app::lyrics::{current_line, current_lyrics, Shown};
 use crate::app::room;
 use crate::app::selection::About;
 use crate::app::store::{store, Store};
-use crate::app::view::{current_artwork, current_details, favourite, rating, Details, LARGE_TEXT};
+use crate::app::view::{
+    current_artwork, current_details, favourite, rating, Details, LARGE_TEXT, SHOW_IN_LIBRARY,
+};
 use crate::app::Message;
 use crate::library::Lyrics;
 use crate::theme as tokens;
@@ -127,12 +130,7 @@ impl Fit {
 pub(super) fn bar(drag: impl Fn(View) -> View, open: impl Fn() + 'static) -> impl IntoElement {
     let store = store();
     let details = store.select(current_details);
-    let track = store.select(|model| {
-        let own = model
-            .current_track()
-            .filter(|_| room::shows_own(model));
-        own.map(|track| track.id)
-    });
+    let track = store.select(room::library_track);
     let artwork = store.select(current_artwork);
     let has_artwork = computed(move || artwork.with(|uri| !uri.is_empty()));
     let border = move || theme().border;
@@ -268,7 +266,8 @@ fn badge(parts: impl Iterator<Item = SharedString>) -> Option<View> {
 }
 
 /// The cell with its left edge, and its menu that puts the current track
-/// in a new playlist or one there is, makes it a favourite and rates it.
+/// in a new playlist or one there is, makes it a favourite, rates it and
+/// shows it in the library.
 fn track_menu(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
     let playlists = store.select(|model| {
         model
@@ -318,6 +317,8 @@ fn track_menu(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
                 menu_divider().into_element(),
                 favourite(store, &about).into_element(),
                 rating(store, &about).into_element(),
+                menu_divider().into_element(),
+                menu_row(SHOW_IN_LIBRARY, move || store.press(Action::ShowPlaying)).into_element(),
             ]
         });
         rows.into_iter().flatten().collect::<Vec<_>>()

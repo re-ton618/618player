@@ -130,6 +130,7 @@ enum Asked {
     Tile(Tile),
     Pick(Spot),
     Search,
+    Playing,
 }
 
 impl Model {
@@ -185,6 +186,7 @@ impl Model {
             Action::Shuffle => Asked::Message(Message::ShufflePressed),
             Action::Repeat => Asked::Message(Message::RepeatPressed),
             Action::Search => Asked::Search,
+            Action::ShowPlaying => Asked::Playing,
         };
         match asked {
             Asked::Message(message) => self.handle(message),
@@ -195,6 +197,7 @@ impl Model {
                 Vec::new()
             }
             Asked::Search => vec![Effect::FocusSearch],
+            Asked::Playing => super::jump::to_playing(self),
         }
     }
 

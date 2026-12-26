@@ -8,6 +8,7 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::columns;
+use crate::app::keybinds::Action;
 use crate::app::listing::Listing;
 use crate::app::selection::{self, About, Item, Of};
 use crate::app::store::Store;
@@ -19,6 +20,10 @@ use crate::ui::{
 };
 
 const MIXED_TEXT_SIZE: f32 = 11.0;
+
+/// The row that shows the song that plays in the list in front, or in the
+/// Library.
+pub(in crate::app) const SHOW_IN_LIBRARY: &str = "Show in Library";
 
 /// The menu about the song `subject` shows, or about every selected one
 /// where that is one of them: it queues them, puts them in a playlist or
@@ -41,7 +46,8 @@ pub(super) fn track_menu(
     .disabled(move || item().is_none())
 }
 
-/// The same menu about one song that no list shows, whatever is selected.
+/// The same menu about the song that plays, whatever is selected: it shows
+/// that song in the library, too.
 pub(super) fn song_menu(
     subject: impl IntoElement,
     store: Store,
@@ -63,7 +69,8 @@ fn send(store: Store, songs: &Rc<[i64]>, message: fn(Vec<i64>) -> Message) -> im
     move || store.dispatch(message(songs.to_vec()))
 }
 
-/// `item` is the row the menu is about, where it is a list's.
+/// `item` is the row the menu is about, where it is a list's and not the
+/// song that plays.
 fn rows(menu: MenuRows, store: Store, item: Option<Item>, about: &About) -> MenuRows {
     let one = about.songs.first().copied().filter(|_| about.rows == 1);
     // Out of one that fills itself no song is taken by hand.
@@ -105,12 +112,17 @@ fn rows(menu: MenuRows, store: Store, item: Option<Item>, about: &About) -> Menu
             store.dispatch(Message::Selection(selection::Message::SelectPressed(item)))
         }))
     })
+    .when(item.is_none(), |menu| {
+        menu.child(menu_divider())
+            .child(menu_row(SHOW_IN_LIBRARY, move || store.press(Action::ShowPlaying)))
+    })
     .when_some(
         SHOW_IN_FOLDER.zip(one.filter(|_| present)),
         |menu, (label, track)| {
-            menu.child(menu_divider()).child(menu_row(label, move || {
-                store.dispatch(Message::ShowTrackInFolderPressed(track))
-            }))
+            menu.when(item.is_some(), |menu| menu.child(menu_divider()))
+                .child(menu_row(label, move || {
+                    store.dispatch(Message::ShowTrackInFolderPressed(track))
+                }))
         },
     )
     // Not for a file that is gone or one a room put here, and not on a

@@ -121,8 +121,8 @@ pub(super) fn queue_list() -> impl IntoElement {
 }
 
 /// Has a list of the queue open at what plays, one entry above it. It goes
-/// there again when another queue takes the place of this one, and else
-/// stays where the user scrolls it.
+/// there again when another queue takes the place of this one or the user
+/// asks for what plays, and else stays where the user scrolls it.
 pub(super) fn opens_at_current(store: Store, list: Rows) -> Rows {
     let rows = element_ref();
     let opens_at = move || store.peek(|model| model.queue.opens_at());

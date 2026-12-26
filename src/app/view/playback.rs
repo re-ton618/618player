@@ -247,12 +247,10 @@ fn sides(volume: f32, in_a_room: bool, at_the_end: f32) -> (Side, Side) {
 
 /// What plays, at the bar's start: its artwork and its name over its
 /// artist. A press shows Now Playing, in its tab or in a new one, and the
-/// secondary button opens the menu every list has for a song: about the
-/// user's own, as what a room's host plays is not in their library.
+/// secondary button opens the menu every list has for a song, unless it is
+/// a room's host's, which is not in the user's library.
 fn song(store: Store) -> impl IntoElement {
-    let own = store.select(|model| {
-        model.current_track().filter(|_| room::shows_own(model)).map(|track| track.id)
-    });
+    let track = store.select(room::library_track);
     let open = move |_: &PressEvent| {
         store.dispatch(Message::Tabs(tabs::Message::Open(tabs::Kind::NowPlaying)));
     };
@@ -269,7 +267,7 @@ fn song(store: Store) -> impl IntoElement {
         .flex_1()
         .min_w(px(ARTWORK_SIZE + CHROME_BORDER_WIDTH + TRACK_INFO_WIDTH))
         .h_full()
-        .child(song_menu(shown, store, move || own.get()))
+        .child(song_menu(shown, store, move || track.get()))
 }
 
 /// The room beside the progress's cell.

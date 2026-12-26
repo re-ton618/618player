@@ -262,7 +262,7 @@ pub(super) struct State {
     /// The group that fills the workspace, while one does: the focused one.
     zoomed: Option<NodeId>,
     /// The workspace is a phone's ([`Self::stacked`]).
-    stacked: bool,
+    pub(super) stacked: bool,
     /// The first workspace, not yet laid out: its left group takes a third
     /// of the room it is first given ([`Message::Fit`]).
     unfitted: bool,
