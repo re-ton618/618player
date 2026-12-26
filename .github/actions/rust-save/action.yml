@@ -1,0 +1,30 @@
+name: Save the crates built
+description: Keeps the crates a run built, for the next. A tag's run saves none, as no other could read it.
+
+inputs:
+  key:
+    description: The `rust` action's key
+    required: true
+  hit:
+    description: The `rust` action's hit
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - if: inputs.hit != 'true' && github.ref_type != 'tag'
+      shell: bash
+      run: |
+        # The app's own crates are built again whatever is kept of them.
+        find target -depth \( -name '*player618*' -o -name '*618player*' -o -name incremental \) -exec rm -rf {} +
+        du -sh target
+
+    - if: inputs.hit != 'true' && github.ref_type != 'tag'
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cache/cargo-xwin
+          target
+        key: ${{ inputs.key }}

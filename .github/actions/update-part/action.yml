@@ -1,0 +1,39 @@
+name: One platform's part of the update manifest
+description: >-
+  Writes latest.json for one archive, with a patch from the last release's.
+  `publish` puts the parts together and signs them: a part is signed with a key
+  made here and thrown away, so that the key the apps trust is never on a
+  machine that ran the build scripts of the crates.
+
+inputs:
+  archive:
+    description: The archive the apps update from
+    required: true
+  previous:
+    description: The pattern of the last release's archive
+    required: true
+  base-url:
+    description: Where the release's files will be, with a slash at the end
+    required: true
+  link:
+    description: A platform the manifest only links to (`android=<url>`)
+    default: ""
+  token:
+    description: A token that reads the releases
+    required: true
+  out:
+    description: The directory to write to
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        ARCHIVE: ${{ inputs.archive }}
+        PREVIOUS: ${{ inputs.previous }}
+        BASE_URL: ${{ inputs.base-url }}
+        LINK: ${{ inputs.link }}
+        OUT: ${{ inputs.out }}
+      run: bash scripts/update-part.sh

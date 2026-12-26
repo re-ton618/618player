@@ -1,0 +1,63 @@
+name: Rust, nsh and the crates built before
+description: Installs Rust, nsh and the system's libraries and restores the crates an earlier run built.
+
+inputs:
+  name:
+    description: The job's name, which its cache is kept by
+    required: true
+  target:
+    description: The Rust target to add, for one that is not the runner's own
+    default: ""
+
+outputs:
+  key:
+    description: The key to save the cache by
+    value: ${{ steps.key.outputs.key }}
+  hit:
+    description: Whether the cache was there by that very key
+    value: ${{ steps.cache.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    # `.patches` as old as can be: Cargo tells a path's crate changed by its
+    # files' times, and a checkout's are always new, so it built wgpu-hal and
+    # all that stands on it again each time. Its content is in the key.
+    - id: key
+      shell: bash
+      run: |
+        # GTK 4 and ALSA whatever is built for: nsh first builds the app for the
+        # machine it runs on, to read what the app declares. Installed while the
+        # cache is restored; the last step waits for it.
+        nohup bash -c 'sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends \
+          libgtk-4-dev libasound2-dev clang lld llvm pkg-config; echo $? > "$RUNNER_TEMP/apt.done"' \
+          > "$RUNNER_TEMP/apt.log" 2>&1 &
+        rustup toolchain install stable --profile minimal --no-self-update
+        rustup default stable
+        if [ -n "${{ inputs.target }}" ]; then rustup target add "${{ inputs.target }}"; fi
+        curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="$NSH_VERSION" sh
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        find .patches -exec touch -h -d @1000000000 {} +
+        rustc=$(rustc -vV | sed -n 's/^commit-hash: //p' | cut -c1-12)
+        flags=$(env | grep '^CARGO_PROFILE_' | sort | sha256sum | cut -c1-8)
+        prefix="release-${{ inputs.name }}-$NSH_VERSION-$rustc-$flags-${{ hashFiles('.patches/**') }}-"
+        echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+        echo "key=${prefix}${{ hashFiles('Cargo.lock') }}" >> "$GITHUB_OUTPUT"
+
+    # Not Swatinem/rust-cache: it keeps the crates of the app's Cargo.lock
+    # alone, and drops those only nsh's own workspace (.nsh/rust) has.
+    - id: cache
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cache/cargo-xwin
+          target
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: ${{ steps.key.outputs.prefix }}
+
+    - shell: bash
+      run: |
+        until [ -f "$RUNNER_TEMP/apt.done" ]; do sleep 1; done
+        [ "$(cat "$RUNNER_TEMP/apt.done")" = 0 ] || { cat "$RUNNER_TEMP/apt.log"; exit 1; }

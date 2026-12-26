@@ -8,7 +8,8 @@ APK, checks it and asks to install it itself (src/platform/android/updates.rs).
 
     sign-android-update.py <directory of latest.json> <the APK> <update.secret>
 
-Rewrites latest.json and latest.json.sig in that directory. Needs the
+Rewrites latest.json and latest.json.sig in that directory, and stops if the
+secret is not the key the apps trust (nsh.json's updater.publicKey). Needs the
 `cryptography` package (pip install cryptography).
 """
 
@@ -43,7 +44,11 @@ def main(directory: str, apk: str, secret: str) -> None:
 
     data = json.dumps(manifest, indent=2, ensure_ascii=False).encode()
     seed = base64.b64decode(Path(secret).read_text().strip())
-    signature = Ed25519PrivateKey.from_private_bytes(seed).sign(CONTEXT + data)
+    key = Ed25519PrivateKey.from_private_bytes(seed)
+    config = json.loads((Path(__file__).parent.parent / "nsh.json").read_bytes())
+    if key.public_key().public_bytes_raw() != base64.b64decode(config["updater"]["publicKey"]):
+        sys.exit(f"{secret} is not the key of nsh.json's updater.publicKey: no app would take the update")
+    signature = key.sign(CONTEXT + data)
     manifest_file.write_bytes(data)
     (Path(directory) / "latest.json.sig").write_text(base64.b64encode(signature).decode())
     print(f"android: {size} bytes, SHA-256 {android['sha256']}; {manifest_file} signed again")
