@@ -55,8 +55,8 @@ use crate::ui::{self, hint, scroll, Edge, Icon, Tone};
 /// with this much around the pieces and between two.
 const PIECE_MAX_WIDTH: f32 = 520.0;
 const PIECE_MIN_WIDTH: f32 = 280.0;
-const PIECE_MARGIN: f32 = 16.0;
-const PIECE_GAP: f32 = 16.0;
+pub(super) const PIECE_MARGIN: f32 = 16.0;
+pub(super) const PIECE_GAP: f32 = 16.0;
 /// The rows of a guest's participants that show over what played, where
 /// the two are one under the other: the rest scroll, and the half row says
 /// so.
@@ -251,7 +251,7 @@ pub(super) fn room() -> impl IntoElement {
 /// other, each is as wide as the tab: the upper one keeps its rows, and
 /// the lower one, which `yields`, has what height the tab has left. A
 /// list that is longer than its piece scrolls in it ([`listing`]).
-fn piece(beside: bool, yields: bool) -> View {
+pub(super) fn piece(beside: bool, yields: bool) -> View {
     let piece = view()
         .max_w(px(PIECE_MAX_WIDTH))
         .bg(move || theme().card)
@@ -1008,7 +1008,7 @@ fn icon_cell(
 
 /// What is said of someone, or of a track, at the end of their row: muted,
 /// as wide as it is.
-fn label_cell(says: impl Into<SharedString>) -> View {
+pub(super) fn label_cell(says: impl Into<SharedString>) -> View {
     let says: SharedString = says.into();
     view()
         .self_stretch()
@@ -1640,7 +1640,7 @@ fn written(played: &[Row]) -> String {
 
 /// A piece's title: its first row, which has no line under the piece's
 /// own edge, in a section title's letters. The caller adds its cells.
-fn title(says: &'static str) -> View {
+pub(super) fn title(says: &'static str) -> View {
     let tag = ui::caption(says.to_uppercase(), TITLE_TEXT_SIZE)
         .letter_spacing(AbsoluteLength::from(px(TITLE_LETTER_SPACING)))
         .text_color(move || theme().muted_foreground);

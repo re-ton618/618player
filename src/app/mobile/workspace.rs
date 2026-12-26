@@ -15,7 +15,7 @@ use super::{BAR_ICON_SIZE, REGION_GAP};
 use crate::app::selection;
 use crate::app::store::{store, Store};
 use crate::app::tabs::{Half, Kind, Message as TabMessage};
-use crate::app::view::content;
+use crate::app::view::{content, lyric_finder};
 use crate::app::Message;
 use crate::ui::{bar_menu, Edge, Icon, menu_row, scroll, sign_button, sign_glyph, Tone};
 
@@ -322,6 +322,8 @@ fn body(deck: Deck, kind: Kind) -> impl IntoElement {
         Kind::Settings => settings(pages).into_element(),
         Kind::Folders => folders(pages).into_element(),
         Kind::SongInformation => song_information().into_element(),
+        // The settings it opens are at the page it is about.
+        Kind::LyricFinder => lyric_finder(move || pages.open(Kind::Settings)).into_element(),
         _ => content(kind),
     };
     match kind {

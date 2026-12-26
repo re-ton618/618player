@@ -306,8 +306,19 @@ pub(crate) fn field<P: IntoReactive<String>>(
     on_change: impl Fn(&str) + 'static,
     on_submit: impl Fn() + 'static,
 ) -> View {
+    field_at(element_ref(), of, on_change, on_submit)
+}
+
+/// A [`field`] that its caller may give the focus, as `at`.
+pub(crate) fn field_at<P: IntoReactive<String>>(
+    at: ElementRef,
+    of: Field<P>,
+    on_change: impl Fn(&str) + 'static,
+    on_submit: impl Fn() + 'static,
+) -> View {
     let typed = of.typed;
     let input = nsh_base::input()
+        .element_ref(&at)
         .value(typed)
         .on_change(move |text: &str| {
             typed.set(text.to_owned());
