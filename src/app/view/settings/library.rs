@@ -123,7 +123,7 @@ fn sync(store: Store) -> View {
         .w_full()
         .child(section_title("Your other devices"))
         .child(
-            ui::label_column_row("Songs, playlists and ratings")
+            ui::label_column_row("Songs, playlists, ratings and play history")
                 .child(view().flex_1())
                 .child(
                     ui::button("Sync", move || {
