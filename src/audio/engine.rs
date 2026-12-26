@@ -3704,6 +3704,55 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_file_cued_and_played_over_two_that_overlap_is_heard_from_its_position_and_nothing_before_it() {
+        // Loud before the position, and quiet from there on.
+        let (loud, quiet) = (29_491, 3_277);
+        let samples = [vec![loud; 2 * SECOND], vec![quiet; 2 * SECOND]].concat();
+        for at_once in [true, false] {
+            connect(&[DEFAULT]);
+            let folder = tempfile::tempdir().unwrap();
+            let (mut engine, _events) = engine_on_devices();
+            overlapping(&mut engine, folder.path());
+            let path = folder.path().join("3.wav");
+            wav(&path, RATE, &samples);
+            let cue = Command::Cue {
+                ticket: 3,
+                path: path.clone(),
+                position: Duration::from_secs(2),
+                level: 0,
+            };
+            let batches = if at_once {
+                vec![vec![cue, Command::Play]]
+            } else {
+                vec![vec![cue], vec![Command::Play]]
+            };
+
+            let mut heard = Vec::new();
+            for pending in batches.into_iter().chain([Vec::new()]) {
+                engine.handle_all(pending);
+                engine.advance();
+                let mut taken = vec![0.0; SECOND / 10];
+                engine.output.as_ref().unwrap().take(&mut taken);
+                heard.extend(taken);
+            }
+
+            // What played goes out as it does for any other file.
+            let gone = (0.012 * f64::from(RATE)) as usize + 2;
+            let most = f32::from(quiet) / 32_768.0;
+            assert!(heard[gone..].iter().all(|sample| (0.0..=most).contains(sample)));
+            assert_eq!(heard.last(), Some(&most));
+            let step = steepest([(311.0, 0.4), (740.0, 0.4)]) + 0.8 / 529.0;
+            assert!(largest_step(&heard) <= step, "{} of {step}", largest_step(&heard));
+            // As a room is told it.
+            engine.tell_clock();
+            let told = engine.clock.heard().unwrap();
+            assert!(told.path.as_deref() == Some(path.as_path()) && told.timeline.playing);
+            let since = told.timeline.position.saturating_sub(Duration::from_secs(2));
+            assert!(told.timeline.position >= Duration::from_secs(2) && since < Duration::from_millis(400));
+        }
+    }
+
+    #[test]
     fn an_output_that_breaks_while_two_files_overlap_has_the_new_one_go_on_at_once() {
         connect(&[DEFAULT]);
         let folder = tempfile::tempdir().unwrap();
