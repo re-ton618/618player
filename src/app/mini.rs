@@ -72,7 +72,6 @@ impl Default for Preferences {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct State {
-    #[allow(dead_code)]
     pub(super) preferences: Preferences,
     shows: bool,
 }
