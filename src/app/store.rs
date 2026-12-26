@@ -1176,7 +1176,7 @@ impl Store {
         };
         self.lyric_index.with(|there| match (work, there) {
             (Work::Songs(songs), there) => there.get_or_insert_with(start).songs(songs),
-            (Work::Search { search, typed }, Some(index)) => index.search(search, typed),
+            (Work::Search { search, phrase }, Some(index)) => index.search(search, phrase),
             (Work::Found { track, words }, Some(index)) => index.found(track, words),
             (Work::Close, there) => *there = None,
             (Work::Search { .. } | Work::Found { .. }, None) => {}

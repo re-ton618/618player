@@ -771,7 +771,7 @@ impl<E: FnMut(LibraryEvent) -> bool> Service<'_, E> {
     /// for one, else what the database has.
     fn lyrics_lookup(&self, track: i64) -> CacheResult<Option<Lookup>> {
         let beside = || {
-            let (written, _) = lyrics::beside(&self.cache.track(track)?.path)?;
+            let (written, _) = lyrics::beside(&self.cache.track(track)?.path).ok()??;
             Some(Lookup::beside(written))
         };
         Ok(beside().or(lrclib::kept(self.cache.connection(), track)?))
