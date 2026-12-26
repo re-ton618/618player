@@ -64,7 +64,7 @@ pub(super) fn volume_control() -> impl IntoElement {
     let style = store().select(|model| model.volume_style);
     dynamic(move || match style.get() {
         Style::Traditional => traditional().into_element(),
-        Style::Minimal => minimal(BAR_CELL_WIDTH).into_element(),
+        Style::Minimal => minimal(BAR_CELL_WIDTH, 1.0).into_element(),
         Style::Radial => radial().into_element(),
         Style::SliderMinimal => slider_minimal().into_element(),
     })
@@ -366,7 +366,7 @@ fn radial() -> impl IntoElement {
 /// moves the volume a step a notch, up for louder; it brings the slider up
 /// to show it, which goes again a moment after the last scroll unless the
 /// pointer is on it or the cell was pressed.
-pub(super) fn minimal(cell_width: f32) -> impl IntoElement {
+pub(super) fn minimal(cell_width: f32, text_scale: f32) -> impl IntoElement {
     let store = store();
     let volume = store.select(|model| model.playback.volume());
     let owner = Owner::current();
@@ -440,7 +440,7 @@ pub(super) fn minimal(cell_width: f32) -> impl IntoElement {
         .active(|s| s.bg(move || theme().border))
         .on_wheel(scrolled.clone())
         .child(
-            caption("VOL", TAG_SIZE)
+            caption("VOL", TAG_SIZE * text_scale)
                 .letter_spacing(AbsoluteLength::from(px(TAG_SPACING)))
                 .text_color(move || theme().muted_foreground)
                 .group_hover(|s| s.text_color(move || theme().foreground)),
@@ -448,7 +448,7 @@ pub(super) fn minimal(cell_width: f32) -> impl IntoElement {
         .child(
             caption(
                 move || SharedString::from(volume.get().to_string()),
-                VALUE_SIZE,
+                VALUE_SIZE * text_scale,
             )
             .font_weight(FontWeight::MEDIUM)
             .tabular_nums()

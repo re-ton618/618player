@@ -15,7 +15,7 @@ use nsh_core::prelude::*;
 use nsh_core::storage::Storage;
 
 use super::list::least_width;
-use super::top::head_height;
+use super::top::{head_height, row};
 use crate::app::dates;
 use crate::app::lists::Density;
 use crate::app::mini::Preferences;
@@ -138,9 +138,10 @@ fn frame(store: Store) -> Memo<Frame> {
 /// The window's attributes, as the user's choices change them.
 pub(crate) fn attributes(store: Store) -> impl Fn() -> WindowAttributes + 'static {
     let frame = frame(store);
+    let bar = store.select(|model| row(model.mini.preferences.text));
     move || {
         let Frame { least, listed, level, .. } = frame.get();
-        settings::mini_attributes(least, (!listed).then_some(least.height), level)
+        settings::mini_attributes(least, (!listed).then_some(least.height), level, bar.get())
     }
 }
 
