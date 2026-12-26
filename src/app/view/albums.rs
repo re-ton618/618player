@@ -324,8 +324,7 @@ fn tile(store: Store, at: Position, grid: Grid) -> impl IntoElement {
 /// The open album, while the model has one.
 pub(in crate::app) fn album_view() -> impl IntoElement {
     let store = store();
-    let open = store.select(|model| model.albums.opened().is_some());
-    when(open, move || opened(store))
+    page(store, Listing::Album, move || opened(store))
 }
 
 /// The album over the window: a panel in its middle, as tall as its
@@ -341,6 +340,19 @@ fn opened(store: Store) -> impl IntoElement {
         close,
         header(store, close),
     )
+}
+
+/// The page of `listing` over the window, while it is open: made anew when
+/// it is raised over another, as the panel made last is in front.
+pub(super) fn page<E: IntoElement>(
+    store: Store,
+    listing: Listing,
+    panel: impl Fn() -> E + 'static,
+) -> impl IntoElement {
+    let layer = store.select(move |model| {
+        Vec::from_iter(model.lists(listing).then(|| model.layers[listing.index()]))
+    });
+    each(layer, |layer: &u32| *layer, move |_, _| panel())
 }
 
 /// A panel in the window's middle, `header` over the tracks of
@@ -373,7 +385,7 @@ pub(super) fn overlay(
             .border_color(move || theme().border)
             .child(header)
             .child(track_list(listing))
-            .child(tag_saves_over_panel())
+            .child(tag_saves_over_panel(listing))
     };
     // Escape and a phone's Back let go of what is selected first.
     let cancel = move || leave_or(store, listing, close);
