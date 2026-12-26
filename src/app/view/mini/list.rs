@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use nsh_core::element::desktop::current_window;
 use nsh_core::prelude::*;
 
@@ -11,6 +13,10 @@ use crate::app::store::{store, Store};
 use crate::app::view::track_list::{listed, noticed, track_row};
 use crate::app::view::track_rows::Layout;
 
+/// How long after the window first shows the desktop may still be giving it
+/// its size.
+const PLACED: Duration = Duration::from_millis(500);
+
 /// The least the mini player is wide with what the user has its rows tell.
 pub(super) fn least_width(preferences: &Preferences, dates: dates::Format) -> f32 {
     let row = Layout::mini(preferences, dates).least_width().ceil();
@@ -23,24 +29,25 @@ pub(super) fn least_width(preferences: &Preferences, dates: dates::Format) -> f3
 /// the rows leave out the columns they have no room for, and stay in place.
 pub(super) fn list() -> impl IntoElement {
     let store = store();
-    let chosen = store.select(|model| Layout::mini(&model.mini.preferences, model.dates));
+    // Chosen in the Settings of the full window, which this one hides.
+    let layout = store.peek(|model| Layout::mini(&model.mini.preferences, model.dates));
+    let density = layout.density;
     // As wide as it needs until it is laid out.
     let width = signal(f32::INFINITY);
-    let fitted = computed(move || {
-        let layout = chosen.get();
-        let scale = layout.text;
-        layout.within(width.get(), scale)
-    });
-    // A desktop that tiles gives the window its size once it is open, and the
-    // focus after that: until then the song is kept in the middle.
+    let fitted = computed(move || layout.clone().within(width.get(), layout.text));
+    // A desktop that tiles gives the window its size only as it shows it, the
+    // focus before or after that or not at all: the song is kept in the
+    // middle for a moment, and what is scrolled to after it stays.
     let window = current_window();
+    let shows = computed(move || window.state().is_some_and(|state| state.visible));
     let placed = stored(false);
     effect(move || {
-        if window.state().is_some_and(|state| state.focused) {
-            placed.replace(true);
+        if shows.get() {
+            set_timeout(PLACED, move || {
+                placed.replace(true);
+            });
         }
     });
-    let density = computed(move || chosen.with(|layout| layout.density));
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -51,10 +58,7 @@ pub(super) fn list() -> impl IntoElement {
             }
         })
         .child(noticed(store, Listing::Library))
-        .child(dynamic(move || {
-            let density = density.get();
-            untracked(move || rows(store, density, fitted).into_element())
-        }))
+        .child(rows(store, density, fitted))
 }
 
 fn rows(store: Store, density: Density, layout: Memo<Layout>) -> impl IntoElement {

@@ -22,7 +22,6 @@ use crate::app::selection::About;
 use crate::app::store::{store, Store};
 use crate::app::view::{
     current_artwork, current_details, favourite, go_to, rating, Details, LARGE_TEXT,
-    SHOW_IN_LIBRARY,
 };
 use crate::app::Message;
 use crate::library::Lyrics;
@@ -325,7 +324,7 @@ fn track_menu(store: Store, track: Memo<Option<i64>>) -> impl IntoElement {
         rows.into_iter().flatten().collect::<Vec<_>>()
     }))
     .child(menu_divider())
-    .child(menu_row(SHOW_IN_LIBRARY, move || store.press(Action::ShowPlaying)))
+    .child(menu_row(Action::ShowPlaying.label(), move || store.press(Action::ShowPlaying)))
     .child(dynamic(move || about().map_or_else(Vec::new, |about| go_to(store, &about))))
 }
 

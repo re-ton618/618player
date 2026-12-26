@@ -6,7 +6,7 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::columns::{self, Width};
-use crate::app::selection::{Item, Message as SelectionMessage, Place};
+use crate::app::selection::{self, Item, Message as SelectionMessage, Place};
 use crate::app::store::Store;
 use crate::app::{Layout as Screen, Message};
 use crate::app::lists::Column;
@@ -24,7 +24,7 @@ pub(super) fn is_selected(
     store: Store,
     item: impl Fn() -> Option<Item> + 'static,
 ) -> Memo<bool> {
-    store.select(move |model| item().is_some_and(|item| model.selection.holds(item)))
+    store.select(move |model| item().is_some_and(|item| selection::is_selected(model, item)))
 }
 
 /// The ground of a selected row.

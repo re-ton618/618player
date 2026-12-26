@@ -1111,7 +1111,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     }
     let (held, tuned) = (model.room.holds_engine(), model.room.tuned());
     let had_guests = interruption::has_guests(model);
-    let over = mini::OverFull::of(model);
+    let had_panel = mini::has_panel(model);
     let mut effects = model.handle(message);
     // What the guests of a room voted away is skipped as its host skips.
     if !closing && room::voted_out(model) {
@@ -1137,7 +1137,7 @@ fn update(model: &mut Model, message: Message) -> Vec<Effect> {
         // A move of the equalizer that never ended.
         effects.extend(model.save_equalizer());
     }
-    mini::sync(model, over);
+    mini::sync(model, had_panel);
     model.sync_catalog();
     model.sync_albums();
     model.sync_artists();
@@ -2386,7 +2386,7 @@ impl Model {
     fn sync_mornye(&mut self) -> Option<Effect> {
         self.mornye.match_tracks(&self.tracks);
         room::getting::follow(self);
-        self.mornye.watch(self.tabs.shows(tabs::Kind::Mornye) || room::getting(self))
+        self.mornye.watch(self.on_screen(tabs::Kind::Mornye) || room::getting(self))
     }
 
     /// Asks the library for the Stats tab's stats while it shows and they
@@ -2941,12 +2941,18 @@ impl Model {
 
     /// Has the open page of `listing` in front of the others over the
     /// window. A mix and a genre are opened from their tabs alone, under
-    /// any other, and need no raising. Its layer is another after each call,
-    /// which tells that it was asked for ([`mini::OverFull`]).
+    /// any other, and need no raising.
     fn raise(&mut self, listing: Listing) {
-        if let Some(front) = selection::over_the_window(self) {
+        self.mini.gives_way();
+        if let Some(front) = selection::over_the_window(self).filter(|&front| front != listing) {
             self.layers[listing.index()] = self.layers[front.index()] + 1;
         }
+    }
+
+    /// Whether the user sees the tab of `kind`: what works on the network for
+    /// it alone rests behind the mini player.
+    fn on_screen(&self, kind: tabs::Kind) -> bool {
+        !self.mini.shows() && self.tabs.shows(kind)
     }
 
     /// Whether the list of `listing` is there to be read: the library's

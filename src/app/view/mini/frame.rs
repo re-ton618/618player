@@ -132,7 +132,7 @@ fn same(one: Points, other: Points) -> bool {
 }
 
 fn frame(store: Store) -> Memo<Frame> {
-    let asks = store.mini_asks();
+    let asks = crate::ui::asked_height();
     store.select(move |model| Frame::of(&model.mini.preferences, model.dates, asks.get()))
 }
 

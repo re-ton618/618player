@@ -279,7 +279,7 @@ fn question(store: Store, asked: Question) -> View {
                 .border_t_1()
                 .border_b_1()
                 .border_color(move || theme().border)
-                .child(answer("No", false))
+                .child(answer(asked.no, false))
                 .child(answer(asked.yes, true).border_l_1().border_color(move || theme().border)),
         )
 }
