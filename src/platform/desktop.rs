@@ -17,6 +17,12 @@ pub(crate) fn init() {
     memory::settle();
 }
 
+/// Has the system take back what a thread that held much has freed.
+pub(crate) fn give_memory_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    memory::give_back();
+}
+
 /// Where the settings and the session are kept (`618player/` under it).
 pub(crate) fn config_dir() -> Option<PathBuf> {
     dirs::config_dir()

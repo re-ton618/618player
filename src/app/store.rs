@@ -51,6 +51,8 @@ pub(crate) struct Store {
     model: Signal<Model>,
     /// Each listing's list, which an update may scroll.
     lists: [ElementRef; Listing::COUNT],
+    /// The mini player's list of the library.
+    mini_list: ElementRef,
     /// The Albums tab's grid, which an update may scroll.
     album_grid: ElementRef,
     /// The Artists tab's grid, which an update may scroll.
@@ -70,7 +72,10 @@ pub(crate) struct Store {
     keyed: Stored<Option<Instant>>,
     /// The search field of the top bar.
     search: ElementRef,
-    /// The main window is open.
+    /// The search field of the Lyric Finder tab.
+    lyric_search: ElementRef,
+    /// The app has its window: the full one or, in its place, the mini
+    /// player's.
     window_open: Signal<bool>,
     player: Stored<audio::Player>,
     library: Stored<Library>,
@@ -83,6 +88,8 @@ pub(crate) struct Store {
     /// for anything until the app closes, and what it tells comes by.
     sync: Stored<Option<crate::platform::sync::Link>>,
     sync_events: Stored<UnboundedSender<crate::platform::sync::Event>>,
+    /// The lyrics the Lyric Finder searches, while its tab is open.
+    lyric_index: Stored<Option<library::lyric_index::LyricIndex>>,
     /// The covers the lists show beside their tracks.
     thumbnails: Thumbnails,
     /// The covers of the Albums tab's tiles.
@@ -127,6 +134,7 @@ impl Store {
         let store = Self {
             model: signal_with(model, SignalEquals::Never),
             lists: Listing::ALL.map(|_| element_ref()),
+            mini_list: element_ref(),
             album_grid: element_ref(),
             artist_grid: element_ref(),
             genre_grid: element_ref(),
@@ -137,6 +145,7 @@ impl Store {
             pane_lights: stored(0),
             keyed: stored(None),
             search: element_ref(),
+            lyric_search: element_ref(),
             window_open: signal(true),
             player: stored(player),
             library: stored(Library::spawn(scans, move |event| {
@@ -147,6 +156,7 @@ impl Store {
             friends: stored(friends),
             sync: stored(None),
             sync_events: stored(sync_events),
+            lyric_index: stored(None),
             thumbnails: Thumbnails::new(Limits::ROWS),
             album_covers: Thumbnails::new(Limits::TILES),
             waveforms: Waveforms::new(),
@@ -344,6 +354,11 @@ impl Store {
         self.lists[listing.index()]
     }
 
+    /// The handle of the mini player's list, which an update may scroll.
+    pub(super) fn mini_list(&self) -> ElementRef {
+        self.mini_list
+    }
+
     /// The handle of the Albums tab's grid, which an update may scroll.
     pub(super) fn album_grid(&self) -> ElementRef {
         self.album_grid
@@ -372,6 +387,11 @@ impl Store {
     /// The handle of the search field of the top bar.
     pub(super) fn search(&self) -> ElementRef {
         self.search
+    }
+
+    /// The handle of the search field of the Lyric Finder tab.
+    pub(super) fn lyric_search(&self) -> ElementRef {
+        self.lyric_search
     }
 
     /// The workspace was laid out as large as `area`.
@@ -436,7 +456,8 @@ impl Store {
 
     /// Gives the pane that shows the tab of `kind` the keyboard, on the
     /// next frame: the pane may be made in this one, and the list it was
-    /// picked from gives the keyboard back as it closes.
+    /// picked from gives the keyboard back as it closes. The Lyric Finder is
+    /// there to be typed in: its search has the keyboard.
     fn focus_pane(&self, kind: Kind) {
         let store = *self;
         request_animation_frame(move |_| {
@@ -446,7 +467,10 @@ impl Store {
             {
                 dock.select_panel(kind.panel());
             }
-            store.pane(kind).focus();
+            match kind {
+                Kind::LyricFinder => store.lyric_search.focus(),
+                _ => store.pane(kind).focus(),
+            }
         });
     }
 
@@ -526,12 +550,26 @@ impl Store {
         self.window_open
     }
 
+    /// Whether the mini player's window is open.
+    pub(crate) fn mini_open(&self) -> Memo<bool> {
+        let open = self.window_open;
+        let shows = self.select(|model| model.mini.shows());
+        computed(move || open.get() && shows.get())
+    }
+
+    /// The window that shows closed: the app has none, as the full one that
+    /// the mini player hides goes with it.
+    pub(crate) fn window_closed(&self) {
+        self.window_open.set(false);
+        self.dispatch(Message::Mini(super::mini::Message::WindowClosed));
+    }
+
     /// Hears the app be launched again, be quit and end, for as long as it
     /// runs, whether it has a window or not.
     pub(crate) fn bind_window(&self) {
         let store = *self;
         // The window that is open comes to the front by itself
-        // ([`super::root`]).
+        // ([`super::watch_window`]).
         desktop::on_reopen(move || {
             store.dispatch(Message::Leaving(leaving::Message::Launched));
             store.window_open.set(true);
@@ -579,7 +617,7 @@ impl Store {
         spawn(async move {
             store.window_closing(true);
             if store.peek(|model| model.leaving.is_away()) {
-                store.window_open.set(false);
+                store.window_closed();
             } else {
                 desktop::quit();
             }
@@ -617,14 +655,27 @@ impl Store {
                     self.load_lyrics(path, request_id);
                 }
                 Effect::LyricsLookup(work) => super::lyrics_lookup::carry_out(*self, work),
+                Effect::LyricFinder(work) => self.work_on_lyrics(work),
                 Effect::MusicBrainz(work) => super::musicbrainz::carry_out(*self, work),
                 Effect::ScrollToTop(listing) => {
                     self.list(listing).scroll_to_offset(px(0.0), false);
                 }
                 Effect::ScrollToRow(listing, row) => {
-                    let middle = percentage(0.5);
-                    self.list(listing)
-                        .scroll_to_index(row as u32, middle, px(0.0), false);
+                    // The mini player has a list of its own.
+                    let list = match listing {
+                        Listing::Library if self.peek(|model| model.mini.shows()) => self.mini_list,
+                        _ => self.list(listing),
+                    };
+                    let scroll = move || {
+                        list.scroll_to_index(row as u32, percentage(0.5), px(0.0), false);
+                    };
+                    // The list of a tab that opens with this is there on
+                    // the next frame.
+                    if list.node().is_some() {
+                        scroll();
+                    } else {
+                        request_animation_frame(move |_| scroll());
+                    }
                 }
                 Effect::Player(command) => self.player.with(|player| player.send(command)),
                 Effect::Chime(chime) => {
@@ -868,6 +919,7 @@ impl Store {
                 Effect::SaveDates(format) => super::dates::save(format),
                 Effect::SaveDeletion(mode) => super::deletion::save(mode),
                 Effect::SaveVolumeStyle(style) => super::volume_style::save(style),
+                Effect::SaveMiniPreferences(preferences) => super::mini::save(&preferences),
                 Effect::ListOutputDevices => self.list_output_devices(),
                 Effect::SaveOutputDevice(device) => super::output_device::save(device.as_ref()),
                 Effect::SaveLeveling(leveling) => super::leveling::save(leveling),
@@ -1138,6 +1190,27 @@ impl Store {
                 });
             }
         }
+    }
+
+    /// Hands `work` to the Lyric Finder's index, which the first word to it
+    /// starts. What it tells comes back until it ends.
+    fn work_on_lyrics(&self, work: super::lyric_finder::Work) {
+        use super::lyric_finder::{Message as FinderMessage, Work};
+
+        let store = *self;
+        let start = || {
+            let (events, mut reports) = unbounded_channel();
+            spawn(async move {
+                while let Some(told) = reports.recv().await {
+                    store.dispatch(Message::LyricFinder(FinderMessage::Index(told)));
+                }
+            });
+            library::lyric_index::LyricIndex::spawn(move |told| events.send(told).is_ok())
+        };
+        self.lyric_index.with(|index| match work {
+            Work::Tell(command) => index.get_or_insert_with(start).send(command),
+            Work::Close => *index = None,
+        });
     }
 
     /// Reads the artwork embedded in the file at `path` off the UI thread,

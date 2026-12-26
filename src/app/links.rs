@@ -274,8 +274,10 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     Vec::new()
 }
 
-/// Opens the Listen Together tab, where the room is.
+/// Opens the Listen Together tab, where the room is and what comes of
+/// joining it is told.
 fn show(model: &mut Model) -> Vec<Effect> {
+    model.mini.gives_way();
     model.links.shown += 1;
     model.arrange(tabs::Message::Open(tabs::Kind::Room))
 }

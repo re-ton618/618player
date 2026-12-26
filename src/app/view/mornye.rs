@@ -27,11 +27,11 @@ const PIECE_MARGIN: f32 = 16.0;
 /// track is: as wide as the two cells it becomes.
 const ACTION_WIDTH: f32 = 60.0;
 const STAGE_WIDTH: f32 = 2.0 * ACTION_WIDTH;
-const CELL_PADDING: f32 = 10.0;
-const TEXT_SIZE: f32 = 11.0;
+pub(super) const CELL_PADDING: f32 = 10.0;
+pub(super) const TEXT_SIZE: f32 = 11.0;
 /// A track's row under its top line, the field's row, which is as tall,
 /// and the cover that is square to a track's.
-const TRACK_HEIGHT: f32 = 44.0;
+pub(super) const TRACK_HEIGHT: f32 = 44.0;
 /// A track's name and who it is by, as the playback bar writes them.
 const TITLE_TEXT_SIZE: f32 = 12.0;
 const BYLINE_TEXT_SIZE: f32 = 11.0;
@@ -82,15 +82,18 @@ fn unpaired(store: Store) -> View {
         return piece;
     }
     piece.child(
-        row(ui::ROW_HEIGHT).child(
-            action("Open Settings", true, move || {
-                store.dispatch(Message::SettingsCategoryPressed(Category::Library));
-                store.dispatch(Message::Tabs(TabMessage::Open(Kind::Settings)));
-            })
-            .flex_1()
-            .h_full(),
-        ),
+        row(ui::ROW_HEIGHT).child(open_settings(store, || {}).flex_1().h_full()),
     )
+}
+
+/// The cell that opens the page of the settings that is about the library
+/// (`opened` is told).
+pub(super) fn open_settings(store: Store, opened: impl Fn() + 'static) -> ButtonElement {
+    action("Open Settings", true, move || {
+        store.dispatch(Message::SettingsCategoryPressed(Category::Library));
+        store.dispatch(Message::Tabs(TabMessage::Open(Kind::Settings)));
+        opened();
+    })
 }
 
 /// Paired: the field and its cell, what is being asked, what Mornye
@@ -248,13 +251,10 @@ fn download_row(store: Store, id: String) -> View {
             .thumb
             .clone()
     });
-    let has_local = computed(move || local.with(Option::is_some));
     let cover = cover_frame()
-        .child(when(has_local, move || {
-            cover_image(move || local.get().unwrap_or_else(|| ImageSrc::from("")))
-        }))
+        .child(local_cover(local))
         .child(dynamic(move || {
-            let url = (!has_local.get()).then(|| remote.get()).flatten()?;
+            let url = local.with(Option::is_none).then(|| remote.get()).flatten()?;
             let url = SharedString::from(url);
             Some(cover_image(move || ImageSrc::from(url.clone())))
         }));
@@ -406,7 +406,7 @@ pub(super) fn row(height: f32) -> View {
 
 /// Where a track's cover goes: square to its row on `background`, with
 /// its right edge; empty while there is none.
-fn cover_frame() -> View {
+pub(super) fn cover_frame() -> View {
     view()
         .w(px(TRACK_HEIGHT + CHROME_BORDER_WIDTH))
         .h_full()
@@ -414,6 +414,14 @@ fn cover_frame() -> View {
         .bg(move || theme().background)
         .border_r_1()
         .border_color(move || theme().border)
+}
+
+/// The cover of a track of the library, once it is read.
+pub(super) fn local_cover(cover: Memo<Option<ImageSrc>>) -> impl IntoElement {
+    let shown = computed(move || cover.with(Option::is_some));
+    when(shown, move || {
+        cover_image(move || cover.get().unwrap_or_else(|| ImageSrc::from("")))
+    })
 }
 
 fn cover_image(source: impl Fn() -> ImageSrc + 'static) -> impl IntoElement {

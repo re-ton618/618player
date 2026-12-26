@@ -65,11 +65,6 @@ pub(super) fn page(store: Store) -> View {
         .border_l_1()
         .border_color(border)
     };
-    let reset = chrome_text_button("Reset", move || {
-        store.dispatch(Message::ListColumnsReset(list.get_untracked()))
-    })
-    .border_l_1()
-    .border_color(border);
 
     view()
         .w_full()
@@ -118,15 +113,36 @@ pub(super) fn page(store: Store) -> View {
                 }),
             ]),
         )
-        .child(section_title("Columns").child(reset))
-        .child(choices_row("List", List::ALL.map(of_list)))
+        .child(columns_title(store, move || list.get_untracked()))
+        // The mini player's are on its own page alone: a phone has none.
+        .child(choices_row(
+            "List",
+            List::ALL.into_iter().filter(|&list| list != List::MiniPlayer).map(of_list),
+        ))
         .child(columns(store, None))
+}
+
+/// The columns of `list` under their title, for the page of that list alone.
+pub(super) fn columns_of(store: Store, list: List) -> View {
+    view()
+        .w_full()
+        .child(columns_title(store, move || list))
+        .child(columns(store, Some(list)))
+}
+
+/// The title over the columns of `list`, with the cell that gives it back
+/// the ones it had at first.
+fn columns_title(store: Store, list: impl Fn() -> List + 'static) -> View {
+    let reset = chrome_text_button("Reset", move || store.dispatch(Message::ListColumnsReset(list())))
+        .border_l_1()
+        .border_color(move || theme().border);
+    section_title("Columns").child(reset)
 }
 
 /// The columns of `fixed`, else of the list Settings shows: the ones it
 /// has, in their order, then the ones it leaves out. Made again whenever
 /// they change, as every line's place may have.
-pub(super) fn columns(store: Store, fixed: Option<List>) -> impl IntoElement {
+fn columns(store: Store, fixed: Option<List>) -> impl IntoElement {
     let chosen = store.select(move |model| {
         let list = fixed.unwrap_or(model.settings_list);
         (list, model.list_preferences.columns(list).to_vec())

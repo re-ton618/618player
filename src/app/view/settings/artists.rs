@@ -7,28 +7,22 @@
 use nsh_base::{theme, ButtonElement};
 use nsh_core::prelude::*;
 
-use super::lists::columns;
+use super::lists::columns_of;
 use crate::app::albums::Size;
 use crate::app::artists::{Credits, Order, Preferences, SongOrder};
 use crate::app::lists::List;
 use crate::app::store::Store;
 use crate::app::Message;
-use crate::ui::{self, chrome_text_button, choices_row, section_title};
+use crate::ui::{self, choices_row, section_title};
 
 /// Artists: the grid's covers, small to large, and its order; where shared
 /// credits split and whether album artists count; then the open artist's
 /// cover, the order of their songs, and the columns those are listed in.
 pub(super) fn page(store: Store) -> View {
-    let border = move || theme().border;
     let preferences = store.select(|model| model.artists.preferences);
     let pick = move |label, chosen: fn(Preferences) -> bool, message: Message| {
         pick(store, preferences, label, chosen, message)
     };
-    let reset = chrome_text_button("Reset", move || {
-        store.dispatch(Message::ListColumnsReset(List::Artists))
-    })
-    .border_l_1()
-    .border_color(border);
 
     view()
         .w_full()
@@ -81,8 +75,7 @@ pub(super) fn page(store: Store) -> View {
                 Message::ArtistSongOrderChosen,
             )
         })))
-        .child(section_title("Columns").child(reset))
-        .child(columns(store, Some(List::Artists)))
+        .child(columns_of(store, List::Artists))
 }
 
 /// The cell that chooses `value`, chosen while `read` of the preferences

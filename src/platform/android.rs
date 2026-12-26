@@ -71,6 +71,9 @@ pub(crate) fn init() {
     }
 }
 
+/// Android's allocator gives back what is freed by itself.
+pub(crate) fn give_memory_back() {}
+
 /// One of the app's own directories: the one the `Context`'s `method`
 /// gives.
 fn app_dir(method: &str) -> JniResult<PathBuf> {

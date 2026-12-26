@@ -1,7 +1,7 @@
 //! What a sync says of the songs of both sides: whether each is a favourite
 //! and how many stars it has. The latest word there is of a song on either
 //! side holds on both, and of every copy of it. How often a song was played
-//! is no opinion and is not told.
+//! is no opinion ([`super::plays`]).
 //!
 //! When a word was said is told by the clock of the device it was said on,
 //! and one clock may be ahead of the other: the two are compared as they are
@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use super::{Compared, Entry, Item, There};
+use super::{join, root, Compared, Entry, Item, There};
 use crate::library::Opinion;
 
 /// What is to be thought of a song on the side it is on.
@@ -145,19 +145,6 @@ fn change(item: Item, was: Opinion, word: Opinion, now_ms: i64) -> Option<Change
         word: told,
     };
     (told != Opinion::default()).then_some(change)
-}
-
-fn root(set: &mut [usize], mut at: usize) -> usize {
-    while set[at] != at {
-        set[at] = set[set[at]];
-        at = set[at];
-    }
-    at
-}
-
-fn join(set: &mut [usize], one: usize, other: usize) {
-    let (one, other) = (root(set, one), root(set, other));
-    set[one.max(other)] = one.min(other);
 }
 
 #[cfg(test)]

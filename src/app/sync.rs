@@ -6,13 +6,13 @@
 //! what was chosen ([`going::Going`]). The link that carries it is
 //! [`crate::platform::sync`]'s; the letters are this module's. Nothing is
 //! deleted or replaced on either: songs are put beside what is there,
-//! playlists grow at their end, and of a favourite or a rating the later
-//! word holds.
+//! playlists grow at their end, of a favourite or a rating the later word
+//! holds, and plays that are lacking are written down too.
 //!
 //! Neither device writes down what it was at: whatever cuts a sync short,
 //! comparing again finds what is left of it, and the files go on from where
-//! they were. What the songs that came belong to (playlists, ratings) is
-//! done once the library has read them, at the end, or as the sync is
+//! they were. What the songs that came belong to (playlists, ratings, plays)
+//! is done once the library has read them, at the end, or as the sync is
 //! stopped.
 //!
 //! The link is open only while the tab shows or a sync is under way, and
@@ -33,7 +33,7 @@ use std::time::Duration;
 
 pub(super) use choice::{songs_of, Choice, Line, Ticked};
 pub(super) use going::{Over, Progress};
-use choice::tally_said;
+use choice::{listens_of, tally_said};
 use going::{Ended, Flow, Going};
 #[cfg(target_os = "android")]
 pub(super) use shade::bind;
@@ -42,10 +42,11 @@ use letters::{Catalogue, Failed, Paged, Plan, Reading, Refusal, Word};
 use super::view::{count, file_size};
 use super::{opinions, tabs, Effect, Model};
 use crate::library::compare::playlists::Listed;
+use crate::library::compare::plays::{Heard, Play};
 use crate::library::compare::{Entry, Item, MOST_SONGS};
 use crate::library::smart::Kept;
 use crate::library::compare::opinions::{Change, Tally};
-use crate::library::{Catalog, Folder, LibraryCommand, MetadataState, Opinion, Track};
+use crate::library::{Catalog, Folder, LibraryCommand, Listen, MetadataState, Opinion, Track};
 use crate::platform::sync::{
     parts, CodeOver, Command, Device, DeviceId, Event, Failure, Link, Outgoing, Step, Way,
 };
@@ -81,7 +82,8 @@ pub(super) enum Message {
     FolderChosen(PathBuf),
     /// The device's library is to be compared with this one's.
     SyncPressed(DeviceId),
-    /// This device's library is written out, for the run of this number.
+    /// This device's library is written out, or the other's plan, for the run
+    /// of this number.
     Written { run: u64, pages: Vec<Vec<u8>> },
     Compared { run: u64, choice: Box<Choice> },
     /// What goes this way is to show.
@@ -102,17 +104,21 @@ pub(super) enum Message {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Work {
     Link(Command),
-    /// Writes the library out, with what is free in the folder, off the UI
-    /// thread ([`Message::Written`]).
+    /// Writes the library out, with the plays among `listens` and what is free
+    /// in the folder, off the UI thread ([`Message::Written`]).
     Write {
         run: u64,
         ours: Box<Catalogue>,
+        listens: Vec<Listen>,
         into: Option<PathBuf>,
     },
+    /// Writes out what the other device is to do, as the library is.
+    WritePlan { run: u64, plan: Box<Plan> },
     /// Compares the two, off the UI thread ([`Message::Compared`]).
     Compare {
         run: u64,
         ours: Box<Catalogue>,
+        listens: Vec<Listen>,
         theirs: Box<Catalogue>,
         heard_ms: i64,
         /// Whether the other device takes songs, and the folder this one
@@ -480,8 +486,9 @@ fn unread(tracks: &[Track]) -> usize {
     pending.count()
 }
 
-/// Has the library say when it is read as it is, every folder again if it
-/// `rescans` ([`settled`]).
+/// Has the library say when it is read as it is ([`settled`]): every folder
+/// again if it `rescans`, for songs that came; else it is to be told of, with
+/// how it was listened to.
 fn read(model: &mut Model, rescans: bool) -> Vec<Effect> {
     model.sync.tickets += 1;
     let ticket = model.sync.tickets;
@@ -493,21 +500,51 @@ fn read(model: &mut Model, rescans: bool) -> Vec<Effect> {
 }
 
 /// The library is read as it is: whatever of the sync waited for that goes on.
-pub(super) fn settled(model: &mut Model, ticket: u64) -> Vec<Effect> {
+pub(super) fn settled(model: &mut Model, ticket: u64, mut listens: Vec<Listen>) -> Vec<Effect> {
     let Some(run) = model.sync.run.as_mut().filter(|run| run.reads == Some(ticket)) else {
         return Vec::new();
     };
     run.reads = None;
+    // What still plays is told once it is over.
+    listens.retain(|listen| !model.listens.values().any(|started| *started == listen.started));
     match &run.stage {
-        Stage::Waiting { owes: true, .. } => write_out(model),
-        Stage::Asking { .. } => compare(model),
+        Stage::Waiting { owes: true, .. } => write_out(model, listens),
+        Stage::Asking { .. } => compare(model, listens),
         Stage::Going(going) if going.settles => settle(model),
         _ => Vec::new(),
     }
 }
 
-/// The library as it is told to another device, with the tracks and the
-/// playlists it means by their places; none when it is too large.
+/// The plays of `songs` among `listens`.
+fn played(songs: &[Entry], listens: Vec<Listen>) -> Heard {
+    let places: HashMap<i64, usize> = songs.iter().map(|song| song.id).zip(0..).collect();
+    let plays = listens.into_iter().filter_map(|listen| {
+        let Listen { track_id, started, heard_ms, counted, end } = listen;
+        Some((*places.get(&track_id)?, Play { started, heard_ms, counted, end }))
+    });
+    plays.take(letters::MOST_PLAYS).collect()
+}
+
+/// The listen of a track that `play` is.
+fn listen(track_id: i64, play: &Play) -> Listen {
+    let Play { started, heard_ms, counted, end } = *play;
+    Listen { track_id, started, heard_ms, counted, end }
+}
+
+/// Has the library write these listens down too. The tracks come back from it
+/// with their counts; what the stats and the mixes make of them is behind.
+fn keep(model: &mut Model, listens: Vec<Listen>) -> Option<Effect> {
+    if listens.is_empty() {
+        return None;
+    }
+    model.stats.stale();
+    model.mixes.stale();
+    Some(Effect::Library(LibraryCommand::MergeListens(listens)))
+}
+
+/// The library as it is told to another device, all but its plays, with the
+/// tracks and the playlists it means by their places; none when it is too
+/// large.
 fn catalogue(model: &Model) -> Option<(Catalogue, Vec<i64>, Vec<i64>)> {
     let away: Vec<i64> =
         model.folders.iter().filter(|folder| !folder.available).map(|folder| folder.id).collect();
@@ -553,6 +590,7 @@ fn catalogue(model: &Model) -> Option<(Catalogue, Vec<i64>, Vec<i64>)> {
         free: None,
         songs,
         lists: listed.collect(),
+        plays: None,
     };
     Some((told, ids, lists.iter().map(|list| list.id).collect()))
 }
@@ -623,11 +661,12 @@ fn take(model: &mut Model, message: Message) -> Vec<Effect> {
             };
             if choice.is_empty(Way::To) && choice.is_empty(Way::From) {
                 let left_out = [Way::To, Way::From].map(|way| choice.left_out(way, &run.name));
-                let left_out: Vec<String> = left_out.into_iter().flatten().collect();
-                let said = if left_out.is_empty() {
-                    format!("This device and {} have the same songs, playlists and ratings.", run.name)
+                let why: Vec<String> =
+                    left_out.into_iter().chain([choice.outdated(&run.name)]).flatten().collect();
+                let said = if why.is_empty() {
+                    format!("This device and {} have the same songs, playlists, ratings and play history.", run.name)
                 } else {
-                    format!("There is nothing to sync with {}. {}", run.name, left_out.join(" "))
+                    format!("There is nothing to sync with {}. {}", run.name, why.join(" "))
                 };
                 let left = run.tell(&Word::End);
                 state.drop_run();
@@ -932,7 +971,7 @@ fn heard(model: &mut Model, from: DeviceId, id: u64, word: Word) -> Vec<Effect> 
             effects.push(reads);
             return effects;
         }
-        (Word::Page { page, of, lines, .. }, Stage::Waiting { plan, page: next, .. }) => {
+        (Word::Page { page, of, now_ms: told_ms, lines }, Stage::Waiting { plan, page: next, .. }) => {
             if page != *next {
                 return Vec::new();
             }
@@ -943,7 +982,8 @@ fn heard(model: &mut Model, from: DeviceId, id: u64, word: Word) -> Vec<Effect> 
             if page + 1 < of {
                 return vec![run.tell(&Word::Next(page + 1))];
             }
-            let plan = std::mem::take(plan).got;
+            let mut plan = std::mem::take(plan).got;
+            plan.plays.retain(|(_, play)| letters::makes_sense(play, now_ms.max(told_ms)));
             let begun = run.tell(&Word::Begun);
             let mut effects = go(model, plan);
             effects.push(begun);
@@ -1042,7 +1082,7 @@ fn asked(model: &mut Model, from: DeviceId, id: u64) -> Vec<Effect> {
 
 /// Has this library written out for the device that asked, now that it is
 /// read.
-fn write_out(model: &mut Model) -> Vec<Effect> {
+fn write_out(model: &mut Model, listens: Vec<Listen>) -> Vec<Effect> {
     let told = catalogue(model);
     let into = into(model);
     let state = &mut model.sync;
@@ -1062,12 +1102,13 @@ fn write_out(model: &mut Model) -> Vec<Effect> {
     vec![Effect::Sync(Work::Write {
         run: run.id,
         ours: Box::new(ours),
+        listens,
         into,
     })]
 }
 
 /// Compares the two libraries once both are here and read.
-fn compare(model: &mut Model) -> Vec<Effect> {
+fn compare(model: &mut Model, listens: Vec<Listen>) -> Vec<Effect> {
     let is_whole = matches!(
         &model.sync.run,
         Some(Run { stage: Stage::Asking { page, of: Some(of), .. }, .. }) if page == of
@@ -1096,6 +1137,7 @@ fn compare(model: &mut Model) -> Vec<Effect> {
     vec![Effect::Sync(Work::Compare {
         run: id,
         ours: Box::new(ours),
+        listens,
         theirs: Box::new(theirs.got),
         heard_ms,
         takes,
@@ -1105,12 +1147,11 @@ fn compare(model: &mut Model) -> Vec<Effect> {
 
 /// Does what is ticked: this device its part, and the other is told its own.
 fn start(model: &mut Model) -> Vec<Effect> {
-    let now_ms = (model.clock)().utc_ms;
-    let state = &mut model.sync;
+    let state = &model.sync;
     if !state.is_ready() {
         return Vec::new();
     }
-    let Some(run) = &mut state.run else {
+    let Some(run) = &state.run else {
         return Vec::new();
     };
     let Stage::Choosing(choice) = &run.stage else {
@@ -1121,10 +1162,9 @@ fn start(model: &mut Model) -> Vec<Effect> {
     }
     let (own, other) = choice.plans();
     let names = choice.names(Way::From);
-    run.pages = other.pages();
-    let told = run.page(0, now_ms);
+    let told = Work::WritePlan { run: run.id, plan: Box::new(other) };
     let mut effects = go(model, own);
-    effects.extend(told);
+    effects.push(Effect::Sync(told));
     if let Some(Run { stage: Stage::Going(going), .. }) = &mut model.sync.run {
         going.from.names = names;
     }
@@ -1139,14 +1179,18 @@ fn go(model: &mut Model, plan: Plan) -> Vec<Effect> {
     };
     let track = |song: usize| run.songs.get(song).and_then(|id| model.track(*id));
     let bytes = plan.sends.iter().filter_map(|song| track(*song)).fold(0u64, |sum, track| sum.saturating_add(track.size));
-    let known = plan.words.iter().filter_map(|(item, word)| match item {
-        Item::There(song) => Some((*run.songs.get(*song)?, *word)),
+    let there = |item: &Item| match item {
+        Item::There(song) => run.songs.get(*song).copied(),
         Item::Comes(_) => None,
-    });
+    };
+    let known = plan.words.iter().filter_map(|(item, word)| Some((there(item)?, *word)));
     let known: Vec<(i64, Opinion)> = known.collect();
+    let heard = plan.plays.iter().filter_map(|(item, play)| Some(listen(there(item)?, play)));
+    let heard: Vec<Listen> = heard.collect();
     let gets_songs = plan.gets.0 > 0;
     let mut going = Going::of(plan, bytes);
     going.changed = changed(model, &known);
+    going.heard = heard.len();
     let takes = take_files(run.device, true);
     if let Some(run) = &mut model.sync.run {
         run.stage = Stage::Going(Box::new(going));
@@ -1157,6 +1201,7 @@ fn go(model: &mut Model, plan: Plan) -> Vec<Effect> {
         effects.extend(super::access::adopt(model, &folder));
     }
     effects.extend(opinions::settle(model, known));
+    effects.extend(keep(model, heard));
     effects
 }
 
@@ -1367,14 +1412,18 @@ fn settle(model: &mut Model) -> Vec<Effect> {
     let words: Vec<(i64, Opinion)> = words.collect();
     let thought = going.changed.with(changed(model, &words));
     effects.extend(opinions::settle(model, words));
-    model.sync.over = Some(told_of(&run.name, &going, (grown, made), thought));
+    let plays = going.plays.iter().filter_map(|(song, play)| Some(listen(*tracks.get(song)?, play)));
+    let plays: Vec<Listen> = plays.collect();
+    let heard = going.heard + plays.len();
+    effects.extend(keep(model, plays));
+    model.sync.over = Some(told_of(&run.name, &going, (grown, made), thought, heard));
     effects
 }
 
 /// What came of a sync with the device called `name`, in which this many
-/// playlists here grew and were made, and songs are `thought` of in another
-/// way.
-fn told_of(name: &str, going: &Going, (grown, made): (usize, usize), thought: Tally) -> Over {
+/// playlists here grew and were made, songs are `thought` of in another way,
+/// and so many plays were written down.
+fn told_of(name: &str, going: &Going, (grown, made): (usize, usize), thought: Tally, heard: usize) -> Over {
     let moved = |flow: &Flow, way: &str| {
         let ((songs, bytes, already), (planned, _)) = (flow.done(), flow.planned());
         let told = if songs < planned { format!("{} of {}", count(songs), songs_of(planned)) } else { songs_of(songs) };
@@ -1398,11 +1447,12 @@ fn told_of(name: &str, going: &Going, (grown, made): (usize, usize), thought: Ta
         lists(made, "is new", "are new"),
         lists(grown, "got songs at its end", "got songs at their ends"),
         (!thought.is_nothing()).then(|| format!("Favourites and ratings here: {}", tally_said(thought))),
+        (heard > 0).then(|| format!("Play history here: {} from {name}", listens_of(heard))),
     ];
     let mut lines: Vec<String> = lines.into_iter().flatten().collect();
     if lines.is_empty() {
         lines.push(match going.ended {
-            None => "Playlists, favourites and ratings are the same on both as far as you chose.".to_owned(),
+            None => "Playlists, favourites, ratings and play history are the same on both as far as you chose.".to_owned(),
             Some(_) => "No song had gone either way by then.".to_owned(),
         });
     }
@@ -1466,7 +1516,7 @@ pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
         return close(model).into_iter().collect();
     }
     let mut effects = Vec::new();
-    let shown = model.tabs.shows(tabs::Kind::Sync);
+    let shown = model.on_screen(tabs::Kind::Sync);
     let folder = into(model);
     let state = &mut model.sync;
     if shown && !state.shown {
@@ -1545,16 +1595,19 @@ fn close(model: &mut Model) -> Option<Effect> {
 pub(super) fn work(work: Work) -> Option<Message> {
     let free = |into: Option<PathBuf>| into.and_then(|into| crate::platform::sync::free(&into).ok());
     match work {
-        Work::Write { run, mut ours, into } => {
+        Work::Write { run, mut ours, listens, into } => {
             ours.free = free(into);
+            ours.plays = Some(played(&ours.songs, listens));
             Some(Message::Written {
                 run,
                 pages: ours.pages(),
             })
         }
-        Work::Compare { run, mut ours, theirs, heard_ms, takes, into } => {
+        Work::WritePlan { run, plan } => Some(Message::Written { run, pages: plan.pages() }),
+        Work::Compare { run, mut ours, listens, theirs, heard_ms, takes, into } => {
             let receives = into.is_some();
             ours.free = free(into);
+            ours.plays = Some(played(&ours.songs, listens));
             Some(Message::Compared {
                 run,
                 choice: Box::new(Choice::of(*ours, *theirs, heard_ms, (takes, receives))),

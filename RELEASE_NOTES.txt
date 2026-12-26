@@ -1,85 +1,38 @@
-# 🎄 THE BIG CHRISTMAS UPDATE 🎄
+# THE LYRIC FINDER AND MINI PLAYER UPDATE
 
-The biggest update so far: sync between your PC and phone, much more to do in rooms, smart playlists, ratings, crossfade, ReplayGain and a lot more. Merry Christmas!
+Find a song by a line of its lyrics, play music from a small window, and take your play history along in Sync.
+
+## Lyric Finder
+
+- Lyric Finder: a new tab that finds a song by its lyrics. Open it from the + menu or with >lyric finder, and type a few words that follow each other in the song
+- Press a result and the song plays from 5 seconds before that line. Lyrics without times are marked "Not timed", and those songs play from the start
+- Your queue goes on after the song you found. If you try several results, only the last one stays in the queue
+- It searches the lyrics in your songs' tags, in .lrc files and in the app. The first visit reads all of them, later visits only new and changed songs
+- With "Look up missing lyrics online" turned on in Settings > Library, opening Lyric Finder looks up every song without lyrics in your library on LRCLIB, not only the one that plays. Closing the tab stops it, and the next visit goes on from there
+
+## Mini player (Windows and Linux)
+
+- Mini player: a small window that takes the place of the full one, with the song, its controls, the progress, the volume and your library as a list. Open it with Ctrl+M, from the File menu or with >mini player
+- Ctrl+M or the cell beside the × goes back to the full window, with your tabs and panes as you left them. Closing the mini player closes the app
+- Settings > Mini player: choose the text size, hide the list or give it covers, and choose its columns and their order, as in Settings > Lists
+- Questions, such as whether to let somebody into your room, can be answered in the mini player
+- Stay on top: on until you turn it off in Settings > Mini player (Windows). On Linux a rule of your window manager does this, and the README has one for Hyprland
 
 ## PC and phone sync
 
-- Sync: send songs, playlists, favourites and ratings between your PC and phone, both ways, over your own network. Open Sync on both (the + menu, or Settings > Library), pair them once with a six-digit code, and tick what should go. Nothing is deleted or replaced on either device
-- Sync: it goes on with the phone's screen off, and a sync that was cut off continues where it stopped
-- Sync: a phone needs Android 11 or newer to receive songs. Android 8 and 9 can send
+- Play history goes along in Sync, both ways, so Stats, Most Played and play counts agree for the songs both devices have. It is ticked like favourites and ratings, and you can leave it out
+- No listen counts twice, also when a song is a FLAC on one device and an MP3 on the other
 
-## Listen Together
+## Finding your way
 
-- Make host: hand your room to somebody else. If the host disappears, the room waits a minute, then asks the next person, and the music goes on
-- Trusted friends: when you both say yes, they join your rooms without asking. If you turn it on, they also see when you have a room open
-- Join links: share a link that opens the app and asks before joining. The join code still works, and both can be pasted into Join a room
-- Reactions: 👍 ❤️ 🔥 😂 😮 👎 on any song in the room, in squares over its row
-- Vote to skip: guests can vote a song away. The host picks how many votes it takes: Off, 1 person, 25%, 50% or 75%
-- See who added a song, and get a song from the room with Mornye (Windows and Linux)
-- The word Room at the top takes a colour: green when you hear the same moment as the host, yellow while catching up, red when somebody waits for your answer. You can answer right in its menu
-- Android: a room stays open when you switch to another app, and questions such as "Let in?" pop up as notifications
-- Guests keep tracks is now off until the host turns it on. Rooms and trusted friends have their own page in Settings, Listen Together
-
-## Library and playlists
-
-- Smart playlists: playlists that fill themselves by rules, such as genre, rating, plays or last played, with a sort order and a limit. Any search can be saved as one
-- Favourites and star ratings, in the menu of every song
-- Select several songs at once with Ctrl, Shift or Ctrl+A, or with Select in the long-press menu on Android, then queue, rate, tag or delete them together
-- Folders: a new tab to browse your music as it lies on disk
-- Genres: a new tab. Songs with several artists or genres now count for each of them
-- Playlist files: import and export .m3u8 playlists
-- Play Next keeps the order you pressed the songs in
-
-## Search
-
-- Search forgives typos and missing accents
-- Filters: genre:rock, year:1990-1999, rating:>=4, plays:0, fav, or a minus to leave something out. They are offered as you type
-- Commands: type > to open a tab, change the theme or control playback
-
-## Sound
-
-- ReplayGain: songs play equally loud, by track or by album. Songs without the tags are measured in the background, on Android only while charging. In a room everybody hears it at their own setting
-- Crossfade: 1 to 12 seconds, never within an album and never in a room
-- Output device: choose where the sound goes in Settings > Playback (Windows and Linux)
-- Quality box: the format and quality of what plays, at the end of the progress bar. Point at it to see what is sent to your system and what the player changes (Windows and Linux; Android keeps its badges)
-
-## Tags and lyrics (tags on Windows and Linux)
-
-- MusicBrainz: look up a song or an album, see what would change, and save only what you tick
-- Undo: after saving tags, a box over the playback bar offers Undo, which puts everything back, covers included
-- Lyrics: missing lyrics can be looked up on LRCLIB. This is off until you turn it on in Settings > Library
-
-## Look and feel
-
-- Settings are lined up in one column, and longer explanations wait behind a ? beside the setting
-- Checkboxes, arrows and other signs are full squares now, which are easier to see and to hit
-- Questions, such as the one before a playlist is deleted, are asked in the app's own window
-- The tag editor and the smart playlist editor no longer lose your changes when you click beside them
-- The queue opens at the song that plays
-- Click the song at the bottom left to open Now Playing, right-click it for its menu (Windows and Linux)
-- The search box stays lit while something is typed in it, and has a × to clear it
-- Move to Trash stands apart at the bottom of the menu
-- An empty library says so and lets you add a folder
-
-## Android
-
-- Unplugging headphones pauses the music, a phone call pauses it and it goes on afterwards
-- Back no longer stops the music
-- The queue and Song Information are readable now, also with large text, and menus are easier to hit
-- Adding a folder uses the real folder instead of copying it into the app
-- If the app may not read your music, it says so and takes you to the setting
-- A new icon that fills its shape
-
-## Also
-
-- Pairing with Mornye 5.6.0 and newer. Mornye changed how pairing works, so pair again after updating it
-- Every way of closing the app now keeps your exact position, your last listen and the equalizer
-- Keyboard shortcuts no longer work behind open windows such as the tag editor
-- Many fixes in rooms, long lists and narrow windows
+- Show in Library: go to the song that plays with Ctrl+L, or from its right-click menu. On Android it is in the + menu of Now Playing. The list in front scrolls to the song if it has it, otherwise the Library opens there
+- Go to Album and Go to Artist: in the menu of every song, and on Android also in the + menu of Now Playing. With several artists you choose one
+- When an album's page and an artist's page are both open, the one you went to last is in front, and closing it shows the other
 
 ## Good to know
 
 - This version upgrades your library file. Older versions can't open it afterwards, so make a copy first if you may want to go back
-- Rooms work with older versions, but reactions, votes, trusted friends and handing over the room need this version on both sides
-- So that a room can go on without its host, everyone in it can now learn the others' network addresses. The README lists everything the app sends online
-- Android 10 does not let the app read your music. All other versions from 8 up do
+- Play history in Sync needs this version on both devices. With an older one, everything else syncs as before
+- Old play counts without a date stay on their device. Listens of songs the other device does not have go along in a later sync, once it has them
+- Looking lyrics up online is off until you turn it on. It sends the title, artist, album and length of a song to LRCLIB
+- Lyrics that are found are saved as small .lrc files beside your songs, or in the app where that cannot be done. The first visit to Lyric Finder can add many of them to your music folders

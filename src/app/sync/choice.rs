@@ -5,14 +5,15 @@
 //! are ticked until the user says otherwise; those it has in another
 //! version are listed all the same, and are not. A playlist gains the songs
 //! that are there or are sent, so what it gains follows the ticks of the
-//! songs, as does what is told of favourites and ratings.
+//! songs, as does what is told of favourites, ratings and plays.
 
 use std::collections::{HashMap, HashSet};
 
-use super::letters::{Catalogue, Gain, Plan, MOST_FILLED, MOST_RULES};
+use super::letters::{makes_sense, Catalogue, Gain, Plan, MOST_FILLED, MOST_RULES};
 use crate::app::view::{count, file_size};
 use crate::library::compare::opinions::{opinions, Change, Tally};
 use crate::library::compare::playlists::{additions, kept, Addition};
+use crate::library::compare::plays::{Gained, Heard, Plays};
 use crate::library::compare::{self, Compared, Entry, There};
 use crate::platform::sync::Way;
 
@@ -26,6 +27,8 @@ pub(in crate::app) enum Section {
     Lists,
     /// The favourites and the ratings, which are one line by themselves.
     Words,
+    /// And so are the plays.
+    Plays,
 }
 
 /// A line of the list of what goes one way.
@@ -84,6 +87,11 @@ struct Heap {
     changes: Vec<Change>,
     /// The favourites and ratings are to be told.
     words: bool,
+    /// How many plays the other side lacks; none when the other device's
+    /// version of the app tells of none and takes none.
+    plays: Option<usize>,
+    /// They are to be told.
+    history: bool,
     songs: usize,
     bytes: u64,
     lines: Vec<Line>,
@@ -102,6 +110,7 @@ pub(in crate::app) struct Choice {
     ours: Catalogue,
     theirs: Catalogue,
     compared: Compared,
+    plays: Option<Plays>,
     now_ms: i64,
     /// How far the other device's clock is ahead of this one's.
     ahead_ms: i64,
@@ -122,12 +131,19 @@ impl Choice {
     /// Compares the two. `heard_ms` is what the time was here as the other
     /// device told its own; `takes` tells whether the other device and this
     /// one take songs.
-    pub(super) fn of(ours: Catalogue, mut theirs: Catalogue, heard_ms: i64, takes: (bool, bool)) -> Self {
+    pub(super) fn of(mut ours: Catalogue, mut theirs: Catalogue, heard_ms: i64, takes: (bool, bool)) -> Self {
         let ahead_ms = theirs.now_ms.saturating_sub(heard_ms);
         for song in &mut theirs.songs {
             song.opinion = song.opinion.shifted_by(ahead_ms.saturating_neg());
         }
+        let latest_ms = ours.now_ms.max(theirs.now_ms);
+        let sensible = |mut plays: Heard| {
+            plays.retain(|(_, play)| makes_sense(play, latest_ms));
+            plays
+        };
         let compared = compare::songs(&ours.songs, &theirs.songs);
+        let heard = ours.plays.take().zip(theirs.plays.take());
+        let plays = heard.map(|(ours, theirs)| Plays::of(&sensible(ours), &sensible(theirs), &compared));
         let kept = (kept(&ours.lists, &theirs.lists), kept(&theirs.lists, &ours.lists));
         let heap = |songs: &[Entry], there: &[There], takes: bool, kept: usize| Heap {
             ticked: songs
@@ -137,6 +153,7 @@ impl Choice {
                 .collect(),
             albums: if takes { albums(songs, there) } else { Vec::new() },
             words: true,
+            history: true,
             kept,
             takes,
             ..Heap::default()
@@ -148,6 +165,7 @@ impl Choice {
             ours,
             theirs,
             compared,
+            plays,
             ahead_ms,
             way: Way::To,
         };
@@ -197,12 +215,24 @@ impl Choice {
         );
         (self.to.lists, self.to.changes) = (to_lists, there);
         (self.from.lists, self.from.changes) = (from_lists, here);
+        if let Some(plays) = &self.plays {
+            self.to.plays = Some(plays.there(|song| self.to.ticked[song]).count());
+            self.from.plays = Some(plays.here(|song| self.from.ticked[song]).count());
+        }
         self.to.count(&self.ours.songs);
         self.from.count(&self.theirs.songs);
     }
 
+    /// Whether there is nothing to choose this way, though a line may say why
+    /// no play goes.
     pub(super) fn is_empty(&self, way: Way) -> bool {
-        self.heap(way).lines.is_empty()
+        self.lines(way).iter().all(|line| !self.can_tick(*line))
+    }
+
+    /// Whether a line is one to tick: plays are not with a device that knows
+    /// nothing of them.
+    pub(in crate::app) fn can_tick(&self, line: Line) -> bool {
+        line != Line::Section(Section::Plays) || self.plays.is_some()
     }
 
     pub(in crate::app) fn lines(&self, way: Way) -> &[Line] {
@@ -238,6 +268,12 @@ impl Choice {
         Some(format!("{what}: a sync takes {MOST_FILLED}, each with rules of up to {}.", file_size(MOST_RULES as u64)))
     }
 
+    /// What there is to say of a device, called `name`, that knows nothing of
+    /// plays.
+    pub(super) fn outdated(&self, name: &str) -> Option<String> {
+        self.plays.is_none().then(|| format!("{name} needs an update of 618 Player for play history."))
+    }
+
     /// Whether the device songs go to this way takes any.
     pub(in crate::app) fn takes(&self, way: Way) -> bool {
         self.heap(way).takes
@@ -252,7 +288,10 @@ impl Choice {
     pub(in crate::app) fn has_any(&self) -> bool {
         [Way::To, Way::From].into_iter().any(|way| {
             let heap = self.heap(way);
-            heap.songs > 0 || heap.gains().next().is_some() || heap.words && !heap.changes.is_empty()
+            heap.songs > 0
+                || heap.gains().next().is_some()
+                || heap.words && !heap.changes.is_empty()
+                || heap.history && heap.plays.is_some_and(|plays| plays > 0)
         })
     }
 
@@ -308,6 +347,7 @@ impl Choice {
             Line::List(list) if is_on => drop(heap.unwanted.remove(&list)),
             Line::List(list) => drop(heap.unwanted.insert(list)),
             Line::Section(Section::Words) => heap.words = is_on,
+            Line::Section(Section::Plays) => heap.history = is_on,
         }
         self.recount();
     }
@@ -334,12 +374,16 @@ impl Choice {
             }
             Line::List(list) => Ticked::of(std::iter::once(!heap.unwanted.contains(&list))),
             Line::Section(Section::Words) => Ticked::of(std::iter::once(heap.words)),
+            Line::Section(Section::Plays) => Ticked::of(self.plays.iter().map(|_| heap.history)),
         }
     }
 
-    /// What a line says; `there` is what the side it goes to is called
-    /// ("on Phone", "here").
-    pub(in crate::app) fn row(&self, way: Way, line: Line, there: &str) -> Row {
+    /// What a line says, where the other device is called `name`.
+    pub(in crate::app) fn row(&self, way: Way, line: Line, name: &str) -> Row {
+        let there = &match way {
+            Way::To => format!("on {name}"),
+            Way::From => "here".to_owned(),
+        };
         let heap = self.heap(way);
         let (songs, has) = self.side(way);
         let ticked = self.ticked(way, line);
@@ -352,6 +396,13 @@ impl Choice {
             Line::Section(Section::Words) => {
                 let said = tally_said(self.tally(way));
                 row(Section::Words.title().to_owned(), format!("{said}. {}", Section::Words.says(there)))
+            }
+            Line::Section(Section::Plays) => {
+                let said = self.outdated(name).unwrap_or_else(|| {
+                    let listens = listens_of(heap.plays.unwrap_or_default());
+                    format!("{listens}. {}", Section::Plays.says(there))
+                });
+                row(Section::Plays.title().to_owned(), said)
             }
             Line::Section(section) => row(section.title().to_owned(), section.says(there)),
             Line::Album(album) => {
@@ -460,6 +511,16 @@ impl Choice {
         sends.filter_map(|song| Some((u32::try_from(song).ok()?, songs[song].song.title.clone()))).collect()
     }
 
+    /// The plays that go this way as it is ticked.
+    fn gained(&self, way: Way) -> Gained {
+        let heap = self.heap(way);
+        match self.plays.as_ref().filter(|_| heap.history) {
+            Some(plays) if way == Way::To => plays.there(|song| heap.ticked[song]).collect(),
+            Some(plays) => plays.here(|song| heap.ticked[song]).collect(),
+            None => Vec::new(),
+        }
+    }
+
     /// What this device is to do, and what the other is: each told of its
     /// own songs by their places in the list it told.
     pub(super) fn plans(&self) -> (Plan, Plan) {
@@ -471,6 +532,7 @@ impl Choice {
                 gets: (heap.songs, heap.bytes),
                 gains: heap.gains().collect(),
                 words: words.map(|change| (change.item, change.word.shifted_by(ahead_ms))).collect(),
+                plays: self.gained(gets),
             }
         };
         (plan(Way::To, Way::From, 0), plan(Way::From, Way::To, self.ahead_ms))
@@ -516,6 +578,9 @@ impl Heap {
         if !Tally::of(&self.changes).is_nothing() {
             self.lines.push(Line::Section(Section::Words));
         }
+        if self.plays != Some(0) {
+            self.lines.push(Line::Section(Section::Plays));
+        }
     }
 }
 
@@ -526,6 +591,7 @@ impl Section {
             Self::Versions => "OTHER VERSIONS",
             Self::Lists => "PLAYLISTS",
             Self::Words => "FAVOURITES AND RATINGS",
+            Self::Plays => "PLAY HISTORY",
         }
     }
 
@@ -537,7 +603,8 @@ impl Section {
                  format. Tick what you want a second time."
             ),
             Self::Lists => "Songs are added at the end. Nothing is taken out or moved.".to_owned(),
-            Self::Words => "The latest change wins on both devices. Play counts stay as they are.".to_owned(),
+            Self::Words => "The latest change wins on both devices.".to_owned(),
+            Self::Plays => format!("Added to Stats and play counts {there}."),
         }
     }
 }
@@ -573,6 +640,14 @@ pub(in crate::app) fn songs_of(songs: usize) -> String {
     match songs {
         1 => "1 song".to_owned(),
         songs => format!("{} songs", count(songs)),
+    }
+}
+
+/// Not every one of them counted as a play: some were skipped.
+pub(super) fn listens_of(listens: usize) -> String {
+    match listens {
+        1 => "1 listen".to_owned(),
+        listens => format!("{} listens", count(listens)),
     }
 }
 
@@ -636,7 +711,8 @@ pub(super) mod tests {
     use super::*;
     use crate::library::compare::playlists::Listed;
     use crate::library::compare::{Format, Item};
-    use crate::library::{Opinion, Rating, Said, TrackIdentity};
+    use crate::library::compare::plays::Play;
+    use crate::library::{Moment, Opinion, Rating, Said, TrackIdentity};
 
     pub(in crate::app::sync) fn song(title: &str, album: &str) -> Entry {
         Entry {
@@ -685,6 +761,7 @@ pub(super) mod tests {
             free: Some(1 << 30),
             songs,
             lists: lists.collect(),
+            plays: Some(Vec::new()),
         }
     }
 
@@ -700,7 +777,7 @@ pub(super) mod tests {
         let theirs = library(vec![song("One", "First"), song("Two", "First")], &[]);
         let mut choice = choice(library(hits, &[]), theirs);
         assert_eq!(choice.lines(Way::To), [NEW, Line::Album(0)]);
-        let row = choice.row(Way::To, Line::Album(0), "on Phone");
+        let row = choice.row(Way::To, Line::Album(0), "Phone");
         assert_eq!(row.title, "Greatest Hits \u{2014} Someone");
         assert_eq!(row.detail, "3 songs, 2 of them on Phone from other albums \u{b7} 2.9 KB");
         assert_eq!((row.ticked, choice.sum(Way::To)), (Ticked::Some, (1, 1_005)));
@@ -717,9 +794,9 @@ pub(super) mod tests {
         // The other way it is an album of which every song is here.
         assert_eq!(choice.lines(Way::From), [Line::Section(Section::Versions), Line::Album(0)]);
         assert_eq!(choice.sum(Way::From), (0, 0));
-        assert_eq!(choice.row(Way::From, Line::Album(0), "here").detail, "2 songs, all of them here from other albums \u{b7} 2.0 KB");
+        assert_eq!(choice.row(Way::From, Line::Album(0), "Phone").detail, "2 songs, all of them here from other albums \u{b7} 2.0 KB");
         choice.open(Way::From, 0);
-        let one = choice.row(Way::From, Line::Song(0), "here").detail;
+        let one = choice.row(Way::From, Line::Song(0), "Phone").detail;
         assert_eq!(one, "here from another album \u{b7} FLAC 16-bit \u{b7} 1003 bytes \u{b7} Someone");
         choice.tick(Way::From, Line::Section(Section::Versions));
         assert_eq!(choice.sends(Way::From), [0, 1]);
@@ -733,7 +810,7 @@ pub(super) mod tests {
         let mut choice = choice(library(ours, &[]), library(Vec::new(), &[]));
         choice.open(Way::To, 0);
         assert_eq!(choice.lines(Way::To), [NEW, Line::Album(0), Line::Song(1), Line::Song(0)]);
-        assert_eq!(choice.row(Way::To, Line::Song(1), "there").detail, "FLAC 16-bit \u{b7} 1005 bytes \u{b7} Someone");
+        assert_eq!(choice.row(Way::To, Line::Song(1), "Phone").detail, "FLAC 16-bit \u{b7} 1005 bytes \u{b7} Someone");
         choice.tick(Way::To, Line::Song(1));
         assert_eq!((choice.sends(Way::To), choice.ticked(Way::To, NEW)), (vec![0], Ticked::Some));
         choice.open(Way::To, 0);
@@ -745,7 +822,7 @@ pub(super) mod tests {
         let ours = library(vec![song("One", "A"), song("Two", "B")], &[("Road", &[0, 1])]);
         let theirs = library(vec![song("One", "A")], &[("road", &[])]);
         let mut choice = choice(ours, theirs);
-        let row = |choice: &Choice| choice.row(Way::To, Line::List(0), "on Phone").detail;
+        let row = |choice: &Choice| choice.row(Way::To, Line::List(0), "Phone").detail;
         assert_eq!(row(&choice), "2 songs added at its end");
         let gains = |choice: &Choice| choice.plans().1.gains;
         assert_eq!(gains(&choice)[0].songs, [Item::There(0), Item::Comes(1)]);
@@ -772,13 +849,43 @@ pub(super) mod tests {
         assert!(here.words.is_empty());
         assert_eq!(there.words, [(Item::There(0), rated(5, 9_000 + hour))]);
         let words = Line::Section(Section::Words);
-        assert!(choice.row(Way::To, words, "").detail.starts_with("1 rating given or changed. "));
+        assert!(choice.row(Way::To, words, "Phone").detail.starts_with("1 rating given or changed. "));
         // And one said after it holds here, in this one's time.
         let mut choice = Choice::of(ours, theirs(9_500 + hour), 10_000, (true, true));
         assert_eq!(choice.plans().0.words, [(Item::There(0), rated(2, 9_500))]);
         // The user may leave them out.
         choice.tick(Way::From, words);
         assert!(choice.plans().0.words.is_empty() && !choice.has_any());
+    }
+
+    #[test]
+    fn the_plays_that_go_follow_the_ticks_of_their_songs_and_have_one_of_their_own() {
+        let now = 1_750_000_000_000;
+        let play = |at| Play {
+            started: Moment { utc_ms: now - at, offset_min: 0 },
+            heard_ms: 9_000,
+            counted: true,
+            end: None,
+        };
+        let ours = Catalogue {
+            now_ms: now,
+            plays: Some((0..1_200).map(|at| (0, play(at))).chain([(1, play(5)), (1, play(-3_600_000))]).collect()),
+            ..library(vec![song("One", "A"), song("Two", "A")], &[])
+        };
+        let theirs = Catalogue { now_ms: now, ..library(vec![song("One", "A")], &[]) };
+        let mut choice = Choice::of(ours, theirs, now, (true, true));
+        let plays = Line::Section(Section::Plays);
+        let said = |choice: &Choice| choice.row(Way::To, plays, "Phone").detail;
+        assert_eq!(choice.lines(Way::To), [NEW, Line::Album(0), plays]);
+        // But for the one that is yet to come.
+        assert!(said(&choice).starts_with("1,201 listens. "), "{}", said(&choice));
+        assert_eq!(choice.plans().1.plays.last(), Some(&(Item::Comes(1), play(5))));
+        choice.tick(Way::To, NEW);
+        assert!(said(&choice).starts_with("1,200 listens. ") && choice.has_any());
+        assert!(choice.is_empty(Way::From) && choice.plans().0.plays.is_empty());
+        choice.tick(Way::To, plays);
+        assert!(choice.plans().1.plays.is_empty() && !choice.has_any());
+        assert_eq!(choice.ticked(Way::To, plays), Ticked::None);
     }
 
     #[test]

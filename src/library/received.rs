@@ -117,7 +117,7 @@ fn read_file(path: &Path, side: u32, most: usize) -> Result<Received, String> {
         extension,
         cover,
         about,
-        lyrics: lyrics::tagged(tagged.tags(), MOST_LYRICS),
+        lyrics: lyrics::tagged(tagged.tags(), MOST_LYRICS).map(|(_, lyrics)| lyrics),
     })
 }
 

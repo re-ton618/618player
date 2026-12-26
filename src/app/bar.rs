@@ -252,7 +252,8 @@ fn run(model: &mut Model, command: Command, area: Size<Points>) -> Vec<Effect> {
 /// The commands every word of `typed` is in the name of: first those that
 /// have a word that begins so for the most of them.
 fn commands(model: &Model, typed: &str) -> Vec<Offer> {
-    let phone = Layout::current() == Layout::Mobile;
+    let layout = Layout::current();
+    let phone = layout == Layout::Mobile;
     let runs = |label: String, note, command| Offer {
         label: label.into(),
         note,
@@ -262,11 +263,15 @@ fn commands(model: &Model, typed: &str) -> Vec<Offer> {
     let actions = Action::ALL
         .iter()
         .copied()
-        // A phone has no panes to tile, and its own keys for the volume.
+        // A phone has no panes to tile, its own keys for the volume, and one
+        // window.
         .filter(|&action| {
             !phone
-                || (Action::of(Section::Playback).any(|one| one == action)
-                    && !matches!(action, Action::VolumeUp | Action::VolumeDown))
+                || (action.section() == Section::Playback
+                    && !matches!(
+                        action,
+                        Action::VolumeUp | Action::VolumeDown | Action::MiniPlayer
+                    ))
         })
         .map(|action| {
             let keys = if phone { None } else { model.keybinds.keystroke(action) };
@@ -276,12 +281,10 @@ fn commands(model: &Model, typed: &str) -> Vec<Offer> {
         let open = mark(model.tabs.is_open(kind), "Open");
         runs(format!("Open {}", kind.label()), open, Command::Open(kind))
     });
-    let settings = Category::offered()
-        .filter(|&category| !phone || category != Category::Keybinds)
-        .map(|category| {
-            let label = format!("Settings: {}", category.label());
-            runs(label, mark(false, ""), Command::Settings(category))
-        });
+    let settings = Category::offered(layout).map(|category| {
+        let label = format!("Settings: {}", category.label());
+        runs(label, mark(false, ""), Command::Settings(category))
+    });
     let themes = theme::Id::ALL.into_iter().map(|id| {
         let current = mark(id == model.theme, "Current");
         runs(format!("Theme: {}", id.label()), current, Command::Theme(id))
@@ -675,7 +678,7 @@ mod tests {
             assert!(labels.iter().any(|label| label == action.label()), "{action:?}");
         }
         let views = Kind::ALL.into_iter().filter(|kind| kind.offered()).count();
-        let all = Action::ALL.len() + views + Category::offered().count() + theme::Id::ALL.len();
+        let all = Action::ALL.len() + views + Category::offered(Layout::Desktop).count() + theme::Id::ALL.len();
         assert_eq!(labels.len(), all);
         // What a word begins with goes before what it is within.
         let _ = type_in(&mut app, ">theme no");

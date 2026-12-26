@@ -22,8 +22,8 @@ fn native(registry: &mut Registry) {
     registry.register::<App>();
 }
 
-/// The app's root: the store (which draws the app in its saved theme), and
-/// the main window that shows it.
+/// The app's root: the store (which draws the app in its saved theme), the
+/// main window that shows it and, but on a phone, the mini player's.
 #[component]
 pub fn App() -> impl IntoElement {
     diagnostics::start();
@@ -32,7 +32,7 @@ pub fn App() -> impl IntoElement {
     let store = app::Store::new();
     provide_context(store);
     store.bind_window();
-    app_window()
+    let main = app_window()
         .id("main")
         .title(TITLE)
         .default_size(settings::default_size())
@@ -44,8 +44,28 @@ pub fn App() -> impl IntoElement {
         // However it is closed: where playback is goes into the session.
         .on_close_press(move |_| store.window_closing(false))
         .open(store.window_open())
-        .on_open_change(move |change| store.window_open().set(change.open))
-        .content(app::root)
+        .on_open_change(move |_| store.window_closed())
+        .content(app::root);
+    match app::Layout::current() {
+        app::Layout::Desktop => view().child(main).child(mini_window(store)).into_element(),
+        app::Layout::Mobile => main.into_element(),
+    }
+}
+
+/// The mini player's window, whose title is what a window manager's rules
+/// know it by.
+fn mini_window(store: app::Store) -> impl IntoElement {
+    app_window()
+        .id("mini")
+        .title(settings::MINI_TITLE)
+        .default_size(settings::mini_default_size())
+        .restore_bounds(true)
+        .attributes(app::mini_attributes(store))
+        // Closed, it closes the app, as the main window does.
+        .on_close_press(move |_| store.window_closing(false))
+        .open(store.mini_open())
+        .on_open_change(move |_| store.window_closed())
+        .content(app::mini_root)
 }
 
 /// `bytes` written as hex, two lowercase digits a byte.

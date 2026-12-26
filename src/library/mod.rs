@@ -20,6 +20,8 @@ mod listens;
 mod loudness;
 /// The lyrics of a song that has none, as LRCLIB answers for them.
 pub(crate) mod lrclib;
+pub(crate) mod lyric_index;
+mod lyric_search;
 mod lyrics;
 pub(crate) mod m3u;
 mod metadata;
@@ -54,6 +56,7 @@ pub(crate) use artwork::{data_uri_thumbnail, load_embedded_cover, load_embedded_
 pub(crate) use artwork::load_embedded_picture;
 pub(crate) use artwork::{jpeg_data_uri, load_embedded_jpeg};
 pub(crate) use catalog::{Album, Catalog};
+pub(crate) use lyric_search::Phrase;
 pub(crate) use lyrics::{Lyrics, MOST_LINE, MOST_LINES, load as load_lyrics, parse as parse_lyrics};
 pub(crate) use filter::{
     SortColumn, SortDirection, album_track_indices, matching_in_order, matching_track_indices,
@@ -150,6 +153,11 @@ pub(crate) enum LibraryCommand {
     /// The first word of it that says it counted counts a play of its
     /// track.
     RecordListen(Listen),
+    /// Keeps these listens too, which another device had of songs that are
+    /// here as well: one that is known already as far as more of it was
+    /// heard. The tracks whose plays changed are told as
+    /// [`LibraryEvent::Changed`].
+    MergeListens(Vec<Listen>),
     /// Keeps what the user said of these tracks, each of the two (a
     /// favourite, the rating) where it is the later word.
     KeepOpinions(Vec<(i64, Opinion)>),
@@ -172,7 +180,8 @@ pub(crate) enum LibraryCommand {
     /// Tells, as [`LibraryEvent::Settled`] under the same ticket, once the
     /// library is read as it is on the disk: every folder again with
     /// `rescans`, else as far as it knew of by then. It is told whether
-    /// anything was new or not.
+    /// anything was new or not. Without `rescans` it is told every listen,
+    /// too.
     Settle { ticket: u64, rescans: bool },
     /// Finds the songs the library has more than one file of, told back
     /// as [`LibraryEvent::Duplicates`].
@@ -313,8 +322,10 @@ pub(crate) enum LibraryEvent {
     Changed(Vec<Track>),
     /// Tracks whose tags were just read.
     MetadataBatch(Vec<Track>),
-    /// Everything of a [`LibraryCommand::Settle`] is told by now.
-    Settled(u64),
+    /// Everything of a [`LibraryCommand::Settle`] is told by now, and here
+    /// is every listen, where it asked for no scan; none when they cannot be
+    /// read, which is told as [`Self::Failed`].
+    Settled { ticket: u64, listens: Vec<Listen> },
     /// What is thought of these tracks now, for another reason than the
     /// app having said it of them: copies of a song were merged.
     Opinions(Vec<(i64, Opinion)>),

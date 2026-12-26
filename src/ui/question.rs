@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 use super::{chrome_danger_button, chrome_text_button, tracked_dialog};
 
 const PANEL_WIDTH: f32 = 400.0;
-/// What the panel leaves of the window around it, on a phone.
+/// What the panel leaves at least of the window around it.
 const SCREEN_INSET: f32 = 16.0;
 const PADDING: f32 = 12.0;
 const LINES_GAP: f32 = 6.0;
@@ -130,6 +130,60 @@ fn shown_question(waiting: Signal<Waiting>, id: u64, question: Question) -> impl
     asking(title, vec![says], answers, no, move || answer(false))
 }
 
+/// How tall a window is to be for the question in it: 0 while there is none.
+#[derive(Clone, Copy, Default)]
+struct Height(f32);
+
+pub(crate) fn asked_height() -> Memo<f32> {
+    let height = global::<Height>();
+    computed(move || height.get().0)
+}
+
+/// Has [`asked_height`] tell of `question` for as long as the calling owner
+/// lives, with `beside` for what is over and under it.
+pub(crate) fn tells_height(question: View, beside: f32) -> View {
+    let height = global::<Height>();
+    cleanup(move || height.set(Height::default()));
+    question.on_layout(move |frame: &Bounds<Points>| {
+        height.set(Height(frame.size.height.0 + beside));
+    })
+}
+
+/// A question in itself: `title`, what the user is to know before (`says`),
+/// in `color`, and the cells that answer it.
+pub(crate) fn question_box(
+    title: String,
+    says: Vec<String>,
+    color: fn() -> AdaptiveColor,
+    answers: Vec<ButtonElement>,
+) -> View {
+    let said = says.into_iter().map(|line| text(line).text_size(px(TEXT_SIZE)).text_color(color));
+    let header = view()
+        .w_full()
+        .p(px(PADDING))
+        .gap(px(LINES_GAP))
+        .child(
+            text(title)
+                .text_size(px(TITLE_TEXT_SIZE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().foreground),
+        )
+        .children(said.collect::<Vec<_>>());
+    let buttons = view()
+        .w_full()
+        .h(px(BUTTONS_HEIGHT))
+        .flex_row()
+        .border_t_1()
+        .border_color(move || theme().border)
+        .children(answers);
+    view()
+        .w_full()
+        .flex_shrink_0()
+        .bg(move || theme().popover)
+        .child(header)
+        .child(buttons)
+}
+
 /// A question over the window: `title`, what the user is to know before
 /// (`says`), and the cells that answer it; the first of them that can be
 /// pressed has the focus. A press outside, called `closes`, and Escape
@@ -141,41 +195,12 @@ pub(crate) fn asking(
     closes: impl Into<SharedString>,
     close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
-    let border = move || theme().border;
     let closes: SharedString = closes.into();
-    let said = says.into_iter().map(|line| {
-        text(line)
-            .text_size(px(TEXT_SIZE))
-            .text_color(move || theme().muted_foreground)
-    });
-    let header = view()
-        .w_full()
-        .p(px(PADDING))
-        .gap(px(LINES_GAP))
-        .child(
-            text(title.clone())
-                .text_size(px(TITLE_TEXT_SIZE))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().foreground),
-        )
-        .children(said.collect::<Vec<_>>());
-
-    let buttons = view()
-        .w_full()
-        .h(px(BUTTONS_HEIGHT))
-        .flex_row()
-        .border_t_1()
-        .border_color(border)
-        .children(answers);
-
-    let panel = view()
-        .w_full()
+    let panel = question_box(title.clone(), says, || theme().muted_foreground, answers)
         .max_w(px(PANEL_WIDTH))
-        .bg(move || theme().popover)
         .border_1()
-        .border_color(border)
-        .child(header)
-        .child(buttons);
+        .border_color(move || theme().border);
+    let panel = tells_height(panel, 2.0 * SCREEN_INSET);
     let backdrop = button()
         .absolute()
         .top(px(0.0))

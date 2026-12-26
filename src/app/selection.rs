@@ -62,7 +62,7 @@ impl Place {
     }
 
     /// The list the tab of `kind` shows; none for a tab of anything else.
-    fn of(kind: Kind) -> Option<Self> {
+    pub(super) fn of(kind: Kind) -> Option<Self> {
         if kind == Kind::Queue {
             return Some(Self::Queue);
         }
@@ -263,6 +263,8 @@ fn pressed(model: &mut Model, item: Item, press: Press) -> Vec<Effect> {
     let (place, key) = (item.place(), item.key());
     let press = match press {
         Press::Plain { .. } if model.selection.picking(place) => Press::Toggle,
+        // The mini player's list plays, whatever is held.
+        _ if model.mini.shows() => Press::Plain { clicks: 1 },
         press => press,
     };
     match press {
@@ -372,11 +374,13 @@ fn subject(model: &Model, place: Place) -> Option<String> {
     }
 }
 
-/// The list open over the window, which has the keys while it is.
-fn over_the_window(model: &Model) -> Option<Listing> {
+/// The list open over the window, which has the keys while it is: the one
+/// in front, where an album or an artist was gone to from another.
+pub(super) fn over_the_window(model: &Model) -> Option<Listing> {
     [Listing::Mix, Listing::Genre, Listing::Artist, Listing::Album]
         .into_iter()
-        .find(|&listing| model.lists(listing))
+        .filter(|&listing| model.lists(listing))
+        .max_by_key(|listing| model.layers[listing.index()])
 }
 
 /// The list the keys work: the one over the window, else that of the
@@ -447,10 +451,16 @@ pub(super) struct About {
     pub(super) rating: Option<Option<Rating>>,
 }
 
+/// Whether the row of `item` is a selected one where the user sees it: what
+/// is selected in the full window has no say in the mini player.
+pub(super) fn is_selected(model: &Model, item: Item) -> bool {
+    !model.mini.shows() && model.selection.holds(item)
+}
+
 impl About {
     pub(super) fn of(model: &Model, item: Item) -> Self {
         let place = item.place();
-        let tracks = if model.selection.holds(item) {
+        let tracks = if is_selected(model, item) {
             let selected = &model.selection.places[place.index()].keys;
             rows(model, place)
                 .filter(|(key, _)| selected.contains(key))
@@ -540,7 +550,8 @@ pub(super) fn leave_or(store: Store, listing: Listing, close: impl Fn()) {
 /// Binds the keys of the selection for as long as the calling owner lives:
 /// all of a list, while the keys work one, and Escape, while anything is
 /// selected. Neither while a dialog is open, which has the keyboard to
-/// itself, and neither that the user gave to an action.
+/// itself, or the mini player hides the lists; and neither that the user
+/// gave to an action.
 pub(super) fn bind(store: Store) {
     let dialog = dialog_open();
     let keys = store.select(move |model| bound(model, dialog()));
@@ -562,7 +573,7 @@ pub(super) fn bind(store: Store) {
 /// Whether the key for all of a list and Escape do anything here, while
 /// a `dialog` is open or not.
 fn bound(model: &Model, dialog: bool) -> (bool, bool) {
-    let busy = dialog || model.rebinding().is_some();
+    let busy = dialog || model.rebinding().is_some() || model.mini.shows();
     let free = |keystroke: &str| !busy && !taken(&model.keybinds, keystroke);
     (
         free(ALL_KEY) && worked(model).is_some(),
@@ -586,7 +597,7 @@ fn taken(keybinds: &keybinds::Keybinds, keystroke: &str) -> bool {
 mod tests {
     use std::path::PathBuf;
 
-    use super::super::{opinions, playlists, queue, tabs, update as app_update};
+    use super::super::{mini, opinions, playlists, queue, tabs, update as app_update};
     use super::*;
     use crate::library::{
         test_track, LibraryCommand, LibraryEvent, Playlist, SortColumn, Track,
@@ -667,6 +678,25 @@ mod tests {
         assert_eq!(about(&app, 4), [4]);
         press(&mut app, 6, RANGE);
         assert_eq!(about(&app, 4), [4, 5, 6]);
+    }
+
+    #[test]
+    fn a_press_in_the_mini_player_plays_whatever_is_held_and_leaves_the_selection() {
+        let mut app = app(9);
+        for track in [2, 3] {
+            press(&mut app, track, Press::Toggle);
+        }
+        let toggled = || AppMessage::Mini(crate::app::mini::Message::Toggled);
+        app_send(&mut app, toggled());
+        for (track, held) in [(4, Press::Toggle), (6, RANGE), (8, PLAIN)] {
+            press(&mut app, track, held);
+            assert_eq!(app.queue.current().unwrap().track_id, track);
+            assert_eq!(app.selection.shown(LIBRARY), 2);
+        }
+        // Nor is a menu there about what is selected behind it.
+        assert_eq!(about(&app, 2), [2]);
+        app_send(&mut app, toggled());
+        assert_eq!(about(&app, 2), [2, 3]);
     }
 
     #[test]
@@ -850,11 +880,13 @@ mod tests {
     }
 
     #[test]
-    fn the_keys_are_left_to_a_dialog_over_the_window() {
+    fn the_keys_are_left_to_a_dialog_over_the_window_and_off_in_the_mini_player() {
         let mut app = app(2);
         press(&mut app, 1, Press::Toggle);
         assert_eq!(bound(&app, false), (true, true));
         assert_eq!(bound(&app, true), (false, false));
+        app_send(&mut app, AppMessage::Mini(mini::Message::Toggled));
+        assert_eq!(bound(&app, false), (false, false));
     }
 
     #[test]

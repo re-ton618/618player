@@ -454,19 +454,18 @@ fn ticking(model: &Model) -> bool {
     passes && !covered(model)
 }
 
-/// Whether what tags are edited in is open over the notice, which cannot be
-/// pressed there.
+/// Whether the mini player hides the notice, or what tags are edited in is
+/// open over it: it cannot be pressed there.
 fn covered(model: &Model) -> bool {
-    model.tag_editor.editor().is_some() || model.musicbrainz.look().is_some()
+    model.mini.shows()
+        || model.tag_editor.editor().is_some()
+        || model.musicbrainz.look().is_some()
 }
 
 /// Whether an album or the like is open over the window: the edited song
 /// may have been opened from it, and the notice is over that then.
 pub(super) fn under_panel(model: &Model) -> bool {
-    model.albums.opened().is_some()
-        || model.artists.opened().is_some()
-        || model.genres.opened().is_some()
-        || model.mixes.opened().is_some()
+    super::selection::over_the_window(model).is_some()
 }
 
 /// What the notice says, while there is one.
@@ -674,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn the_offer_is_over_an_open_album_and_waits_under_the_editor() {
+    fn the_offer_is_over_an_open_album_and_waits_under_the_editor_and_behind_the_mini_player() {
         let mut app = app(3);
         let album: SharedString = app.tracks[0].album_identity().to_owned().into();
         let _ = update_app(&mut app, AppMessage::AlbumPressed(album));
@@ -685,6 +684,10 @@ mod tests {
         let _ = update_app(&mut app, AppMessage::TagEditor(editor));
         assert!(app.tag_editor.editor().is_some() && !ticking(&app));
         let _ = update_app(&mut app, AppMessage::TagEditor(tag_editor::Message::Closed));
+        for ticks in [false, true] {
+            let _ = update_app(&mut app, AppMessage::Mini(crate::app::mini::Message::Toggled));
+            assert_eq!(ticking(&app), ticks);
+        }
         let _ = update_app(&mut app, AppMessage::AlbumClosed);
         assert!(!under_panel(&app) && ticking(&app));
     }

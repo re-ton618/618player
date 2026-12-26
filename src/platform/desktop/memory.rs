@@ -53,6 +53,15 @@ pub(super) fn settle() {
     }
 }
 
+/// Gives the system what is free in the heaps. For a thread that held many
+/// small things as it ends: the next of its kind may get another heap, and
+/// each heap would keep as much. What the visualizer draws with is mapped
+/// anew once, with its next frame.
+pub(super) fn give_back() {
+    // SAFETY: takes each heap's lock, and no memory that is in use.
+    unsafe { libc::malloc_trim(0) };
+}
+
 fn map(size: usize) -> *mut u8 {
     // SAFETY: a new private mapping, which touches no other memory.
     let memory = unsafe {

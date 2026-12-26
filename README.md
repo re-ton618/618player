@@ -56,7 +56,7 @@ The gaps stay in the table. Rows where 618player brings its own take come first,
 | Source | Open (GPL-3.0) | Closed, free | Closed, free | Open (EUPL-1.2) |
 | Listen Together | Rooms by link or code: guests ask for songs, react and vote to skip. Trusted friends join unasked | Not listed | Not listed | Jam rooms, through a Kopuzer server you run |
 | When a room's host leaves | The host can make a guest the host. If the host is lost, the guests are asked in turn. A room of two then closes | Not listed | Not listed | Not listed |
-| Sync between your devices | Songs, playlists, favourites and ratings, both ways, on your own network (a phone needs Android 11 to receive songs) | Copies songs one way, with an add-on | Songs, playlists and podcasts to phones and players; play counts and ratings with its Wi-Fi app | Favourites, play counts and settings through an account, no audio files |
+| Sync between your devices | Songs, playlists, favourites, ratings and play history, both ways, on your own network (a phone needs Android 11 to receive songs) | Copies songs one way, with an add-on | Songs, playlists and podcasts to phones and players; play counts and ratings with its Wi-Fi app | Favourites, play counts and settings through an account, no audio files |
 | Equalizer | 5–31 bands, parametric, AutoEq import | 18-band graphic, DSP chain | 10/15-band, DSP plug-ins | 10-band |
 | Tiling layout | Resize, split, place any view, by mouse or keyboard | Any number of panes, in its layout editor | Panels can be moved | Not listed |
 | Visualizer | 9 GPU styles | Spectrum, oscilloscope | Add-ons | Not listed |
@@ -68,6 +68,7 @@ The gaps stay in the table. Rows where 618player brings its own take come first,
 | Tags looked up online | MusicBrainz (computers only) | MusicBrainz, with an add-on | Yes | Not listed |
 | Duplicates | Finds and removes them (computers only) | Removes them from a playlist | Yes | Not listed |
 | Lyrics | Synced (`.lrc`, tags, LRCLIB if you turn it on) | Add-on | Synced | Synced, word by word |
+| Search by lyrics | Lyric Finder: type a few words, press a song, and it plays from just before that line | Not listed | With a custom search | Not listed |
 | Listening stats | Recap, CSV export | Play counts, with an add-on | Play counts | Week, month, year |
 | Library follows folder changes | Yes (live) | Yes | Yes | On rescan |
 | ReplayGain | Track or album, scans songs without it | Yes | Yes | Yes |
@@ -76,6 +77,7 @@ The gaps stay in the table. Rows where 618player brings its own take come first,
 | Sleep timer | Yes | Add-on | Yes (auto-shutdown) | Yes |
 | M3U import / export | Yes | Yes | Yes | Yes |
 | System media controls | Windows, Linux, Android | Yes | Yes | Yes |
+| Mini player | Yes, with your library as a list (computers only) | Add-on | Yes | Yes |
 | Discord status | Yes (computers only) | Add-on | Add-on | Yes |
 | Output device | Yes (computers only), but **no** exclusive mode | Yes, WASAPI exclusive | Yes, WASAPI and ASIO | Yes, exclusive ALSA on Linux |
 | CUE sheets | **No** | Yes | Yes | Not listed |
@@ -83,12 +85,13 @@ The gaps stay in the table. Rows where 618player brings its own take come first,
 | Streaming, servers, radio | **No** | Internet radio, local network | Radio, podcasts, SoundCloud | Jellyfin, Subsonic, Nextcloud, SMB, YouTube Music, Apple Music, Spotify, SoundCloud, radio |
 | CD ripping, converting | **No** | Yes | Yes | CD ripping |
 
-Checked on 25 December 2026. "Not listed" means it was not found in the places
+Checked on 25 December 2026, and the rows "Search by lyrics" and "Mini player"
+on 26 December. "Not listed" means it was not found in the places
 below, not that it cannot be done. "Add-on" is a separate download.
 Something wrong or out of date? [Open an issue](https://github.com/re-ton618/618player/issues).
 
-- **foobar2000:** its [site](https://www.foobar2000.org/), [change log](https://www.foobar2000.org/changelog), [components](https://www.foobar2000.org/components) (sync: [Onewaysync](https://www.foobar2000.org/components/view/foo_ows)), [autoplaylists](https://wiki.hydrogenaudio.org/index.php?title=Foobar2000:Autoplaylist) and [foo_timesleep](https://github.com/yuki-kanemaru/foo_timesleep)
-- **MusicBee:** its [site](https://getmusicbee.com/) and [wiki](https://musicbee.fandom.com/) (sync: [Devices](https://musicbee.fandom.com/wiki/Devices))
+- **foobar2000:** its [site](https://www.foobar2000.org/), [change log](https://www.foobar2000.org/changelog), [components](https://www.foobar2000.org/components) (sync: [Onewaysync](https://www.foobar2000.org/components/view/foo_ows)), [autoplaylists](https://wiki.hydrogenaudio.org/index.php?title=Foobar2000:Autoplaylist), [foo_timesleep](https://github.com/yuki-kanemaru/foo_timesleep) and [Foobar Miniplayer](https://github.com/th3-z/fb2k-miniplayer)
+- **MusicBee:** its [site](https://getmusicbee.com/) and [wiki](https://musicbee.fandom.com/) (sync: [Devices](https://musicbee.fandom.com/wiki/Devices), search by lyrics: [Searching](https://musicbee.fandom.com/wiki/Searching) and [Lyrics](https://musicbee.fandom.com/wiki/Lyrics), [Mini Player](https://musicbee.fandom.com/wiki/Mini_Player))
 - **Kopuz:** its [features](https://kopuz.moe/features), [releases](https://github.com/Kopuz-org/kopuz/releases) and the [source of 1.4.0](https://github.com/Kopuz-org/kopuz/tree/v1.4.0)
 
 ## What goes online
@@ -100,8 +103,8 @@ There is no account and no server of ours. The app connects for these:
 | Updates | It asks GitHub for a newer version |
 | Listen Together | While you are in a room, its players connect to each other. Where they cannot do so directly, it goes through a relay of [n0](https://n0.computer). The host's app sends the songs. Everyone in the room can learn the others' network addresses, the host's next songs and what each guest may queue, so that the room can go on without its host |
 | Trusted friends | Only once you have some: the app looks whether one of them has a room open. They can tell when your app is open and learn your network address. n0 can tell which addresses belong together |
-| Lyrics | Off until you turn it on: a song's title, artist, album and length go to [LRCLIB](https://lrclib.net) when it has no lyrics |
-| Sync | Nothing goes online. Two devices you paired with a six-digit code talk to each other on your own network, through no server |
+| Lyrics | Off until you turn it on in Settings > Library. Then the title, artist, album and length of a song without lyrics go to [LRCLIB](https://lrclib.net) when it plays. While the Lyric Finder tab is open, also behind another tab, those of every song without lyrics in your library go there, one song after another |
+| Sync | Nothing goes online. Two devices you paired with a six-digit code talk to each other on your own network, through no server. Your play history goes only between those two, in a sync you start |
 | MusicBrainz | Only when you look a song or album up: its title, artist, album, MusicBrainz ids and number of tracks go to [MusicBrainz](https://musicbrainz.org). The cover comes from the [Cover Art Archive](https://coverartarchive.org) |
 | Discord status | On computers, while Discord runs, unless you turn it off in Settings > Playback: Discord gets what plays, and its cover is looked up on iTunes |
 | Mornye | Only once paired: your searches go to Deezer's catalog, and what you pick goes to your Mornye |
@@ -140,6 +143,37 @@ and changes any single key. These are the Omarchy ones:
 | Space, Ctrl+← and →, Shift+← and → | Play or pause, previous and next, back and forward 5 seconds |
 | Ctrl+A, Escape | Select every song of a list, let go of them. Ctrl and Shift with a click select some |
 | Ctrl+↑ and ↓, Ctrl+S, Ctrl+R, Ctrl+F | Volume, shuffle, repeat, search (Enter goes back to the pane) |
+| Ctrl+L | Show in Library: the song that plays, in the list in front or in the Library |
+| Ctrl+M | Open the mini player, and go back to the full window |
+
+## Mini player
+
+On computers, a small window can take the place of the full one: what plays,
+its controls, and your library as a list. **Ctrl+M**, the File menu or
+`>mini player` opens it, and closing it closes the app. Settings > Mini player
+has its text size, and the columns of its list in the order you want them.
+
+On Windows it stays on top unless you turn that off. Linux gives apps no way to
+ask for it, so on Hyprland and other tiling window managers a window rule is
+how it floats and stays on top. The window's title is always `618 Player Mini`.
+For Hyprland, in its Lua config:
+
+```lua
+hl.window_rule({ name = "618-player-mini", match = { title = "^618 Player Mini$" }, float = true, pin = true })
+```
+
+`pin` keeps it in sight on every workspace. It opens in the size it had last,
+in the middle of the screen. To have it open somewhere else, here at the bottom
+right, add this before the closing brace:
+
+```lua
+, move = "monitor_w-window_w-20 monitor_h-window_h-80"
+```
+
+Leave some room above or below it, as here: without its list the window is low,
+and it grows both ways while it asks you something. Set no `size`: larger text
+and more columns make the window wider by themselves, and a rule's size gets in
+the way.
 
 ## Search
 
@@ -161,6 +195,10 @@ kept as one, there or with `>save search`. Sorted at random, it is in a new
 order each day.
 
 A `>` runs commands instead: `>stats`, `>theme nord`, or anything the keys do.
+
+Lyrics are searched in a tab of their own, **Lyric Finder** in the + menu. Type
+a few words that follow each other, press a song, and it plays from 5 seconds
+before that line, or from its start if its lyrics have no times.
 
 ## Install
 
@@ -203,7 +241,7 @@ itself from inside the app.
 - **To receive songs in Sync**, a phone needs Android 11 or newer. Android 8
   and 9 can only send.
 - **Only on computers:** editing tags, MusicBrainz, Duplicates, deleting files,
-  Mornye, the Discord status and choosing the output device.
+  Mornye, the Discord status, the mini player and choosing the output device.
 
 ### macOS
 

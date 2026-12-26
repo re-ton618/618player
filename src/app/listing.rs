@@ -107,7 +107,7 @@ pub(super) fn notice(model: &Model, listing: Listing) -> Option<Notice> {
     {
         return no_songs(model);
     }
-    let searched = !model.search_query.trim().is_empty();
+    let searched = !model.searched(listing).trim().is_empty();
     match listing {
         Listing::Library | Listing::RecentlyAdded | Listing::MostPlayed | Listing::Playlist
             if searched =>

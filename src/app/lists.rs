@@ -150,11 +150,14 @@ pub(super) enum List {
     Artists,
     /// The songs of the genre open over the window.
     Genres,
+    /// The library in the mini player (a computer's).
+    MiniPlayer,
 }
 
 impl List {
-    /// Every list, in the order Settings offers them.
-    pub(super) const ALL: [Self; 8] = [
+    /// Every list, in the order Settings > Lists offers them, which leaves
+    /// out the mini player's.
+    pub(super) const ALL: [Self; 9] = [
         Self::Library,
         Self::RecentlyAdded,
         Self::MostPlayed,
@@ -163,6 +166,7 @@ impl List {
         Self::Albums,
         Self::Artists,
         Self::Genres,
+        Self::MiniPlayer,
     ];
     const COUNT: usize = Self::ALL.len();
 
@@ -200,6 +204,7 @@ impl List {
             Self::Albums => "Albums",
             Self::Artists => "Artists",
             Self::Genres => "Genres",
+            Self::MiniPlayer => "Mini player",
         }
     }
 
@@ -213,6 +218,7 @@ impl List {
             Self::Albums => "albums",
             Self::Artists => "artists",
             Self::Genres => "genres",
+            Self::MiniPlayer => "mini-player",
         }
     }
 
@@ -232,6 +238,7 @@ impl List {
             Self::Albums => &[Track, Title, Artist, Time],
             Self::Artists => &[Title, Album, Artist, Time],
             Self::Genres => &[Title, Artist, Album, Time],
+            Self::MiniPlayer => &[Title, Artist],
         }
     }
 }

@@ -44,6 +44,8 @@ pub(super) enum Kind {
     Mornye,
     /// The room friends are let into, to hear what plays here.
     Room,
+    /// Finds a song by a line of its lyrics.
+    LyricFinder,
     /// The songs the library has more than one file of.
     Duplicates,
     /// Another device of the user's, to send songs to and get them from.
@@ -55,7 +57,7 @@ pub(super) enum Kind {
 
 impl Kind {
     /// Every tab, in the order the + menu offers them.
-    pub(super) const ALL: [Self; 21] = [
+    pub(super) const ALL: [Self; 22] = [
         Self::Library,
         Self::Albums,
         Self::Artists,
@@ -68,6 +70,7 @@ impl Kind {
         Self::Stats,
         Self::Mornye,
         Self::Room,
+        Self::LyricFinder,
         Self::NowPlaying,
         Self::Queue,
         Self::SongInformation,
@@ -98,6 +101,7 @@ impl Kind {
             Self::Stats => "Stats",
             Self::Mornye => "Mornye",
             Self::Room => "Listen Together",
+            Self::LyricFinder => "Lyric Finder",
             Self::Duplicates => "Duplicates",
             Self::Sync => "Sync",
             Self::SleepTimer => "Sleep Timer",
@@ -124,6 +128,7 @@ impl Kind {
             Self::Stats => "stats",
             Self::Mornye => "mornye",
             Self::Room => "room",
+            Self::LyricFinder => "lyric-finder",
             Self::Duplicates => "duplicates",
             Self::Sync => "sync",
             Self::SleepTimer => "sleep-timer",
@@ -156,6 +161,7 @@ impl Kind {
             | Self::Stats
             | Self::Mornye
             | Self::Room
+            | Self::LyricFinder
             | Self::NowPlaying
             | Self::SongInformation
             | Self::Visualizer
@@ -262,7 +268,7 @@ pub(super) struct State {
     /// The group that fills the workspace, while one does: the focused one.
     zoomed: Option<NodeId>,
     /// The workspace is a phone's ([`Self::stacked`]).
-    stacked: bool,
+    pub(super) stacked: bool,
     /// The first workspace, not yet laid out: its left group takes a third
     /// of the room it is first given ([`Message::Fit`]).
     unfitted: bool,
@@ -438,7 +444,13 @@ impl State {
 
     /// Whether the tab of `kind` is open, shown or not.
     pub(super) fn is_open(&self, kind: Kind) -> bool {
-        self.group_of(kind).is_some()
+        let mut open = false;
+        self.tree.root().walk(&mut |node| {
+            if let PaneRef::Tabs { panels, .. } = node.kind() {
+                open |= panels.iter().any(|panel| panel.as_str() == kind.slug());
+            }
+        });
+        open
     }
 
     /// Whether `kind` is the tab its group shows.
@@ -830,6 +842,7 @@ mod tests {
                 | Kind::Stats
                 | Kind::Mornye
                 | Kind::Room
+                | Kind::LyricFinder
                 | Kind::Visualizer
                 | Kind::Equalizer
                 | Kind::Duplicates

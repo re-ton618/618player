@@ -26,6 +26,7 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 use nsh_core::WheelEvent;
 
+use crate::app::store::store;
 use crate::app::visualizer::{Analyzer, Picture, Style, WINDOW};
 use crate::audio::tap;
 use crate::ui::caption;
@@ -70,7 +71,13 @@ pub(super) fn visualizer() -> impl IntoElement {
     let style = signal(Style::saved());
     // How to move to another, only as the tab opens, until the first scroll.
     let hinted = signal(true);
-    listen(picture, style, named_until);
+    // The frames of a window the mini player hides go on with its own.
+    let hidden = store().select(|model| model.mini.shows());
+    effect(move || {
+        if !hidden.get() {
+            listen(picture, style, named_until);
+        }
+    });
     spawn(async move {
         timer(HINT_SHOWN).await;
         hinted.set(false);

@@ -7,13 +7,12 @@ use nsh_core::prelude::*;
 
 use super::search_offers::{search_offers, Look};
 use super::{BAR_CELL_WIDTH, BAR_ICON_SIZE, TOP_BAR_HEIGHT};
-use crate::app::bar;
+use crate::app::{bar, mini};
 use crate::app::room::Sync;
 use crate::app::room_shade::{questions, Question};
 use crate::app::store::{store, Store};
 use crate::app::tabs::{Kind, Message as TabMessage};
 use crate::app::Message;
-use crate::platform::room::HOST_PEER;
 #[cfg(target_os = "macos")]
 use crate::settings::TRAFFIC_LIGHTS_CELL_WIDTH;
 use crate::theme::{self as tokens, CHROME_BORDER_WIDTH};
@@ -65,6 +64,9 @@ pub(super) fn top_bar() -> impl IntoElement {
             bar_menu(chrome_text_glyph("File").border_r_1().border_color(border))
                 .child(menu_row("Add Folder to Library…", move || {
                     store.dispatch(Message::AddFolderPressed)
+                }))
+                .child(menu_row("Mini Player", move || {
+                    store.dispatch(Message::Mini(mini::Message::Toggled))
                 })),
         );
 
@@ -266,8 +268,7 @@ fn question(store: Store, asked: Question) -> View {
                 .gap(px(QUESTION_GAP))
                 .child(said(asked.title.clone(), || theme().popover_foreground))
                 .when(!asked.text.is_empty(), |lines| {
-                    // Of one who asks to be let in it is a warning.
-                    let color = if who == HOST_PEER { || theme().muted_foreground } else { tokens::warning };
+                    let color = if asked.warns { tokens::warning } else { || theme().muted_foreground };
                     lines.child(said(asked.text.clone(), color))
                 }),
         )
@@ -278,7 +279,7 @@ fn question(store: Store, asked: Question) -> View {
                 .border_t_1()
                 .border_b_1()
                 .border_color(move || theme().border)
-                .child(answer("No", false))
+                .child(answer(asked.no, false))
                 .child(answer(asked.yes, true).border_l_1().border_color(move || theme().border)),
         )
 }
@@ -287,7 +288,7 @@ fn question(store: Store, asked: Question) -> View {
 /// ([`crate::settings`] places them), with its own right edge. In full
 /// screen, where the title bar is the system's, it closes up.
 #[cfg(target_os = "macos")]
-fn traffic_lights_room() -> View {
+pub(super) fn traffic_lights_room() -> View {
     let shown = move || title_bar().left.0 > 0.0;
     view()
         .h_full()
@@ -309,7 +310,7 @@ fn traffic_lights_room() -> View {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn traffic_lights_room() -> View {
+pub(super) fn traffic_lights_room() -> View {
     view()
 }
 
@@ -324,39 +325,52 @@ fn window_controls() -> View {
 /// requests), so the other two would do nothing.
 #[cfg(not(target_os = "macos"))]
 fn window_controls() -> View {
-    let border = move || theme().border;
-    let window_button = |icon, label, tone, control| {
-        chrome_glyph(icon, BAR_ICON_SIZE, label, tone)
-            .w(px(BAR_CELL_WIDTH))
-            .border_l_1()
-            .border_color(border)
-            // Linux reads the bar's drag before the button: a press here
-            // would wait to drag the window and never press the button.
-            .window_drag(false)
-            .window_control(control)
-    };
     let mut controls = view().flex_row().h_full();
     if !tiling_window_manager() {
         controls = controls
             .child(window_button(
                 Icon::Minimize,
+                BAR_CELL_WIDTH,
+                BAR_ICON_SIZE,
                 "Minimize",
                 Tone::Warning,
                 WindowControl::Minimize,
             ))
             .child(window_button(
                 Icon::Maximize,
+                BAR_CELL_WIDTH,
+                BAR_ICON_SIZE,
                 "Maximize",
                 Tone::Success,
                 WindowControl::Maximize,
             ));
     }
-    controls.child(window_button(
-        Icon::Close,
-        "Close",
-        Tone::Danger,
-        WindowControl::Close,
-    ))
+    controls.child(close_cell(BAR_CELL_WIDTH, BAR_ICON_SIZE))
+}
+
+/// The cell that closes the window it is in, `cell` wide with its left edge.
+#[cfg(not(target_os = "macos"))]
+pub(super) fn close_cell(cell: f32, icon_size: f32) -> View {
+    window_button(Icon::Close, cell, icon_size, "Close", Tone::Danger, WindowControl::Close)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn window_button(
+    icon: Icon,
+    cell: f32,
+    icon_size: f32,
+    label: &'static str,
+    tone: Tone,
+    control: WindowControl,
+) -> View {
+    chrome_glyph(icon, icon_size, label, tone)
+        .w(px(cell))
+        .border_l_1()
+        .border_color(move || theme().border)
+        // Linux reads the bar's drag before the button: a press here
+        // would wait to drag the window and never press the button.
+        .window_drag(false)
+        .window_control(control)
 }
 
 /// Whether the session's window manager tiles: named by

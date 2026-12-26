@@ -7,6 +7,8 @@ mod edit_panel;
 mod equalizer;
 mod folders;
 mod format;
+mod lyric_finder;
+pub(super) mod mini;
 mod mixes;
 mod mornye;
 mod musicbrainz;
@@ -52,6 +54,7 @@ pub(super) use folders::{folder_menu, folder_notice, with_folder_menu};
 pub(super) use format::{
     count, file_name, file_size, sample_rate, time_left, total_duration,
 };
+pub(super) use lyric_finder::lyric_finder;
 pub(super) use mixes::mix_view;
 pub(super) use musicbrainz::musicbrainz;
 pub(super) use playback::{progress, skip_cell};
@@ -75,11 +78,13 @@ pub(super) use song_information::{
 pub(super) use top_bar::room_cell;
 pub(super) use track_list::{folder_list, track_list};
 pub(super) use track_rows::LARGE_TEXT;
-pub(super) use track_menu::{favourite, rating};
+pub(super) use track_menu::{favourite, go_to, rating};
 pub(super) use workspace::content;
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
+
+use super::store::store;
 
 /// The app bar (the window's title bar), border included.
 pub(super) const TOP_BAR_HEIGHT: f32 = 40.0;
@@ -101,6 +106,7 @@ const REGION_GAP: f32 = 8.0;
 /// app's bar.
 pub(crate) fn root() -> impl IntoElement {
     crate::ui::use_app_scrollbars();
+    let mini = store().select(|model| model.mini.shows());
     let root = view()
         .flex_1()
         .bg(move || theme().background)
@@ -132,10 +138,14 @@ pub(crate) fn root() -> impl IntoElement {
         .child(playlist_prompt::playlist_prompt())
         .child(smart_editor::smart_editor())
         .child(playlist_notice::playlist_notice())
-        .child(join_prompt::host_prompt())
-        .child(join_prompt::join_prompt())
-        .child(update_prompt::update_prompt())
-        // Over all else: any of those may ask.
-        .child(crate::ui::questions())
+        // Over all else, as any of those may ask. The mini player has its own
+        // while it shows, and an update waits until it is gone.
+        .child(when(move || !mini.get(), || {
+            view()
+                .child(join_prompt::host_prompt())
+                .child(join_prompt::join_prompt())
+                .child(update_prompt::update_prompt())
+                .child(crate::ui::questions())
+        }))
         .child(tag_saves::tag_saves())
 }
