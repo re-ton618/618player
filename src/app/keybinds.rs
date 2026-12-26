@@ -135,6 +135,7 @@ actions! {
     VolumeDown "volume-down" "Volume down" Playback ["mod+down", "mod+down", "mod+down"];
     Shuffle "shuffle" "Shuffle" Playback ["mod+s", "mod+s", "mod+s"];
     Repeat "repeat" "Repeat" Playback ["mod+r", "mod+r", "mod+r"];
+    ShowPlaying "show-playing" "Show the playing song" Playback ["mod+l", "mod+l", "mod+l"];
     // Not `mod`: a Mac minimizes its windows with Command+M.
     MiniPlayer "mini-player" "Mini player" Playback ["ctrl+m", "ctrl+m", "ctrl+m"];
 }

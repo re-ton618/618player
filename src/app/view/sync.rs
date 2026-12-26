@@ -152,9 +152,9 @@ fn devices(store: Store) -> impl IntoElement {
             }))
             .child(section_title("Sync with another device"))
             .child(strip(
-                "Songs, playlists, favourites and ratings go between this device and another of \
-                 yours, straight over your own network. Nothing is deleted or replaced on either. \
-                 Open Sync on your other device as well.",
+                "Songs, playlists, favourites, ratings and your play history go between this device \
+                 and another of yours, straight over your own network. Nothing is deleted or \
+                 replaced on either. Open Sync on your other device as well.",
             ))
             .child(dynamic(move || match said.get() {
                 Some((said, true)) => warning(said).into_element(),
@@ -613,6 +613,7 @@ struct Entry {
     title: String,
     detail: String,
     ticked: Ticked,
+    can_tick: bool,
     /// Of an album: its songs are listed under it.
     is_open: Option<bool>,
 }
@@ -622,17 +623,14 @@ impl Entry {
         let choice = model.sync.choice()?;
         let way = choice.shown();
         let line = *choice.lines(way).get(at)?;
-        let there = match way {
-            Way::To => format!("on {}", model.sync.with()),
-            Way::From => "here".to_owned(),
-        };
-        let row = choice.row(way, line, &there);
+        let row = choice.row(way, line, model.sync.with());
         Some(Self {
             way,
             line,
             title: row.title,
             detail: row.detail,
             ticked: row.ticked,
+            can_tick: choice.can_tick(line),
             is_open: match line {
                 Line::Album(album) => Some(choice.is_open(way, album)),
                 _ => None,
@@ -660,10 +658,15 @@ fn entry_row(store: Store, entry: Entry) -> View {
         title,
         detail,
         ticked,
+        can_tick,
         is_open,
     } = entry;
     let press = move || send(store, SyncMessage::TickPressed(way, line));
-    let says = if ticked == Ticked::All { "Ticked; press to leave it out" } else { "Press to tick" };
+    let says = match ticked {
+        _ if !can_tick => "",
+        Ticked::All => "Ticked; press to leave it out",
+        Ticked::Some | Ticked::None => "Press to tick",
+    };
     let ticks = button()
         .flex_1()
         .min_w(px(0.0))
@@ -674,6 +677,7 @@ fn entry_row(store: Store, entry: Entry) -> View {
         .active(|s| s.bg(move || theme().border))
         .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
         .accessibility_label(format!("{title}. {detail}. {says}"))
+        .disabled(!can_tick)
         .on_press(press);
     if matches!(line, Line::Section(_)) {
         // As tall as what it says, however narrow the tab: it says why.
