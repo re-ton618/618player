@@ -1061,11 +1061,9 @@ enum Effect {
 /// session that differs from the saved one is given out to be saved.
 fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     let closing = matches!(message, Message::Closing);
-    if matches!(message, Message::LibraryEvent(_)) {
-        model.mornye.library_changed();
-        model.lyrics_lookup.library_changed();
-    }
     if let Message::LibraryEvent(event) = &message {
+        model.mornye.library_changed();
+        model.lyrics_lookup.library_changed(event);
         model.duplicates.library_changed(event);
     }
     let (held, tuned) = (model.room.holds_engine(), model.room.tuned());
