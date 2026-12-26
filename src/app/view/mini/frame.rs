@@ -121,7 +121,10 @@ pub(super) fn hold(store: Store) {
     let frame = frame(store);
     let held = stored(frame.get_untracked());
     // NSH opens it as tall as it was left, with the list or without.
-    window.set_bounds(bounds(None, held.get().height(listed.get())));
+    window.set_bounds(WindowFrame {
+        height: Some(held.get().height(listed.get())),
+        ..WindowFrame::default()
+    });
     let size = computed({
         let window = window.clone();
         move || window.state().map(|state| state.placement.bounds.size)
@@ -138,18 +141,15 @@ pub(super) fn hold(store: Store) {
         if let Some(height) = frame.change(before, size.height, listed.get()) {
             #[cfg(target_os = "linux")]
             owner.run(|| fix(&window));
-            window.set_bounds(bounds(Some(size.width), height));
+            window.set_bounds(WindowFrame {
+                width: Some(size.width),
+                height: Some(height),
+                ..WindowFrame::default()
+            });
         } else if frame.is_wish(size.height) && listed.replace(size.height) != size.height {
             let _ = Storage::set_item(LISTED_HEIGHT, size.height.0.to_string());
         }
     });
-}
-
-fn bounds(width: Option<Points>, height: Points) -> WindowFrame {
-    let mut bounds = WindowFrame::default();
-    bounds.width = width;
-    bounds.height = Some(height);
-    bounds
 }
 
 /// Lets `window` have no size for a moment but the one it asks for next:
