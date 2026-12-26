@@ -178,9 +178,12 @@ pub(crate) struct Compared {
     pub(crate) ours: Vec<There>,
     /// What this device has of the other's.
     pub(crate) theirs: Vec<There>,
-    /// Of each side the songs that are the very same as one before them in
-    /// its list, in whatever version, and that one.
-    copies: [Vec<(usize, usize)>; 2],
+    /// The songs of both sides, theirs behind this device's own, in sets of
+    /// the copies of one: of each the first of its set. Every two that are
+    /// surely the same are in one, on one side as across the two, and not
+    /// only the one that stands for a song on the other: two copies may be
+    /// tied by a third alone, and one more that is sent must part none.
+    set: Vec<usize>,
 }
 
 /// Where a song of one side is on the other once the sync is done: what a
@@ -211,11 +214,38 @@ impl Item {
 /// Compares this device's songs with the other's.
 pub(crate) fn songs(ours: &[Entry], theirs: &[Entry]) -> Compared {
     let (us, them) = (Side::of(ours), Side::of(theirs));
+    let mut set: Vec<usize> = (0..ours.len() + theirs.len()).collect();
+    let sides = [(&us, 0), (&them, ours.len())];
+    for (side, start) in sides {
+        for (other, other_start) in sides {
+            for at in 0..side.entries.len() {
+                for copy in side.copies(at, other) {
+                    join(&mut set, start + at, other_start + copy);
+                }
+            }
+        }
+    }
     Compared {
         ours: us.beside(&them),
         theirs: them.beside(&us),
-        copies: [us.copies(), them.copies()],
+        set: (0..set.len()).map(|at| root(&mut set, at)).collect(),
     }
+}
+
+/// The first of the set that the song at `at` is of. Each song of a `set`
+/// leads to one before it, and the first to itself.
+fn root(set: &mut [usize], mut at: usize) -> usize {
+    while set[at] != at {
+        set[at] = set[set[at]];
+        at = set[at];
+    }
+    at
+}
+
+/// Makes the sets that the two are of one.
+fn join(set: &mut [usize], one: usize, other: usize) {
+    let (one, other) = (root(set, one), root(set, other));
+    set[one.max(other)] = one.min(other);
 }
 
 /// One side's songs, each to be looked up by what it is.
@@ -297,9 +327,7 @@ impl<'a> Side<'a> {
 
     fn found(&self, at: usize, other: &Self) -> There {
         let (entry, folded) = (&self.entries[at], &self.folded[at]);
-        if let Some(&same) = other.files.get(&file(entry))
-            && other.entries[same].song == entry.song
-        {
+        if let Some(same) = other.same_file(entry) {
             return There::Has(same);
         }
         let mut apart: Option<(usize, bool)> = None;
@@ -322,15 +350,19 @@ impl<'a> Side<'a> {
         apart.map_or(There::Lacks, |(at, sure)| There::Apart { at, sure })
     }
 
-    /// The songs that have a copy before them, each with that one.
-    fn copies(&self) -> Vec<(usize, usize)> {
-        let copy = |(at, folded): (usize, &Folded)| {
-            let is_copy = |&(level, place): &(MatchLevel, usize)| {
-                place < at && is_sure(level, folded, &self.folded[place])
-            };
-            self.matches(folded).into_iter().find(is_copy).map(|(_, place)| (at, place))
-        };
-        self.folded.iter().enumerate().filter_map(copy).collect()
+    /// The songs of `other` that are surely the one at `at`, in whatever
+    /// version.
+    fn copies(&self, at: usize, other: &Self) -> impl Iterator<Item = usize> {
+        let folded = &self.folded[at];
+        let is_copy = move |&(level, place): &(MatchLevel, usize)| is_sure(level, folded, &other.folded[place]);
+        let copies = other.matches(folded).into_iter().filter(is_copy).map(|(_, place)| place);
+        copies.chain(other.same_file(&self.entries[at]))
+    }
+
+    /// The song of this side that is the file of `entry` to all appearances.
+    fn same_file(&self, entry: &Entry) -> Option<usize> {
+        let same = *self.files.get(&file(entry))?;
+        (self.entries[same].song == entry.song).then_some(same)
     }
 
     /// Of several copies of one song that the other side lacks only the
