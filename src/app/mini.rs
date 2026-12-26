@@ -6,11 +6,64 @@
 use nsh_core::element::desktop::current_window;
 use nsh_core::prelude::*;
 
+use super::lists::Column;
 use super::store::Store;
 use super::{Effect, Model};
 
+/// How large the mini player's text is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)]
+pub(super) enum TextSize {
+    /// As the full window's.
+    #[default]
+    Small,
+    Normal,
+}
+
+/// What of the mini player is the user's choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Preferences {
+    pub(super) text: TextSize,
+    /// The list shows under the progress.
+    pub(super) list: bool,
+    /// What a row of the list tells beside the title and the artist, of
+    /// [`Self::OFFERED`] and in its order.
+    pub(super) columns: Vec<Column>,
+    /// A row starts with its song's cover.
+    pub(super) covers: bool,
+    /// It stays over the other windows, where a window may (Windows).
+    pub(super) on_top: bool,
+}
+
+impl Preferences {
+    /// The columns that can be turned on, in the order they show in.
+    #[allow(dead_code)]
+    pub(super) const OFFERED: [Column; 6] = [
+        Column::Album,
+        Column::Time,
+        Column::Year,
+        Column::Plays,
+        Column::Favourite,
+        Column::Rating,
+    ];
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            text: TextSize::Small,
+            list: true,
+            columns: Vec::new(),
+            covers: false,
+            on_top: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct State {
+    #[allow(dead_code)]
+    pub(super) preferences: Preferences,
     shows: bool,
 }
 
