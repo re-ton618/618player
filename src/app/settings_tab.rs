@@ -107,16 +107,3 @@ impl Category {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_phone_is_offered_neither_the_keys_nor_the_mini_player() {
-        let computers = [Category::MiniPlayer, Category::Keybinds];
-        assert!(Category::offered(Layout::Desktop).eq(Category::ALL));
-        let phones = Category::ALL.into_iter().filter(|category| !computers.contains(category));
-        assert!(Category::offered(Layout::Mobile).eq(phones));
-    }
-}

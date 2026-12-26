@@ -604,9 +604,7 @@ impl Section {
             ),
             Self::Lists => "Songs are added at the end. Nothing is taken out or moved.".to_owned(),
             Self::Words => "The latest change wins on both devices.".to_owned(),
-            Self::Plays => {
-                format!("Added to Stats, Most Played and play counts {there}. None counts twice.")
-            }
+            Self::Plays => format!("Added to Stats and play counts {there}."),
         }
     }
 }

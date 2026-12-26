@@ -1516,7 +1516,7 @@ pub(super) fn sync(model: &mut Model) -> Vec<Effect> {
         return close(model).into_iter().collect();
     }
     let mut effects = Vec::new();
-    let shown = model.tabs.shows(tabs::Kind::Sync);
+    let shown = model.on_screen(tabs::Kind::Sync);
     let folder = into(model);
     let state = &mut model.sync;
     if shown && !state.shown {

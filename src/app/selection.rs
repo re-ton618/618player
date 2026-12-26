@@ -451,10 +451,16 @@ pub(super) struct About {
     pub(super) rating: Option<Option<Rating>>,
 }
 
+/// Whether the row of `item` is a selected one where the user sees it: what
+/// is selected in the full window has no say in the mini player.
+pub(super) fn is_selected(model: &Model, item: Item) -> bool {
+    !model.mini.shows() && model.selection.holds(item)
+}
+
 impl About {
     pub(super) fn of(model: &Model, item: Item) -> Self {
         let place = item.place();
-        let tracks = if model.selection.holds(item) {
+        let tracks = if is_selected(model, item) {
             let selected = &model.selection.places[place.index()].keys;
             rows(model, place)
                 .filter(|(key, _)| selected.contains(key))
@@ -677,14 +683,20 @@ mod tests {
     #[test]
     fn a_press_in_the_mini_player_plays_whatever_is_held_and_leaves_the_selection() {
         let mut app = app(9);
-        press(&mut app, 2, Press::Toggle);
-        app_send(&mut app, AppMessage::Mini(crate::app::mini::Message::Toggled));
+        for track in [2, 3] {
+            press(&mut app, track, Press::Toggle);
+        }
+        let toggled = || AppMessage::Mini(crate::app::mini::Message::Toggled);
+        app_send(&mut app, toggled());
         for (track, held) in [(4, Press::Toggle), (6, RANGE), (8, PLAIN)] {
             press(&mut app, track, held);
             assert_eq!(app.queue.current().unwrap().track_id, track);
-            assert_eq!(app.selection.shown(LIBRARY), 1);
+            assert_eq!(app.selection.shown(LIBRARY), 2);
         }
+        // Nor is a menu there about what is selected behind it.
         assert_eq!(about(&app, 2), [2]);
+        app_send(&mut app, toggled());
+        assert_eq!(about(&app, 2), [2, 3]);
     }
 
     #[test]

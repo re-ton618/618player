@@ -21,10 +21,6 @@ use crate::ui::{
 
 const MIXED_TEXT_SIZE: f32 = 11.0;
 
-/// The row that shows the song that plays in the list in front, or in the
-/// Library.
-pub(in crate::app) const SHOW_IN_LIBRARY: &str = "Show in Library";
-
 /// The menu about the song `subject` shows, or about every selected one
 /// where that is one of them: it queues them, puts them in a playlist or
 /// takes them out of the one listed, says what the user thinks of them,
@@ -88,10 +84,13 @@ fn rows(menu: MenuRows, store: Store, item: Option<Item>, about: &About) -> Menu
             && one.is_some()
             && !store.peek(|model| model.selection.picking(item.place()))
     });
-    let playing = item.is_none() && store.peek(room::library_track) == one;
+    // A mini player without its list has nothing to show it in.
+    let playing = item.is_none()
+        && store.peek(|model| !model.mini.has_no_list() && room::library_track(model) == one);
     let mut places = Vec::new();
     if playing {
-        let show = menu_row(SHOW_IN_LIBRARY, move || store.press(Action::ShowPlaying));
+        let show = Action::ShowPlaying;
+        let show = menu_row(show.label(), move || store.press(show));
         places.push(show.into_element());
     }
     places.extend(go_to(store, about));

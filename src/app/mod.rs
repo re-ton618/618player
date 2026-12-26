@@ -2386,7 +2386,7 @@ impl Model {
     fn sync_mornye(&mut self) -> Option<Effect> {
         self.mornye.match_tracks(&self.tracks);
         room::getting::follow(self);
-        self.mornye.watch(self.tabs.shows(tabs::Kind::Mornye) || room::getting(self))
+        self.mornye.watch(self.on_screen(tabs::Kind::Mornye) || room::getting(self))
     }
 
     /// Asks the library for the Stats tab's stats while it shows and they
@@ -2947,6 +2947,12 @@ impl Model {
         if let Some(front) = selection::over_the_window(self).filter(|&front| front != listing) {
             self.layers[listing.index()] = self.layers[front.index()] + 1;
         }
+    }
+
+    /// Whether the user sees the tab of `kind`: what works on the network for
+    /// it alone rests behind the mini player.
+    fn on_screen(&self, kind: tabs::Kind) -> bool {
+        !self.mini.shows() && self.tabs.shows(kind)
     }
 
     /// Whether the list of `listing` is there to be read: the library's

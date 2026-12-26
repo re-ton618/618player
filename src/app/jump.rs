@@ -13,7 +13,7 @@ use crate::library::Search;
 /// happens while nothing plays, or a song this library does not have, nor in
 /// a mini player without its list.
 pub(super) fn to_playing(model: &mut Model) -> Vec<Effect> {
-    if model.mini.shows() && !model.mini.preferences.list {
+    if model.mini.has_no_list() {
         return Vec::new();
     }
     let playing = room::library_track(model);

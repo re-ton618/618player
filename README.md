@@ -143,7 +143,7 @@ and changes any single key. These are the Omarchy ones:
 | Space, Ctrl+← and →, Shift+← and → | Play or pause, previous and next, back and forward 5 seconds |
 | Ctrl+A, Escape | Select every song of a list, let go of them. Ctrl and Shift with a click select some |
 | Ctrl+↑ and ↓, Ctrl+S, Ctrl+R, Ctrl+F | Volume, shuffle, repeat, search (Enter goes back to the pane) |
-| Ctrl+L | Show the song that plays, in the list in front or in the Library |
+| Ctrl+L | Show in Library: the song that plays, in the list in front or in the Library |
 | Ctrl+M | Open the mini player, and go back to the full window |
 
 ## Mini player
