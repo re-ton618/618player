@@ -782,11 +782,12 @@ enum Message {
     /// The tag editor was asked for or used, or what it asked for came
     /// back.
     TagEditor(tag_editor::Message),
+    Leaving(leaving::Message),
+    /// The mini player is to come or to go, or something of it was chosen in
+    /// Settings.
+    Mini(mini::Message),
     /// A song or an album is to be looked up on MusicBrainz, or what that
     /// asked for came back.
-    Leaving(leaving::Message),
-    /// The mini player is to come or to go.
-    Mini(mini::Message),
     MusicBrainz(musicbrainz::Message),
     TagSaves(tag_saves::Message),
     /// The system opened the app with a link.

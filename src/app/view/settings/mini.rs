@@ -8,7 +8,6 @@ use crate::app::lists::Column;
 use crate::app::mini::{Message as MiniMessage, Preferences, TextSize};
 use crate::app::store::Store;
 use crate::app::Message;
-use crate::theme::CHROME_BORDER_WIDTH;
 use crate::ui::{self, choices_row, section_title};
 
 /// Mini player: the text's size and the list; what the list shows, while it
@@ -21,12 +20,12 @@ pub(super) fn page(store: Store) -> View {
         .child(choices_row("Text size", TextSize::ALL.map(|size| {
             pick(store, size.label(), move |p| p.text == size, MiniMessage::TextChosen(size))
         })))
-        .child(choices_row("List", [("Shown", true), ("Hidden", false)].map(|(label, on)| {
+        .child(choices_row("List", [("Hidden", false), ("Shown", true)].map(|(label, on)| {
             pick(store, label, move |p| p.list == on, MiniMessage::ListChosen(on))
         })))
         .child(when(listed, move || list_shows(store)))
         .when(cfg!(windows), |page| {
-            let on_top = [("On", true), ("Off", false)].map(|(label, on)| {
+            let on_top = [("Off", false), ("On", true)].map(|(label, on)| {
                 pick(store, label, move |p| p.on_top == on, MiniMessage::OnTopChosen(on))
             });
             page.child(section_title("Window")).child(choices_row("Stay on top", on_top))
@@ -34,18 +33,14 @@ pub(super) fn page(store: Store) -> View {
 }
 
 /// What a row of the list tells beside the title and the artist: a cell
-/// each, that turns it on and off, on as many lines as a narrow pane needs.
-/// The first line's edge is the line of the row over it.
+/// each, that turns it on and off.
 fn list_shows(store: Store) -> View {
     let column = |column: Column| {
         let shown = move |p: &Preferences| p.columns.contains(&column);
         pick(store, column.label(), shown, MiniMessage::ColumnToggled(column))
     };
     let cover = pick(store, "Cover", |p| p.covers, MiniMessage::CoversToggled);
-    ui::wrap("The list shows", Preferences::OFFERED.map(column).into_iter().chain([cover]))
-        .mt(px(-CHROME_BORDER_WIDTH))
-        .border_b_1()
-        .border_color(move || theme().border)
+    ui::wrapped_row("The list shows", None, Preferences::OFFERED.map(column).into_iter().chain([cover]))
 }
 
 /// The cell that sends `message`, chosen while `chosen` holds of the

@@ -362,6 +362,7 @@ mod tests {
             ..Preferences::default()
         };
         assert_eq!(effects, [Effect::SaveMiniPreferences(expected)]);
+        let _ = send(&mut app, Message::CoversToggled);
 
         for message in [
             Message::TextChosen(TextSize::Normal),
@@ -372,5 +373,13 @@ mod tests {
             assert_eq!(effects, [Effect::SaveMiniPreferences(app.mini.preferences.clone())]);
             assert!(send(&mut app, message).is_empty());
         }
+        let chosen = Preferences {
+            text: TextSize::Normal,
+            list: false,
+            columns: vec![Column::Album, Column::Rating],
+            covers: true,
+            on_top: false,
+        };
+        assert_eq!(app.mini.preferences, chosen);
     }
 }
