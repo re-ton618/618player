@@ -496,7 +496,7 @@ fn read(model: &mut Model, rescans: bool) -> Vec<Effect> {
         return Vec::new();
     };
     run.reads = Some(ticket);
-    vec![Effect::Library(LibraryCommand::Settle { ticket, rescans, listens: !rescans })]
+    vec![Effect::Library(LibraryCommand::Settle { ticket, rescans })]
 }
 
 /// The library is read as it is: whatever of the sync waited for that goes on.

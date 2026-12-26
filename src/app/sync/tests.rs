@@ -372,7 +372,7 @@ impl Pair {
     /// everything is read.
     fn library(&mut self, at: usize, command: LibraryCommand) {
         let app = &mut self.apps[at];
-        if let LibraryCommand::Settle { ticket, rescans, listens } = command {
+        if let LibraryCommand::Settle { ticket, rescans } = command {
             if rescans {
                 let mut found = Vec::new();
                 FOUND.with_borrow_mut(|all| {
@@ -389,7 +389,7 @@ impl Pair {
                     app.library(LibraryEvent::Complete);
                 }
             }
-            app.waiting.push((ticket, listens));
+            app.waiting.push((ticket, !rescans));
             app.answer();
         }
         if let LibraryCommand::MergeListens(listens) = &command {
@@ -1294,7 +1294,7 @@ fn a_sync_that_was_cut_off_anywhere_is_put_right_by_the_next() {
         for at in [COMPUTER, PHONE] {
             pair.apps[at].inbox.clear();
             pair.apps[at].model.sync.run = None;
-            pair.library(at, LibraryCommand::Settle { ticket: 0, rescans: true, listens: false });
+            pair.library(at, LibraryCommand::Settle { ticket: 0, rescans: true });
         }
         pair.run();
         pair.compare(PHONE);
