@@ -98,6 +98,19 @@ jobs:
         with:
           tool: cargo-xwin@0.23.1
 
+      # What shader views (the visualizer) are compiled with on Windows, ten
+      # times faster than with the system's own. nsh for Windows brings it and
+      # nsh for Linux does not, and packages the app without a word of it.
+      - name: Get the shader compiler
+        run: |
+          cd "$RUNNER_TEMP"
+          release="https://github.com/longbridge/nsh/releases/download/$NSH_VERSION"
+          curl -fsSL --retry 3 -O "$release/nsh-windows-x86_64.zip" -O "$release/nsh-windows-x86_64.zip.sha256"
+          sha256sum --check nsh-windows-x86_64.zip.sha256
+          mkdir -p ~/.nsh/runtime/windows
+          unzip -j -o nsh-windows-x86_64.zip '*dxcompiler*' -d ~/.nsh/runtime/windows
+          rm nsh-windows-x86_64.zip
+
       - name: Package
         run: nsh package -v --target windows
 
@@ -108,6 +121,7 @@ jobs:
           archive="$out/618player-$version-windows-x86_64.zip"
           [ -f "$archive" ] || { echo "nsh package wrote no $archive"; ls -R "$out"; exit 1; }
           [ -f "$out/618player.iss" ] || { echo "nsh package wrote no installer script"; ls "$out"; exit 1; }
+          [ -f "$out/618player/dxcompiler.dll" ] || { echo "The package has no dxcompiler.dll"; ls "$out/618player"; exit 1; }
           mkdir -p dist installer
           cp "$archive" dist/
           cp -r "$out/618player" "$out/618player.iss" installer/
@@ -224,18 +238,21 @@ jobs:
 
       # Platform 36 is what nsh targets and compiles the app against, 35 what
       # android/build-media.sh compiles the Java against.
-      - name: Install the Android SDK parts
+      # Runs while Rust and the cache are set up; "Wait for" below ends it.
+      - name: Start installing the Android SDK parts
         run: |
+          cat > "$RUNNER_TEMP/sdk.sh" <<'EOF'
           missing=()
           for part in "platforms;android-36" "platforms;android-35" "build-tools;35.0.0" "ndk;$NDK_VERSION"; do
             [ -d "$ANDROID_HOME/${part//;//}" ] || missing+=("$part")
           done
           if [ ${#missing[@]} -gt 0 ]; then
             echo "Installing ${missing[*]}"
-            (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "${missing[@]}" > /dev/null
+            yes 2> /dev/null | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "${missing[@]}"
           fi
+          EOF
+          nohup bash -c 'bash "$RUNNER_TEMP/sdk.sh"; echo $? > "$RUNNER_TEMP/sdk.done"' > "$RUNNER_TEMP/sdk.log" 2>&1 &
           ndk="$ANDROID_HOME/ndk/$NDK_VERSION"
-          [ -d "$ndk" ] || { echo "No NDK at $ndk"; exit 1; }
           echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$ndk" >> "$GITHUB_ENV"
 
@@ -244,6 +261,11 @@ jobs:
         with:
           name: android
           target: aarch64-linux-android
+
+      - name: Wait for the Android SDK parts
+        run: |
+          until [ -f "$RUNNER_TEMP/sdk.done" ]; do sleep 1; done
+          [ "$(cat "$RUNNER_TEMP/sdk.done")" = 0 ] && [ -d "$ANDROID_NDK_HOME" ] || { tail -50 "$RUNNER_TEMP/sdk.log"; exit 1; }
 
       # The Java (media controls, updates) as the sources say, not as the
       # committed jar last had it.
@@ -284,8 +306,11 @@ jobs:
           key: ${{ steps.rust.outputs.key }}
           hit: ${{ steps.rust.outputs.hit }}
 
-  publish:
-    needs: [version, windows, installer, linux, android]
+  # latest.json, and a patch from the last release's archives for the apps
+  # running it. The patches take longest of all that follows the builds, and
+  # need neither the installer nor the APK: made beside those.
+  manifest:
+    needs: [version, windows, linux]
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
@@ -296,15 +321,10 @@ jobs:
           curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="$NSH_VERSION" sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Install the manifest signer's library
-        run: |
-          python3 -m venv "$RUNNER_TEMP/signer"
-          "$RUNNER_TEMP/signer/bin/pip" install --disable-pip-version-check cryptography
-
       - uses: actions/download-artifact@v4
         with:
           path: built
-          pattern: "{windows,installer,linux,android}"
+          pattern: "{windows,linux}"
           merge-multiple: true
 
       - name: Write the update manifest
@@ -314,16 +334,7 @@ jobs:
         run: |
           version="${{ needs.version.outputs.version }}"
           base="https://github.com/$GITHUB_REPOSITORY/releases/download/${{ needs.version.outputs.tag }}/"
-          archive="built/618player-$version-windows-x86_64.zip"
-          linux="built/618player-$version-linux-x86_64.tar.gz"
-          apk="618player-$version-android.apk"
-          for file in "$archive" "$linux" "built/$apk" built/618player-setup.exe; do
-            [ -f "$file" ] || { echo "No $file"; ls built; exit 1; }
-          done
           mkdir -p dist previous
-
-          # The last release's archives: Windows and Linux apps running it
-          # download a small patch instead of the whole app.
           for pattern in '*-windows-x86_64.zip' '*-linux-x86_64.tar.gz'; do
             gh release download --repo "$GITHUB_REPOSITORY" --pattern "$pattern" --dir previous ||
               echo "No earlier $pattern: no patch for it this time."
@@ -332,17 +343,57 @@ jobs:
           for file in previous/*; do
             if [ -f "$file" ]; then previous+=(--previous "$file"); fi
           done
-
           [ -n "$NSH_UPDATE_KEY" ] || { echo "The NSH_UPDATE_KEY secret is not set"; exit 1; }
           key="$RUNNER_TEMP/update.secret"
           trap 'rm -f "$key"' EXIT
           (umask 077; printf '%s' "$NSH_UPDATE_KEY" | tr -d '[:space:]' > "$key")
-          nsh update-manifest "$archive" "$linux" --key "$key" --notes RELEASE_NOTES.txt \
-            --base-url "$base" --link "android=$base$apk" "${previous[@]}" -o dist
-          # The APK's SHA-256 and size under the signature: the app
-          # downloads and checks it itself.
-          "$RUNNER_TEMP/signer/bin/python" scripts/sign-android-update.py dist "built/$apk" "$key"
-          cp built/* dist/
+          nsh update-manifest "built/618player-$version-windows-x86_64.zip" \
+            "built/618player-$version-linux-x86_64.tar.gz" --key "$key" --notes RELEASE_NOTES.txt \
+            --base-url "$base" --link "android=${base}618player-$version-android.apk" \
+            "${previous[@]}" -o dist
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manifest
+          path: dist
+          compression-level: 0
+
+  publish:
+    needs: [version, windows, installer, linux, android, manifest]
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the manifest signer's library
+        run: |
+          python3 -m venv "$RUNNER_TEMP/signer"
+          "$RUNNER_TEMP/signer/bin/pip" install --disable-pip-version-check cryptography
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: "{windows,installer,linux,android,manifest}"
+          merge-multiple: true
+
+      # The APK's SHA-256 and size under the signature: the app downloads and
+      # checks it itself.
+      - name: Sign the manifest with the APK in it
+        env:
+          NSH_UPDATE_KEY: ${{ secrets.NSH_UPDATE_KEY }}
+        run: |
+          version="${{ needs.version.outputs.version }}"
+          for file in "618player-$version-windows-x86_64.zip" "618player-$version-linux-x86_64.tar.gz" \
+            "618player-$version-linux-x86_64.tar.xz" "618player-$version-linux-amd64.deb" \
+            "618player-$version-linux-x86_64.rpm" "618player-$version-android.apk" \
+            618player-setup.exe latest.json latest.json.sig; do
+            [ -f "dist/$file" ] || { echo "No $file"; ls dist; exit 1; }
+          done
+          key="$RUNNER_TEMP/update.secret"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s' "$NSH_UPDATE_KEY" | tr -d '[:space:]' > "$key")
+          "$RUNNER_TEMP/signer/bin/python" scripts/sign-android-update.py dist "dist/618player-$version-android.apk" "$key"
           ls -l dist
 
       - name: Keep what a release would hold (a run by hand)
