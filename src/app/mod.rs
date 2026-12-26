@@ -27,6 +27,7 @@ mod lyric_finder;
 mod lyrics;
 mod lyrics_lookup;
 mod media_session;
+mod mini;
 mod mixes_tab;
 mod mobile;
 mod mornye;
@@ -84,25 +85,45 @@ pub(crate) use layout::Layout;
 use listing::Listing;
 pub(crate) use store::Store;
 
-/// The window's content, in the layout the app runs in: the desktop's
+/// The full window's content, in the layout the app runs in: the desktop's
 /// views and the phone's share the store, and nothing else.
 pub(crate) fn root() -> impl nsh_core::prelude::IntoElement {
     use nsh_core::prelude::IntoElement as _;
-    crate::diagnostics::watch_window();
-    // The app was opened once more, from its launcher or by a link: it runs
-    // once, so the window it has is what was asked for.
-    let window = nsh_core::element::desktop::current_window();
     let store = store::store();
+    watch_window(store);
+    match Layout::current() {
+        Layout::Desktop => {
+            mini::hide_full_window(store);
+            view::root().into_element()
+        }
+        Layout::Mobile => mobile::root().into_element(),
+    }
+}
+
+/// The content of the mini player's window.
+pub(crate) fn mini_root() -> impl nsh_core::prelude::IntoElement {
+    watch_window(store::store());
+    view::mini::root()
+}
+
+/// What the app does as the window whose content calls this comes to the
+/// front, and when it is to.
+fn watch_window(store: Store) {
+    crate::diagnostics::watch_window();
+    let window = nsh_core::element::desktop::current_window();
     window.on_focus_change(move |focused| {
         if focused {
             store.dispatch(Message::Links(links::Message::Focused));
         }
     });
-    nsh_core::element::desktop::on_reopen(move || window.focus());
-    match Layout::current() {
-        Layout::Desktop => view::root().into_element(),
-        Layout::Mobile => mobile::root().into_element(),
-    }
+    // The app was opened once more, from its launcher or by a link: it runs
+    // once, so the window it has, of the two the one that shows, is what was
+    // asked for.
+    nsh_core::element::desktop::on_reopen(move || {
+        if store.peek(|model| model.mini.shows()) != window.is_main() {
+            window.focus();
+        }
+    });
 }
 
 /// Tracks in a row the player may fail on before the queue gives up.
@@ -239,6 +260,8 @@ pub(crate) struct Model {
     /// What is looked up on MusicBrainz, while that is open.
     leaving: leaving::State,
     musicbrainz: musicbrainz::State,
+    /// The mini player, which may show in place of the full window.
+    mini: mini::State,
     /// The last save of tags, while it can be undone.
     tag_saves: tag_saves::State,
     /// What the Albums tab shows, and the album open over the window.
@@ -338,6 +361,7 @@ impl Default for Model {
             playlists: playlists::State::default(),
             tag_editor: tag_editor::State::default(),
             leaving: leaving::State::default(),
+            mini: mini::State::default(),
             musicbrainz: musicbrainz::State::default(),
             tag_saves: tag_saves::State::default(),
             albums: albums::State::default(),
@@ -748,6 +772,8 @@ enum Message {
     /// A song or an album is to be looked up on MusicBrainz, or what that
     /// asked for came back.
     Leaving(leaving::Message),
+    /// The mini player is to come or to go.
+    Mini(mini::Message),
     MusicBrainz(musicbrainz::Message),
     TagSaves(tag_saves::Message),
     /// The system opened the app with a link.
@@ -1954,6 +1980,7 @@ impl Model {
             Message::LyricFinder(message) => return lyric_finder::update(self, message),
             Message::TagEditor(message) => return tag_editor::update(self, message),
             Message::Leaving(message) => return leaving::update(self, message),
+            Message::Mini(message) => return mini::update(self, message),
             Message::MusicBrainz(message) => return musicbrainz::update(self, message),
             Message::TagSaves(message) => return tag_saves::update(self, message),
             Message::Links(message) => return links::update(self, message),

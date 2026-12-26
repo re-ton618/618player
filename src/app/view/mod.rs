@@ -8,6 +8,7 @@ mod equalizer;
 mod folders;
 mod format;
 mod lyric_finder;
+pub(super) mod mini;
 mod mixes;
 mod mornye;
 mod musicbrainz;
