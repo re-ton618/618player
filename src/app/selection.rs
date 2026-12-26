@@ -263,6 +263,8 @@ fn pressed(model: &mut Model, item: Item, press: Press) -> Vec<Effect> {
     let (place, key) = (item.place(), item.key());
     let press = match press {
         Press::Plain { .. } if model.selection.picking(place) => Press::Toggle,
+        // The mini player's list plays, whatever is held.
+        _ if model.mini.shows() => Press::Plain { clicks: 1 },
         press => press,
     };
     match press {
@@ -670,6 +672,19 @@ mod tests {
         assert_eq!(about(&app, 4), [4]);
         press(&mut app, 6, RANGE);
         assert_eq!(about(&app, 4), [4, 5, 6]);
+    }
+
+    #[test]
+    fn a_press_in_the_mini_player_plays_whatever_is_held_and_leaves_the_selection() {
+        let mut app = app(9);
+        press(&mut app, 2, Press::Toggle);
+        app_send(&mut app, AppMessage::Mini(crate::app::mini::Message::Toggled));
+        for (track, held) in [(4, Press::Toggle), (6, RANGE), (8, PLAIN)] {
+            press(&mut app, track, held);
+            assert_eq!(app.queue.current().unwrap().track_id, track);
+            assert_eq!(app.selection.shown(LIBRARY), 1);
+        }
+        assert_eq!(about(&app, 2), [2]);
     }
 
     #[test]

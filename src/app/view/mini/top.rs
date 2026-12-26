@@ -17,6 +17,14 @@ pub(super) fn head_height(_text: TextSize) -> f32 {
     TOP_BAR_HEIGHT
 }
 
+/// The least the top and the progress under it are wide.
+pub(super) fn head_width(text: TextSize) -> f32 {
+    match text {
+        TextSize::Small => 360.0,
+        TextSize::Normal => 422.0,
+    }
+}
+
 /// What plays and the cells that work it, over how far it is.
 pub(super) fn top() -> impl IntoElement {
     let store = store();

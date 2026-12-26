@@ -51,6 +51,8 @@ pub(crate) struct Store {
     model: Signal<Model>,
     /// Each listing's list, which an update may scroll.
     lists: [ElementRef; Listing::COUNT],
+    /// The mini player's list of the library.
+    mini_list: ElementRef,
     /// The Albums tab's grid, which an update may scroll.
     album_grid: ElementRef,
     /// The Artists tab's grid, which an update may scroll.
@@ -130,6 +132,7 @@ impl Store {
         let store = Self {
             model: signal_with(model, SignalEquals::Never),
             lists: Listing::ALL.map(|_| element_ref()),
+            mini_list: element_ref(),
             album_grid: element_ref(),
             artist_grid: element_ref(),
             genre_grid: element_ref(),
@@ -346,6 +349,11 @@ impl Store {
     /// The handle of `listing`'s list, which an update may scroll.
     pub(super) fn list(&self, listing: Listing) -> ElementRef {
         self.lists[listing.index()]
+    }
+
+    /// The handle of the mini player's list, which an update may scroll.
+    pub(super) fn mini_list(&self) -> ElementRef {
+        self.mini_list
     }
 
     /// The handle of the Albums tab's grid, which an update may scroll.

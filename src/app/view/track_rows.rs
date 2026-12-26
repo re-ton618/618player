@@ -8,11 +8,12 @@ use std::rc::Rc;
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
-use super::{columns, PLAYBACK_BAR_HEIGHT};
+use super::columns::{self, Width};
+use super::PLAYBACK_BAR_HEIGHT;
 use crate::app::lists::{Column, Density, List};
 use crate::app::store::Store;
 use crate::app::thumbnails::Source;
-use crate::app::{dates, Layout as Screen, Model};
+use crate::app::{dates, mini, Layout as Screen, Model};
 use crate::theme::CHROME_BORDER_WIDTH;
 
 /// How a list is laid out, as the user chose: how much its rows show,
@@ -23,9 +24,13 @@ pub(super) struct Layout {
     pub(super) density: Density,
     pub(super) columns: Rc<[Column]>,
     pub(super) dates: dates::Format,
-    /// The column with the song's name and the least it takes, where the
-    /// text is so large that it is to be seen to ([`Self::fitted`]).
+    /// How large its text is beside that of the full window's lists.
+    pub(super) text: f32,
+    /// The column with the song's name and the least it takes, where some
+    /// of the others may have to go for it ([`Self::within`]).
     name: Option<(Column, f32)>,
+    /// The least each of the other columns takes.
+    others: f32,
 }
 
 impl Layout {
@@ -34,7 +39,25 @@ impl Layout {
             density: model.list_preferences.density,
             columns: model.list_preferences.columns(list).into(),
             dates: model.dates,
+            text: 1.0,
             name: None,
+            others: 0.0,
+        }
+    }
+
+    /// The mini player's list: the title and the artist, then what the user
+    /// has it tell beside them.
+    pub(super) fn mini(preferences: &mini::Preferences, dates: dates::Format) -> Self {
+        let text = preferences.text.scale();
+        let name = columns::least(Column::Title, dates) * text;
+        let told = preferences.columns.iter().copied();
+        Self {
+            density: if preferences.covers { Density::Detailed } else { Density::Compact },
+            columns: [Column::Title, Column::Artist].into_iter().chain(told).collect(),
+            dates,
+            text,
+            name: Some((Column::Title, name)),
+            others: name,
         }
     }
 
@@ -46,38 +69,59 @@ impl Layout {
         if scale < LARGE_TEXT || room <= 0.0 {
             return self;
         }
-        let half = room / 2.0;
-        let cover = if has_covers(self.density) { COVER_SIZE } else { 0.0 };
-        let mut left = room - half - cover - 2.0 * HORIZONTAL_PADDING;
         let name = if self.columns.contains(&Column::Title) {
             Column::Title
         } else {
             self.columns[0]
         };
-        let mut full = false;
-        let fits = |&&column: &&Column| {
-            if column == name {
-                return true;
-            }
-            left -= CELL_GAP + columns::least(column, self.dates) * scale;
-            // What comes after one that does not fit goes with it.
-            full |= left < 0.0;
-            !full
-        };
-        let columns = self.columns.iter().filter(fits).copied().collect();
-        Self {
-            columns,
-            name: Some((name, half)),
-            ..self
-        }
+        Self { name: Some((name, room / 2.0)), ..self }.within(room, scale)
     }
 
-    /// The least that `column` takes of a row: a name's, where the text is
-    /// large.
+    /// As much of it as `room` has for text `scale` times the usual size:
+    /// the last of its columns are left out until the rest fits, the song's
+    /// name never.
+    pub(super) fn within(self, room: f32, scale: f32) -> Self {
+        let mut columns = self.columns.to_vec();
+        while self.width_of(&columns, scale) > room {
+            let other = |&column: &Column| self.name.is_none_or(|(name, _)| name != column);
+            let Some(last) = columns.iter().rposition(other) else {
+                break;
+            };
+            columns.remove(last);
+        }
+        Self { columns: columns.into(), ..self }
+    }
+
+    /// The least its rows are wide, at its own text size.
+    pub(super) fn least_width(&self) -> f32 {
+        self.width_of(&self.columns, self.text)
+    }
+
+    /// The least a row with these of its columns is wide, its text `scale`
+    /// times the usual size.
+    fn width_of(&self, columns: &[Column], scale: f32) -> f32 {
+        let cover = if has_covers(self.density) { COVER_SIZE } else { 0.0 };
+        let least = |&column: &Column| match self.name {
+            Some((name, least)) if name == column => least,
+            _ => columns::least(column, self.dates) * scale,
+        };
+        let gaps = CELL_GAP * columns.len().saturating_sub(1) as f32;
+        cover + 2.0 * HORIZONTAL_PADDING + gaps + columns.iter().map(least).sum::<f32>()
+    }
+
+    /// The least that `column` takes of a row where they share its room.
     pub(super) fn least(&self, column: Column) -> f32 {
         self.name
             .filter(|&(name, _)| name == column)
-            .map_or(0.0, |(_, half)| half)
+            .map_or(self.others, |(_, least)| least)
+    }
+
+    /// How wide `column` is at its text size.
+    pub(super) fn width(&self, column: Column) -> Width {
+        match columns::width(column, self.dates) {
+            Width::Fixed(width) => Width::Fixed(width * self.text),
+            share => share,
+        }
     }
 }
 
@@ -153,7 +197,9 @@ mod tests {
             density: Density::Detailed,
             columns: columns.into(),
             dates: dates::Format::default(),
+            text: 1.0,
             name: None,
+            others: 0.0,
         }
     }
 

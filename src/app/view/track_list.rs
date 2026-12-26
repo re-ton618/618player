@@ -5,7 +5,7 @@
 use std::ops::RangeInclusive;
 
 use nsh_base::{button, theme};
-use nsh_core::prelude::*;
+use nsh_core::prelude::{List as Rows, *};
 
 use super::columns;
 use super::selected;
@@ -76,51 +76,60 @@ pub(in crate::app) fn folder_list(folder: FolderRow) -> impl IntoElement {
 
 fn rows(listing: Listing, folder: Option<FolderRow>) -> impl IntoElement {
     let store = store();
-    let count = store.select(move |model| model.rows_above(listing) + model.rows(listing).len());
     let titled =
         store.select(move |model| folder.is_none() || !model.rows(listing).is_empty());
     let layout = layout_of(store, List::of(listing));
-    let notice = store.select(move |model| notice(model, listing));
 
     view().flex_1().min_h(px(0.0)).child(dynamic(move || {
         let layout = layout.get();
         untracked(move || {
             let titles = layout.clone();
             let header = when(titled, move || header(store, listing, &titles));
-            let height = row_height(layout.density);
-            let covers = has_covers(layout.density);
-            let list = list(
-                move || count.get(),
-                move |at| match folder {
-                    Some(folder) => folder_or_track(store, folder, layout.clone(), at),
-                    None => track_row(store, listing, layout.clone(), at),
-                },
-            )
-            .estimated_item_size(px(height))
-            .when(covers, |list| {
-                list.on_prefetch(move |rows: &RangeInclusive<usize>| {
-                    store.prefetch_covers(|model| {
-                        rows.clone()
-                            .filter_map(|row| model.listed_track(listing, row))
-                            .map(Source::of)
-                            .collect()
-                    });
-                })
-            })
-            .flex_1()
-            .element_ref(&store.list(listing));
+            let density = layout.density;
+            let list = listed(store, listing, density, move |at| match folder {
+                Some(folder) => folder_or_track(store, folder, layout.clone(), at),
+                None => track_row(store, listing, layout.clone(), at),
+            });
 
             view()
                 .flex_1()
                 .min_h(px(0.0))
                 .child(header)
-                .child(dynamic(move || {
-                    notice.get().map(|notice| said(store, notice).into_element())
-                }))
-                .child(list)
+                .child(noticed(store, listing))
+                .child(list.element_ref(&store.list(listing)))
                 .into_element()
         })
     }))
+}
+
+/// The virtualized list of the rows of `listing`, each as `row` draws it at
+/// this density.
+pub(super) fn listed(
+    store: Store,
+    listing: Listing,
+    density: Density,
+    row: impl Fn(Position) -> AnyElement + 'static,
+) -> Rows {
+    let count = store.select(move |model| model.rows_above(listing) + model.rows(listing).len());
+    list(move || count.get(), row)
+        .estimated_item_size(px(row_height(density)))
+        .when(has_covers(density), |list| {
+            list.on_prefetch(move |rows: &RangeInclusive<usize>| {
+                store.prefetch_covers(|model| {
+                    rows.clone()
+                        .filter_map(|row| model.listed_track(listing, row))
+                        .map(Source::of)
+                        .collect()
+                });
+            })
+        })
+        .flex_1()
+}
+
+/// What the list of `listing` says while it has no rows ([`notice`]).
+pub(super) fn noticed(store: Store, listing: Listing) -> impl IntoElement {
+    let notice = store.select(move |model| notice(model, listing));
+    dynamic(move || notice.get().map(|notice| said(store, notice).into_element()))
 }
 
 /// What the list says in place of rows, and at its end the cell that adds a
@@ -253,7 +262,12 @@ fn header(store: Store, listing: Listing, layout: &Layout) -> View {
 /// press plays it, or selects it ([`crate::app::selection`]); the secondary
 /// button opens its menu ([`track_menu`]). What a room's guest picks a
 /// track from has no menu and no selection: a press there picks.
-fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> AnyElement {
+pub(super) fn track_row(
+    store: Store,
+    listing: Listing,
+    layout: Layout,
+    at: Position,
+) -> AnyElement {
     let (density, shown, dates) = (layout.density, layout.columns.clone(), layout.dates);
     let row = {
         let shown = shown.clone();
@@ -288,13 +302,14 @@ fn track_row(store: Store, listing: Listing, layout: Layout, at: Position) -> An
                         .unwrap_or_default()
                 })
             })
-            .text_size(px(CELL_TEXT_SIZE))
+            .text_size(px(CELL_TEXT_SIZE * layout.text))
             .number_of_lines(1)
             .tabular_nums()
             .text_color(color)
             .into_element()
         });
-        columns::width(column, dates)
+        layout
+            .width(column)
             .apply(view().h_full().justify_center().child(said))
             .min_w(px(layout.least(column)))
     };

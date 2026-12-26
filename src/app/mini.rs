@@ -6,6 +6,7 @@
 use nsh_core::element::desktop::current_window;
 use nsh_core::prelude::*;
 
+use super::listing::Listing;
 use super::lists::Column;
 use super::store::Store;
 use super::{Effect, Model};
@@ -18,6 +19,16 @@ pub(super) enum TextSize {
     #[default]
     Small,
     Normal,
+}
+
+impl TextSize {
+    /// How large text is beside the full window's.
+    pub(super) fn scale(self) -> f32 {
+        match self {
+            Self::Small => 1.0,
+            Self::Normal => 7.0 / 6.0,
+        }
+    }
 }
 
 /// What of the mini player is the user's choice.
@@ -91,6 +102,12 @@ pub(super) fn update(model: &mut Model, message: Message) -> Vec<Effect> {
     Vec::new()
 }
 
+/// The row of the library's list that has the song that plays.
+pub(super) fn playing_row(model: &Model) -> Option<usize> {
+    let playing = model.current_position()?;
+    model.rows(Listing::Library).iter().position(|&listed| listed == playing)
+}
+
 /// Hides the full window, whose content calls this as it opens, while the
 /// mini player shows. It only ever opens with none.
 pub(super) fn hide_full_window(store: Store) {
@@ -110,8 +127,8 @@ mod tests {
 
     use super::*;
     use crate::app::playback::Transport;
-    use crate::app::{Listing, Message as AppMessage, leaving, tab_store, tabs, update as update_app};
-    use crate::library::test_track;
+    use crate::app::{Message as AppMessage, leaving, tab_store, tabs, update as update_app};
+    use crate::library::{SortColumn, test_track};
 
     fn send(app: &mut Model, message: Message) -> Vec<Effect> {
         update_app(app, AppMessage::Mini(message))
@@ -137,6 +154,29 @@ mod tests {
             assert_eq!(tab_store::text(&app.tabs), layout);
             assert_eq!(app.search_query, "typed");
         }
+    }
+
+    #[test]
+    fn the_list_opens_at_the_song_that_plays_as_the_library_is_sorted_and_searched() {
+        let mut app = Model::default();
+        let tracks = (1..=400)
+            .map(|id| test_track(id, PathBuf::from(format!("/music/{id}.flac")), None));
+        let _ = app.set_tracks(tracks.collect());
+        app.sync_listings();
+        assert_eq!(playing_row(&app), None);
+
+        let _ = update_app(&mut app, AppMessage::TrackPressed(Listing::Library, 173));
+        let _ = send(&mut app, Message::Toggled);
+        for typed in ["", "Track 17"] {
+            let _ = update_app(&mut app, AppMessage::SearchChanged(typed.to_owned()));
+            for _ in 0..2 {
+                let _ = update_app(&mut app, AppMessage::SortChanged(SortColumn::Title));
+                let row = playing_row(&app).unwrap();
+                assert_eq!(app.listed_track(Listing::Library, row).unwrap().id, 173);
+            }
+        }
+        let _ = update_app(&mut app, AppMessage::SearchChanged("Track 2".to_owned()));
+        assert_eq!(playing_row(&app), None);
     }
 
     #[test]
