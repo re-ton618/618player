@@ -4,10 +4,11 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::panic::catch_unwind;
 use std::path::Path;
 
 use lofty::config::ParseOptions;
-use lofty::file::TaggedFileExt;
+use lofty::file::{TaggedFile, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::{ItemKey, Tag};
 
@@ -50,26 +51,28 @@ impl Lyrics {
 
 /// The lyrics of the file at `path`, or none when it has none.
 pub(crate) fn load(path: &Path) -> Result<Option<Lyrics>, String> {
-    if let Some(lyrics) = sidecar(path) {
+    if let Some((_, lyrics)) = beside(path) {
         return Ok(Some(lyrics));
     }
-    let file = Probe::open(path)
-        .and_then(|probe| {
-            probe
-                .options(
-                    ParseOptions::new()
-                        .read_cover_art(false)
-                        .read_properties(false),
-                )
-                .read()
-        })
-        .map_err(|error| error.to_string())?;
-    Ok(tagged(file.tags(), usize::MAX))
+    let file = read_tags(path)?;
+    Ok(tagged(file.tags(), usize::MAX).map(|(_, lyrics)| lyrics))
 }
 
-/// The lyrics `tags` hold: the first of them that reads as any, of those
-/// no longer than `most` bytes.
-pub(super) fn tagged(tags: &[Tag], most: usize) -> Option<Lyrics> {
+/// The tags of the file at `path`, for [`tagged`]. A file its reader gives
+/// up on (a panic) is one that cannot be read.
+pub(super) fn read_tags(path: &Path) -> Result<TaggedFile, String> {
+    let options = ParseOptions::new()
+        .read_cover_art(false)
+        .read_properties(false);
+    let read = || Probe::open(path)?.options(options).read();
+    catch_unwind(read)
+        .map_err(|_| "its tags cannot be read".to_owned())?
+        .map_err(|error| error.to_string())
+}
+
+/// The lyrics `tags` hold, as they are written and as they read: the first
+/// of them that reads as any, of those no longer than `most` bytes.
+pub(super) fn tagged(tags: &[Tag], most: usize) -> Option<(&str, Lyrics)> {
     let keys = [
         ItemKey::Lyrics,
         ItemKey::Unknown("UNSYNCEDLYRICS".to_owned()),
@@ -78,15 +81,10 @@ pub(super) fn tagged(tags: &[Tag], most: usize) -> Option<Lyrics> {
     tags.iter()
         .flat_map(|tag| keys.iter().filter_map(|key| tag.get_string(key)))
         .filter(|written| written.len() <= most)
-        .find_map(parse)
+        .find_map(|written| Some((written, parse(written)?)))
 }
 
-/// An `.lrc` beside the file, its name the file's own.
-fn sidecar(path: &Path) -> Option<Lyrics> {
-    beside(path).map(|(_, lyrics)| lyrics)
-}
-
-/// What the `.lrc` beside the file at `path` says, as it is written and as
+/// What the `.lrc` beside the file at `path`, its name the file's own, says, as it is written and as
 /// it reads; none when there is none or it holds no lyrics.
 pub(super) fn beside(path: &Path) -> Option<(String, Lyrics)> {
     ["lrc", "LRC"].into_iter().find_map(|extension| {
