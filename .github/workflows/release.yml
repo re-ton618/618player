@@ -33,6 +33,9 @@ on:
     # when what the crates are built from changes, and publishes nothing.
     branches: [main]
     paths: ["Cargo.lock", ".patches/**", ".github/workflows/release.yml", ".github/actions/**"]
+  # The same for a new Rust, and as GitHub drops a cache not read for a week.
+  schedule:
+    - cron: "23 5 * * 1,4"
   workflow_dispatch:
 
 permissions:
