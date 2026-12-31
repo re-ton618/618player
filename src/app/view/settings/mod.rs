@@ -5,6 +5,7 @@
 mod about;
 mod albums;
 mod appearance;
+mod arranged;
 mod artists;
 mod debug;
 mod friends;
@@ -18,6 +19,8 @@ mod mornye;
 #[cfg(not(target_os = "android"))]
 mod output_device;
 mod playback;
+#[cfg(not(target_os = "android"))]
+mod status;
 
 use nsh_base::{button, theme, ButtonElement};
 use nsh_core::prelude::*;
@@ -76,6 +79,11 @@ pub(in crate::app) fn category_page(store: Store, category: Category) -> View {
     named_page(move || match category {
         Category::Library => library::page(store),
         Category::Playback => playback::page(store),
+        #[cfg(not(target_os = "android"))]
+        Category::Status => status::page(store),
+        // It is not offered there: no phone's music shows in other apps.
+        #[cfg(target_os = "android")]
+        Category::Status => view(),
         Category::ListenTogether => listen_together::page(store),
         Category::Lists => lists::page(store),
         Category::Albums => albums::page(store),

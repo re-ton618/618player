@@ -153,10 +153,11 @@ nsh-platform-macos = { version = "0.11.0", default-features = false, features = 
 
 [target.'cfg(target_os = "windows")'.dependencies]
 nsh-platform-windows = { version = "0.11.0", default-features = false, features = ["svg", "updater", "net", "shader", "webp"] }
-# The system's media controls (`src/platform/desktop/media/smtc.rs`), and how
-# much room a disk has (`src/platform/sync/place.rs`); nsh's own, so it adds
-# no crate.
-windows = { version = "0.62", features = ["Foundation", "Media", "Media_Playback", "Storage_Streams", "Win32_Storage_FileSystem"] }
+# The system's media controls (`src/platform/desktop/media/smtc.rs`), how
+# much room a disk has (`src/platform/sync/place.rs`), and whether Discord
+# has answered (`src/platform/desktop/presence.rs`); nsh's own, so it adds no
+# crate.
+windows = { version = "0.62", features = ["Foundation", "Media", "Media_Playback", "Storage_Streams", "Win32_Storage_FileSystem", "Win32_System_Pipes"] }
 # A file's volume serial and index, which name it through a rename; std keeps
 # them unstable. Already built for walkdir, so it adds no crate.
 winapi-util = "0.1"

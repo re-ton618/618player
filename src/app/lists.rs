@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::listing::Listing;
+use crate::settings::arranged;
 
 type StoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -270,37 +271,13 @@ impl Preferences {
     /// Shows `column` in `list`, after the ones it shows, or hides it
     /// there; the last one shown stays. True when that changed anything.
     pub(super) fn toggle(&mut self, list: List, column: Column) -> bool {
-        let shown = &mut self.columns[list.index()];
-        match shown.iter().position(|&other| other == column) {
-            Some(_) if shown.len() == 1 => false,
-            Some(at) => {
-                shown.remove(at);
-                true
-            }
-            None => {
-                shown.push(column);
-                true
-            }
-        }
+        arranged::toggle(&mut self.columns[list.index()], column)
     }
 
     /// Moves `column` of `list` a place earlier or later among the ones
     /// it shows. True when that changed anything.
     pub(super) fn shift(&mut self, list: List, column: Column, earlier: bool) -> bool {
-        let shown = &mut self.columns[list.index()];
-        let Some(at) = shown.iter().position(|&other| other == column) else {
-            return false;
-        };
-        let to = if earlier {
-            at.checked_sub(1)
-        } else {
-            Some(at + 1).filter(|&to| to < shown.len())
-        };
-        let Some(to) = to else {
-            return false;
-        };
-        shown.swap(at, to);
-        true
+        arranged::shift(&mut self.columns[list.index()], &column, earlier)
     }
 
     /// Gives `list` the columns it had at first. True when that changed
@@ -362,13 +339,8 @@ fn parse(contents: &str) -> StoreResult<Preferences> {
         } else if let Some(list) = key.strip_prefix("columns.").and_then(List::from_slug) {
             // A column this version does not know is passed over, as a
             // line is; a list left with none keeps its own.
-            let mut shown = Vec::new();
-            for column in value.split(',').filter_map(Column::from_slug) {
-                if !shown.contains(&column) {
-                    shown.push(column);
-                }
-            }
-            if !shown.is_empty() {
+            let named = value.split(',').filter_map(Column::from_slug);
+            if let Some(shown) = arranged::restored(named, |column| *column) {
                 preferences.columns[list.index()] = shown;
             }
         }

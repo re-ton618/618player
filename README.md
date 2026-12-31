@@ -106,7 +106,8 @@ There is no account and no server of ours. The app connects for these:
 | Lyrics | Off until you turn it on in Settings > Library. Then the title, artist, album and length of a song without lyrics go to [LRCLIB](https://lrclib.net) when it plays. While the Lyric Finder tab is open, also behind another tab, those of every song without lyrics in your library go there, one song after another |
 | Sync | Nothing goes online. Two devices you paired with a six-digit code talk to each other on your own network, through no server. Your play history goes only between those two, in a sync you start |
 | MusicBrainz | Only when you look a song or album up: its title, artist, album, MusicBrainz ids and number of tracks go to [MusicBrainz](https://musicbrainz.org). The cover comes from the [Cover Art Archive](https://coverartarchive.org) |
-| Discord status | On computers, while Discord runs, unless you turn it off in Settings > Playback: Discord gets what plays, and its cover is looked up on iTunes |
+| Discord status | On computers, while Discord runs, unless you turn it off in Settings > Status: Discord gets what plays, and its cover is looked up on iTunes unless you choose the app icon instead |
+| VRChat status | Off until you turn it on in Settings > Status. What plays goes to the VRChat on your computer, or on the device whose address you give, and VRChat shows it to the people around you. Only with "Hide in club worlds" on, a public list of worlds is fetched from [GitHub](https://github.com/cyberkitsune/chatbox-club-blacklist). Only with "Avatar controls" on, the app announces itself on your own network, which is how VRChat finds it |
 | Mornye | Only once paired: your searches go to Deezer's catalog, and what you pick goes to your Mornye |
 
 ## Mornye
@@ -120,6 +121,25 @@ over your network, ask it to fetch songs and show how far it is. Which sources
 it uses is set in Mornye. Pairing takes Mornye 5.6.0 or newer: open
 **Mornye on your phone** there, and type its address and code in
 Settings > Library.
+
+## VRChat
+
+618player on a computer can show what plays in VRChat's chatbox, over your
+head. Turn on OSC in VRChat (Action Menu > Options > OSC > Enabled), then
+"Show what plays" in Settings > Status > VRChat. There you also choose what it
+says and in what order, and how it looks. While it is off, nothing of it runs.
+
+- **Avatar controls** play, pause, skip, shuffle, repeat, seek and change the
+  volume from your avatar's menu. They use the same avatar parameters as
+  VRCOSC's media module (`VRCOSC/Media/...`), so the
+  [prefabs](https://vrcosc.com/docs/downloads#prefabs) made for it work here.
+- **On a Quest** or another device: type its address on your network under
+  "Address".
+- If VRCOSC runs too, turn its media module off, or both write to the chatbox.
+
+This is a port of the media module of
+[VRCOSC](https://github.com/VolcanicArts/VRCOSC) by VolcanicArts, which is
+GPL-3.0 as this app is.
 
 ## Keyboard
 
@@ -241,7 +261,8 @@ itself from inside the app.
 - **To receive songs in Sync**, a phone needs Android 11 or newer. Android 8
   and 9 can only send.
 - **Only on computers:** editing tags, MusicBrainz, Duplicates, deleting files,
-  Mornye, the Discord status, the mini player and choosing the output device.
+  Mornye, the Discord and VRChat status, the mini player and choosing the
+  output device.
 
 ### macOS
 

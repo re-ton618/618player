@@ -4,24 +4,20 @@
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
-use super::{CELL_PADDING, TAG_LETTER_SPACING, TAG_TEXT_SIZE};
+use super::arranged::{self, Said};
 use crate::app::dates::{self, Hours, Style};
 use crate::app::lists::{Column, Density, List};
 use crate::app::store::Store;
 use crate::app::Message;
-use crate::theme::CHROME_BORDER_WIDTH;
-use crate::ui::{
-    self, caption, choices_row, chrome_text_button, Edge, Icon, section_title, sign_button,
-    Tone,
-};
+use crate::ui::{self, choices_row, section_title};
 
-/// A column's line, 28 and its bottom line; the cells that move it are
-/// square to it.
-const COLUMN_ROW_HEIGHT: f32 = 28.0 + CHROME_BORDER_WIDTH;
-const COLUMN_TEXT_SIZE: f32 = 11.0;
-const MOVE_ICON_SIZE: f32 = 10.0;
-/// The cell that shows or hides a column: room for "HIDDEN".
-const SHOWN_CELL_WIDTH: f32 = 72.0;
+/// What the cells of a column's row are called.
+const COLUMN: Said = Said {
+    show: "Show column",
+    hide: "Hide column",
+    earlier: "Move column earlier",
+    later: "Move column later",
+};
 
 /// Lists: the rows' density; how a date is written, with the time of day
 /// or without, on which clock; then the columns of the chosen list, the
@@ -133,10 +129,7 @@ pub(super) fn columns_of(store: Store, list: List) -> View {
 /// The title over the columns of `list`, with the cell that gives it back
 /// the ones it had at first.
 fn columns_title(store: Store, list: impl Fn() -> List + 'static) -> View {
-    let reset = chrome_text_button("Reset", move || store.dispatch(Message::ListColumnsReset(list())))
-        .border_l_1()
-        .border_color(move || theme().border);
-    section_title("Columns").child(reset)
+    arranged::title("Columns", move || store.dispatch(Message::ListColumnsReset(list())))
 }
 
 /// The columns of `fixed`, else of the list Settings shows: the ones it
@@ -150,98 +143,28 @@ fn columns(store: Store, fixed: Option<List>) -> impl IntoElement {
     dynamic(move || {
         let (list, shown) = chosen.get();
         untracked(move || {
-            let hidden = Column::ALL
-                .into_iter()
-                .filter(|column| !shown.contains(column));
-            let lines: Vec<_> = shown
-                .iter()
-                .map(|&column| column_row(store, list, column, true))
-                .chain(hidden.map(|column| column_row(store, list, column, false)))
-                .collect();
-            view().w_full().children(lines).into_element()
+            arranged::rows(&shown, Column::ALL, |column, shown| {
+                column_row(store, list, column, shown)
+            })
+            .into_element()
         })
     })
 }
 
-/// A column of `list`: its name; while the list shows it, the cells that
-/// move it a place earlier and later; and the cell that hides it, or shows
-/// it after the others.
+/// A column of `list`, in its place or left out.
 fn column_row(store: Store, list: List, column: Column, shown: bool) -> View {
-    let border = move || theme().border;
-    let shift = move |icon, label, earlier: bool| {
-        sign_button(
-            icon,
-            MOVE_ICON_SIZE,
-            label,
-            Tone::Quiet,
-            Edge::Left,
-            move || {
-                store.dispatch(Message::ListColumnMoved {
-                    list,
-                    column,
-                    earlier,
-                })
-            },
-        )
-    };
-    let toggle = nsh_base::button()
-        .group()
-        .w(px(SHOWN_CELL_WIDTH))
-        .h_full()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .border_l_1()
-        .border_color(border)
-        .transition_colors()
-        .hover(|s| s.bg(move || theme().card))
-        .active(|s| s.bg(move || theme().border))
-        .focus_visible(|s| s.outline(px(1.0)).outline_color(move || theme().ring))
-        .selected(move || shown)
-        .accessibility_label(if shown { "Hide column" } else { "Show column" })
-        .on_press(move || store.dispatch(Message::ListColumnToggled(list, column)))
-        .child(
-            caption(if shown { "SHOWN" } else { "HIDDEN" }, TAG_TEXT_SIZE)
-                .letter_spacing(AbsoluteLength::from(px(TAG_LETTER_SPACING)))
-                .text_color(move || {
-                    if shown {
-                        theme().primary
-                    } else {
-                        theme().muted_foreground
-                    }
-                }),
-        );
-
-    view()
-        .w_full()
-        .h(px(COLUMN_ROW_HEIGHT))
-        .flex_shrink_0()
-        .flex_row()
-        .border_b_1()
-        .border_color(border)
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .h_full()
-                .px(px(CELL_PADDING))
-                .justify_center()
-                .child(
-                    text(column.label())
-                        .text_size(px(COLUMN_TEXT_SIZE))
-                        .number_of_lines(1)
-                        .text_color(move || {
-                            if shown {
-                                theme().foreground
-                            } else {
-                                theme().muted_foreground
-                            }
-                        }),
-                ),
-        )
-        .when(shown, |row| {
-            row.child(shift(Icon::SortAscending, "Move column earlier", true))
-                .child(shift(Icon::SortDescending, "Move column later", false))
-        })
-        .child(toggle)
+    arranged::row(
+        &COLUMN,
+        column.label(),
+        shown,
+        None,
+        move |earlier| {
+            store.dispatch(Message::ListColumnMoved {
+                list,
+                column,
+                earlier,
+            })
+        },
+        move || store.dispatch(Message::ListColumnToggled(list, column)),
+    )
 }

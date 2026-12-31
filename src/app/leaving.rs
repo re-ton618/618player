@@ -1,10 +1,10 @@
 //! The app's end while tags are being written. An album whose files have its
 //! new tags in part is two, so a save or an undo that was asked for comes to
 //! its end first, for [`PATIENCE`] at most. Meanwhile the app has no window
-//! and is silent: nothing plays, and the system's media controls and Discord
-//! show nothing of it. It runs as ever otherwise, so that it hears of what it
-//! waits for, and a launch of the app that comes meanwhile, which the system
-//! hands to this process as it runs once, has the window back.
+//! and is silent: nothing plays, and the system's media controls, Discord and
+//! VRChat show nothing of it. It runs as ever otherwise, so that it hears of
+//! what it waits for, and a launch of the app that comes meanwhile, which the
+//! system hands to this process as it runs once, has the window back.
 //!
 //! With no tags to write it ends as its window closes, at once.
 //!

@@ -30,9 +30,9 @@ pub(crate) use system::is_replayed;
 /// Leaves the screen to what was there before the app, which goes on.
 #[cfg(target_os = "android")]
 pub(crate) use system::leave_screen;
-/// Discord's Rich Presence.
+/// Discord's Rich Presence, and VRChat's chatbox and avatars.
 #[cfg(not(target_os = "android"))]
-pub(crate) use system::presence;
+pub(crate) use system::{presence, vrchat};
 pub(crate) use system::{
     audio_dir, cache_dir, config_dir, data_local_dir, device_name, export_dir, give_memory_back,
     index, init, may_analyse, music_access_name,
@@ -53,11 +53,13 @@ mod picked_folder;
 /// Discord shows no phone's music.
 #[cfg(target_os = "android")]
 pub(crate) mod presence {
-    pub(crate) fn saved() -> bool {
-        false
-    }
+    pub(crate) fn choose(_preferences: crate::status::discord::Preferences) {}
+}
 
-    pub(crate) fn choose(_shown: bool) {}
+/// Nor does VRChat.
+#[cfg(target_os = "android")]
+pub(crate) mod vrchat {
+    pub(crate) fn choose(_preferences: crate::status::vrchat::Preferences) {}
 }
 
 /// The Mornye that fetches music, which the app asks for a link or for

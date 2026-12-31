@@ -5,6 +5,7 @@ use nsh_core::desktop::WindowFrameStyle;
 use nsh_core::desktop::{TitleBarOptions, TitleBarStyle};
 use nsh_core::prelude::*;
 
+pub(crate) mod arranged;
 mod yes_or_no;
 
 pub(crate) use yes_or_no::YesOrNo;

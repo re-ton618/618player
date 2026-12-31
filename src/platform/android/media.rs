@@ -37,6 +37,9 @@ pub(crate) struct NowPlaying {
     /// It is paused only until an interruption is over: the foreground
     /// service and the claim to the sound are kept for it.
     pub(crate) waiting: bool,
+    /// What more VRChat may show of it: never there on a phone.
+    #[allow(dead_code, reason = "a phone shows nothing in VRChat")]
+    pub(crate) credits: Option<Box<crate::status::Credits>>,
 }
 
 /// What the user asked of the system's controls, and what became of the

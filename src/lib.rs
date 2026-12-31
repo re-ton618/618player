@@ -7,6 +7,7 @@ mod library;
 mod names;
 mod platform;
 mod settings;
+mod status;
 mod theme;
 mod ui;
 

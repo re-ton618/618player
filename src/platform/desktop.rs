@@ -1,14 +1,17 @@
 //! macOS, Windows and Linux: the user's own folders, music any program may
 //! read, the system's media controls ([`media`]), Discord's Rich Presence
-//! ([`presence`]) and the Mornye that fetches music ([`mornye`]).
+//! ([`presence`]), VRChat's chatbox and avatars ([`vrchat`]) and the Mornye
+//! that fetches music ([`mornye`]).
 
 pub(crate) mod media;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod memory;
 pub(crate) mod mornye;
 pub(crate) mod presence;
+pub(crate) mod vrchat;
 
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 use super::AudioAccess;
 
@@ -55,6 +58,24 @@ pub(crate) fn export_dir() -> Option<PathBuf> {
     dirs::download_dir()
         .or_else(dirs::document_dir)
         .or_else(dirs::home_dir)
+}
+
+/// `curl`, which Windows 10, macOS and Linux all have, to be given what to
+/// fetch and at most `seconds` for it. It says nothing on failure.
+fn curl(seconds: u8) -> Command {
+    let mut curl = Command::new("curl");
+    curl.args(["--silent", "--fail", "--location", "--max-time"])
+        .arg(seconds.to_string())
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        /// No console flashes up for it.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        curl.creation_flags(CREATE_NO_WINDOW);
+    }
+    curl
 }
 
 /// Tells stderr what failed, and the report the user may copy

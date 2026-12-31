@@ -56,6 +56,7 @@ mod settings_tab;
 mod sleep_timer;
 mod smart;
 mod stats_tab;
+mod status;
 mod store;
 mod sync;
 mod tab_store;
@@ -185,8 +186,8 @@ pub(crate) struct Model {
     /// Whether the theme follows the current track's album art: one of
     /// the themes, picked for the cover's colors (the Settings tab).
     adaptive_theme: bool,
-    /// Whether what plays shows on Discord (the Settings tab).
-    discord_presence: bool,
+    /// What Discord and VRChat show of what plays (the Settings tab).
+    status: status::State,
     /// The Mornye that fetches music, and what was last asked of it (the
     /// Settings tab).
     mornye: mornye::State,
@@ -336,7 +337,7 @@ impl Default for Model {
             settings_category: settings_tab::Category::default(),
             theme: crate::theme::Id::default(),
             adaptive_theme: false,
-            discord_presence: false,
+            status: status::State::default(),
             mornye: mornye::State::default(),
             list_preferences: lists::Preferences::default(),
             settings_list: lists::List::default(),
@@ -506,12 +507,10 @@ enum Message {
     /// The share of a track, in percent, to hear before it counts as
     /// listened to (the Settings tab).
     ListenPercentChosen(u8),
-    /// What plays is to show on Discord, or not (the Settings tab).
-    #[cfg_attr(
-        target_os = "android",
-        allow(dead_code, reason = "Discord shows no phone's music")
-    )]
-    DiscordPresenceChosen(bool),
+    /// What Discord or VRChat shows of what plays was chosen (the Settings
+    /// tab), or VRChat was found or lost.
+    #[cfg_attr(target_os = "android", allow(dead_code, reason = "no app shows a phone's music"))]
+    Status(status::Message),
     /// The app is to pair with the Mornye at this address, which shows this
     /// PIN (the Settings tab).
     #[cfg_attr(
@@ -854,8 +853,11 @@ enum Effect {
     /// file chosen; its text comes back as
     /// [`Message::EqualizerFiltersRead`].
     PickFilters,
-    /// Shows what plays on Discord or takes it down, and keeps the choice.
-    ChooseDiscordPresence(bool),
+    /// Shows what plays on Discord as chosen or takes it down, and keeps the
+    /// choice.
+    ShareOnDiscord(crate::status::discord::Preferences),
+    /// The same in VRChat.
+    ShareInVrchat(crate::status::vrchat::Preferences),
     /// Pairs with the Mornye at the address, which shows the PIN, and keeps
     /// it; what came of it comes back as [`Message::MornyePaired`].
     PairWithMornye {
@@ -1622,12 +1624,7 @@ impl Model {
                     return vec![Effect::SaveListenPercent(self.playback.listen_percent())];
                 }
             }
-            Message::DiscordPresenceChosen(shown) => {
-                if self.discord_presence != shown {
-                    self.discord_presence = shown;
-                    return vec![Effect::ChooseDiscordPresence(shown)];
-                }
-            }
+            Message::Status(message) => return status::update(self, message),
             Message::MornyePairPressed { address, pin } => {
                 return self.mornye.pair(address, pin).into_iter().collect();
             }
@@ -2112,7 +2109,7 @@ impl Model {
     fn take_up_settings(&mut self, restored: backup::Restored) -> Vec<Effect> {
         let backup::Restored {
             theme,
-            discord_presence,
+            status,
             list_preferences,
             dates,
             deletion,
@@ -2135,10 +2132,8 @@ impl Model {
         // Its file is written already; the store draws the app in it.
         self.theme = theme.id;
         self.adaptive_theme = theme.adaptive;
-        if self.discord_presence != discord_presence {
-            self.discord_presence = discord_presence;
-            effects.push(Effect::ChooseDiscordPresence(discord_presence));
-        }
+        effects.extend(status::update(self, status::Message::DiscordChosen(status.discord)));
+        effects.extend(status::update(self, status::Message::VrchatChosen(status.vrchat)));
         self.list_preferences = list_preferences;
         self.dates = dates;
         self.deletion = deletion;
@@ -2221,7 +2216,7 @@ impl Model {
         let mut model = Self {
             theme: theme.id,
             adaptive_theme: theme.adaptive,
-            discord_presence: crate::platform::presence::saved(),
+            status: status::State::restored(),
             mornye: mornye::State::restored(),
             lyrics_lookup: lyrics_lookup::State::restored(),
             room: room::State::restored(),
@@ -7666,9 +7661,20 @@ mod tests {
             covers: true,
             ..mini::Preferences::default()
         };
+        let shared = status::State {
+            discord: crate::status::discord::Preferences {
+                shown: false,
+                ..app.status.discord.clone()
+            },
+            vrchat: crate::status::vrchat::Preferences {
+                shown: true,
+                ..app.status.vrchat.clone()
+            },
+            reached: None,
+        };
         let restored = backup::Restored {
             theme,
-            discord_presence: app.discord_presence,
+            status: shared.clone(),
             list_preferences: lists::Preferences::default(),
             dates: dates::Format::default(),
             deletion: deletion::Mode::default(),
@@ -7698,6 +7704,9 @@ mod tests {
         assert_eq!(app.theme_choice(), theme);
         assert_eq!(app.mini.preferences, mini);
         assert!(!app.mini.shows());
+        assert_eq!(app.status, shared);
+        assert!(effects.contains(&Effect::ShareOnDiscord(shared.discord)));
+        assert!(effects.contains(&Effect::ShareInVrchat(shared.vrchat)));
         let added: Vec<_> = effects
             .iter()
             .filter_map(|effect| match effect {

@@ -194,6 +194,8 @@ impl Store {
             .spawn(super::room::sweep_files);
         super::input::bind(store);
         super::selection::bind(store);
+        #[cfg(not(target_os = "android"))]
+        super::status::bind(store, player_for_media.clone());
         super::media_session::bind(store, player_for_media);
         super::sleep_timer::bind(store);
         super::friends::bind(store);
@@ -595,8 +597,9 @@ impl Store {
             self.peek(|model| (model.leaving.is_closed(), leaving::waits(model)));
         if !closed || waits {
             self.player.with(|player| player.send(audio::Command::Pause));
-            crate::platform::media::show(None);
         }
+        // Whatever closed it: VRChat would show the song for a while yet.
+        crate::platform::media::show(None);
         if !closed {
             self.dispatch(Message::Leaving(leaving::Message::Ending));
             self.closing();
@@ -727,7 +730,8 @@ impl Store {
                     self.thumbnails.forget(&written);
                     self.album_covers.forget(&written);
                 }
-                Effect::ChooseDiscordPresence(shown) => crate::platform::presence::choose(shown),
+                Effect::ShareOnDiscord(chosen) => crate::platform::presence::choose(chosen),
+                Effect::ShareInVrchat(chosen) => crate::platform::vrchat::choose(chosen),
                 Effect::PairWithMornye { address, pin } => self.ask_mornye(
                     false,
                     move || mornye::pair(&address, &pin),

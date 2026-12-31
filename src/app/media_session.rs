@@ -16,6 +16,7 @@ use super::playback::Transport;
 use super::{Message, Model, Store, interruption};
 use crate::audio::{self, Hush};
 use crate::platform::media::{self, NowPlaying, Remote};
+use crate::status::Credits;
 
 /// How far the position may be from where the system reckons it is (it
 /// moves it on by itself while playing) before it is told again: a seek,
@@ -89,6 +90,8 @@ pub(super) fn shown(model: &Model) -> Option<NowPlaying> {
     if model.leaving.is_away() {
         return None;
     }
+    let named =
+        |name: Option<&str>| name.filter(|name| !name.trim().is_empty()).map(str::to_owned);
     // A guest that listens to its room: the room's track, by what is
     // known of it here. Its file is another player's, and not handed on.
     if model.room.tuned() {
@@ -105,24 +108,26 @@ pub(super) fn shown(model: &Model) -> Option<NowPlaying> {
                 position_ms: 0,
                 playing: false,
                 waiting: model.interruption.waiting() || model.room.listening(),
+                credits: None,
             });
         }
         let song = model.room.playing()?;
-        let named = |value: &String| Some(value.clone()).filter(|name| !name.trim().is_empty());
         // Paused by its host the room is silent, and plays on by itself: a
         // phone keeps its hold on the sound until then, and says why.
         let paused = !model.room.host_plays();
         let why = model.room.note().filter(|_| paused && cfg!(target_os = "android"));
         return Some(NowPlaying {
             title: song.title.clone(),
-            album: named(&song.album).filter(|_| why.is_none()),
-            artist: why.or_else(|| named(&song.artist)),
+            album: named(Some(&song.album)).filter(|_| why.is_none()),
+            artist: why.or_else(|| named(Some(&song.artist))),
             path: std::path::PathBuf::new(),
             modified_ns: 0,
             duration_ms: model.room.duration_ms(),
             position_ms: 0,
             playing: model.room.listening() && !paused,
             waiting: model.interruption.waiting() || (model.room.listening() && paused),
+            // A room tells none of its songs.
+            credits: model.status.vrchat.shown.then(Box::default),
         });
     }
     let transport = model.playback.transport();
@@ -130,17 +135,23 @@ pub(super) fn shown(model: &Model) -> Option<NowPlaying> {
         return None;
     }
     let track = model.current_track()?;
-    let named = |value: &Option<String>| value.clone().filter(|name| !name.trim().is_empty());
     Some(NowPlaying {
         title: track.title.clone(),
-        artist: named(&track.artist).or_else(|| named(&track.album_artist)),
-        album: named(&track.album),
+        artist: named(track.artist.as_deref()).or_else(|| named(track.album_artist.as_deref())),
+        album: named(track.album.as_deref()),
         path: track.path.clone(),
         modified_ns: track.modified_ns,
         duration_ms: model.playback.duration_ms(),
         position_ms: 0,
         playing: transport == Transport::Playing,
         waiting: model.interruption.waiting(),
+        credits: model.status.vrchat.shown.then(|| {
+            Box::new(Credits {
+                album_artist: named(track.shown_album_artist()),
+                genre: named(track.genre.as_deref()),
+                track_number: track.track_number,
+            })
+        }),
     })
 }
 
@@ -149,7 +160,7 @@ pub(super) fn shown(model: &Model) -> Option<NowPlaying> {
 /// headphones go must not be opened again on the speaker first. A pause is
 /// one of them, as a Linux desktop asks for one when the output goes; the
 /// store then pauses what is paused, and is right about it by itself.
-fn at_once(remote: Remote) -> Option<audio::Command> {
+pub(super) fn at_once(remote: Remote) -> Option<audio::Command> {
     match remote {
         Remote::Pause | Remote::Stop | Remote::Lost => Some(audio::Command::Pause),
         Remote::Interrupted => Some(audio::Command::Hush(Hush::Silent)),
@@ -164,7 +175,7 @@ fn at_once(remote: Remote) -> Option<audio::Command> {
 }
 
 /// The app's message for what the user asked or what became of the sound.
-fn message(remote: Remote) -> Option<Message> {
+pub(super) fn message(remote: Remote) -> Option<Message> {
     let sound = |message| Some(Message::Interruption(message));
     match remote {
         Remote::Toggle => Some(Message::PlayPausePressed),
@@ -195,6 +206,27 @@ mod tests {
         for remote in [Remote::Play, Remote::Toggle, Remote::Next] {
             assert_eq!(at_once(remote), None);
         }
+    }
+
+    #[test]
+    fn a_songs_credits_are_gathered_only_while_vrchat_shows_it() {
+        let mut app = Model::default();
+        let mut song = crate::library::test_track(1, "/music/1.flac".into(), Some("Blue"));
+        song.album_artist = Some("Ann".to_owned());
+        song.genre = Some(" ".to_owned());
+        song.track_number = Some(4);
+        let _ = app.set_tracks(vec![song]);
+        app.sync_listings();
+        let _ = super::super::update(&mut app, Message::TrackPressed(super::super::Listing::Library, 1));
+        assert_eq!(shown(&app).unwrap().credits, None);
+
+        app.status.vrchat.shown = true;
+        let credits = Credits {
+            album_artist: Some("Ann".to_owned()),
+            genre: None,
+            track_number: Some(4),
+        };
+        assert_eq!(shown(&app).unwrap().credits, Some(Box::new(credits)));
     }
 
     #[test]

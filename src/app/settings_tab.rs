@@ -17,6 +17,8 @@ pub(super) enum Category {
     /// What the rooms this player opens or joins are like, and its trusted
     /// friends.
     ListenTogether,
+    /// What Discord and VRChat show of what plays (a computer's).
+    Status,
     /// How the lists of tracks are laid out, and how dates are written.
     Lists,
     /// How the Albums tab and the album it opens are shown.
@@ -41,10 +43,11 @@ pub(super) enum Category {
 
 impl Category {
     /// Every category, in the order the list shows them.
-    pub(super) const ALL: [Self; 11] = [
+    pub(super) const ALL: [Self; 12] = [
         Self::Library,
         Self::Playback,
         Self::ListenTogether,
+        Self::Status,
         Self::Lists,
         Self::Albums,
         Self::Artists,
@@ -56,10 +59,11 @@ impl Category {
     ];
 
     /// The categories there are something to set in: a phone has no keys
-    /// and no mini player.
+    /// and no mini player, and no other app shows what it plays.
     pub(super) fn offered(layout: Layout) -> impl Iterator<Item = Self> {
         Self::ALL.into_iter().filter(move |category| {
-            layout == Layout::Desktop || !matches!(category, Self::MiniPlayer | Self::Keybinds)
+            layout == Layout::Desktop
+                || !matches!(category, Self::Status | Self::MiniPlayer | Self::Keybinds)
         })
     }
 
@@ -68,6 +72,7 @@ impl Category {
             Self::Library => "Library",
             Self::Playback => "Playback",
             Self::ListenTogether => "Listen Together",
+            Self::Status => "Status",
             Self::Lists => "Lists",
             Self::Albums => "Albums",
             Self::Artists => "Artists",
@@ -93,6 +98,7 @@ impl Category {
             Self::ListenTogether => {
                 "What your guests keep, votes to skip, your own copies, and your trusted friends."
             }
+            Self::Status => "What Discord and VRChat show of what plays.",
             Self::Lists => "How rows and dates read, and the columns of each list.",
             Self::Albums => "Cover size and order of the albums, and the open album's cover.",
             Self::Artists => {

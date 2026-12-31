@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::{
-    albums, artists, crossfade, dates, deletion, equalizer, keybinds, leveling, lists, mini, tabs,
-    volume_style,
+    albums, artists, crossfade, dates, deletion, equalizer, keybinds, leveling, lists, mini,
+    status, tabs, volume_style,
 };
 use crate::library::smart::Kept;
 use crate::library::{Leveling, Moment, m3u};
@@ -83,7 +83,7 @@ struct File {
 /// nothing taken up here turns it on. Nor is what was chosen of trusted
 /// friends, for the same reason: it says whom this player's room is shown
 /// to and let into, and the friends themselves are this device's alone.
-const FILES: [File; 24] = [
+const FILES: [File; 25] = [
     File {
         name: "theme-v1.txt",
         shared: true,
@@ -158,6 +158,10 @@ const FILES: [File; 24] = [
     },
     File {
         name: "discord-v1.txt",
+        shared: false,
+    },
+    File {
+        name: "vrchat-v1.txt",
         shared: false,
     },
     File {
@@ -258,7 +262,7 @@ impl Status {
 #[derive(Clone)]
 pub(super) struct Restored {
     pub(super) theme: crate::theme::Choice,
-    pub(super) discord_presence: bool,
+    pub(super) status: status::State,
     pub(super) list_preferences: lists::Preferences,
     pub(super) dates: dates::Format,
     pub(super) deletion: deletion::Mode,
@@ -430,7 +434,7 @@ pub(super) fn take_up(bundle: &Bundle) -> Result<Restored, String> {
     };
     Ok(Restored {
         theme: crate::theme::saved(),
-        discord_presence: crate::platform::presence::saved(),
+        status: status::State::restored(),
         list_preferences: lists::saved(),
         dates: dates::saved(),
         deletion: deletion::saved(),
@@ -636,6 +640,8 @@ mod tests {
             "618player-discord-v1\nshown=1\n",
         )
         .unwrap();
+        let vrchat = "618player-vrchat-v1\nshown=true\n";
+        fs::write(from.join("vrchat-v1.txt"), vrchat).unwrap();
         fs::write(from.join("session-v1.txt"), "618player-session-v1\n").unwrap();
         let folders = [PathBuf::from("/music"), PathBuf::from("/more music")];
 
@@ -643,7 +649,7 @@ mod tests {
         assert_eq!(backup.kind, Kind::Backup);
         assert_eq!(backup.folders, folders);
         let names: Vec<_> = backup.files.iter().map(|(name, _)| *name).collect();
-        assert_eq!(names, ["theme-v1.txt", "discord-v1.txt"]);
+        assert_eq!(names, ["theme-v1.txt", "discord-v1.txt", "vrchat-v1.txt"]);
 
         let share = collect_from(&from, Kind::Share, &folders);
         let code = format!("{SHARE_PREFIX}{}", encode(share.as_bytes()));
@@ -665,6 +671,7 @@ mod tests {
             fs::read_to_string(to.join("discord-v1.txt")).unwrap(),
             "618player-discord-v1\nshown=1\n"
         );
+        assert_eq!(fs::read_to_string(to.join("vrchat-v1.txt")).unwrap(), vrchat);
         assert!(!to.join("session-v1.txt").exists());
     }
 

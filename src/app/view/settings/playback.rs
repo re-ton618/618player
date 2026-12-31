@@ -1,6 +1,6 @@
 //! Playback: what the queue does (shuffle, repeat), the output device (a
-//! computer's), the volume, whether songs play as loud as each other, when
-//! a track counts as listened to, and whether it shows on Discord.
+//! computer's), the volume, whether songs play as loud as each other, and
+//! when a track counts as listened to.
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
@@ -117,18 +117,6 @@ pub(super) fn page(store: Store) -> View {
             store.dispatch(Message::VolumeChanged(change(volume.get_untracked())))
         })
     };
-    #[cfg(not(target_os = "android"))]
-    let discord_presence = store.select(|model| model.discord_presence);
-    #[cfg(not(target_os = "android"))]
-    let presence = move |label, on: bool| {
-        ui::choice(
-            label,
-            move || discord_presence.get() == on,
-            move || store.dispatch(Message::DiscordPresenceChosen(on)),
-        )
-        .border_l_1()
-        .border_color(border)
-    };
     let crossfade = store.select(|model| model.crossfade);
     let shown_crossfade = store.select(|model| SharedString::from(crossfade::said(model)));
     let in_a_room = store.select(crossfade::off_in_a_room);
@@ -180,7 +168,7 @@ pub(super) fn page(store: Store) -> View {
         .child(section_title("Output"));
     #[cfg(not(target_os = "android"))]
     let page = page.child(super::output_device::device(store));
-    let page = page
+    page
         .child(
             label_column_row("Volume")
                 .child(value(shown_volume))
@@ -211,10 +199,5 @@ pub(super) fn page(store: Store) -> View {
                 .child(listen_step(Icon::Add, "More of a track", |percent| {
                     percent.saturating_add(LISTEN_STEP).min(MAX_LISTEN_PERCENT)
                 })),
-        );
-    #[cfg(not(target_os = "android"))]
-    let page = page.child(section_title("Discord")).child(
-        choices_row("Show what plays", [presence("Off", false), presence("On", true)]),
-    );
-    page
+        )
 }

@@ -4,8 +4,6 @@
 //! read here; fetching it is Mornye's. Asked with `curl`, which Windows 10,
 //! macOS and Linux all have (as the cover Discord shows is).
 
-use std::process::{Command, Stdio};
-
 use serde_json::{Value, json};
 
 use crate::platform::mornye::Found;
@@ -15,7 +13,7 @@ const TRACK: &str = "https://api.deezer.com/track";
 /// The tracks a search shows.
 const MOST_FOUND: usize = 25;
 /// How long the catalog has to answer, in seconds.
-const ANSWER: &str = "8";
+const ANSWER: u8 = 8;
 
 /// The tracks the catalog has for `query`, the likeliest first.
 pub(super) fn search(query: &str) -> Result<Vec<Found>, String> {
@@ -141,26 +139,10 @@ fn found_in(answer: &Value) -> Result<Vec<Found>, String> {
 
 /// The JSON at `url` asked with `parameters`, when there is any.
 fn get(url: &str, parameters: &[(&str, &str)]) -> Option<Value> {
-    let mut curl = Command::new("curl");
-    curl.args([
-        "--silent",
-        "--fail",
-        "--location",
-        "--max-time",
-        ANSWER,
-        "--get",
-    ])
-    .arg(url);
+    let mut curl = crate::platform::desktop::curl(ANSWER);
+    curl.arg("--get").arg(url);
     for (name, value) in parameters {
         curl.arg("--data-urlencode").arg(format!("{name}={value}"));
-    }
-    curl.stdin(Stdio::null()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        /// No console flashes up for it.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        curl.creation_flags(CREATE_NO_WINDOW);
     }
     let output = curl
         .output()

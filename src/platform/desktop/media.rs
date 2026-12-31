@@ -32,10 +32,11 @@ pub(crate) struct NowPlaying {
     /// Where it is now: the system moves on from here while it plays.
     pub(crate) position_ms: u64,
     pub(crate) playing: bool,
-    /// It is paused only until an interruption is over, which only a phone
-    /// has.
-    #[allow(dead_code, reason = "Android's service alone is kept for it")]
+    /// It is paused, but not by the user, and plays on by itself: a guest's
+    /// room whose host paused it (and on a phone, an interruption).
     pub(crate) waiting: bool,
+    /// What more VRChat may show of it: there only while that is on.
+    pub(crate) credits: Option<Box<crate::status::Credits>>,
 }
 
 /// What the user asked of the system's controls.
@@ -78,11 +79,12 @@ pub(crate) enum Remote {
 pub(crate) fn listen(_listener: impl Fn(Remote) + Send + Sync + 'static) {}
 
 /// Shows `now` as playing, or nothing: in the system's controls (Windows'
-/// and Linux's) and on Discord.
+/// and Linux's), on Discord and in VRChat.
 pub(crate) fn show(now: Option<&NowPlaying>) {
     #[cfg(target_os = "linux")]
     mpris::show(now);
     #[cfg(target_os = "windows")]
     smtc::show(now);
     super::presence::show(now);
+    super::vrchat::show(now);
 }

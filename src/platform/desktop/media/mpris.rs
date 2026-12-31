@@ -508,6 +508,7 @@ mod tests {
                     position_ms: 0,
                     playing: false,
                     waiting: false,
+                    credits: None,
                 }),
                 at: None,
                 track: 1,
