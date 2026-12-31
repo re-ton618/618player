@@ -1,38 +1,28 @@
-# THE LYRIC FINDER AND MINI PLAYER UPDATE
+# THE VRCHAT UPDATE
 
-Find a song by a line of its lyrics, play music from a small window, and take your play history along in Sync.
+Show the song you play in VRChat, over your head, and choose what Discord says about it.
 
-## Lyric Finder
+## VRChat (Windows and Linux)
 
-- Lyric Finder: a new tab that finds a song by its lyrics. Open it from the + menu or with >lyric finder, and type a few words that follow each other in the song
-- Press a result and the song plays from 5 seconds before that line. Lyrics without times are marked "Not timed", and those songs play from the start
-- Your queue goes on after the song you found. If you try several results, only the last one stays in the queue
-- It searches the lyrics in your songs' tags, in .lrc files and in the app. The first visit reads all of them, later visits only new and changed songs
-- With "Look up missing lyrics online" turned on in Settings > Library, opening Lyric Finder looks up every song without lyrics in your library on LRCLIB, not only the one that plays. Closing the tab stops it, and the next visit goes on from there
+- Show what plays: the song you play shows in your VRChat chatbox, with its artist, time and progress. Turn on OSC in VRChat (Action Menu > Options > OSC > Enabled), then turn this on in Settings > Status
+- Choose what the chatbox says: title, artist, album, album artist, genre, track number, time, progress, volume and a text of your own. Show or hide each one, change the order, and put it on a new line or the same one. A preview shows how it looks
+- Your text: a line you write yourself, shown with the song. Set it to Shown and type it below the list
+- Choose how it looks: the progress bar, the time, upper or lower case, a smaller box, and whether long names are cut short or scroll
+- When paused: hide the song, keep it for 30 seconds, or keep it shown
+- Avatar controls: play, skip, shuffle, repeat, seek and change the volume from your avatar's menu. This works with avatars that have VRCOSC's media prefabs
+- Hide in club worlds: nothing shows in worlds that ask for no music in chatboxes
+- Play between worlds: paused music plays while VRChat loads a world, and pauses again once you are there
+- VRChat on a Quest or another computer works too: type its address in Settings > Status
 
-## Mini player (Windows and Linux)
+## Discord (Windows and Linux)
 
-- Mini player: a small window that takes the place of the full one, with the song, its controls, the progress, the volume and your library as a list. Open it with Ctrl+M, from the File menu or with >mini player
-- Ctrl+M or the cell beside the × goes back to the full window, with your tabs and panes as you left them. Closing the mini player closes the app
-- Settings > Mini player: choose the text size, hide the list or give it covers, and choose its columns and their order, as in Settings > Lists
-- Questions, such as whether to let somebody into your room, can be answered in the mini player
-- Stay on top: on until you turn it off in Settings > Mini player (Windows). On Linux a rule of your window manager does this, and the README has one for Hyprland
-
-## PC and phone sync
-
-- Play history goes along in Sync, both ways, so Stats, Most Played and play counts agree for the songs both devices have. It is ticked like favourites and ratings, and you can leave it out
-- No listen counts twice, also when a song is a FLAC on one device and an MP3 on the other
-
-## Finding your way
-
-- Show in Library: go to the song that plays with Ctrl+L, or from its right-click menu. On Android it is in the + menu of Now Playing. The list in front scrolls to the song if it has it, otherwise the Library opens there
-- Go to Album and Go to Artist: in the menu of every song, and on Android also in the + menu of Now Playing. With several artists you choose one
-- When an album's page and an artist's page are both open, the one you went to last is in front, and closing it shows the other
+- The Discord setting moved from Settings > Playback to the new Settings > Status. If you turned it off, it stays off
+- Choose the lines Discord shows and their order, the album cover or the app icon, whether the progress shows, what happens when you pause, and what the member list says
 
 ## Good to know
 
-- This version upgrades your library file. Older versions can't open it afterwards, so make a copy first if you may want to go back
-- Play history in Sync needs this version on both devices. With an older one, everything else syncs as before
-- Old play counts without a date stay on their device. Listens of songs the other device does not have go along in a later sync, once it has them
-- Looking lyrics up online is off until you turn it on. It sends the title, artist, album and length of a song to LRCLIB
-- Lyrics that are found are saved as small .lrc files beside your songs, or in the app where that cannot be done. The first visit to Lyric Finder can add many of them to your music folders
+- VRChat is off until you turn it on, and nothing of it runs while it is off
+- If you use VRCOSC as well, turn off its media module, or both write to your chatbox
+- Hide in club worlds downloads a public list of worlds from GitHub. It is off until you turn it on
+- Avatar controls announce the app on your own network, which is how VRChat finds it. Windows may ask you to allow it through the firewall
+- The VRChat part is based on VRCOSC by VolcanicArts. Thank you!
